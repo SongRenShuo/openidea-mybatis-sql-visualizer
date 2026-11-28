@@ -4,8 +4,9 @@
 //! First version covers `LambdaQueryWrapper`, `LambdaUpdateWrapper` and
 //! `QueryWrapper` chains with the methods listed in `docs/TASKS.md` T5-4:
 //! `and`/`or`/`eq`/`ne`/`gt`/`ge`/`lt`/`le`/`like`/`likeLeft`/`likeRight`/
-//! `in`/`notIn`/`isNull`/`isNotNull`/`between`/`orderByAsc`/`orderByDesc`/
-//! `limit`/`last`.
+//! `notLike`/`notLikeLeft`/`notLikeRight`/
+//! `in`/`notIn`/`isNull`/`isNotNull`/`between`/`notBetween`/`orderByAsc`/
+//! `orderByDesc`/`limit`/`last`.
 //!
 //! ## What this module is (and is not) allowed to do
 //!
@@ -181,11 +182,15 @@ pub enum Op {
     Like,
     LikeLeft,
     LikeRight,
+    NotLike,
+    NotLikeLeft,
+    NotLikeRight,
     In,
     NotIn,
     IsNull,
     IsNotNull,
     Between,
+    NotBetween,
     Exists,
     NotExists,
 }
@@ -2654,7 +2659,10 @@ fn op_of(name: &str) -> Option<Op> {
         "isNull" => Op::IsNull,
         "isNotNull" => Op::IsNotNull,
         "between" => Op::Between,
-        _ => return None,
+        // The negated fuzzy/range families live in `negate` (their keyword and
+        // wildcard tables are the only thing that differs from the positive
+        // forms above).
+        _ => return super::negate::op_of(name),
     })
 }
 
@@ -2667,7 +2675,8 @@ enum LeafOutcome {
 fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) -> LeafOutcome {
     let base = match op {
         Op::IsNull | Op::IsNotNull => 1,
-        Op::Between => 2,
+        // A range reads two operands; `between` and `notBetween` alike.
+        Op::Between | Op::NotBetween => 2,
         Op::In | Op::NotIn => 1, // column + ≥1 values
         _ => 2,
     };
@@ -2710,7 +2719,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     }
 
     match op {
-        Op::Between if values.len() != 2 => {
+        Op::Between | Op::NotBetween if values.len() != 2 => {
             ctx.partial = true;
             push_key(ctx, "wrapper.between_arity");
             ctx.notes
@@ -3396,13 +3405,14 @@ fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
     match c.op {
         Op::IsNull => format!("{col} IS NULL"),
         Op::IsNotNull => format!("{col} IS NOT NULL"),
-        Op::Between => {
+        Op::Between | Op::NotBetween => {
+            let kw = super::negate::between_keyword(c.op);
             let a = c.values.first().map(|v| render_value(v, dialect));
             let b = c.values.get(1).map(|v| render_value(v, dialect));
             match (a, b) {
-                (Some(a), Some(b)) => format!("{col} BETWEEN {a} AND {b}"),
-                (Some(a), None) => format!("{col} BETWEEN {a} AND ?"),
-                _ => format!("{col} BETWEEN ? AND ?"),
+                (Some(a), Some(b)) => format!("{col} {kw} {a} AND {b}"),
+                (Some(a), None) => format!("{col} {kw} {a} AND ?"),
+                _ => format!("{col} {kw} ? AND ?"),
             }
         }
         Op::In | Op::NotIn => {
@@ -3418,23 +3428,24 @@ fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
             };
             format!("{col} {kw} ({list})")
         }
-        Op::Like | Op::LikeLeft | Op::LikeRight => {
+        Op::Like
+        | Op::LikeLeft
+        | Op::LikeRight
+        | Op::NotLike
+        | Op::NotLikeLeft
+        | Op::NotLikeRight => {
             let raw = c
                 .values
                 .first()
                 .map(value_pattern_text)
                 .unwrap_or_else(|| "?".to_string());
-            let pattern = match c.op {
-                Op::LikeLeft => format!("%{raw}"),
-                Op::LikeRight => format!("{raw}%"),
-                _ => format!("%{raw}%"),
-            };
+            let pattern = super::negate::like_pattern(c.op, &raw);
             let quoted = if raw == "?" {
                 "?".to_string()
             } else {
                 format!("'{}'", escape_sql(&pattern))
             };
-            format!("{col} LIKE {quoted}")
+            format!("{col} {} {quoted}", super::negate::like_keyword(c.op))
         }
         _ => {
             let op = match c.op {
@@ -3588,6 +3599,18 @@ mod tests {
                 "SELECT * FROM sys_user WHERE name LIKE 'ab%'",
             ),
             (
+                r#"new LambdaQueryWrapper<User>().notLike(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE '%A%'",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().notLikeLeft(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE '%A'",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().notLikeRight(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE 'A%'",
+            ),
+            (
                 r#"new LambdaQueryWrapper<User>().in(User::getStatus, "A", "B")"#,
                 "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
             ),
@@ -3606,6 +3629,10 @@ mod tests {
             (
                 "new LambdaQueryWrapper<User>().between(User::getAge, 18, 30)",
                 "SELECT * FROM sys_user WHERE age BETWEEN 18 AND 30",
+            ),
+            (
+                "new LambdaQueryWrapper<User>().notBetween(User::getAge, 18, 30)",
+                "SELECT * FROM sys_user WHERE age NOT BETWEEN 18 AND 30",
             ),
             (
                 "new LambdaQueryWrapper<User>().orderByAsc(User::getAge)",
