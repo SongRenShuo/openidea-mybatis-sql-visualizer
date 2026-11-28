@@ -1117,7 +1117,7 @@ fn parse_calls(
                     "allEq" => fragment::all_eq(&call.args, *pending, ctx),
                     _ => fragment::set_entity(&call.args, *pending, ctx),
                 };
-                apply_fragment_outcome(name, outcome, pending, chain, ctx, &mut nodes);
+                apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
             }
             // A join-update's SET family and a join-delete's target list (the
             // reference's UpdateJoinConverter / DeleteJoinConverter). Only MPJ
@@ -1245,12 +1245,19 @@ fn apply_fragment_outcome(
     outcome: fragment::Outcome,
     pending: &mut Connector,
     chain: &mut WrapperChain,
-    ctx: &mut Ctx,
     nodes: &mut Vec<CondNode>,
 ) {
     match outcome {
         fragment::Outcome::Node(condition) => {
             nodes.push(CondNode::Leaf(condition));
+            *pending = Connector::And;
+        }
+        // `allEq`'s entries stay together in parentheses (the reference's
+        // `Condition.Group(AND, …)`), so a neighbouring `or()` cannot reach
+        // inside them.
+        fragment::Outcome::Group(connector, conditions) => {
+            let inner: Vec<CondNode> = conditions.into_iter().map(CondNode::Leaf).collect();
+            nodes.push(CondNode::Group { connector, inner });
             *pending = Connector::And;
         }
         // `setEntity` expands to one condition per column: the first keeps the
@@ -3838,11 +3845,7 @@ mod tests {
             out.message_keys
                 .contains(&"wrapper.unsupported_method".to_string())
         );
-        assert!(
-            out.chain
-                .unsupported
-                .contains(&"selectObscure".to_string())
-        );
+        assert!(out.chain.unsupported.contains(&"selectObscure".to_string()));
     }
 
     // MPJ: joins, select lists and sub-queries (demo-repo parity) --------
@@ -5134,10 +5137,7 @@ mod tests {
         );
         assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
         let sql = one_line(out.sql.as_deref().expect("renders"));
-        assert!(
-            sql.contains("id = 1 AND status = ? AND age = 18"),
-            "{sql}"
-        );
+        assert!(sql.contains("id = 1 AND status = ? AND age = 18"), "{sql}");
         assert_eq!(out.params, vec!["status".to_string()]);
     }
 
@@ -5168,7 +5168,7 @@ mod tests {
         assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
         assert_eq!(
             out.sql.as_deref().map(one_line).as_deref(),
-            Some("SELECT * FROM sys_user WHERE status = 'A' AND age = 18")
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)")
         );
     }
 
@@ -5180,7 +5180,10 @@ mod tests {
             mysql(),
         );
         let sql = one_line(out.sql.as_deref().expect("renders"));
-        assert_eq!(sql, "SELECT * FROM sys_user WHERE status IS NULL AND age = 18");
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE (status IS NULL AND age = 18)"
+        );
         // Every entry is a literal, so nothing is left to the runtime.
         assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
     }
@@ -5195,7 +5198,7 @@ mod tests {
             mysql(),
         );
         let sql = one_line(out.sql.as_deref().expect("renders"));
-        assert_eq!(sql, "SELECT * FROM sys_user WHERE status = NULL");
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE (status = NULL)");
     }
 
     #[test]
@@ -5217,6 +5220,21 @@ mod tests {
     }
 
     #[test]
+    fn all_eq_stays_parenthesized_next_to_an_or() {
+        // The reference's `parseAllEq` returns a `Condition.Group(AND, …)`, so
+        // `.allEq(…).or().eq(…)` means `(a AND b) OR c`, not `a AND b OR c`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A", "age", 18)).or().eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18) OR id = 1")
+        );
+    }
+
+    #[test]
     fn all_eq_condition_prefix_false_drops_the_call() {
         for text in [
             r#"new LambdaQueryWrapper<User>().allEq(false, Map.of("status", "A"))"#,
@@ -5229,7 +5247,7 @@ mod tests {
                 if text.contains("allEq(false") {
                     Some("SELECT * FROM sys_user")
                 } else {
-                    Some("SELECT * FROM sys_user WHERE status = 'A'")
+                    Some("SELECT * FROM sys_user WHERE (status = 'A')")
                 }
             });
         }

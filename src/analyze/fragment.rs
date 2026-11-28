@@ -25,16 +25,21 @@
 //!   lands.
 
 use super::wrapper::{
-    Condition, Connector, Ctx, EntityColumns, Op, Value, push_key, render_column_name, render_value,
-    resolve_column, split_args, string_literal,
+    Condition, Connector, Ctx, EntityColumns, Op, Value, push_key, render_column_name,
+    render_value, resolve_column, split_args, string_literal,
 };
 
 /// What one fragment-family call produced.
 pub(super) enum Outcome {
     /// One condition node.
     Node(Condition),
-    /// A family that expands to several conditions (`setEntity`) — the caller
-    /// appends them in order, all joined by the pending connector.
+    /// A family that expands to several conditions joined by one connector
+    /// inside parentheses (`allEq`) — the reference returns a
+    /// `Condition.Group(AND, …)`, which is what keeps `allEq(…).or().eq(…)`
+    /// meaning `(a AND b) OR c`.
+    Group(Connector, Vec<Condition>),
+    /// A family that expands to several sibling conditions (`setEntity`) — the
+    /// reference appends them flat, so the chain's own connector applies.
     Nodes(Vec<Condition>),
     /// The condition is switched off (`allEq(false, …)`): nothing is added.
     Skip,
@@ -60,11 +65,13 @@ pub(super) fn in_sql(name: &str, args: &[String], connector: Connector, ctx: &mu
         }
         rest = &rest[1..];
     }
-    let Some((column, fragment)) = rest
-        .first()
-        .and_then(|raw| resolve_column(raw, ctx))
-        .zip(rest.get(1).and_then(|raw| fragment_text(raw)))
-    else {
+    // Two lookups, taken one after the other: both need `ctx`, and the
+    // fragment arm also registers its `?` sources there.
+    let column = rest.first().and_then(|raw| resolve_column(raw, ctx));
+    let fragment = rest
+        .get(1)
+        .and_then(|raw| fragment_with_params(raw, Some(ctx)));
+    let Some((column, (fragment, params))) = column.zip(fragment) else {
         ctx.unresolved = true;
         push_key(ctx, "wrapper.unknown_field");
         ctx.notes.push(format!(
@@ -80,7 +87,7 @@ pub(super) fn in_sql(name: &str, args: &[String], connector: Connector, ctx: &mu
         connector,
         op: Op::Raw,
         column: format!("{col} {keyword} ({fragment})"),
-        values: Vec::new(),
+        values: params,
     })
 }
 
@@ -112,7 +119,10 @@ pub(super) fn apply(args: &[String], connector: Connector, ctx: &mut Ctx) -> Out
 /// count and the `accept` list must agree, otherwise the call is unreadable
 /// (the reference returns null — a fragment with a dangling `%s` is not SQL).
 pub(super) fn apply_func(args: &[String], connector: Connector, ctx: &mut Ctx) -> Outcome {
-    let Some(template) = args.first().and_then(|a| fragment_text(a)) else {
+    let Some((template, mut params)) = args
+        .first()
+        .and_then(|a| fragment_with_params(a, Some(ctx)))
+    else {
         ctx.partial = true;
         push_key(ctx, "wrapper.unsupported_method");
         ctx.notes
@@ -156,7 +166,8 @@ pub(super) fn apply_func(args: &[String], connector: Connector, ctx: &mut Ctx) -
         );
         return Outcome::Failed;
     }
-    let (text, params) = bind_braces(&text, &bindings, ctx);
+    let (text, bound) = bind_braces(&text, &bindings, ctx);
+    params.extend(bound);
     ctx.partial = true;
     push_key(ctx, "wrapper.raw_fragment");
     Outcome::Node(Condition {
@@ -250,15 +261,10 @@ pub(super) fn all_eq(args: &[String], connector: Connector, ctx: &mut Ctx) -> Ou
         });
     }
 
-    // One condition per entry, all AND-joined: the reference wraps them in a
-    // group so they stay together when the chain OR-joins a neighbour.
-    let first = children.remove(0);
-    Outcome::Nodes(std::iter::once(Condition {
-        connector,
-        ..first
-    })
-    .chain(children)
-    .collect())
+    // One condition per entry, AND-joined inside one group — the reference's
+    // `Condition.Group(AND, children)`, which is what keeps `allEq(…).or().eq(…)`
+    // meaning `(a AND b) OR c`.
+    Outcome::Group(connector, children)
 }
 
 /// `setEntity(entity)` — every column of the entity as `col = ?`.
@@ -321,9 +327,18 @@ struct RawTemplate {
 /// runtime half is the template itself.
 fn raw_template(args: &[String], ctx: &mut Ctx) -> Option<RawTemplate> {
     let first = args.first()?;
-    let start = if args.len() >= 2 && is_condition_prefix(first) { 1 } else { 0 };
-    let template = args.get(start).and_then(|a| fragment_text(a))?;
-    let (text, params) = bind_braces(&template, &args[start + 1..], ctx);
+    let start = if args.len() >= 2 && is_condition_prefix(first) {
+        1
+    } else {
+        0
+    };
+    // The template's own runtime halves (`apply("a > " + x)`) come first in
+    // text order; `{i}` bindings then replace their slots in place.
+    let (template, mut params) = args
+        .get(start)
+        .and_then(|a| fragment_with_params(a, Some(ctx)))?;
+    let (text, bound) = bind_braces(&template, &args[start + 1..], ctx);
+    params.extend(bound);
     Some(RawTemplate { text, params })
 }
 
@@ -366,11 +381,12 @@ fn bind_braces(template: &str, bindings: &[String], ctx: &mut Ctx) -> (String, V
     (text, params)
 }
 
-/// The SQL text of a fragment argument: a string literal's content, or a
-/// `"…" + x` concatenation with its runtime halves written as `?`.
-fn fragment_text(raw: &str) -> Option<String> {
+/// The SQL text of a fragment argument — the reference's `asSqlFragment` — with
+/// the sources of the `?`s a `"…" + x` concatenation introduces. A plain string
+/// literal contributes no parameter.
+fn fragment_with_params(raw: &str, mut ctx: Option<&mut Ctx>) -> Option<(String, Vec<Value>)> {
     if let Some(literal) = string_literal(raw) {
-        return Some(literal);
+        return Some((literal, Vec::new()));
     }
     // `"a = " + x` / `SQL + " AND b = 1"`: keep the literal parts, the
     // expression parts become `?`.
@@ -378,13 +394,21 @@ fn fragment_text(raw: &str) -> Option<String> {
         return None;
     }
     let mut out = String::new();
+    let mut params = Vec::new();
     for piece in split_plus(raw) {
         match string_literal(&piece) {
             Some(literal) => out.push_str(&literal),
-            None => out.push('?'),
+            None => {
+                out.push('?');
+                params.push(Value::Param(piece));
+                if let Some(ctx) = ctx.as_deref_mut() {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.param_value");
+                }
+            }
         }
     }
-    Some(out)
+    Some((out, params))
 }
 
 /// Splits a `+` concatenation on top-level plus signs (strings and nested
@@ -429,7 +453,10 @@ fn split_plus(text: &str) -> Vec<String> {
 /// `func -> func.accept(A::getX, B::getY).values(1, 2)` → the resolved columns
 /// and the raw binding expressions.
 fn parse_func_lambda(lambda: &str, ctx: &mut Ctx) -> Option<(Vec<String>, Vec<String>)> {
-    let body = lambda.split_once("->").map(|(_, rhs)| rhs).unwrap_or(lambda);
+    let body = lambda
+        .split_once("->")
+        .map(|(_, rhs)| rhs)
+        .unwrap_or(lambda);
     let accept_at = body.find(".accept(")?;
     let accept_args = call_args_at(body, accept_at + ".accept".len())?;
     let mut columns = Vec::new();
