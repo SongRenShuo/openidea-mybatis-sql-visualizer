@@ -15,6 +15,7 @@ pub mod flag;
 pub mod group;
 pub mod negate;
 pub mod sources;
+pub mod structure;
 pub mod wrapper;
 
 pub use wrapper::{Confidence, EntityColumns, WrapperChain, WrapperKind, WrapperOutput};
