@@ -24,6 +24,7 @@
 //! list come from the mapper XML, not the wrapper. Emitting a full `UPDATE`
 //! from the wrapper alone would be a guess.
 
+use crate::analyze::group::{self, Flag, GroupMethod};
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
@@ -234,6 +235,12 @@ pub enum CondNode {
     Group {
         connector: Connector,
         inner: Vec<CondNode>,
+        /// `not(consumer)` renders the group as `NOT (…)`, the reference's
+        /// `Condition.Group(connector, children, negated = true)`
+        /// (`QueryWrapperParser.kt:566`). The negation is a property of the
+        /// group rather than a separate node kind — the reference models it the
+        /// same way, so the two trees stay isomorphic.
+        negated: bool,
     },
 }
 
@@ -428,9 +435,7 @@ fn labels_with(nodes: &[CondNode], prefix: &str, dialect: &Dialect) -> Vec<(Stri
         let id = format!("{prefix}{index}");
         let label = match node {
             CondNode::Leaf(condition) => render_leaf(condition, dialect),
-            CondNode::Group { inner, .. } => {
-                format!("({})", render_nodes(inner, dialect, false))
-            }
+            CondNode::Group { inner, negated, .. } => render_group_body(inner, *negated, dialect),
         };
         if label.is_empty() {
             continue;
@@ -441,6 +446,18 @@ fn labels_with(nodes: &[CondNode], prefix: &str, dialect: &Dialect) -> Vec<(Stri
         }
     }
     out
+}
+
+/// A group's parenthesized body, `(…)` or — for `not(consumer)` — `NOT (…)`.
+/// The one place the negation turns into text, shared by [`labels_with`] and
+/// [`render_nodes`] so a row's label always matches what the statement says.
+fn render_group_body(inner: &[CondNode], negated: bool, dialect: &Dialect) -> String {
+    let body = render_nodes(inner, dialect, false);
+    match (negated, body.is_empty()) {
+        (_, true) => String::new(),
+        (false, false) => format!("({body})"),
+        (true, false) => format!("NOT ({body})"),
+    }
 }
 
 /// The prefix every condition id starts with, so a page can tell a wrapper row
@@ -463,9 +480,14 @@ fn filter_disabled(
         }
         match node {
             CondNode::Leaf(leaf) => out.push(CondNode::Leaf(leaf.clone())),
-            CondNode::Group { connector, inner } => out.push(CondNode::Group {
+            CondNode::Group {
+                connector,
+                inner,
+                negated,
+            } => out.push(CondNode::Group {
                 connector: *connector,
                 inner: filter_disabled(inner, &format!("{id}."), disabled),
+                negated: *negated,
             }),
         }
     }
@@ -1046,8 +1068,25 @@ fn parse_calls(
                 } else {
                     let mut inner_pending = Connector::And;
                     let inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
-                    nodes.push(CondNode::Group { connector, inner });
+                    nodes.push(CondNode::Group {
+                        connector,
+                        inner,
+                        negated: false,
+                    });
                 }
+            }
+            // `nested(…)` / `not(…)` / `func(…)`: the group family. All three
+            // take an optional boolean first argument (`nested(cond, w -> …)`);
+            // `group::parse` strips it and says how the consumer's conditions
+            // enter the tree (a parenthesized group, one of them negated, or —
+            // for a bare `func(consumer)` — expanded in place with no group).
+            name @ ("nested" | "not" | "func") => {
+                let method = match name {
+                    "nested" => GroupMethod::Nested,
+                    "not" => GroupMethod::Not,
+                    _ => GroupMethod::Func,
+                };
+                parse_group_family(method, &call.args, pending, &mut nodes, chain, ctx);
             }
             // Sub-query conditions (`in(col, Class, sub -> …)` / `exists(Class,
             // sub -> …)`): the lambda renders as its own SELECT, wrapped by the
@@ -1203,6 +1242,116 @@ fn parse_calls(
         }
     }
     nodes
+}
+
+/// `nested(…)` / `not(…)` / `func(…)` — the group family (W3).
+///
+/// The reference resolves all three through `stripGroupFlag` +
+/// `parseGroup`/`parseNot` (`QueryWrapperParser.kt:601-637`); [`group::parse`]
+/// carries the text-side half of that (which argument is the boolean flag, and
+/// whether the consumer becomes a group) so this function only assembles the
+/// tree:
+///
+/// - `nested(consumer)` — a parenthesized block, joined like `and`.
+/// - `not(consumer)` — the same block with `negated: true` → `NOT (…)`.
+/// - `func(consumer)` — the consumer's conditions expand **in place**, no
+///   parentheses (the reference's `conditions += children`). With a flag
+///   (`func(cond, consumer)`) the child conditions become an AND group whose
+///   visibility is the flag, the reference's `Condition.Group(AND, children)`.
+fn parse_group_family(
+    method: GroupMethod,
+    args: &[String],
+    pending: &mut Connector,
+    nodes: &mut Vec<CondNode>,
+    chain: &mut WrapperChain,
+    ctx: &mut Ctx,
+) {
+    let Some(parsed) = group::parse(method, args) else {
+        // No consumer argument: the call is not the group shape (the reference
+        // takes `NestedArg` and gives up).
+        ctx.partial = true;
+        push_key(ctx, "wrapper.unsupported_method");
+        ctx.notes.push(format!(
+            "`.{}(…)` has no condition lambda, so it was not rendered",
+            method.name()
+        ));
+        chain.unsupported.push(format!("{}(group)", method.name()));
+        return;
+    };
+
+    // A literal `false` flags the whole block off. The reference keeps it as an
+    // unchecked toggle; here the branch simply does not render, which is what
+    // the runtime does with `false` anyway — so this stays `Exact`.
+    if parsed.is_switched_off() {
+        return;
+    }
+    // A runtime flag renders as "held", which the runtime may contradict: say so
+    // and downgrade. Same rule and key as the per-condition flag (lane W1).
+    if parsed.flag == Some(Flag::Runtime) {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.condition_runtime");
+    }
+
+    let inner_text = parsed.args.join(",");
+    let body = strip_lambda_prefix(&inner_text);
+    let inner_calls = extract_calls(&body);
+    if inner_calls.is_empty() {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.unsupported_method");
+        ctx.notes
+            .push(format!("could not parse the `.{}` group", method.name()));
+        chain.unsupported.push(format!("{}(group)", method.name()));
+        return;
+    }
+    let mut inner_pending = Connector::And;
+    let mut inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+    if inner.is_empty() {
+        return;
+    }
+
+    match parsed.shape {
+        group::Shape::Group { negated } => {
+            // The reference's `parseGroup` flattens a lone inner group
+            // (`nested(w -> w.or(x -> …))`) so the statement does not grow an
+            // `AND ((a OR b))` double layer. `parseNot` does not flatten, so a
+            // negation always keeps its own layer.
+            let node = if !negated && inner.len() == 1 && matches!(inner[0], CondNode::Group { .. })
+            {
+                inner.pop().expect("checked one element")
+            } else {
+                CondNode::Group {
+                    connector: Connector::And,
+                    inner,
+                    negated,
+                }
+            };
+            nodes.push(set_connector(node, *pending));
+            *pending = Connector::And;
+        }
+        group::Shape::Expand => {
+            // `func(consumer)` drops the parentheses: its conditions join the
+            // enclosing list. The first one inherits the pending connector (a
+            // preceding `.or()`), the rest keep the order the lambda wrote.
+            for (index, node) in inner.into_iter().enumerate() {
+                nodes.push(if index == 0 {
+                    set_connector(node, *pending)
+                } else {
+                    node
+                });
+            }
+            *pending = Connector::And;
+        }
+    }
+}
+
+/// The node with its joining connector replaced. A leaf carries it in the
+/// condition, a group on the node itself (`render_nodes` reads it from there).
+fn set_connector(mut node: CondNode, connector: Connector) -> CondNode {
+    match &mut node {
+        CondNode::Leaf(leaf) => leaf.connector = connector,
+        CondNode::Group { connector: own, .. } => *own = connector,
+    }
+    node
 }
 
 // ---------------------------------------------------------------------------
@@ -3353,10 +3502,11 @@ fn render_nodes(nodes: &[CondNode], dialect: &Dialect, indent: bool) -> String {
     for node in nodes {
         let (connector, body) = match node {
             CondNode::Leaf(c) => (c.connector, render_leaf(c, dialect)),
-            CondNode::Group { connector, inner } => (
-                *connector,
-                format!("({})", render_nodes(inner, dialect, false)),
-            ),
+            CondNode::Group {
+                connector,
+                inner,
+                negated,
+            } => (*connector, render_group_body(inner, *negated, dialect)),
         };
         if body.is_empty() {
             continue;
@@ -4988,6 +5138,160 @@ mod tests {
         assert_eq!(
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // W3: the group family — `nested` / `not` / `func`
+    // -----------------------------------------------------------------------
+
+    /// `nested(consumer)` is its own parenthesized block, joined like `and`
+    /// (the reference's `parseGroupFlagged` → `parseGroup`).
+    #[test]
+    fn nested_renders_a_parenthesized_block_like_and() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().nested(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)"
+        );
+        // Same tree as `and(consumer)`.
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().and(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)"
+        );
+    }
+
+    /// `not(consumer)` negates the group, the reference's
+    /// `Condition.Group(Connector.AND, children, negated = true)`.
+    #[test]
+    fn not_negates_its_group() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().not(w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE NOT (status = 'A')"
+        );
+    }
+
+    /// `func(consumer)` expands the consumer's conditions in place — no
+    /// parentheses (the reference's `conditions += children`).
+    #[test]
+    fn func_without_a_flag_expands_the_conditions_inline() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE status = 'A'"
+        );
+        // Several conditions from the lambda keep their AND order, unparenthesized.
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE status = 'A' AND age = 18"
+        );
+    }
+
+    /// `func(condition, consumer)`: with a flag the child conditions become an
+    /// AND group — the reference's `Condition.Group(Connector.AND, children)`
+    /// hangs the flag on.
+    #[test]
+    fn func_with_a_flag_wraps_the_conditions_in_a_group() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(true, w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A')"
+        );
+    }
+
+    /// A literal `false` first argument switches the block off entirely.
+    #[test]
+    fn a_literal_false_flag_drops_the_whole_group() {
+        for method in ["nested", "func"] {
+            let src = format!(
+                r#"new LambdaQueryWrapper<User>().eq(User::getAge, 20).{method}(false, w -> w.eq(User::getStatus, "A"))"#
+            );
+            assert_eq!(
+                exact_sql(&src, mysql()),
+                "SELECT * FROM sys_user WHERE age = 20",
+                "method={method}"
+            );
+        }
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().not(false, w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user"
+        );
+    }
+
+    /// A runtime flag renders "held" and downgrades — the runtime may contradict
+    /// it, so the confidence cannot stay `Exact`.
+    #[test]
+    fn a_runtime_flag_renders_the_group_and_downgrades() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().nested(StringUtils.hasText(q.getStatus()), w -> w.eq(User::getStatus, "A"))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A')")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "keys={:?}",
+            out.message_keys
+        );
+    }
+
+    /// Groups nest: `and(… nested(…) …)` keeps the connectors in order, and a
+    /// `not` inside a group renders `NOT (…)` at the inner level.
+    #[test]
+    fn groups_nest_and_keep_their_connectors() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().and(w -> w.eq(User::getStatus, "A").nested(w2 -> w2.eq(User::getAge, 18)))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND (age = 18))"
+        );
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().eq(User::getAge, 20).and(w -> w.not(w2 -> w2.eq(User::getStatus, "A")))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE age = 20 AND (NOT (status = 'A'))"
+        );
+    }
+
+    /// The group row's label in the preview carries the same text as the SQL,
+    /// so a `not` row reads `NOT (…)` there too.
+    #[test]
+    fn a_not_group_label_carries_the_negation() {
+        let chain = render(
+            r#"new LambdaQueryWrapper<User>().not(w -> w.eq(User::getStatus, "A"))"#,
+            &cols(),
+            mysql(),
+        )
+        .chain;
+        let labels = condition_labels(&chain.conditions, mysql());
+        assert_eq!(
+            labels.first().map(|(_, label)| label.as_str()),
+            Some("NOT (status = 'A')")
         );
     }
 }
