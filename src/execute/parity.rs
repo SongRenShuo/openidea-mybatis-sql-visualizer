@@ -151,7 +151,9 @@ fn category2_wrapper_degradation() {
             "wrapper.unknown_field",
         ),
         (
-            r#"new LambdaQueryWrapper<User>().apply("x")"#,
+            // `apply` renders its fragment now (W5); the degradation pair for
+            // an unrendered method uses one that is still unsupported.
+            r#"new LambdaQueryWrapper<User>().selectObscure("x")"#,
             Confidence::Partial,
             Some("SELECT * FROM sys_user"),
             "wrapper.unsupported_method",

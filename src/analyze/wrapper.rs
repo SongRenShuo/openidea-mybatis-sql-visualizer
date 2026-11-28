@@ -249,6 +249,10 @@ pub struct Condition {
     /// exists but its value is unknown, so the condition renders as if it held
     /// and the page marks it (the reference's per-condition toggle).
     pub flag: Option<FlagKind>,
+    /// The prefix argument as it was written (`StringUtils.hasText(q.getName())`),
+    /// so the page's tooltip can name the expression it assumed true — the
+    /// reference's `ConditionToggle.flagSource`.
+    pub flag_source: Option<String>,
 }
 
 /// A condition tree node: a leaf or a parenthesized group.
@@ -1199,6 +1203,7 @@ fn parse_calls(
                     column: String::new(),
                     values: vec![Value::SubQuery(sql, Vec::new())],
                     flag: None,
+                    flag_source: None,
                 }));
                 *pending = Connector::And;
             }
@@ -1996,6 +2001,7 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
                 column: format!("{left_alias}.{left_col}"),
                 values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
                 flag: None,
+                flag_source: None,
             })],
             raw: None,
             sub_select: Some(sub_sql),
@@ -2058,6 +2064,7 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
             column: format!("{left_alias}.{left_col}"),
             values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
             flag: None,
+            flag_source: None,
         }));
         // A trailing `ext -> …` lambda appends its conditions to the ON group.
         if pieces.len() >= 3 && is_lambda(&pieces[2]) {
@@ -2696,6 +2703,7 @@ fn parse_in_subquery(
         column,
         values: vec![Value::SubQuery(sub, sub_params)],
         flag: None,
+        flag_source: None,
     }));
     *pending = Connector::And;
 }
@@ -2731,6 +2739,7 @@ fn parse_exists_subquery(
         column: String::new(),
         values: vec![Value::SubQuery(sub, sub_params)],
         flag: None,
+        flag_source: None,
     }));
     *pending = Connector::And;
 }
@@ -3095,6 +3104,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     // Arity is the guard — one argument more than the method's own shape.
     let mut args: &[String] = raw_args;
     let mut flag: Option<FlagKind> = None;
+    let mut flag_source: Option<String> = None;
     if args.len() > base {
         match args.first().and_then(|a| condition_flag(a, FlagOwner::Condition)) {
             Some(FlagKind::AlwaysFalse) => return LeafOutcome::Skip,
@@ -3108,6 +3118,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
                     ));
                 }
                 flag = Some(kind);
+                flag_source = Some(args[0].trim().to_string());
                 args = &args[1..];
             }
             None => {}
@@ -3163,6 +3174,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
         column,
         values,
         flag,
+        flag_source,
     })
 }
 
@@ -5497,6 +5509,8 @@ mod tests {
                 column: "status".to_string(),
                 values: vec![Value::Str("A".to_string())],
                 flag: Some(FlagKind::Runtime),
+                // The prefix text rides along for the page's tooltip.
+                flag_source: Some("StringUtils.hasText(x)".to_string()),
             })]
         );
     }

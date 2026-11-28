@@ -89,6 +89,7 @@ pub(super) fn in_sql(name: &str, args: &[String], connector: Connector, ctx: &mu
         column: format!("{col} {keyword} ({fragment})"),
         values: params,
         flag: None,
+        flag_source: None,
     })
 }
 
@@ -111,6 +112,7 @@ pub(super) fn apply(args: &[String], connector: Connector, ctx: &mut Ctx) -> Out
         column: template.text,
         values: template.params,
         flag: None,
+        flag_source: None,
     })
 }
 
@@ -178,6 +180,7 @@ pub(super) fn apply_func(args: &[String], connector: Connector, ctx: &mut Ctx) -
         column: text,
         values: params,
         flag: None,
+        flag_source: None,
     })
 }
 
@@ -233,6 +236,7 @@ pub(super) fn all_eq(args: &[String], connector: Connector, ctx: &mut Ctx) -> Ou
             column: "<Map 等值条件: col = ? AND col = ? ...>".to_string(),
             values: Vec::new(),
             flag: None,
+            flag_source: None,
         });
     };
     if entries.is_empty() {
@@ -250,6 +254,7 @@ pub(super) fn all_eq(args: &[String], connector: Connector, ctx: &mut Ctx) -> Ou
                 column,
                 values: Vec::new(),
                 flag: None,
+                flag_source: None,
             });
             continue;
         }
@@ -264,6 +269,7 @@ pub(super) fn all_eq(args: &[String], connector: Connector, ctx: &mut Ctx) -> Ou
             column,
             values: vec![value],
             flag: None,
+            flag_source: None,
         });
     }
 
@@ -309,6 +315,7 @@ pub(super) fn set_entity(args: &[String], connector: Connector, ctx: &mut Ctx) -
             column: qualify_key(&column, ctx),
             values: vec![Value::Param(source)],
             flag: None,
+            flag_source: None,
         });
     }
     Outcome::Nodes(out)
