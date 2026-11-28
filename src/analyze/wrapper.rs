@@ -4,8 +4,9 @@
 //! First version covers `LambdaQueryWrapper`, `LambdaUpdateWrapper` and
 //! `QueryWrapper` chains with the methods listed in `docs/TASKS.md` T5-4:
 //! `and`/`or`/`eq`/`ne`/`gt`/`ge`/`lt`/`le`/`like`/`likeLeft`/`likeRight`/
-//! `in`/`notIn`/`isNull`/`isNotNull`/`between`/`orderByAsc`/`orderByDesc`/
-//! `limit`/`last`.
+//! `notLike`/`notLikeLeft`/`notLikeRight`/
+//! `in`/`notIn`/`isNull`/`isNotNull`/`between`/`notBetween`/`orderByAsc`/
+//! `orderByDesc`/`limit`/`last`.
 //!
 //! ## What this module is (and is not) allowed to do
 //!
@@ -24,7 +25,12 @@
 //! list come from the mapper XML, not the wrapper. Emitting a full `UPDATE`
 //! from the wrapper alone would be a guess.
 
+use crate::analyze::group::{self, Flag, GroupMethod};
+use crate::analyze::structure;
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
+
+use super::flag::{FlagKind, FlagOwner, condition_flag};
+use super::fragment;
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -181,13 +187,23 @@ pub enum Op {
     Like,
     LikeLeft,
     LikeRight,
+    NotLike,
+    NotLikeLeft,
+    NotLikeRight,
     In,
     NotIn,
     IsNull,
     IsNotNull,
     Between,
+    NotBetween,
     Exists,
     NotExists,
+    /// A fragment rendered verbatim — `inSql`/`notInSql`'s `col IN (…)`, the
+    /// `apply`/`applyFunc` templates and `allEq`'s variable-Map placeholder.
+    /// `column` carries the finished SQL text (already quoted and qualified),
+    /// `values` the parameter sources of the `?`s it already contains, in
+    /// order — `render_leaf` prints the text as-is and adds nothing.
+    Raw,
 }
 
 /// A rendered value argument.
@@ -213,7 +229,9 @@ pub enum Value {
 }
 
 impl Value {
-    fn is_param(&self) -> bool {
+    /// `pub(super)` so the sibling fragment parser can spot runtime values the
+    /// same way this module does.
+    pub(super) fn is_param(&self) -> bool {
         matches!(self, Value::Param(_))
     }
 }
@@ -225,6 +243,16 @@ pub struct Condition {
     pub op: Op,
     pub column: String,
     pub values: Vec<Value>,
+    /// The boolean condition prefix the call carried (`eq(cond, col, val)`),
+    /// when there was one. `None` means the call was written in its plain
+    /// shape. `Some(FlagKind::Runtime)` is the interesting case: the prefix
+    /// exists but its value is unknown, so the condition renders as if it held
+    /// and the page marks it (the reference's per-condition toggle).
+    pub flag: Option<FlagKind>,
+    /// The prefix argument as it was written (`StringUtils.hasText(q.getName())`),
+    /// so the page's tooltip can name the expression it assumed true — the
+    /// reference's `ConditionToggle.flagSource`.
+    pub flag_source: Option<String>,
 }
 
 /// A condition tree node: a leaf or a parenthesized group.
@@ -234,6 +262,12 @@ pub enum CondNode {
     Group {
         connector: Connector,
         inner: Vec<CondNode>,
+        /// `not(consumer)` renders the group as `NOT (…)`, the reference's
+        /// `Condition.Group(connector, children, negated = true)`
+        /// (`QueryWrapperParser.kt:566`). The negation is a property of the
+        /// group rather than a separate node kind — the reference models it the
+        /// same way, so the two trees stay isomorphic.
+        negated: bool,
     },
 }
 
@@ -286,6 +320,17 @@ pub struct WrapperChain {
     /// `Join.around`): rendered before `SELECT`, the way the reference's
     /// `rawFirst` leads the statement.
     pub around_first: Option<String>,
+    /// `first("…")`'s fragment (MP's official `first`): rendered before
+    /// `SELECT`, the same position as [`around_first`] and a separate field
+    /// because the two come from different calls and both may appear.
+    ///
+    /// [`around_first`]: WrapperChain::around_first
+    pub raw_first: Option<String>,
+    /// `comment("…")`'s text (MP's official `comment`): MyBatis-Plus appends it
+    /// as `/* … */` at the **end** of the statement — the `Join.comment`
+    /// javadoc says "会拼接在 sql 的最后面", and the reference renders it after
+    /// every other clause. Its `?` is not a placeholder.
+    pub comment: Option<String>,
     /// `around(first, last)`'s last fragment — or the template form's rendered
     /// text: rendered after `ORDER BY`, before `LIMIT` (MP's LAST segment
     /// position, which the reference's `rawAround` matches).
@@ -428,9 +473,7 @@ fn labels_with(nodes: &[CondNode], prefix: &str, dialect: &Dialect) -> Vec<(Stri
         let id = format!("{prefix}{index}");
         let label = match node {
             CondNode::Leaf(condition) => render_leaf(condition, dialect),
-            CondNode::Group { inner, .. } => {
-                format!("({})", render_nodes(inner, dialect, false))
-            }
+            CondNode::Group { inner, negated, .. } => render_group_body(inner, *negated, dialect),
         };
         if label.is_empty() {
             continue;
@@ -441,6 +484,18 @@ fn labels_with(nodes: &[CondNode], prefix: &str, dialect: &Dialect) -> Vec<(Stri
         }
     }
     out
+}
+
+/// A group's parenthesized body, `(…)` or — for `not(consumer)` — `NOT (…)`.
+/// The one place the negation turns into text, shared by [`labels_with`] and
+/// [`render_nodes`] so a row's label always matches what the statement says.
+fn render_group_body(inner: &[CondNode], negated: bool, dialect: &Dialect) -> String {
+    let body = render_nodes(inner, dialect, false);
+    match (negated, body.is_empty()) {
+        (_, true) => String::new(),
+        (false, false) => format!("({body})"),
+        (true, false) => format!("NOT ({body})"),
+    }
 }
 
 /// The prefix every condition id starts with, so a page can tell a wrapper row
@@ -463,9 +518,14 @@ fn filter_disabled(
         }
         match node {
             CondNode::Leaf(leaf) => out.push(CondNode::Leaf(leaf.clone())),
-            CondNode::Group { connector, inner } => out.push(CondNode::Group {
+            CondNode::Group {
+                connector,
+                inner,
+                negated,
+            } => out.push(CondNode::Group {
                 connector: *connector,
                 inner: filter_disabled(inner, &format!("{id}."), disabled),
+                negated: *negated,
             }),
         }
     }
@@ -578,6 +638,7 @@ fn render_inner(
         on_mode: false,
         sub_column_values,
         dialect,
+        set_entity_seq: 0,
     };
 
     let calls = extract_calls(text);
@@ -690,6 +751,18 @@ fn render_inner(
         (_, WrapperKind::Delete) => Some(render_delete(&effective, columns, dialect, compact)),
         (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact),
     };
+    // `comment("…")` renders as `/* … */` at the end of the statement: MP's
+    // `sqlComment` is appended last by every injected method (`SelectList`,
+    // `Update`, `Delete` alike), and the reference appends it after all
+    // clauses. A plain update wrapper renders only its `WHERE` fragment — not a
+    // statement — so there is nothing for the comment to trail.
+    let sql = match (&sql, &chain.comment, chain.kind) {
+        (Some(text), Some(comment), kind) if kind != WrapperKind::Update || mpj => Some(format!(
+            "{text}{}/* {comment} */",
+            if compact { " " } else { "\n" }
+        )),
+        _ => sql,
+    };
 
     // The parameter order follows the statement: SET (`t.col = ?`) precedes
     // WHERE, and HAVING comes after the conditions.
@@ -735,37 +808,42 @@ fn render_inner(
 // Parsing
 // ---------------------------------------------------------------------------
 
-struct Ctx<'a> {
-    columns: &'a EntityColumns,
-    notes: Vec<String>,
-    message_keys: Vec<String>,
-    partial: bool,
-    unresolved: bool,
+pub(super) struct Ctx<'a> {
+    pub(super) columns: &'a EntityColumns,
+    pub(super) notes: Vec<String>,
+    pub(super) message_keys: Vec<String>,
+    pub(super) partial: bool,
+    pub(super) unresolved: bool,
     /// True once the chain is recognised as MPJ (`MPJLambdaWrapper`,
     /// `JoinWrappers`, `MPJWrappers`): every column reference then resolves
     /// against its own entity's alias, and the statement renders with table
     /// aliases instead of `SELECT *`.
-    mpj: bool,
+    pub(super) mpj: bool,
     /// The main table's alias (`t`, or `setAlias("x")`).
-    main_alias: String,
+    pub(super) main_alias: String,
     /// Explicit join aliases the chain declared, `(class, alias)`, collected by
     /// the pre-scan so a condition before the join call still resolves.
-    join_aliases: Vec<(String, String)>,
+    pub(super) join_aliases: Vec<(String, String)>,
     /// The entity class each parsed join belongs to, parallel to
     /// `chain.joins` — `None` for raw fragments and collection joins. The
     /// `selectCollection` post-pass matches a collection to the same-child-class
     /// join it replaces through this list.
-    join_classes: Vec<Option<String>>,
+    pub(super) join_classes: Vec<Option<String>>,
     /// True while parsing an ON lambda: the second argument of a comparison is
     /// a column reference, not a value.
-    on_mode: bool,
+    pub(super) on_mode: bool,
     /// True inside a `selectSub` sub-statement: a method-reference value
     /// resolves as a bare column (no alias — a sub-select has no alias
     /// context), the reference's `ColumnArg` column-comparison semantics.
-    sub_column_values: bool,
+    pub(super) sub_column_values: bool,
     /// The dialect, for rendering `HAVING` fragments and their values at parse
     /// time (the fragment is baked once, in call order).
-    dialect: &'a Dialect,
+    pub(super) dialect: &'a Dialect,
+    /// How many `setEntity` calls this chain has expanded — the reference's
+    /// `setEntitySeq`, which keeps the parameter keys of two expansions apart
+    /// (`query.id` then `query#2.id`) instead of letting the second silently
+    /// overwrite the first in the parameter panel.
+    pub(super) set_entity_seq: usize,
 }
 
 /// The methods whose effect cannot be left out of the SQL: dropping them
@@ -816,7 +894,7 @@ fn class_literal(arg: &str) -> Option<String> {
     Some(class.rsplit('.').next().unwrap_or(class).to_string())
 }
 
-fn push_key(ctx: &mut Ctx, key: &str) {
+pub(super) fn push_key(ctx: &mut Ctx, key: &str) {
     if !ctx.message_keys.iter().any(|k| k == key) {
         ctx.message_keys.push(key.to_string());
     }
@@ -931,7 +1009,7 @@ fn try_call(text: &str, bytes: &[u8], dot: usize) -> Option<(Call, usize)> {
 }
 
 /// Split a call's argument text on top-level commas (respecting nested (), [], {}, strings).
-fn split_args(text: &str) -> Vec<String> {
+pub(super) fn split_args(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -1028,13 +1106,35 @@ fn parse_calls(
             "or" if call.args.is_empty() => *pending = Connector::Or,
             "and" if call.args.is_empty() => *pending = Connector::And,
             "and" | "or" => {
-                // Group form: `.and(w -> w.eq(..).or().eq(..))`.
+                // Group form: `.and(w -> w.eq(..).or().eq(..))`, optionally with
+                // a condition prefix: `.and(StringUtils.hasText(x), w -> …)`.
                 let connector = if call.name == "or" {
                     Connector::Or
                 } else {
                     Connector::And
                 };
-                let inner_text = call.args.join(",");
+                // The prefix has to go before the arguments are joined: joined
+                // as-is, its own method call (`hasText(x)`) would be read as a
+                // chain method. Same decision the condition methods make.
+                let mut args: &[String] = &call.args;
+                if args.len() >= 2
+                    && let Some(kind) = condition_flag(&args[0], FlagOwner::Group)
+                {
+                    if kind == FlagKind::AlwaysFalse {
+                        // `and(false, w -> …)` never adds the group.
+                        continue;
+                    }
+                    if kind == FlagKind::Runtime {
+                        ctx.partial = true;
+                        push_key(ctx, "wrapper.condition_runtime");
+                        ctx.notes.push(format!(
+                            "the group prefix `{}` is a runtime expression; the group renders as if it held",
+                            args[0].trim()
+                        ));
+                    }
+                    args = &args[1..];
+                }
+                let inner_text = args.join(",");
                 let body = strip_lambda_prefix(&inner_text);
                 let inner_calls = extract_calls(&body);
                 if inner_calls.is_empty() {
@@ -1046,8 +1146,25 @@ fn parse_calls(
                 } else {
                     let mut inner_pending = Connector::And;
                     let inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
-                    nodes.push(CondNode::Group { connector, inner });
+                    nodes.push(CondNode::Group {
+                        connector,
+                        inner,
+                        negated: false,
+                    });
                 }
+            }
+            // `nested(…)` / `not(…)` / `func(…)`: the group family. All three
+            // take an optional boolean first argument (`nested(cond, w -> …)`);
+            // `group::parse` strips it and says how the consumer's conditions
+            // enter the tree (a parenthesized group, one of them negated, or —
+            // for a bare `func(consumer)` — expanded in place with no group).
+            name @ ("nested" | "not" | "func") => {
+                let method = match name {
+                    "nested" => GroupMethod::Nested,
+                    "not" => GroupMethod::Not,
+                    _ => GroupMethod::Func,
+                };
+                parse_group_family(method, &call.args, pending, &mut nodes, chain, ctx);
             }
             // Sub-query conditions (`in(col, Class, sub -> …)` / `exists(Class,
             // sub -> …)`): the lambda renders as its own SELECT, wrapped by the
@@ -1085,8 +1202,25 @@ fn parse_calls(
                     },
                     column: String::new(),
                     values: vec![Value::SubQuery(sql, Vec::new())],
+                    flag: None,
+                    flag_source: None,
                 }));
                 *pending = Connector::And;
+            }
+            // Fragment and map families: the caller's own SQL (`apply` /
+            // `applyFunc`), the sub-select of `inSql`/`notInSql`, `allEq`'s Map
+            // expansion and `setEntity`'s per-column equalities. They share one
+            // text-level judgement — what is a condition prefix, what is SQL —
+            // so they live together in `fragment`.
+            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "setEntity") => {
+                let outcome = match name {
+                    "inSql" | "notInSql" => fragment::in_sql(name, &call.args, *pending, ctx),
+                    "apply" => fragment::apply(&call.args, *pending, ctx),
+                    "applyFunc" => fragment::apply_func(&call.args, *pending, ctx),
+                    "allEq" => fragment::all_eq(&call.args, *pending, ctx),
+                    _ => fragment::set_entity(&call.args, *pending, ctx),
+                };
+                apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
             }
             // A join-update's SET family and a join-delete's target list (the
             // reference's UpdateJoinConverter / DeleteJoinConverter). Only MPJ
@@ -1142,6 +1276,21 @@ fn parse_calls(
                     }
                 }
             }
+            "groupByStr" => {
+                for arg in structure::group_by_str(&call.args) {
+                    match arg.text {
+                        Some(column) => chain.group_by.push(column),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map GROUP BY argument `{}` to a column",
+                                arg.raw
+                            ));
+                        }
+                    }
+                }
+            }
             "having" => parse_having(&call.args, ctx, chain),
             "distinct" => chain.distinct = true,
             "orderByAsc" | "orderByDesc" => {
@@ -1158,6 +1307,62 @@ fn parse_calls(
                     }
                 }
             }
+            "orderByStr" => {
+                for arg in structure::order_by_str(&call.args) {
+                    match arg.text {
+                        Some(column) => chain.order_by.push(OrderBy {
+                            column,
+                            desc: false,
+                        }),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map ORDER BY argument `{}` to a column",
+                                arg.raw
+                            ));
+                        }
+                    }
+                }
+            }
+            "orderBy" => {
+                for item in structure::order_by(&call.args) {
+                    match resolve_column(&item.raw, ctx) {
+                        Some(column) => chain.order_by.push(OrderBy {
+                            column,
+                            desc: item.desc,
+                        }),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map ORDER BY argument `{}` to a column",
+                                item.raw
+                            ));
+                        }
+                    }
+                }
+            }
+            "first" => match structure::first(&call.args) {
+                Some(fragment) => chain.raw_first = Some(fragment),
+                None => {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.unsupported_method");
+                    ctx.notes
+                        .push("`first` needs a string fragment; the call is dropped".to_string());
+                    chain.unsupported.push("first".to_string());
+                }
+            },
+            "comment" => match structure::comment(&call.args) {
+                Some(text) => chain.comment = Some(text),
+                None => {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.unsupported_method");
+                    ctx.notes
+                        .push("`comment` needs a string fragment; the call is dropped".to_string());
+                    chain.unsupported.push("comment".to_string());
+                }
+            },
             "limit" => match call.args.first().and_then(|a| parse_u64(a)) {
                 Some(n) => chain.limit = Some(n),
                 None => {
@@ -1205,6 +1410,162 @@ fn parse_calls(
     nodes
 }
 
+/// Folds a fragment-family call's result into the chain: a node joins the tree
+/// (clearing any pending `or`), a skipped call adds nothing, and a failure is
+/// recorded the way any unreadable method is — `Partial` with a note, so the
+/// rest of the chain still renders.
+fn apply_fragment_outcome(
+    name: &str,
+    outcome: fragment::Outcome,
+    pending: &mut Connector,
+    chain: &mut WrapperChain,
+    nodes: &mut Vec<CondNode>,
+) {
+    match outcome {
+        fragment::Outcome::Node(condition) => {
+            nodes.push(CondNode::Leaf(condition));
+            *pending = Connector::And;
+        }
+        // `allEq`'s entries stay together in parentheses (the reference's
+        // `Condition.Group(AND, …)`), so a neighbouring `or()` cannot reach
+        // inside them.
+        fragment::Outcome::Group(connector, conditions) => {
+            let inner: Vec<CondNode> = conditions.into_iter().map(CondNode::Leaf).collect();
+            nodes.push(CondNode::Group {
+                connector,
+                inner,
+                negated: false,
+            });
+            *pending = Connector::And;
+        }
+        // `setEntity` expands to one condition per column: the first keeps the
+        // caller's connector, the rest AND-join it.
+        fragment::Outcome::Nodes(mut conditions) => {
+            if let Some(first) = conditions.first_mut() {
+                first.connector = *pending;
+            }
+            for condition in conditions {
+                nodes.push(CondNode::Leaf(condition));
+            }
+            *pending = Connector::And;
+        }
+        fragment::Outcome::Skip => {}
+        fragment::Outcome::Failed => {
+            chain.unsupported.push(name.to_string());
+        }
+    }
+}
+
+/// `nested(…)` / `not(…)` / `func(…)` — the group family (W3).
+///
+/// The reference resolves all three through `stripGroupFlag` +
+/// `parseGroup`/`parseNot` (`QueryWrapperParser.kt:601-637`); [`group::parse`]
+/// carries the text-side half of that (which argument is the boolean flag, and
+/// whether the consumer becomes a group) so this function only assembles the
+/// tree:
+///
+/// - `nested(consumer)` — a parenthesized block, joined like `and`.
+/// - `not(consumer)` — the same block with `negated: true` → `NOT (…)`.
+/// - `func(consumer)` — the consumer's conditions expand **in place**, no
+///   parentheses (the reference's `conditions += children`). With a flag
+///   (`func(cond, consumer)`) the child conditions become an AND group whose
+///   visibility is the flag, the reference's `Condition.Group(AND, children)`.
+fn parse_group_family(
+    method: GroupMethod,
+    args: &[String],
+    pending: &mut Connector,
+    nodes: &mut Vec<CondNode>,
+    chain: &mut WrapperChain,
+    ctx: &mut Ctx,
+) {
+    let Some(parsed) = group::parse(method, args) else {
+        // No consumer argument: the call is not the group shape (the reference
+        // takes `NestedArg` and gives up).
+        ctx.partial = true;
+        push_key(ctx, "wrapper.unsupported_method");
+        ctx.notes.push(format!(
+            "`.{}(…)` has no condition lambda, so it was not rendered",
+            method.name()
+        ));
+        chain.unsupported.push(format!("{}(group)", method.name()));
+        return;
+    };
+
+    // A literal `false` flags the whole block off. The reference keeps it as an
+    // unchecked toggle; here the branch simply does not render, which is what
+    // the runtime does with `false` anyway — so this stays `Exact`.
+    if parsed.is_switched_off() {
+        return;
+    }
+    // A runtime flag renders as "held", which the runtime may contradict: say so
+    // and downgrade. Same rule and key as the per-condition flag (lane W1).
+    if parsed.flag == Some(Flag::Runtime) {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.condition_runtime");
+    }
+
+    let inner_text = parsed.args.join(",");
+    let body = strip_lambda_prefix(&inner_text);
+    let inner_calls = extract_calls(&body);
+    if inner_calls.is_empty() {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.unsupported_method");
+        ctx.notes
+            .push(format!("could not parse the `.{}` group", method.name()));
+        chain.unsupported.push(format!("{}(group)", method.name()));
+        return;
+    }
+    let mut inner_pending = Connector::And;
+    let mut inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+    if inner.is_empty() {
+        return;
+    }
+
+    match parsed.shape {
+        group::Shape::Group { negated } => {
+            // The reference's `parseGroup` flattens a lone inner group
+            // (`nested(w -> w.or(x -> …))`) so the statement does not grow an
+            // `AND ((a OR b))` double layer. `parseNot` does not flatten, so a
+            // negation always keeps its own layer.
+            let node = if !negated && inner.len() == 1 && matches!(inner[0], CondNode::Group { .. })
+            {
+                inner.pop().expect("checked one element")
+            } else {
+                CondNode::Group {
+                    connector: Connector::And,
+                    inner,
+                    negated,
+                }
+            };
+            nodes.push(set_connector(node, *pending));
+            *pending = Connector::And;
+        }
+        group::Shape::Expand => {
+            // `func(consumer)` drops the parentheses: its conditions join the
+            // enclosing list. The first one inherits the pending connector (a
+            // preceding `.or()`), the rest keep the order the lambda wrote.
+            for (index, node) in inner.into_iter().enumerate() {
+                nodes.push(if index == 0 {
+                    set_connector(node, *pending)
+                } else {
+                    node
+                });
+            }
+            *pending = Connector::And;
+        }
+    }
+}
+
+/// The node with its joining connector replaced. A leaf carries it in the
+/// condition, a group on the node itself (`render_nodes` reads it from there).
+fn set_connector(mut node: CondNode, connector: Connector) -> CondNode {
+    match &mut node {
+        CondNode::Leaf(leaf) => leaf.connector = connector,
+        CondNode::Group { connector: own, .. } => *own = connector,
+    }
+    node
+}
+
 // ---------------------------------------------------------------------------
 // MPJ: joins, select lists, grouping
 // ---------------------------------------------------------------------------
@@ -1221,11 +1582,52 @@ fn structural(ctx: &mut Ctx, note: String) {
 // MPJ: the join-update SET family and the join-delete targets
 // ---------------------------------------------------------------------------
 
-/// A bare `true`/`false` first argument: the condition prefix of
-/// `set(cond, col, val)`, which the reference strips before reading the
-/// column and the value.
+/// The boolean condition prefix of the join-update SET family
+/// (`set(cond, col, val)`, `setSql(cond, "…", …)`), which the reference strips
+/// before reading the column and the value — the `WrapperConverter.isFlagArgument`
+/// shape: a `true`/`false` literal or a runtime boolean, but never a column and
+/// never a concatenated fragment (`setSql("a = " + x, v)`).
 fn is_boolean_flag(raw: &str) -> bool {
-    matches!(raw.trim(), "true" | "false")
+    condition_flag(raw, FlagOwner::Set).is_some()
+}
+
+/// The SET family's boolean condition prefix, decided once for its three
+/// shapes (`set` / `setSql` / `setIncrBy`).
+enum SetFlag {
+    /// No prefix: the column / template is the first argument.
+    Absent,
+    /// A prefix to strip; the column / template starts at index 1.
+    Strip(FlagKind),
+    /// A `false` prefix: the runtime never adds this entry, so the whole call
+    /// is dropped (the reference's `isFalseFlag`).
+    Drop,
+}
+
+/// Reads the SET family's prefix at index 0, when the call is long enough to
+/// have one (`needed` = the method's own argument count without a prefix).
+fn set_flag(args: &[String], needed: usize) -> SetFlag {
+    if args.len() < needed || !is_boolean_flag(&args[0]) {
+        return SetFlag::Absent;
+    }
+    match condition_flag(&args[0], FlagOwner::Set) {
+        Some(FlagKind::AlwaysFalse) => SetFlag::Drop,
+        Some(kind) => SetFlag::Strip(kind),
+        // `is_boolean_flag` already said this is a flag; keep the match total.
+        None => SetFlag::Absent,
+    }
+}
+
+/// Records a runtime SET prefix: the entry renders as if the condition held,
+/// which is an assumption the result has to own.
+fn note_runtime_set_flag(ctx: &mut Ctx, flag: FlagKind, raw: &str) {
+    if flag == FlagKind::Runtime {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.condition_runtime");
+        ctx.notes.push(format!(
+            "the SET prefix `{}` is a runtime expression; the entry renders as if it held",
+            raw.trim()
+        ));
+    }
 }
 
 /// Dispatches the join-update SET family to its shape. The reference keeps
@@ -1247,10 +1649,13 @@ fn parse_set_call(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut Wrappe
 /// three-argument form) is dropped with a note — the reference leaves that
 /// entry out of the SET list too.
 fn parse_set(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 3 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 3) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(column) = args.get(start).and_then(|a| render_set_column(a, ctx)) else {
         drop_set_call(ctx, chain, "set", args);
@@ -1280,10 +1685,13 @@ fn parse_set(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
 /// as `?` and join the SET-side parameter order (SET precedes WHERE in the
 /// statement).
 fn parse_set_sql(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 2 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 2) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(template) = args.get(start).and_then(|a| string_literal(a)) else {
         drop_set_call(ctx, chain, name, args);
@@ -1330,10 +1738,13 @@ fn parse_set_sql(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut Wrapper
 /// the main alias, the reference's raw-fragment shape. A runtime `n` renders
 /// `?` and joins the SET-side parameter order.
 fn parse_set_incr(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 3 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 3) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(column) = args.get(start).and_then(|a| render_set_column(a, ctx)) else {
         drop_set_call(ctx, chain, name, args);
@@ -1589,6 +2000,8 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
                 op: Op::Eq,
                 column: format!("{left_alias}.{left_col}"),
                 values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
+                flag: None,
+                flag_source: None,
             })],
             raw: None,
             sub_select: Some(sub_sql),
@@ -1650,6 +2063,8 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
             op: Op::Eq,
             column: format!("{left_alias}.{left_col}"),
             values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
+            flag: None,
+            flag_source: None,
         }));
         // A trailing `ext -> …` lambda appends its conditions to the ON group.
         if pieces.len() >= 3 && is_lambda(&pieces[2]) {
@@ -2287,6 +2702,8 @@ fn parse_in_subquery(
         op,
         column,
         values: vec![Value::SubQuery(sub, sub_params)],
+        flag: None,
+        flag_source: None,
     }));
     *pending = Connector::And;
 }
@@ -2321,6 +2738,8 @@ fn parse_exists_subquery(
         op,
         column: String::new(),
         values: vec![Value::SubQuery(sub, sub_params)],
+        flag: None,
+        flag_source: None,
     }));
     *pending = Connector::And;
 }
@@ -2654,7 +3073,10 @@ fn op_of(name: &str) -> Option<Op> {
         "isNull" => Op::IsNull,
         "isNotNull" => Op::IsNotNull,
         "between" => Op::Between,
-        _ => return None,
+        // The negated fuzzy/range families live in `negate` (their keyword and
+        // wildcard tables are the only thing that differs from the positive
+        // forms above).
+        _ => return super::negate::op_of(name),
     })
 }
 
@@ -2667,17 +3089,41 @@ enum LeafOutcome {
 fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) -> LeafOutcome {
     let base = match op {
         Op::IsNull | Op::IsNotNull => 1,
-        Op::Between => 2,
+        // A range reads two operands; `between` and `notBetween` alike.
+        Op::Between | Op::NotBetween => 2,
         Op::In | Op::NotIn => 1, // column + ≥1 values
         _ => 2,
     };
 
     // Conditional form `eq(boolean condition, column, value)`: skip when false.
+    //
+    // The prefix is decided by [`condition_flag`], not by `parse_bool`: the
+    // reference's `analyzeFlag` accepts a runtime boolean expression too
+    // (`eq(StringUtils.hasText(x), User::getStatus, "A")`). Its value is
+    // unknown, so the condition renders as if it held and the result says so.
+    // Arity is the guard — one argument more than the method's own shape.
     let mut args: &[String] = raw_args;
+    let mut flag: Option<FlagKind> = None;
+    let mut flag_source: Option<String> = None;
     if args.len() > base {
-        match args.first().and_then(|a| parse_bool(a)) {
-            Some(false) => return LeafOutcome::Skip,
-            Some(true) => args = &args[1..],
+        match args
+            .first()
+            .and_then(|a| condition_flag(a, FlagOwner::Condition))
+        {
+            Some(FlagKind::AlwaysFalse) => return LeafOutcome::Skip,
+            Some(kind) => {
+                if kind == FlagKind::Runtime {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.condition_runtime");
+                    ctx.notes.push(format!(
+                        "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
+                        args[0].trim()
+                    ));
+                }
+                flag = Some(kind);
+                flag_source = Some(args[0].trim().to_string());
+                args = &args[1..];
+            }
             None => {}
         }
     }
@@ -2710,7 +3156,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     }
 
     match op {
-        Op::Between if values.len() != 2 => {
+        Op::Between | Op::NotBetween if values.len() != 2 => {
             ctx.partial = true;
             push_key(ctx, "wrapper.between_arity");
             ctx.notes
@@ -2730,6 +3176,8 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
         op,
         column,
         values,
+        flag,
+        flag_source,
     })
 }
 
@@ -2745,7 +3193,7 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
+pub(super) fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim() {
         "true" => Some(true),
         "false" => Some(false),
@@ -2767,7 +3215,7 @@ fn is_number(raw: &str) -> bool {
 }
 
 /// The content of a `"..."` or `'...'` literal, or `None`.
-fn string_literal(raw: &str) -> Option<String> {
+pub(super) fn string_literal(raw: &str) -> Option<String> {
     let t = raw.trim();
     let bytes = t.as_bytes();
     if bytes.len() >= 2 {
@@ -2839,7 +3287,7 @@ fn resolve_sub_column(raw: &str, ctx: &Ctx) -> Option<String> {
     entity.column_for(&field).map(str::to_string)
 }
 
-fn parse_value(raw: &str) -> Value {
+pub(super) fn parse_value(raw: &str) -> Value {
     let t = raw.trim();
     if t == "null" || t == "NULL" {
         return Value::Null;
@@ -2881,7 +3329,7 @@ fn is_ident(s: &str) -> bool {
 
 /// Map a wrapper condition argument (a lambda field ref or a `QueryWrapper`
 /// column string) to the real column.
-fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
+pub(super) fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
     if let Some((recv, getter)) = parse_field_ref(raw) {
         let field = field_from_getter(&getter);
         if ctx.mpj {
@@ -2978,7 +3426,7 @@ fn quote(ident: &str, dialect: &Dialect) -> String {
 /// renders bare (it is generated here, never a keyword), the column is quoted
 /// by the dialect rules — quoting the whole dotted string would produce
 /// `` `t.id` ``, which is a different identifier.
-fn render_column_name(name: &str, dialect: &Dialect) -> String {
+pub(super) fn render_column_name(name: &str, dialect: &Dialect) -> String {
     match name.split_once('.') {
         Some((alias, column)) => format!("{alias}.{}", quote(column, dialect)),
         None => quote(name, dialect),
@@ -2996,9 +3444,15 @@ fn render_select(
     // WHERE; compact joins clauses with spaces — and is what its nested
     // sub-selects use.
     let nl = if compact { " " } else { "\n" };
-    // `around(first, …)`'s first fragment leads the statement
-    // (`/* hint */ SELECT …`, the reference's `rawFirst` position).
+    // `first("…")` and `around(first, …)`'s first fragment both lead the
+    // statement (`/* hint */ SELECT …`, the reference's `rawFirst` position).
+    // `first` comes first: it is the dedicated method, and a chain that carries
+    // both declares them in that reading order.
     let mut sql = String::new();
+    if let Some(first) = &chain.raw_first {
+        sql.push_str(first);
+        sql.push(' ');
+    }
     if let Some(first) = &chain.around_first {
         sql.push_str(first);
         sql.push(' ');
@@ -3353,10 +3807,11 @@ fn render_nodes(nodes: &[CondNode], dialect: &Dialect, indent: bool) -> String {
     for node in nodes {
         let (connector, body) = match node {
             CondNode::Leaf(c) => (c.connector, render_leaf(c, dialect)),
-            CondNode::Group { connector, inner } => (
-                *connector,
-                format!("({})", render_nodes(inner, dialect, false)),
-            ),
+            CondNode::Group {
+                connector,
+                inner,
+                negated,
+            } => (*connector, render_group_body(inner, *negated, dialect)),
         };
         if body.is_empty() {
             continue;
@@ -3381,6 +3836,11 @@ fn connector_sql(c: Connector) -> &'static str {
 }
 
 fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
+    // A ready-made fragment: the text is already quoted/qualified by its
+    // parser and its `?`s carry their sources in `values`.
+    if c.op == Op::Raw {
+        return c.column.clone();
+    }
     if matches!(c.op, Op::Exists | Op::NotExists) {
         let keyword = if c.op == Op::Exists {
             "EXISTS"
@@ -3396,13 +3856,14 @@ fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
     match c.op {
         Op::IsNull => format!("{col} IS NULL"),
         Op::IsNotNull => format!("{col} IS NOT NULL"),
-        Op::Between => {
+        Op::Between | Op::NotBetween => {
+            let kw = super::negate::between_keyword(c.op);
             let a = c.values.first().map(|v| render_value(v, dialect));
             let b = c.values.get(1).map(|v| render_value(v, dialect));
             match (a, b) {
-                (Some(a), Some(b)) => format!("{col} BETWEEN {a} AND {b}"),
-                (Some(a), None) => format!("{col} BETWEEN {a} AND ?"),
-                _ => format!("{col} BETWEEN ? AND ?"),
+                (Some(a), Some(b)) => format!("{col} {kw} {a} AND {b}"),
+                (Some(a), None) => format!("{col} {kw} {a} AND ?"),
+                _ => format!("{col} {kw} ? AND ?"),
             }
         }
         Op::In | Op::NotIn => {
@@ -3418,23 +3879,24 @@ fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
             };
             format!("{col} {kw} ({list})")
         }
-        Op::Like | Op::LikeLeft | Op::LikeRight => {
+        Op::Like
+        | Op::LikeLeft
+        | Op::LikeRight
+        | Op::NotLike
+        | Op::NotLikeLeft
+        | Op::NotLikeRight => {
             let raw = c
                 .values
                 .first()
                 .map(value_pattern_text)
                 .unwrap_or_else(|| "?".to_string());
-            let pattern = match c.op {
-                Op::LikeLeft => format!("%{raw}"),
-                Op::LikeRight => format!("{raw}%"),
-                _ => format!("%{raw}%"),
-            };
+            let pattern = super::negate::like_pattern(c.op, &raw);
             let quoted = if raw == "?" {
                 "?".to_string()
             } else {
                 format!("'{}'", escape_sql(&pattern))
             };
-            format!("{col} LIKE {quoted}")
+            format!("{col} {} {quoted}", super::negate::like_keyword(c.op))
         }
         _ => {
             let op = match c.op {
@@ -3471,7 +3933,7 @@ fn value_pattern_text(v: &Value) -> String {
     }
 }
 
-fn render_value(v: &Value, dialect: &Dialect) -> String {
+pub(super) fn render_value(v: &Value, dialect: &Dialect) -> String {
     match v {
         Value::Column(name) => render_column_name(name, dialect),
         Value::SubQuery(sql, _) => sql.clone(),
@@ -3588,6 +4050,18 @@ mod tests {
                 "SELECT * FROM sys_user WHERE name LIKE 'ab%'",
             ),
             (
+                r#"new LambdaQueryWrapper<User>().notLike(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE '%A%'",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().notLikeLeft(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE '%A'",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().notLikeRight(User::getName, "A")"#,
+                "SELECT * FROM sys_user WHERE name NOT LIKE 'A%'",
+            ),
+            (
                 r#"new LambdaQueryWrapper<User>().in(User::getStatus, "A", "B")"#,
                 "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
             ),
@@ -3606,6 +4080,10 @@ mod tests {
             (
                 "new LambdaQueryWrapper<User>().between(User::getAge, 18, 30)",
                 "SELECT * FROM sys_user WHERE age BETWEEN 18 AND 30",
+            ),
+            (
+                "new LambdaQueryWrapper<User>().notBetween(User::getAge, 18, 30)",
+                "SELECT * FROM sys_user WHERE age NOT BETWEEN 18 AND 30",
             ),
             (
                 "new LambdaQueryWrapper<User>().orderByAsc(User::getAge)",
@@ -3751,8 +4229,10 @@ mod tests {
 
     #[test]
     fn an_unsupported_method_degrades_to_partial_and_is_recorded() {
+        // `apply` used to land here; it now renders its fragment (the `apply`
+        // tests below pin that), so this uses a method still unrendered.
         let out = render(
-            r#"new LambdaQueryWrapper<User>().apply("x")"#,
+            r#"new LambdaQueryWrapper<User>().selectObscure("x")"#,
             &cols(),
             mysql(),
         );
@@ -3765,7 +4245,7 @@ mod tests {
             out.message_keys
                 .contains(&"wrapper.unsupported_method".to_string())
         );
-        assert!(out.chain.unsupported.contains(&"apply".to_string()));
+        assert!(out.chain.unsupported.contains(&"selectObscure".to_string()));
     }
 
     // MPJ: joins, select lists and sub-queries (demo-repo parity) --------
@@ -4988,6 +5468,706 @@ mod tests {
         assert_eq!(
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
+        );
+    }
+
+    // Boolean condition prefixes (W1) --------------------------------
+
+    // Boolean condition prefixes (W1) --------------------------------
+
+    /// A runtime boolean prefix renders as if it held: the column and the value
+    /// are read from the arguments after it, and the result says the assumption.
+    #[test]
+    fn a_runtime_boolean_prefix_is_stripped_and_downgrades_to_partial() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(StringUtils.hasText(x), User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        // The prefix is not a column: no unmapped-field key, no leftover trace
+        // of the expression in the SQL.
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.unknown_field".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(!out.sql.as_deref().unwrap_or_default().contains("hasText"));
+        assert_eq!(
+            out.chain.conditions,
+            vec![CondNode::Leaf(Condition {
+                connector: Connector::And,
+                op: Op::Eq,
+                column: "status".to_string(),
+                values: vec![Value::Str("A".to_string())],
+                flag: Some(FlagKind::Runtime),
+                // The prefix text rides along for the page's tooltip.
+                flag_source: Some("StringUtils.hasText(x)".to_string()),
+            })]
+        );
+    }
+
+    #[test]
+    fn a_runtime_comparison_prefix_is_stripped_too() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(query.getStatus() != null, User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    /// The unary shape: `isNull` takes one argument, so two means a prefix.
+    #[test]
+    fn a_runtime_prefix_on_a_unary_method_is_stripped() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().isNull(query.getAge() != null, User::getAge)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE age IS NULL")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    /// The guard against over-stripping: a string first argument is a string
+    /// column (`between("create_time", start, end)` — MP's own string form), not
+    /// a boolean prefix. Stripping it would read `start` as the column.
+    #[test]
+    fn a_string_first_argument_is_a_column_not_a_boolean_prefix() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().between("create_time", start, end)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE create_time BETWEEN ? AND ?")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        let CondNode::Leaf(leaf) = &out.chain.conditions[0] else {
+            panic!("expected one leaf: {:?}", out.chain.conditions);
+        };
+        assert_eq!(leaf.column, "create_time");
+        assert_eq!(leaf.flag, None);
+    }
+
+    /// The literal prefix keeps its fixed meaning: `true` renders, `false`
+    /// never reaches the statement.
+    #[test]
+    fn a_literal_boolean_prefix_keeps_its_fixed_meaning() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(true, User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(false, User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+        assert!(
+            out.chain.conditions.is_empty(),
+            "{:?}",
+            out.chain.conditions
+        );
+    }
+
+    /// The group form: the prefix sits where the lambda would, so it has to go
+    /// before the arguments are joined into call text.
+    #[test]
+    fn a_group_prefix_is_stripped_before_the_group_is_read() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(StringUtils.hasText(x), w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (id = 1)")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+
+        // A literal `false` group never adds its conditions; `true` is exact.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(false, w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(true, w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (id = 1)")
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // W3: the group family — `nested` / `not` / `func`
+    // -----------------------------------------------------------------------
+
+    /// `nested(consumer)` is its own parenthesized block, joined like `and`
+    /// (the reference's `parseGroupFlagged` → `parseGroup`).
+    #[test]
+    fn nested_renders_a_parenthesized_block_like_and() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().nested(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)"
+        );
+        // Same tree as `and(consumer)`.
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().and(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)"
+        );
+    }
+
+    /// `not(consumer)` negates the group, the reference's
+    /// `Condition.Group(Connector.AND, children, negated = true)`.
+    #[test]
+    fn not_negates_its_group() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().not(w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE NOT (status = 'A')"
+        );
+    }
+
+    /// `func(consumer)` expands the consumer's conditions in place — no
+    /// parentheses (the reference's `conditions += children`).
+    #[test]
+    fn func_without_a_flag_expands_the_conditions_inline() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE status = 'A'"
+        );
+        // Several conditions from the lambda keep their AND order, unparenthesized.
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(w -> w.eq(User::getStatus, "A").eq(User::getAge, 18))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE status = 'A' AND age = 18"
+        );
+    }
+
+    /// `func(condition, consumer)`: with a flag the child conditions become an
+    /// AND group — the reference's `Condition.Group(Connector.AND, children)`
+    /// hangs the flag on.
+    #[test]
+    fn func_with_a_flag_wraps_the_conditions_in_a_group() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().func(true, w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A')"
+        );
+    }
+
+    /// A literal `false` first argument switches the block off entirely.
+    #[test]
+    fn a_literal_false_flag_drops_the_whole_group() {
+        for method in ["nested", "func"] {
+            let src = format!(
+                r#"new LambdaQueryWrapper<User>().eq(User::getAge, 20).{method}(false, w -> w.eq(User::getStatus, "A"))"#
+            );
+            assert_eq!(
+                exact_sql(&src, mysql()),
+                "SELECT * FROM sys_user WHERE age = 20",
+                "method={method}"
+            );
+        }
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().not(false, w -> w.eq(User::getStatus, "A"))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user"
+        );
+    }
+
+    /// A runtime flag renders "held" and downgrades — the runtime may contradict
+    /// it, so the confidence cannot stay `Exact`.
+    #[test]
+    fn a_runtime_flag_renders_the_group_and_downgrades() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().nested(StringUtils.hasText(q.getStatus()), w -> w.eq(User::getStatus, "A"))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A')")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "keys={:?}",
+            out.message_keys
+        );
+    }
+
+    /// Groups nest: `and(… nested(…) …)` keeps the connectors in order, and a
+    /// `not` inside a group renders `NOT (…)` at the inner level.
+    #[test]
+    fn groups_nest_and_keep_their_connectors() {
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().and(w -> w.eq(User::getStatus, "A").nested(w2 -> w2.eq(User::getAge, 18)))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE (status = 'A' AND (age = 18))"
+        );
+        assert_eq!(
+            exact_sql(
+                r#"new LambdaQueryWrapper<User>().eq(User::getAge, 20).and(w -> w.not(w2 -> w2.eq(User::getStatus, "A")))"#,
+                mysql()
+            ),
+            "SELECT * FROM sys_user WHERE age = 20 AND (NOT (status = 'A'))"
+        );
+    }
+
+    /// The group row's label in the preview carries the same text as the SQL,
+    /// so a `not` row reads `NOT (…)` there too.
+    #[test]
+    fn a_not_group_label_carries_the_negation() {
+        let chain = render(
+            r#"new LambdaQueryWrapper<User>().not(w -> w.eq(User::getStatus, "A"))"#,
+            &cols(),
+            mysql(),
+        )
+        .chain;
+        let labels = condition_labels(&chain.conditions, mysql());
+        assert_eq!(
+            labels.first().map(|(_, label)| label.as_str()),
+            Some("NOT (status = 'A')")
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // W4: orderBy / orderByStr / groupByStr / first / comment
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn order_by_strips_both_boolean_prefixes_and_descends_on_false() {
+        // `orderBy(condition, isAsc, R...)`: two literal booleans lead the call.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(true, false, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user ORDER BY age DESC")
+        );
+    }
+
+    #[test]
+    fn order_by_true_is_ascending() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(true, true, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user ORDER BY age ASC")
+        );
+    }
+
+    #[test]
+    fn order_by_with_a_runtime_condition_keeps_the_first_argument_as_a_column() {
+        // The reference's `orderBy` branch recognises the condition prefix only
+        // as a literal `true`/`false`; anything else stays in the argument
+        // list. `hasText(x)` is not a column, so the chain refuses rather than
+        // guessing which argument to drop.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(StringUtils.hasText(x), true, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert_eq!(out.sql, None);
+    }
+
+    #[test]
+    fn order_by_str_keeps_the_string_column_verbatim_and_is_always_ascending() {
+        // MPJ's `orderByStr` has no `isAsc` parameter: every item is ASC, and
+        // no `DESC` is emitted. The string may carry its table alias.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().orderByStr("t.create_time")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user ORDER BY t.create_time ASC");
+        assert!(!sql.contains("DESC"), "{sql}");
+    }
+
+    #[test]
+    fn group_by_str_passes_the_string_column_through() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().groupByStr("t.status")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user GROUP BY t.status")
+        );
+    }
+
+    #[test]
+    fn first_renders_before_select() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().first("/*+ INDEX(t idx) */").eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("/*+ INDEX(t idx) */ SELECT * FROM sys_user WHERE status = 'A'")
+        );
+    }
+
+    #[test]
+    fn comment_renders_at_the_end_of_the_statement() {
+        // MP appends `sqlComment` last (`Join.comment`: "会拼接在 sql 的最后面"),
+        // and the reference's generator does the same — after every clause.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A").comment("统计")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE status = 'A' /* 统计 */");
+        assert!(sql.ends_with("/* 统计 */"), "the comment goes last: {sql}");
+    }
+
+    #[test]
+    fn a_question_mark_inside_a_comment_is_not_a_placeholder() {
+        // `comment("trace=?")` renders `/* trace=? */` and binds nothing.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().comment("trace=?").eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert!(out.params.is_empty(), "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert!(sql.ends_with("/* trace=? */"), "{sql}");
+    }
+
+    // W5: the fragment and map families (`inSql`/`apply`/`applyFunc`/`allEq`/
+    // `setEntity`), the reference's `QueryWrapperParser` parsers of the same
+    // names. -----------------------------------------------
+
+    #[test]
+    fn in_sql_renders_the_sub_select_verbatim_and_stays_partial() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().inSql(User::getId, "select id from t2")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id IN (select id from t2)")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.raw_fragment".to_string())
+        );
+        // It renders — it is not a dropped method any more.
+        assert!(!out.chain.unsupported.contains(&"inSql".to_string()));
+    }
+
+    #[test]
+    fn not_in_sql_negates_the_operator() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().notInSql(User::getId, "select id from t2")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id NOT IN (select id from t2)")
+        );
+    }
+
+    #[test]
+    fn apply_renders_its_fragment_instead_of_being_unsupported() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().apply("1 = 1")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the fragment renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE 1 = 1");
+        assert!(
+            !out.chain.unsupported.contains(&"apply".to_string()),
+            "`apply` must no longer be recorded as unsupported: {:?}",
+            out.chain.unsupported
+        );
+    }
+
+    #[test]
+    fn apply_fills_brace_bindings_and_keeps_its_place_in_the_order() {
+        // `{0}` is a runtime value → `?`; the fragment lands between the two
+        // equalities in call order.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getId, 1).apply("status = {0}", status).eq(User::getAge, 18)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert!(sql.contains("id = 1 AND status = ? AND age = 18"), "{sql}");
+        assert_eq!(out.params, vec!["status".to_string()]);
+    }
+
+    #[test]
+    fn apply_func_expands_its_column_slots() {
+        // MPJ's `applyFunc("concat(%s,%s) is not null", func -> func.accept(…))`
+        let out = render(
+            r#"new MPJLambdaWrapper<User>()
+                .applyFunc("concat(%s, '-', %s) is not null", func -> func.accept(User::getName, User::getStatus))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert!(
+            sql.contains("WHERE concat(t.name, '-', t.status) is not null"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn all_eq_expands_a_map_literal_into_equalities() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A", "age", 18))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)")
+        );
+    }
+
+    #[test]
+    fn all_eq_with_null2isnull_turns_a_null_entry_into_is_null() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", null, "age", 18), true)"#,
+            &cols(),
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE (status IS NULL AND age = 18)"
+        );
+        // Every entry is a literal, so nothing is left to the runtime.
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+    }
+
+    #[test]
+    fn a_null_entry_without_null2isnull_stays_an_equality() {
+        // The reference's rule: only `null2IsNull == true` turns a null entry
+        // into `IS NULL`; otherwise it renders `= NULL` like any value.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", null))"#,
+            &cols(),
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE (status = NULL)");
+    }
+
+    #[test]
+    fn a_variable_map_renders_the_reference_placeholder() {
+        // The reference's `parseAllEq`: a Map whose entries only exist at
+        // runtime renders `<Map 等值条件: col = ? AND col = ? ...>` — the text is
+        // its literal, Chinese brackets included, and it carries no `?`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(paramMap)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE <Map 等值条件: col = ? AND col = ? ...>")
+        );
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    #[test]
+    fn all_eq_stays_parenthesized_next_to_an_or() {
+        // The reference's `parseAllEq` returns a `Condition.Group(AND, …)`, so
+        // `.allEq(…).or().eq(…)` means `(a AND b) OR c`, not `a AND b OR c`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A", "age", 18)).or().eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18) OR id = 1")
+        );
+    }
+
+    #[test]
+    fn all_eq_condition_prefix_false_drops_the_call() {
+        for text in [
+            r#"new LambdaQueryWrapper<User>().allEq(false, Map.of("status", "A"))"#,
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A"), false)"#,
+        ] {
+            let out = render(text, &cols(), mysql());
+            assert_eq!(out.sql.as_deref().map(one_line).as_deref(), {
+                // The second form's trailing `false` is `null2IsNull`, not a
+                // flag — it must still render the entry.
+                if text.contains("allEq(false") {
+                    Some("SELECT * FROM sys_user")
+                } else {
+                    Some("SELECT * FROM sys_user WHERE (status = 'A')")
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn set_entity_expands_every_column_with_its_own_parameter_key() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().setEntity(query)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE id = ? AND name = ? AND status = ? AND age = ? AND created_at = ?"
+        );
+        // One key per column, prefixed by the argument's text (D255).
+        assert_eq!(
+            out.params,
+            vec![
+                "query.id",
+                "query.name",
+                "query.status",
+                "query.age",
+                "query.created_at"
+            ]
+        );
+    }
+
+    #[test]
+    fn set_entity_without_a_projection_stays_unsupported_with_a_reason() {
+        // No field-to-column projection: expanding would invent columns, so
+        // the call is dropped with a note instead.
+        let empty = EntityColumns::new("User", "sys_user");
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().setEntity(query)"#,
+            &empty,
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert!(
+            out.chain.unsupported.contains(&"setEntity".to_string()),
+            "{:?}",
+            out.chain.unsupported
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|note| note.contains("no field-to-column projection")),
+            "{:?}",
+            out.notes
         );
     }
 }

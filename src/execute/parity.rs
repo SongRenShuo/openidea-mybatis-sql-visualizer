@@ -36,7 +36,7 @@ fn dialect_named(name: &str) -> &'static Dialect {
 }
 
 // ---------------------------------------------------------------------------
-// Category 1: wrapper renders (exact) — 12 cases
+// Category 1: wrapper renders (exact) — 17 cases
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -63,6 +63,18 @@ fn category1_wrapper_exact_renders() {
             "SELECT * FROM sys_user WHERE name LIKE '%ab%'",
         ),
         (
+            r#"new LambdaQueryWrapper<User>().notLike(User::getName, "A")"#,
+            "SELECT * FROM sys_user WHERE name NOT LIKE '%A%'",
+        ),
+        (
+            r#"new LambdaQueryWrapper<User>().notLikeLeft(User::getName, "A")"#,
+            "SELECT * FROM sys_user WHERE name NOT LIKE '%A'",
+        ),
+        (
+            r#"new LambdaQueryWrapper<User>().notLikeRight(User::getName, "A")"#,
+            "SELECT * FROM sys_user WHERE name NOT LIKE 'A%'",
+        ),
+        (
             r#"new LambdaQueryWrapper<User>().in(User::getStatus, "A", "B")"#,
             "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
         ),
@@ -73,6 +85,10 @@ fn category1_wrapper_exact_renders() {
         (
             "new LambdaQueryWrapper<User>().between(User::getAge, 18, 30)",
             "SELECT * FROM sys_user WHERE age BETWEEN 18 AND 30",
+        ),
+        (
+            "new LambdaQueryWrapper<User>().notBetween(User::getAge, 18, 30)",
+            "SELECT * FROM sys_user WHERE age NOT BETWEEN 18 AND 30",
         ),
         (
             "new LambdaQueryWrapper<User>().orderByDesc(User::getCreatedAt)",
@@ -135,7 +151,9 @@ fn category2_wrapper_degradation() {
             "wrapper.unknown_field",
         ),
         (
-            r#"new LambdaQueryWrapper<User>().apply("x")"#,
+            // `apply` renders its fragment now (W5); the degradation pair for
+            // an unrendered method uses one that is still unsupported.
+            r#"new LambdaQueryWrapper<User>().selectObscure("x")"#,
             Confidence::Partial,
             Some("SELECT * FROM sys_user"),
             "wrapper.unsupported_method",

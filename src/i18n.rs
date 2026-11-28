@@ -1516,6 +1516,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "有取值是运行期变量，按 ? 渲染",
     ),
     (
+        "wrapper.condition_runtime",
+        "A condition prefix is a runtime expression; rendered as if it held",
+        "条件首参是运行时表达式，已按「成立」渲染",
+    ),
+    (
         "wrapper.receiver_mismatch",
         "The chain is called on a different wrapper than the one detected",
         "链路调用的接收者与识别到的包装器不一致",
@@ -1539,6 +1544,22 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.empty_fragment",
         "Nothing to render: the wrapper has no condition",
         "没有可渲染的内容：包装器没有条件",
+    ),
+    // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
+    // The three labels are the reference's texts verbatim: `default_true` says
+    // "true by default" on purpose, because a runtime placeholder is not an
+    // evaluated `true` — the render merely assumes it holds.
+    ("view.workbench.flag.always_true", "always true", "恒真"),
+    ("view.workbench.flag.always_false", "always false", "恒假"),
+    (
+        "view.workbench.flag.default_true",
+        "true by default",
+        "恒真·缺省",
+    ),
+    (
+        "view.workbench.flag.tooltip",
+        "Boolean flag: {0} → {1}",
+        "布尔标志：{0} → {1}",
     ),
     // C06: named parameters with their type class (lane W2-2).
     (
