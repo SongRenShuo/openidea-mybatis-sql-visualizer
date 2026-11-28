@@ -30,6 +30,7 @@ use crate::analyze::structure;
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
 use super::flag::{condition_flag, FlagKind, FlagOwner};
+use super::fragment;
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -197,6 +198,12 @@ pub enum Op {
     NotBetween,
     Exists,
     NotExists,
+    /// A fragment rendered verbatim — `inSql`/`notInSql`'s `col IN (…)`, the
+    /// `apply`/`applyFunc` templates and `allEq`'s variable-Map placeholder.
+    /// `column` carries the finished SQL text (already quoted and qualified),
+    /// `values` the parameter sources of the `?`s it already contains, in
+    /// order — `render_leaf` prints the text as-is and adds nothing.
+    Raw,
 }
 
 /// A rendered value argument.
@@ -222,7 +229,9 @@ pub enum Value {
 }
 
 impl Value {
-    fn is_param(&self) -> bool {
+    /// `pub(super)` so the sibling fragment parser can spot runtime values the
+    /// same way this module does.
+    pub(super) fn is_param(&self) -> bool {
         matches!(self, Value::Param(_))
     }
 }
@@ -625,6 +634,7 @@ fn render_inner(
         on_mode: false,
         sub_column_values,
         dialect,
+        set_entity_seq: 0,
     };
 
     let calls = extract_calls(text);
@@ -794,37 +804,42 @@ fn render_inner(
 // Parsing
 // ---------------------------------------------------------------------------
 
-struct Ctx<'a> {
-    columns: &'a EntityColumns,
-    notes: Vec<String>,
-    message_keys: Vec<String>,
-    partial: bool,
-    unresolved: bool,
+pub(super) struct Ctx<'a> {
+    pub(super) columns: &'a EntityColumns,
+    pub(super) notes: Vec<String>,
+    pub(super) message_keys: Vec<String>,
+    pub(super) partial: bool,
+    pub(super) unresolved: bool,
     /// True once the chain is recognised as MPJ (`MPJLambdaWrapper`,
     /// `JoinWrappers`, `MPJWrappers`): every column reference then resolves
     /// against its own entity's alias, and the statement renders with table
     /// aliases instead of `SELECT *`.
-    mpj: bool,
+    pub(super) mpj: bool,
     /// The main table's alias (`t`, or `setAlias("x")`).
-    main_alias: String,
+    pub(super) main_alias: String,
     /// Explicit join aliases the chain declared, `(class, alias)`, collected by
     /// the pre-scan so a condition before the join call still resolves.
-    join_aliases: Vec<(String, String)>,
+    pub(super) join_aliases: Vec<(String, String)>,
     /// The entity class each parsed join belongs to, parallel to
     /// `chain.joins` — `None` for raw fragments and collection joins. The
     /// `selectCollection` post-pass matches a collection to the same-child-class
     /// join it replaces through this list.
-    join_classes: Vec<Option<String>>,
+    pub(super) join_classes: Vec<Option<String>>,
     /// True while parsing an ON lambda: the second argument of a comparison is
     /// a column reference, not a value.
-    on_mode: bool,
+    pub(super) on_mode: bool,
     /// True inside a `selectSub` sub-statement: a method-reference value
     /// resolves as a bare column (no alias — a sub-select has no alias
     /// context), the reference's `ColumnArg` column-comparison semantics.
-    sub_column_values: bool,
+    pub(super) sub_column_values: bool,
     /// The dialect, for rendering `HAVING` fragments and their values at parse
     /// time (the fragment is baked once, in call order).
-    dialect: &'a Dialect,
+    pub(super) dialect: &'a Dialect,
+    /// How many `setEntity` calls this chain has expanded — the reference's
+    /// `setEntitySeq`, which keeps the parameter keys of two expansions apart
+    /// (`query.id` then `query#2.id`) instead of letting the second silently
+    /// overwrite the first in the parameter panel.
+    pub(super) set_entity_seq: usize,
 }
 
 /// The methods whose effect cannot be left out of the SQL: dropping them
@@ -875,7 +890,7 @@ fn class_literal(arg: &str) -> Option<String> {
     Some(class.rsplit('.').next().unwrap_or(class).to_string())
 }
 
-fn push_key(ctx: &mut Ctx, key: &str) {
+pub(super) fn push_key(ctx: &mut Ctx, key: &str) {
     if !ctx.message_keys.iter().any(|k| k == key) {
         ctx.message_keys.push(key.to_string());
     }
@@ -990,7 +1005,7 @@ fn try_call(text: &str, bytes: &[u8], dot: usize) -> Option<(Call, usize)> {
 }
 
 /// Split a call's argument text on top-level commas (respecting nested (), [], {}, strings).
-fn split_args(text: &str) -> Vec<String> {
+pub(super) fn split_args(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut depth = 0i32;
@@ -1187,6 +1202,21 @@ fn parse_calls(
                 }));
                 *pending = Connector::And;
             }
+            // Fragment and map families: the caller's own SQL (`apply` /
+            // `applyFunc`), the sub-select of `inSql`/`notInSql`, `allEq`'s Map
+            // expansion and `setEntity`'s per-column equalities. They share one
+            // text-level judgement — what is a condition prefix, what is SQL —
+            // so they live together in `fragment`.
+            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "setEntity") => {
+                let outcome = match name {
+                    "inSql" | "notInSql" => fragment::in_sql(name, &call.args, *pending, ctx),
+                    "apply" => fragment::apply(&call.args, *pending, ctx),
+                    "applyFunc" => fragment::apply_func(&call.args, *pending, ctx),
+                    "allEq" => fragment::all_eq(&call.args, *pending, ctx),
+                    _ => fragment::set_entity(&call.args, *pending, ctx),
+                };
+                apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
+            }
             // A join-update's SET family and a join-delete's target list (the
             // reference's UpdateJoinConverter / DeleteJoinConverter). Only MPJ
             // chains carry them; a plain update wrapper keeps its mapper-owned
@@ -1373,6 +1403,52 @@ fn parse_calls(
         }
     }
     nodes
+}
+
+/// Folds a fragment-family call's result into the chain: a node joins the tree
+/// (clearing any pending `or`), a skipped call adds nothing, and a failure is
+/// recorded the way any unreadable method is — `Partial` with a note, so the
+/// rest of the chain still renders.
+fn apply_fragment_outcome(
+    name: &str,
+    outcome: fragment::Outcome,
+    pending: &mut Connector,
+    chain: &mut WrapperChain,
+    nodes: &mut Vec<CondNode>,
+) {
+    match outcome {
+        fragment::Outcome::Node(condition) => {
+            nodes.push(CondNode::Leaf(condition));
+            *pending = Connector::And;
+        }
+        // `allEq`'s entries stay together in parentheses (the reference's
+        // `Condition.Group(AND, …)`), so a neighbouring `or()` cannot reach
+        // inside them.
+        fragment::Outcome::Group(connector, conditions) => {
+            let inner: Vec<CondNode> = conditions.into_iter().map(CondNode::Leaf).collect();
+            nodes.push(CondNode::Group {
+                connector,
+                inner,
+                negated: false,
+            });
+            *pending = Connector::And;
+        }
+        // `setEntity` expands to one condition per column: the first keeps the
+        // caller's connector, the rest AND-join it.
+        fragment::Outcome::Nodes(mut conditions) => {
+            if let Some(first) = conditions.first_mut() {
+                first.connector = *pending;
+            }
+            for condition in conditions {
+                nodes.push(CondNode::Leaf(condition));
+            }
+            *pending = Connector::And;
+        }
+        fragment::Outcome::Skip => {}
+        fragment::Outcome::Failed => {
+            chain.unsupported.push(name.to_string());
+        }
+    }
 }
 
 /// `nested(…)` / `not(…)` / `func(…)` — the group family (W3).
@@ -3196,7 +3272,7 @@ fn resolve_sub_column(raw: &str, ctx: &Ctx) -> Option<String> {
     entity.column_for(&field).map(str::to_string)
 }
 
-fn parse_value(raw: &str) -> Value {
+pub(super) fn parse_value(raw: &str) -> Value {
     let t = raw.trim();
     if t == "null" || t == "NULL" {
         return Value::Null;
@@ -3238,7 +3314,7 @@ fn is_ident(s: &str) -> bool {
 
 /// Map a wrapper condition argument (a lambda field ref or a `QueryWrapper`
 /// column string) to the real column.
-fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
+pub(super) fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
     if let Some((recv, getter)) = parse_field_ref(raw) {
         let field = field_from_getter(&getter);
         if ctx.mpj {
@@ -3335,7 +3411,7 @@ fn quote(ident: &str, dialect: &Dialect) -> String {
 /// renders bare (it is generated here, never a keyword), the column is quoted
 /// by the dialect rules — quoting the whole dotted string would produce
 /// `` `t.id` ``, which is a different identifier.
-fn render_column_name(name: &str, dialect: &Dialect) -> String {
+pub(super) fn render_column_name(name: &str, dialect: &Dialect) -> String {
     match name.split_once('.') {
         Some((alias, column)) => format!("{alias}.{}", quote(column, dialect)),
         None => quote(name, dialect),
@@ -3745,6 +3821,11 @@ fn connector_sql(c: Connector) -> &'static str {
 }
 
 fn render_leaf(c: &Condition, dialect: &Dialect) -> String {
+    // A ready-made fragment: the text is already quoted/qualified by its
+    // parser and its `?`s carry their sources in `values`.
+    if c.op == Op::Raw {
+        return c.column.clone();
+    }
     if matches!(c.op, Op::Exists | Op::NotExists) {
         let keyword = if c.op == Op::Exists {
             "EXISTS"
@@ -3837,7 +3918,7 @@ fn value_pattern_text(v: &Value) -> String {
     }
 }
 
-fn render_value(v: &Value, dialect: &Dialect) -> String {
+pub(super) fn render_value(v: &Value, dialect: &Dialect) -> String {
     match v {
         Value::Column(name) => render_column_name(name, dialect),
         Value::SubQuery(sql, _) => sql.clone(),
@@ -4133,8 +4214,10 @@ mod tests {
 
     #[test]
     fn an_unsupported_method_degrades_to_partial_and_is_recorded() {
+        // `apply` used to land here; it now renders its fragment (the `apply`
+        // tests below pin that), so this uses a method still unrendered.
         let out = render(
-            r#"new LambdaQueryWrapper<User>().apply("x")"#,
+            r#"new LambdaQueryWrapper<User>().selectObscure("x")"#,
             &cols(),
             mysql(),
         );
@@ -4147,7 +4230,7 @@ mod tests {
             out.message_keys
                 .contains(&"wrapper.unsupported_method".to_string())
         );
-        assert!(out.chain.unsupported.contains(&"apply".to_string()));
+        assert!(out.chain.unsupported.contains(&"selectObscure".to_string()));
     }
 
     // MPJ: joins, select lists and sub-queries (demo-repo parity) --------
@@ -5832,5 +5915,238 @@ mod tests {
         assert!(out.params.is_empty(), "{out:?}");
         let sql = one_line(out.sql.as_deref().expect("the chain renders"));
         assert!(sql.ends_with("/* trace=? */"), "{sql}");
+    }
+
+    // W5: the fragment and map families (`inSql`/`apply`/`applyFunc`/`allEq`/
+    // `setEntity`), the reference's `QueryWrapperParser` parsers of the same
+    // names. -----------------------------------------------
+
+    #[test]
+    fn in_sql_renders_the_sub_select_verbatim_and_stays_partial() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().inSql(User::getId, "select id from t2")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id IN (select id from t2)")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.raw_fragment".to_string())
+        );
+        // It renders — it is not a dropped method any more.
+        assert!(!out.chain.unsupported.contains(&"inSql".to_string()));
+    }
+
+    #[test]
+    fn not_in_sql_negates_the_operator() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().notInSql(User::getId, "select id from t2")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id NOT IN (select id from t2)")
+        );
+    }
+
+    #[test]
+    fn apply_renders_its_fragment_instead_of_being_unsupported() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().apply("1 = 1")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the fragment renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE 1 = 1");
+        assert!(
+            !out.chain.unsupported.contains(&"apply".to_string()),
+            "`apply` must no longer be recorded as unsupported: {:?}",
+            out.chain.unsupported
+        );
+    }
+
+    #[test]
+    fn apply_fills_brace_bindings_and_keeps_its_place_in_the_order() {
+        // `{0}` is a runtime value → `?`; the fragment lands between the two
+        // equalities in call order.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getId, 1).apply("status = {0}", status).eq(User::getAge, 18)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert!(sql.contains("id = 1 AND status = ? AND age = 18"), "{sql}");
+        assert_eq!(out.params, vec!["status".to_string()]);
+    }
+
+    #[test]
+    fn apply_func_expands_its_column_slots() {
+        // MPJ's `applyFunc("concat(%s,%s) is not null", func -> func.accept(…))`
+        let out = render(
+            r#"new MPJLambdaWrapper<User>()
+                .applyFunc("concat(%s, '-', %s) is not null", func -> func.accept(User::getName, User::getStatus))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert!(
+            sql.contains("WHERE concat(t.name, '-', t.status) is not null"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn all_eq_expands_a_map_literal_into_equalities() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A", "age", 18))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18)")
+        );
+    }
+
+    #[test]
+    fn all_eq_with_null2isnull_turns_a_null_entry_into_is_null() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", null, "age", 18), true)"#,
+            &cols(),
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE (status IS NULL AND age = 18)"
+        );
+        // Every entry is a literal, so nothing is left to the runtime.
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+    }
+
+    #[test]
+    fn a_null_entry_without_null2isnull_stays_an_equality() {
+        // The reference's rule: only `null2IsNull == true` turns a null entry
+        // into `IS NULL`; otherwise it renders `= NULL` like any value.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", null))"#,
+            &cols(),
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE (status = NULL)");
+    }
+
+    #[test]
+    fn a_variable_map_renders_the_reference_placeholder() {
+        // The reference's `parseAllEq`: a Map whose entries only exist at
+        // runtime renders `<Map 等值条件: col = ? AND col = ? ...>` — the text is
+        // its literal, Chinese brackets included, and it carries no `?`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(paramMap)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE <Map 等值条件: col = ? AND col = ? ...>")
+        );
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    #[test]
+    fn all_eq_stays_parenthesized_next_to_an_or() {
+        // The reference's `parseAllEq` returns a `Condition.Group(AND, …)`, so
+        // `.allEq(…).or().eq(…)` means `(a AND b) OR c`, not `a AND b OR c`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A", "age", 18)).or().eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (status = 'A' AND age = 18) OR id = 1")
+        );
+    }
+
+    #[test]
+    fn all_eq_condition_prefix_false_drops_the_call() {
+        for text in [
+            r#"new LambdaQueryWrapper<User>().allEq(false, Map.of("status", "A"))"#,
+            r#"new LambdaQueryWrapper<User>().allEq(Map.of("status", "A"), false)"#,
+        ] {
+            let out = render(text, &cols(), mysql());
+            assert_eq!(out.sql.as_deref().map(one_line).as_deref(), {
+                // The second form's trailing `false` is `null2IsNull`, not a
+                // flag — it must still render the entry.
+                if text.contains("allEq(false") {
+                    Some("SELECT * FROM sys_user")
+                } else {
+                    Some("SELECT * FROM sys_user WHERE (status = 'A')")
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn set_entity_expands_every_column_with_its_own_parameter_key() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().setEntity(query)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("renders"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE id = ? AND name = ? AND status = ? AND age = ? AND created_at = ?"
+        );
+        // One key per column, prefixed by the argument's text (D255).
+        assert_eq!(
+            out.params,
+            vec![
+                "query.id",
+                "query.name",
+                "query.status",
+                "query.age",
+                "query.created_at"
+            ]
+        );
+    }
+
+    #[test]
+    fn set_entity_without_a_projection_stays_unsupported_with_a_reason() {
+        // No field-to-column projection: expanding would invent columns, so
+        // the call is dropped with a note instead.
+        let empty = EntityColumns::new("User", "sys_user");
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().setEntity(query)"#,
+            &empty,
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert!(
+            out.chain.unsupported.contains(&"setEntity".to_string()),
+            "{:?}",
+            out.chain.unsupported
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|note| note.contains("no field-to-column projection")),
+            "{:?}",
+            out.notes
+        );
     }
 }
