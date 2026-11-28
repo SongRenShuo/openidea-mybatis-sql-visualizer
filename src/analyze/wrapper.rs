@@ -24,6 +24,7 @@
 //! list come from the mapper XML, not the wrapper. Emitting a full `UPDATE`
 //! from the wrapper alone would be a guess.
 
+use crate::analyze::structure;
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
@@ -286,6 +287,17 @@ pub struct WrapperChain {
     /// `Join.around`): rendered before `SELECT`, the way the reference's
     /// `rawFirst` leads the statement.
     pub around_first: Option<String>,
+    /// `first("…")`'s fragment (MP's official `first`): rendered before
+    /// `SELECT`, the same position as [`around_first`] and a separate field
+    /// because the two come from different calls and both may appear.
+    ///
+    /// [`around_first`]: WrapperChain::around_first
+    pub raw_first: Option<String>,
+    /// `comment("…")`'s text (MP's official `comment`): MyBatis-Plus appends it
+    /// as `/* … */` at the **end** of the statement — the `Join.comment`
+    /// javadoc says "会拼接在 sql 的最后面", and the reference renders it after
+    /// every other clause. Its `?` is not a placeholder.
+    pub comment: Option<String>,
     /// `around(first, last)`'s last fragment — or the template form's rendered
     /// text: rendered after `ORDER BY`, before `LIMIT` (MP's LAST segment
     /// position, which the reference's `rawAround` matches).
@@ -689,6 +701,18 @@ fn render_inner(
         (_, WrapperKind::Update) if mpj => Some(render_update(&effective, dialect, compact)),
         (_, WrapperKind::Delete) => Some(render_delete(&effective, columns, dialect, compact)),
         (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact),
+    };
+    // `comment("…")` renders as `/* … */` at the end of the statement: MP's
+    // `sqlComment` is appended last by every injected method (`SelectList`,
+    // `Update`, `Delete` alike), and the reference appends it after all
+    // clauses. A plain update wrapper renders only its `WHERE` fragment — not a
+    // statement — so there is nothing for the comment to trail.
+    let sql = match (&sql, &chain.comment, chain.kind) {
+        (Some(text), Some(comment), kind) if kind != WrapperKind::Update || mpj => Some(format!(
+            "{text}{}/* {comment} */",
+            if compact { " " } else { "\n" }
+        )),
+        _ => sql,
     };
 
     // The parameter order follows the statement: SET (`t.col = ?`) precedes
@@ -1142,6 +1166,21 @@ fn parse_calls(
                     }
                 }
             }
+            "groupByStr" => {
+                for arg in structure::group_by_str(&call.args) {
+                    match arg.text {
+                        Some(column) => chain.group_by.push(column),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map GROUP BY argument `{}` to a column",
+                                arg.raw
+                            ));
+                        }
+                    }
+                }
+            }
             "having" => parse_having(&call.args, ctx, chain),
             "distinct" => chain.distinct = true,
             "orderByAsc" | "orderByDesc" => {
@@ -1158,6 +1197,62 @@ fn parse_calls(
                     }
                 }
             }
+            "orderByStr" => {
+                for arg in structure::order_by_str(&call.args) {
+                    match arg.text {
+                        Some(column) => chain.order_by.push(OrderBy {
+                            column,
+                            desc: false,
+                        }),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map ORDER BY argument `{}` to a column",
+                                arg.raw
+                            ));
+                        }
+                    }
+                }
+            }
+            "orderBy" => {
+                for item in structure::order_by(&call.args) {
+                    match resolve_column(&item.raw, ctx) {
+                        Some(column) => chain.order_by.push(OrderBy {
+                            column,
+                            desc: item.desc,
+                        }),
+                        None => {
+                            ctx.unresolved = true;
+                            push_key(ctx, "wrapper.unknown_field");
+                            ctx.notes.push(format!(
+                                "cannot map ORDER BY argument `{}` to a column",
+                                item.raw
+                            ));
+                        }
+                    }
+                }
+            }
+            "first" => match structure::first(&call.args) {
+                Some(fragment) => chain.raw_first = Some(fragment),
+                None => {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.unsupported_method");
+                    ctx.notes
+                        .push("`first` needs a string fragment; the call is dropped".to_string());
+                    chain.unsupported.push("first".to_string());
+                }
+            },
+            "comment" => match structure::comment(&call.args) {
+                Some(text) => chain.comment = Some(text),
+                None => {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.unsupported_method");
+                    ctx.notes
+                        .push("`comment` needs a string fragment; the call is dropped".to_string());
+                    chain.unsupported.push("comment".to_string());
+                }
+            },
             "limit" => match call.args.first().and_then(|a| parse_u64(a)) {
                 Some(n) => chain.limit = Some(n),
                 None => {
@@ -2996,9 +3091,15 @@ fn render_select(
     // WHERE; compact joins clauses with spaces — and is what its nested
     // sub-selects use.
     let nl = if compact { " " } else { "\n" };
-    // `around(first, …)`'s first fragment leads the statement
-    // (`/* hint */ SELECT …`, the reference's `rawFirst` position).
+    // `first("…")` and `around(first, …)`'s first fragment both lead the
+    // statement (`/* hint */ SELECT …`, the reference's `rawFirst` position).
+    // `first` comes first: it is the dedicated method, and a chain that carries
+    // both declares them in that reading order.
     let mut sql = String::new();
+    if let Some(first) = &chain.raw_first {
+        sql.push_str(first);
+        sql.push(' ');
+    }
     if let Some(first) = &chain.around_first {
         sql.push_str(first);
         sql.push(' ');
@@ -4989,5 +5090,125 @@ mod tests {
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
         );
+    }
+
+    // ------------------------------------------------------------------
+    // W4: orderBy / orderByStr / groupByStr / first / comment
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn order_by_strips_both_boolean_prefixes_and_descends_on_false() {
+        // `orderBy(condition, isAsc, R...)`: two literal booleans lead the call.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(true, false, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user ORDER BY age DESC")
+        );
+    }
+
+    #[test]
+    fn order_by_true_is_ascending() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(true, true, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user ORDER BY age ASC")
+        );
+    }
+
+    #[test]
+    fn order_by_with_a_runtime_condition_keeps_the_first_argument_as_a_column() {
+        // The reference's `orderBy` branch recognises the condition prefix only
+        // as a literal `true`/`false`; anything else stays in the argument
+        // list. `hasText(x)` is not a column, so the chain refuses rather than
+        // guessing which argument to drop.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderBy(StringUtils.hasText(x), true, User::getAge)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert_eq!(out.sql, None);
+    }
+
+    #[test]
+    fn order_by_str_keeps_the_string_column_verbatim_and_is_always_ascending() {
+        // MPJ's `orderByStr` has no `isAsc` parameter: every item is ASC, and
+        // no `DESC` is emitted. The string may carry its table alias.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().orderByStr("t.create_time")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user ORDER BY t.create_time ASC");
+        assert!(!sql.contains("DESC"), "{sql}");
+    }
+
+    #[test]
+    fn group_by_str_passes_the_string_column_through() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().groupByStr("t.status")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user GROUP BY t.status")
+        );
+    }
+
+    #[test]
+    fn first_renders_before_select() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().first("/*+ INDEX(t idx) */").eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("/*+ INDEX(t idx) */ SELECT * FROM sys_user WHERE status = 'A'")
+        );
+    }
+
+    #[test]
+    fn comment_renders_at_the_end_of_the_statement() {
+        // MP appends `sqlComment` last (`Join.comment`: "会拼接在 sql 的最后面"),
+        // and the reference's generator does the same — after every clause.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A").comment("统计")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert_eq!(sql, "SELECT * FROM sys_user WHERE status = 'A' /* 统计 */");
+        assert!(sql.ends_with("/* 统计 */"), "the comment goes last: {sql}");
+    }
+
+    #[test]
+    fn a_question_mark_inside_a_comment_is_not_a_placeholder() {
+        // `comment("trace=?")` renders `/* trace=? */` and binds nothing.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().comment("trace=?").eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert!(out.params.is_empty(), "{out:?}");
+        let sql = one_line(out.sql.as_deref().expect("the chain renders"));
+        assert!(sql.ends_with("/* trace=? */"), "{sql}");
     }
 }
