@@ -265,6 +265,13 @@ const PV_TEXT = {
     copySqlAndClose: '复制 SQL 并关闭',
     cancel: '取消',
     copyCloseNote: '复制当前 SQL 并关闭预览',
+    // The wrapper row's boolean-prefix annotation (the reference's
+    // `WrapperFlagOutcome`). The host pushes these; they live here so a page
+    // mounted before the host tables catch up still reads correctly.
+    flagAlwaysTrue: '恒真',
+    flagAlwaysFalse: '恒假',
+    flagDefaultTrue: '恒真·缺省',
+    flagTooltip: '布尔标志：{0} → {1}',
   },
   en: {
     dialect: 'Dialect:',
@@ -321,6 +328,10 @@ const PV_TEXT = {
     copySqlAndClose: 'Copy SQL and close',
     cancel: 'Cancel',
     copyCloseNote: 'Copy the current SQL and close the preview',
+    flagAlwaysTrue: 'always true',
+    flagAlwaysFalse: 'always false',
+    flagDefaultTrue: 'true by default',
+    flagTooltip: 'Boolean flag: {0} → {1}',
   },
 };
 
@@ -1225,7 +1236,15 @@ export function mountPreview(root, deps) {
   function conditionSignature(conditions) {
     const parts = [];
     for (let i = 0; i < conditions.length; i++) {
-      parts.push(conditions[i] && conditions[i].id ? conditions[i].id : '');
+      const condition = conditions[i] || {};
+      // The boolean-prefix annotation is part of the row's shape (W6): a row
+      // that gains or loses its flag needs a fresh span, so the signature
+      // carries it too.
+      parts.push(
+        (condition.id ? condition.id : '')
+        + '\u0002' + (condition.flag || '')
+        + '\u0002' + (condition.flag_source || '')
+      );
     }
     return parts.join('\u0001');
   }
@@ -1233,6 +1252,29 @@ export function mountPreview(root, deps) {
   function conditionBoxes() {
     const host = node('pvConditionsList');
     return host ? host.querySelectorAll('.pv-cond-box') : [];
+  }
+
+  /** The text of one wrapper boolean-prefix flag, in the host's language.
+   *  Unknown (or empty) `flag` yields '', so the row renders no span. */
+  function flagText(flag) {
+    const labels = preview.labels || {};
+    switch (flag) {
+      case 'always_true': return labels.flagAlwaysTrue || L('flagAlwaysTrue');
+      case 'always_false': return labels.flagAlwaysFalse || L('flagAlwaysFalse');
+      case 'default_true': return labels.flagDefaultTrue || L('flagDefaultTrue');
+      default: return '';
+    }
+  }
+
+  /** The flag span's tooltip: the reference's "Boolean flag: {0} → {1}", with
+   *  the prefix argument verbatim and the label it produced. */
+  function flagTitle(flag, source) {
+    const labels = preview.labels || {};
+    const text = flagText(flag);
+    if (!text) { return ''; }
+    return (labels.flagTooltip || L('flagTooltip'))
+      .replace('{0}', source == null ? '' : String(source))
+      .replace('{1}', text);
   }
 
   function postConditions(map) {
@@ -1308,6 +1350,18 @@ export function mountPreview(root, deps) {
       text.title = condition.label || condition.id || '';
       row.appendChild(box);
       row.appendChild(text);
+      // A wrapper row's boolean prefix (W6): the reference puts a muted
+      // three-way label at the end of the row. Mapper `<if>` rows carry no
+      // flag, so they get no span at all.
+      const flagLabel = flagText(condition.flag);
+      if (flagLabel) {
+        const flagSpan = doc.createElement('span');
+        flagSpan.className = 'pv-cond-flag';
+        flagSpan.setAttribute('data-cond-flag', condition.flag);
+        flagSpan.textContent = flagLabel;
+        flagSpan.title = flagTitle(condition.flag, condition.flag_source);
+        row.appendChild(flagSpan);
+      }
       host.appendChild(row);
     }
     pvConditionsSig = sig;

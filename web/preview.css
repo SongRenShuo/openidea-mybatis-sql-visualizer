@@ -279,6 +279,13 @@ body.pv-root { margin: 0; }
 .pv-root .pv-cond-row[data-cond-kind="when"] .pv-cond-label {
   color: var(--openidea-fg);
 }
+/* W6: the wrapper row's boolean prefix. It sits after the label so the label
+   keeps the ellipsis budget; the flag itself never wraps or shrinks. */
+.pv-root .pv-cond-flag {
+  flex: 0 0 auto; margin-left: 2px; white-space: nowrap; cursor: help;
+  font-family: var(--openidea-font-ui, system-ui, sans-serif);
+  font-size: 10px; color: var(--openidea-fg-muted); opacity: 0.75;
+}
 
 /* Editable parameters (lane L27): the reference's row is name | value, with the
    name column adapting between 80 and 480 px and the warning mark pinned to

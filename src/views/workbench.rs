@@ -188,6 +188,16 @@ pub struct ConditionView {
     /// one group exclude each other.
     #[serde(default)]
     pub group: String,
+    /// A wrapper row's boolean prefix (W6): `always_true` / `always_false` /
+    /// `default_true`, or empty when the row has no boolean prefix to report.
+    /// Mapper `<if>` rows leave it empty — their switch is the expression
+    /// itself, not a boolean argument.
+    #[serde(default)]
+    pub flag: String,
+    /// The prefix argument verbatim, for the tooltip: `true`, `false` or the
+    /// runtime expression the reader wrote. Empty when `flag` is.
+    #[serde(default)]
+    pub flag_source: String,
 }
 
 /// What a wrapper render needs to run again: the chain text plus the
@@ -612,6 +622,10 @@ pub(crate) fn render_mapper_statement_with(
 }
 
 /// One core condition view → the model's shape.
+///
+/// A mapper `<if>` / `<when>` branch has no boolean prefix argument: its switch
+/// is the `test` expression itself, so the two flag fields stay empty (the page
+/// then draws no flag span at all).
 pub(crate) fn condition_view(view: &crate::core::xml::render::ConditionView) -> ConditionView {
     ConditionView {
         id: view.id.clone(),
@@ -619,6 +633,8 @@ pub(crate) fn condition_view(view: &crate::core::xml::render::ConditionView) -> 
         enabled: view.enabled,
         kind: view.kind.as_str().to_string(),
         group: view.group.clone(),
+        flag: String::new(),
+        flag_source: String::new(),
     }
 }
 
@@ -723,6 +739,49 @@ fn dialect_by_setting(name: &str) -> &'static dialect::Dialect {
         .expect("the fallback dialect exists")
 }
 
+/// The boolean-prefix annotation of one wrapper row: the three-way flag
+/// (`always_true` / `always_false` / `default_true`) and the prefix argument
+/// verbatim, which the page puts in the tooltip.
+type WrapperFlag = (String, String);
+
+/// The wrapper tree's boolean prefixes, keyed by the same ids
+/// [`wrapper::condition_labels`] hands out (`c0`, `c0.1`, …).
+///
+/// The walk mirrors `wrapper::labels_with`: every node takes its position in its
+/// parent's list, and a group's children are prefixed with the group's id plus a
+/// dot. `condition_labels` also skips a row whose label renders empty; that skip
+/// cannot be repeated here (the label is rendered by a private function), so an
+/// id the labels never produced simply goes unused.
+fn wrapper_flags(chain: &wrapper::WrapperChain) -> std::collections::BTreeMap<String, WrapperFlag> {
+    let mut out = std::collections::BTreeMap::new();
+    collect_wrapper_flags(&chain.conditions, CONDITION_ID_PREFIX, &mut out);
+    out
+}
+
+/// The prefix every wrapper condition id starts with — `wrapper.rs` keeps the
+/// same constant for the ids it hands out (`CONDITION_ID_PREFIX`).
+const CONDITION_ID_PREFIX: &str = "c";
+
+fn collect_wrapper_flags(
+    nodes: &[wrapper::CondNode],
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, WrapperFlag>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let id = format!("{prefix}{index}");
+        match node {
+            // TODO(W1): `Condition.flag` (`Option<FlagKind>`) and the prefix
+            // argument verbatim are W1's to add to `analyze/wrapper.rs`; until
+            // they land a leaf carries no flag, so `out` gets no entry and the
+            // page draws no span for the row.
+            wrapper::CondNode::Leaf(_) => {}
+            wrapper::CondNode::Group { inner, .. } => {
+                collect_wrapper_flags(inner, &format!("{id}."), out);
+            }
+        }
+    }
+}
+
 /// The wrapper chain's condition rows, each `enabled` unless the reader turned
 /// it off. Ids are tree paths (`c0`, `c0.1`), so a switch survives a re-render.
 fn wrapper_conditions(
@@ -730,16 +789,20 @@ fn wrapper_conditions(
     dialect: &dialect::Dialect,
     disabled: &std::collections::BTreeSet<String>,
 ) -> Vec<ConditionView> {
+    let flags = wrapper_flags(chain);
     wrapper::condition_labels(&chain.conditions, dialect)
         .into_iter()
         .map(|(id, label)| {
             let enabled = !disabled.contains(&id);
+            let (flag, flag_source) = flags.get(&id).cloned().unwrap_or_default();
             ConditionView {
                 id,
                 label,
                 enabled,
                 kind: KIND_WRAPPER.to_string(),
                 group: String::new(),
+                flag,
+                flag_source,
             }
         })
         .collect()
@@ -922,17 +985,21 @@ fn param_text(value: &Value) -> String {
 /// `[key] detail` lines from a render's notes, plus any key that has no note.
 /// The text after the key follows the IDE language (`i18n::reason_body`).
 fn reason_lines(out: &RenderOutput) -> Vec<String> {
-    let mut lines: Vec<String> = out
-        .notes
-        .iter()
-        .map(|note| {
-            format!(
-                "[{}] {}",
-                note.message_key,
-                crate::i18n::reason_body(&note.message_key, &note.detail)
-            )
-        })
-        .collect();
+    // One line per distinct `(message_key, detail)`: a render can attach the
+    // same diagnostic once per condition, and three identical rows tell the
+    // reader nothing the first one did not (the reference de-duplicates too).
+    let mut seen: std::collections::BTreeSet<(&str, &str)> = std::collections::BTreeSet::new();
+    let mut lines: Vec<String> = Vec::with_capacity(out.notes.len());
+    for note in &out.notes {
+        if !seen.insert((note.message_key.as_str(), note.detail.as_str())) {
+            continue;
+        }
+        lines.push(format!(
+            "[{}] {}",
+            note.message_key,
+            crate::i18n::reason_body(&note.message_key, &note.detail)
+        ));
+    }
     for key in &out.message_keys {
         if !out.notes.iter().any(|note| &note.message_key == key) {
             lines.push(format!("[{key}]"));
@@ -1570,6 +1637,13 @@ fn labels(confidence: &str) -> Value {
         "conditionsHint": t("view.workbench.conditions.hint"),
         "conditionsAll": t("view.workbench.conditions.all"),
         "conditionsNone": t("view.workbench.conditions.none"),
+        // W6: the wrapper row's boolean-prefix annotation. Three labels plus the
+        // tooltip template (`{0}` prefix verbatim, `{1}` its label); the page
+        // draws no span when a row carries no flag.
+        "flagAlwaysTrue": t("view.workbench.flag.always_true"),
+        "flagAlwaysFalse": t("view.workbench.flag.always_false"),
+        "flagDefaultTrue": t("view.workbench.flag.default_true"),
+        "flagTooltip": t("view.workbench.flag.tooltip"),
     })
 }
 
@@ -4356,6 +4430,8 @@ mod tests {
             enabled: true,
             kind: "if".to_string(),
             group: String::new(),
+            flag: String::new(),
+            flag_source: String::new(),
         }];
         let text = serde_json::to_string(&model).unwrap();
         let back: WorkbenchModel = serde_json::from_str(&text).unwrap();
@@ -4365,6 +4441,76 @@ mod tests {
             serde_json::from_str(r#"{"sql":"select 1","dialect":"MySQL"}"#).unwrap();
         assert!(decoded.parameters.is_empty());
         assert!(decoded.conditions.is_empty());
+    }
+
+    #[test]
+    fn a_condition_row_carries_its_boolean_prefix_through_json() {
+        let mut model = sample();
+        model.conditions = vec![
+            ConditionView {
+                id: "c0".to_string(),
+                label: "status = 'A'".to_string(),
+                enabled: true,
+                kind: KIND_WRAPPER.to_string(),
+                group: String::new(),
+                flag: "default_true".to_string(),
+                flag_source: "StringUtils.hasText(query.getUsername())".to_string(),
+            },
+            // A mapper `<if>` row has no boolean prefix argument at all.
+            ConditionView {
+                id: "0.1".to_string(),
+                label: "id != null".to_string(),
+                enabled: true,
+                kind: "if".to_string(),
+                group: String::new(),
+                flag: String::new(),
+                flag_source: String::new(),
+            },
+        ];
+        let value = serde_json::to_value(&model).unwrap();
+        let rows = value["conditions"]
+            .as_array()
+            .expect("conditions is an array");
+        assert_eq!(rows[0]["flag"], "default_true");
+        assert_eq!(
+            rows[0]["flag_source"],
+            "StringUtils.hasText(query.getUsername())"
+        );
+        assert_eq!(rows[1]["flag"], "");
+        assert_eq!(rows[1]["flag_source"], "");
+        // The two fields are `#[serde(default)]`, so a push from a build that
+        // predates them still decodes into an empty flag rather than failing.
+        let decoded: ConditionView =
+            serde_json::from_str(r#"{"id":"c0","label":"x","enabled":true}"#)
+                .expect("an older row decodes");
+        assert_eq!(decoded.flag, "");
+        assert_eq!(decoded.flag_source, "");
+    }
+
+    #[test]
+    fn repeated_render_notes_collapse_to_one_line() {
+        // The reader reported three identical `render.note` lines: a render can
+        // attach the same diagnostic once per condition.
+        let (host, _guard) = test_host();
+        let note = || crate::core::xml::Note {
+            message_key: "wrapper.render.note".to_string(),
+            detail: "the chain has two groups".to_string(),
+        };
+        let out = RenderOutput {
+            sql: "select 1".to_string(),
+            params: Vec::new(),
+            confidence: Confidence::Exact,
+            notes: vec![note(), note(), note()],
+            message_keys: vec!["wrapper.render.note".to_string()],
+        };
+        host.set_locale("zh-CN");
+        let lines = reason_lines(&out);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(
+            lines[0],
+            "[wrapper.render.note] 包装器渲染说明（the chain has two groups）"
+        );
+        host.set_locale("en");
     }
 
     #[test]
@@ -4393,6 +4539,15 @@ mod tests {
         assert!(css.contains(".pv-root .pv-param-warn"));
         assert!(!module.contains("pv-param-kind"));
         assert!(css.contains(".pv-root .pv-cond-row"));
+        // W6: the wrapper row's boolean-prefix annotation.
+        assert!(
+            module.contains("pv-cond-flag"),
+            "the flag span is drawn by the page"
+        );
+        assert!(
+            css.contains(".pv-root .pv-cond-flag"),
+            "the flag span has a style"
+        );
     }
 
     // Wrapper preview (the "Wrappers" source) ---------------------------
