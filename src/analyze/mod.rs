@@ -8,6 +8,7 @@
 //! for annotations, iBatis 2 and wrapper chains.
 
 pub mod entity;
+pub mod group;
 pub mod sources;
 pub mod wrapper;
 
