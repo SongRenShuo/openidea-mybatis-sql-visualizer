@@ -100,6 +100,11 @@
    即使没有光标也取它，多个链则只在光标指明时取，不猜。实体类不在工程索引里时渲染为
    `unresolved`（无可用的字段→列投影）。页面输入框里手贴的 Wrapper 链仍按原文 SQL 处理
    （输入框是无工程上下文的纯文本通道），Wrapper 预览请走命令 / gutter 入口。
+   布尔条件首参（`eq(condition, col, val)` 的 `condition`）可以是字面量或**任意运行时表达式**
+   （`StringUtils.hasText(x)`、`q.getStatus() != null` 等，原版 `QueryWrapperParser.analyzeFlag`
+   口径）。运行时表达式**按「成立」渲染**（MP 的 `condition` 缺省 true），条件行尾标「恒真·缺省」，
+   整条渲染降 `partial`——**预览 SQL 与运行期实际执行的语句可能差这一个过滤条件**，因为它是否参与
+   要到运行期才知道。字面量 `true`/`false` 分别标「恒真」/「恒假」，`false` 不参与渲染。
 4. **EXPLAIN 只在引擎侧真执行**：平台 `database` 不执行 SQL，所以执行面只有 sidecar 的 JVM。
    引擎 jar 现在自带 **PostgreSQL JDBC 42.7.1（BSD-2）** 与 **mssql-jdbc 12.4.2（MIT）**，
    支持对 PostgreSQL / SQL Server 跑**只读** `EXPLAIN`（PG 返回 JSON、SQL Server 返回 ShowPlan XML）；
