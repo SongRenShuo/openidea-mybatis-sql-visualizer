@@ -1516,6 +1516,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "有取值是运行期变量，按 ? 渲染",
     ),
     (
+        "wrapper.condition_runtime",
+        "A condition prefix is a runtime expression; rendered as if it held",
+        "条件首参是运行时表达式，已按「成立」渲染",
+    ),
+    (
         "wrapper.receiver_mismatch",
         "The chain is called on a different wrapper than the one detected",
         "链路调用的接收者与识别到的包装器不一致",

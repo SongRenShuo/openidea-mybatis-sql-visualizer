@@ -26,6 +26,8 @@
 
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
+use super::flag::{condition_flag, FlagKind, FlagOwner};
+
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -225,6 +227,12 @@ pub struct Condition {
     pub op: Op,
     pub column: String,
     pub values: Vec<Value>,
+    /// The boolean condition prefix the call carried (`eq(cond, col, val)`),
+    /// when there was one. `None` means the call was written in its plain
+    /// shape. `Some(FlagKind::Runtime)` is the interesting case: the prefix
+    /// exists but its value is unknown, so the condition renders as if it held
+    /// and the page marks it (the reference's per-condition toggle).
+    pub flag: Option<FlagKind>,
 }
 
 /// A condition tree node: a leaf or a parenthesized group.
@@ -1028,13 +1036,35 @@ fn parse_calls(
             "or" if call.args.is_empty() => *pending = Connector::Or,
             "and" if call.args.is_empty() => *pending = Connector::And,
             "and" | "or" => {
-                // Group form: `.and(w -> w.eq(..).or().eq(..))`.
+                // Group form: `.and(w -> w.eq(..).or().eq(..))`, optionally with
+                // a condition prefix: `.and(StringUtils.hasText(x), w -> …)`.
                 let connector = if call.name == "or" {
                     Connector::Or
                 } else {
                     Connector::And
                 };
-                let inner_text = call.args.join(",");
+                // The prefix has to go before the arguments are joined: joined
+                // as-is, its own method call (`hasText(x)`) would be read as a
+                // chain method. Same decision the condition methods make.
+                let mut args: &[String] = &call.args;
+                if args.len() >= 2
+                    && let Some(kind) = condition_flag(&args[0], FlagOwner::Group)
+                {
+                    if kind == FlagKind::AlwaysFalse {
+                        // `and(false, w -> …)` never adds the group.
+                        continue;
+                    }
+                    if kind == FlagKind::Runtime {
+                        ctx.partial = true;
+                        push_key(ctx, "wrapper.condition_runtime");
+                        ctx.notes.push(format!(
+                            "the group prefix `{}` is a runtime expression; the group renders as if it held",
+                            args[0].trim()
+                        ));
+                    }
+                    args = &args[1..];
+                }
+                let inner_text = args.join(",");
                 let body = strip_lambda_prefix(&inner_text);
                 let inner_calls = extract_calls(&body);
                 if inner_calls.is_empty() {
@@ -1085,6 +1115,7 @@ fn parse_calls(
                     },
                     column: String::new(),
                     values: vec![Value::SubQuery(sql, Vec::new())],
+                    flag: None,
                 }));
                 *pending = Connector::And;
             }
@@ -1221,11 +1252,52 @@ fn structural(ctx: &mut Ctx, note: String) {
 // MPJ: the join-update SET family and the join-delete targets
 // ---------------------------------------------------------------------------
 
-/// A bare `true`/`false` first argument: the condition prefix of
-/// `set(cond, col, val)`, which the reference strips before reading the
-/// column and the value.
+/// The boolean condition prefix of the join-update SET family
+/// (`set(cond, col, val)`, `setSql(cond, "…", …)`), which the reference strips
+/// before reading the column and the value — the `WrapperConverter.isFlagArgument`
+/// shape: a `true`/`false` literal or a runtime boolean, but never a column and
+/// never a concatenated fragment (`setSql("a = " + x, v)`).
 fn is_boolean_flag(raw: &str) -> bool {
-    matches!(raw.trim(), "true" | "false")
+    condition_flag(raw, FlagOwner::Set).is_some()
+}
+
+/// The SET family's boolean condition prefix, decided once for its three
+/// shapes (`set` / `setSql` / `setIncrBy`).
+enum SetFlag {
+    /// No prefix: the column / template is the first argument.
+    Absent,
+    /// A prefix to strip; the column / template starts at index 1.
+    Strip(FlagKind),
+    /// A `false` prefix: the runtime never adds this entry, so the whole call
+    /// is dropped (the reference's `isFalseFlag`).
+    Drop,
+}
+
+/// Reads the SET family's prefix at index 0, when the call is long enough to
+/// have one (`needed` = the method's own argument count without a prefix).
+fn set_flag(args: &[String], needed: usize) -> SetFlag {
+    if args.len() < needed || !is_boolean_flag(&args[0]) {
+        return SetFlag::Absent;
+    }
+    match condition_flag(&args[0], FlagOwner::Set) {
+        Some(FlagKind::AlwaysFalse) => SetFlag::Drop,
+        Some(kind) => SetFlag::Strip(kind),
+        // `is_boolean_flag` already said this is a flag; keep the match total.
+        None => SetFlag::Absent,
+    }
+}
+
+/// Records a runtime SET prefix: the entry renders as if the condition held,
+/// which is an assumption the result has to own.
+fn note_runtime_set_flag(ctx: &mut Ctx, flag: FlagKind, raw: &str) {
+    if flag == FlagKind::Runtime {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.condition_runtime");
+        ctx.notes.push(format!(
+            "the SET prefix `{}` is a runtime expression; the entry renders as if it held",
+            raw.trim()
+        ));
+    }
 }
 
 /// Dispatches the join-update SET family to its shape. The reference keeps
@@ -1247,10 +1319,13 @@ fn parse_set_call(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut Wrappe
 /// three-argument form) is dropped with a note — the reference leaves that
 /// entry out of the SET list too.
 fn parse_set(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 3 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 3) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(column) = args.get(start).and_then(|a| render_set_column(a, ctx)) else {
         drop_set_call(ctx, chain, "set", args);
@@ -1280,10 +1355,13 @@ fn parse_set(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
 /// as `?` and join the SET-side parameter order (SET precedes WHERE in the
 /// statement).
 fn parse_set_sql(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 2 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 2) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(template) = args.get(start).and_then(|a| string_literal(a)) else {
         drop_set_call(ctx, chain, name, args);
@@ -1330,10 +1408,13 @@ fn parse_set_sql(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut Wrapper
 /// the main alias, the reference's raw-fragment shape. A runtime `n` renders
 /// `?` and joins the SET-side parameter order.
 fn parse_set_incr(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
-    let start = if args.len() >= 3 && is_boolean_flag(&args[0]) {
-        1
-    } else {
-        0
+    let start = match set_flag(args, 3) {
+        SetFlag::Drop => return,
+        SetFlag::Absent => 0,
+        SetFlag::Strip(flag) => {
+            note_runtime_set_flag(ctx, flag, &args[0]);
+            1
+        }
     };
     let Some(column) = args.get(start).and_then(|a| render_set_column(a, ctx)) else {
         drop_set_call(ctx, chain, name, args);
@@ -1589,6 +1670,7 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
                 op: Op::Eq,
                 column: format!("{left_alias}.{left_col}"),
                 values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
+                flag: None,
             })],
             raw: None,
             sub_select: Some(sub_sql),
@@ -1650,6 +1732,7 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
             op: Op::Eq,
             column: format!("{left_alias}.{left_col}"),
             values: vec![Value::Column(format!("{right_alias}.{right_col}"))],
+            flag: None,
         }));
         // A trailing `ext -> …` lambda appends its conditions to the ON group.
         if pieces.len() >= 3 && is_lambda(&pieces[2]) {
@@ -2287,6 +2370,7 @@ fn parse_in_subquery(
         op,
         column,
         values: vec![Value::SubQuery(sub, sub_params)],
+        flag: None,
     }));
     *pending = Connector::And;
 }
@@ -2321,6 +2405,7 @@ fn parse_exists_subquery(
         op,
         column: String::new(),
         values: vec![Value::SubQuery(sub, sub_params)],
+        flag: None,
     }));
     *pending = Connector::And;
 }
@@ -2673,11 +2758,29 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     };
 
     // Conditional form `eq(boolean condition, column, value)`: skip when false.
+    //
+    // The prefix is decided by [`condition_flag`], not by `parse_bool`: the
+    // reference's `analyzeFlag` accepts a runtime boolean expression too
+    // (`eq(StringUtils.hasText(x), User::getStatus, "A")`). Its value is
+    // unknown, so the condition renders as if it held and the result says so.
+    // Arity is the guard — one argument more than the method's own shape.
     let mut args: &[String] = raw_args;
+    let mut flag: Option<FlagKind> = None;
     if args.len() > base {
-        match args.first().and_then(|a| parse_bool(a)) {
-            Some(false) => return LeafOutcome::Skip,
-            Some(true) => args = &args[1..],
+        match args.first().and_then(|a| condition_flag(a, FlagOwner::Condition)) {
+            Some(FlagKind::AlwaysFalse) => return LeafOutcome::Skip,
+            Some(kind) => {
+                if kind == FlagKind::Runtime {
+                    ctx.partial = true;
+                    push_key(ctx, "wrapper.condition_runtime");
+                    ctx.notes.push(format!(
+                        "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
+                        args[0].trim()
+                    ));
+                }
+                flag = Some(kind);
+                args = &args[1..];
+            }
             None => {}
         }
     }
@@ -2730,6 +2833,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
         op,
         column,
         values,
+        flag,
     })
 }
 
@@ -4988,6 +5092,191 @@ mod tests {
         assert_eq!(
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
+        );
+    }
+
+    // Boolean condition prefixes (W1) --------------------------------
+
+    /// A runtime boolean prefix renders as if it held: the column and the value
+    /// are read from the arguments after it, and the result says the assumption.
+    #[test]
+    fn a_runtime_boolean_prefix_is_stripped_and_downgrades_to_partial() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(StringUtils.hasText(x), User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        // The prefix is not a column: no unmapped-field key, no leftover trace
+        // of the expression in the SQL.
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.unknown_field".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(!out.sql.as_deref().unwrap_or_default().contains("hasText"));
+        assert_eq!(
+            out.chain.conditions,
+            vec![CondNode::Leaf(Condition {
+                connector: Connector::And,
+                op: Op::Eq,
+                column: "status".to_string(),
+                values: vec![Value::Str("A".to_string())],
+                flag: Some(FlagKind::Runtime),
+            })]
+        );
+    }
+
+    #[test]
+    fn a_runtime_comparison_prefix_is_stripped_too() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(query.getStatus() != null, User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    /// The unary shape: `isNull` takes one argument, so two means a prefix.
+    #[test]
+    fn a_runtime_prefix_on_a_unary_method_is_stripped() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().isNull(query.getAge() != null, User::getAge)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE age IS NULL")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    /// The guard against over-stripping: a string first argument is a string
+    /// column (`between("create_time", start, end)` — MP's own string form), not
+    /// a boolean prefix. Stripping it would read `start` as the column.
+    #[test]
+    fn a_string_first_argument_is_a_column_not_a_boolean_prefix() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().between("create_time", start, end)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE create_time BETWEEN ? AND ?")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        let CondNode::Leaf(leaf) = &out.chain.conditions[0] else {
+            panic!("expected one leaf: {:?}", out.chain.conditions);
+        };
+        assert_eq!(leaf.column, "create_time");
+        assert_eq!(leaf.flag, None);
+    }
+
+    /// The literal prefix keeps its fixed meaning: `true` renders, `false`
+    /// never reaches the statement.
+    #[test]
+    fn a_literal_boolean_prefix_keeps_its_fixed_meaning() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(true, User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(false, User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+        assert!(out.chain.conditions.is_empty(), "{:?}", out.chain.conditions);
+    }
+
+    /// The group form: the prefix sits where the lambda would, so it has to go
+    /// before the arguments are joined into call text.
+    #[test]
+    fn a_group_prefix_is_stripped_before_the_group_is_read() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(StringUtils.hasText(x), w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (id = 1)")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+
+        // A literal `false` group never adds its conditions; `true` is exact.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(false, w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().and(true, w -> w.eq(User::getId, 1))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE (id = 1)")
         );
     }
 }
