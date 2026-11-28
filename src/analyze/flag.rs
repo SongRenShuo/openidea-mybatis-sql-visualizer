@@ -183,7 +183,10 @@ mod tests {
 
     #[test]
     fn column_and_lambda_arguments_are_never_flags() {
-        assert_eq!(condition_flag("User::getStatus", FlagOwner::Condition), None);
+        assert_eq!(
+            condition_flag("User::getStatus", FlagOwner::Condition),
+            None
+        );
         assert_eq!(
             condition_flag("w -> w.eq(User::getId, 1)", FlagOwner::Group),
             None

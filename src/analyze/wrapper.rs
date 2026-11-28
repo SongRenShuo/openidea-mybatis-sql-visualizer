@@ -29,7 +29,7 @@ use crate::analyze::group::{self, Flag, GroupMethod};
 use crate::analyze::structure;
 use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
-use super::flag::{condition_flag, FlagKind, FlagOwner};
+use super::flag::{FlagKind, FlagOwner, condition_flag};
 use super::fragment;
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
@@ -3106,7 +3106,10 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     let mut flag: Option<FlagKind> = None;
     let mut flag_source: Option<String> = None;
     if args.len() > base {
-        match args.first().and_then(|a| condition_flag(a, FlagOwner::Condition)) {
+        match args
+            .first()
+            .and_then(|a| condition_flag(a, FlagOwner::Condition))
+        {
             Some(FlagKind::AlwaysFalse) => return LeafOutcome::Skip,
             Some(kind) => {
                 if kind == FlagKind::Runtime {
@@ -5609,7 +5612,11 @@ mod tests {
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user")
         );
-        assert!(out.chain.conditions.is_empty(), "{:?}", out.chain.conditions);
+        assert!(
+            out.chain.conditions.is_empty(),
+            "{:?}",
+            out.chain.conditions
+        );
     }
 
     /// The group form: the prefix sits where the lambda would, so it has to go
