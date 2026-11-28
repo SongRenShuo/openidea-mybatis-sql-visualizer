@@ -12,6 +12,7 @@
 
 pub mod entity;
 pub mod flag;
+pub mod group;
 pub mod negate;
 pub mod sources;
 pub mod wrapper;
