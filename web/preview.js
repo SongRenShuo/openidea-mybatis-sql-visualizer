@@ -1360,6 +1360,13 @@ export function mountPreview(root, deps) {
         flagSpan.setAttribute('data-cond-flag', condition.flag);
         flagSpan.textContent = flagLabel;
         flagSpan.title = flagTitle(condition.flag, condition.flag_source);
+        // The span sits inside the row `<label>`, where any click would toggle
+        // the checkbox. This one only explains the row (`cursor: help`), so it
+        // swallows the click instead of flipping the branch.
+        flagSpan.addEventListener('click', function (event) {
+          event.preventDefault();
+          event.stopPropagation();
+        });
         row.appendChild(flagSpan);
       }
       host.appendChild(row);
