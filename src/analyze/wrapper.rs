@@ -2745,7 +2745,7 @@ fn non_empty(s: &str) -> Option<String> {
     }
 }
 
-fn parse_bool(raw: &str) -> Option<bool> {
+pub(super) fn parse_bool(raw: &str) -> Option<bool> {
     match raw.trim() {
         "true" => Some(true),
         "false" => Some(false),
@@ -2767,7 +2767,7 @@ fn is_number(raw: &str) -> bool {
 }
 
 /// The content of a `"..."` or `'...'` literal, or `None`.
-fn string_literal(raw: &str) -> Option<String> {
+pub(super) fn string_literal(raw: &str) -> Option<String> {
     let t = raw.trim();
     let bytes = t.as_bytes();
     if bytes.len() >= 2 {

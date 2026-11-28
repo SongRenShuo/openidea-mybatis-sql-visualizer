@@ -9,6 +9,7 @@
 
 pub mod entity;
 pub mod sources;
+pub mod structure;
 pub mod wrapper;
 
 pub use wrapper::{Confidence, EntityColumns, WrapperChain, WrapperKind, WrapperOutput};
