@@ -29,6 +29,9 @@
 //! `docs/registration/L35a.md`); without the declaration the host never calls
 //! this function.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use openidea_plugin::language_features::{Document, GutterAction, LanguageFeatures};
 
 /// The command a button runs (matches `[[contributes.commands]] id`).
@@ -58,7 +61,41 @@ pub const MAPPER_XML_SETTING: &str = "ui.gutter.mapperXml";
 
 impl LanguageFeatures for crate::Main {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        // A complete scan is memoised: the host's `gutter-actions` budget is
+        // 50 ms soft / 500 ms hard and a soft timeout **drops** the result
+        // (T-D305 §3). With the scan already in the memo, the next request for
+        // the same document version answers O(1) instead of scanning again.
+        let key = MemoKey {
+            path: doc.path.clone(),
+            version: doc.version,
+            len: doc.text.len(),
+            annotations: super::setting_on(ANNOTATION_SETTING),
+            wrappers: super::setting_on(WRAPPER_SETTING),
+            mapper_xml: super::setting_on(MAPPER_XML_SETTING),
+            chinese: crate::i18n::is_chinese(),
+        };
+        if let Some(actions) = memo_get(&key) {
+            return actions;
+        }
+        let actions = Arc::new(self.scan(doc));
+        memo_put(key, &actions);
+        (*actions).clone()
+    }
+}
+
+impl crate::Main {
+    /// The uncached scan (the memo's value side).
+    fn scan(&self, doc: &Document) -> Vec<GutterAction> {
         if doc.language == "java" || super::is_java(&doc.path) {
+            // Whole-document prefilter before any other work: neither Java
+            // source can fire without an `@` or the wrapper class suffix, so a
+            // plain class must not even pay the tooltip lookups (T-D305 §3).
+            if !doc.text.contains('@') && !doc.text.contains("Wrapper") {
+                return Vec::new();
+            }
+            if !super::setting_on(ANNOTATION_SETTING) && !super::setting_on(WRAPPER_SETTING) {
+                return Vec::new();
+            }
             return java_actions(&doc.path, &doc.text, &super::gutter_tooltips());
         }
         // Cheap gates first: a non-mapper XML must not even cost the locale
@@ -66,7 +103,62 @@ impl LanguageFeatures for crate::Main {
         if !super::is_xml(&doc.path) || !doc.text.contains("<mapper") {
             return Vec::new();
         }
+        if !super::setting_on(MAPPER_XML_SETTING) {
+            return Vec::new();
+        }
         xml_actions(&doc.path, &doc.text, &super::gutter_tooltips())
+    }
+}
+
+/// The identity of one complete scan.
+///
+/// `version` is the host's document version, so an edit invalidates the entry;
+/// the three booleans are the group switches and `chinese` keeps a UI-language
+/// flip from returning tooltips in the old language. `len` is a cheap guard for
+/// a host that hands over a new text without bumping the version: a different
+/// length can never be the same document.
+#[derive(Clone, PartialEq, Eq)]
+struct MemoKey {
+    path: String,
+    version: u64,
+    len: usize,
+    annotations: bool,
+    wrappers: bool,
+    mapper_xml: bool,
+    chinese: bool,
+}
+
+/// How many scans are kept. Eight covers the editors a user has open at once
+/// without letting the cache grow with the project.
+const MEMO_CAPACITY: usize = 8;
+
+fn memo() -> &'static Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>> {
+    static MEMO: OnceLock<Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// The cached actions for `key`, moved to the front so the list stays
+/// most-recent-first.
+fn memo_get(key: &MemoKey) -> Option<Vec<GutterAction>> {
+    let mut entries = memo().lock().ok()?;
+    let index = entries.iter().position(|(known, _)| known == key)?;
+    let (_, actions) = entries.remove(index)?;
+    let out = (*actions).clone();
+    entries.push_front((key.clone(), actions));
+    Some(out)
+}
+
+/// Stores `actions` for `key`, evicting the oldest entry over capacity.
+fn memo_put(key: MemoKey, actions: &Arc<Vec<GutterAction>>) {
+    let Ok(mut entries) = memo().lock() else {
+        return;
+    };
+    if let Some(index) = entries.iter().position(|(known, _)| *known == key) {
+        entries.remove(index);
+    }
+    entries.push_front((key, Arc::clone(actions)));
+    while entries.len() > MEMO_CAPACITY {
+        entries.pop_back();
     }
 }
 
@@ -85,21 +177,44 @@ pub struct Tooltips {
 /// chain icon there (its `WrapperAnchorDetector` yields to the annotation), and
 /// so does this function.
 pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
-    let mut positions = crate::indexer::scan::Positions::new(text);
     let annotations_on = super::setting_on(ANNOTATION_SETTING);
     let wrappers_on = super::setting_on(WRAPPER_SETTING);
+    if !annotations_on && !wrappers_on {
+        return Vec::new();
+    }
 
-    let statements = crate::analyze::sources::annotation_statements(text);
-    let annotated: Vec<(usize, usize)> = statements
-        .iter()
-        .map(|statement| {
-            (
-                statement.annotation_start,
-                crate::analyze::sources::annotation_end(text, statement),
-            )
-        })
-        .collect();
+    // The chain roots are needed for the wrapper icons and for the suppression
+    // check alike, so they come first. An empty list means no annotated method
+    // span is ever consulted.
+    let chain_starts = if wrappers_on {
+        crate::analyze::sources::wrapper_chain_starts(text)
+    } else {
+        Vec::new()
+    };
 
+    let statements = if annotations_on || !chain_starts.is_empty() {
+        crate::analyze::sources::annotation_statements(text)
+    } else {
+        Vec::new()
+    };
+
+    // `annotation_end` walks the method body per statement, which is only worth
+    // it when there is a chain root to suppress (T-D305 §3).
+    let annotated: Vec<(usize, usize)> = if chain_starts.is_empty() {
+        Vec::new()
+    } else {
+        statements
+            .iter()
+            .map(|statement| {
+                (
+                    statement.annotation_start,
+                    crate::analyze::sources::annotation_end(text, statement),
+                )
+            })
+            .collect()
+    };
+
+    let mut positions = crate::indexer::scan::Positions::new(text);
     let mut out: Vec<(usize, GutterAction)> = Vec::new();
     if annotations_on {
         for statement in &statements {
@@ -124,13 +239,17 @@ pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<G
         }
     }
     if wrappers_on {
-        for offset in crate::analyze::sources::wrapper_chain_starts(text) {
+        // Both lists are in document order and method spans do not overlap, so
+        // one cursor answers "is this root inside an annotated method" instead
+        // of a scan per root (T-D305 §3).
+        let mut span = 0usize;
+        for offset in chain_starts {
+            while span < annotated.len() && annotated[span].1 <= offset {
+                span += 1;
+            }
             // A chain root inside an annotated method is that method's SQL: the
             // annotation icon already opens it.
-            if annotated
-                .iter()
-                .any(|(start, end)| offset >= *start && offset < *end)
-            {
+            if span < annotated.len() && offset >= annotated[span].0 {
                 continue;
             }
             let line = positions.at(offset).line;
@@ -172,6 +291,13 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
     if !text.contains("<mapper") || !super::setting_on(MAPPER_XML_SETTING) {
         return Vec::new();
     }
+    // The `<mapper` check is kept here too: `actions_for` is a public entry that
+    // does not go through `gutter_actions`. A document with no statement tag has
+    // nothing to place an icon on, and skipping the tag scan is much cheaper
+    // than building every element (T-D305 §3).
+    if !has_statement_tag(text) {
+        return Vec::new();
+    }
     let elements = crate::indexer::scan::elements(text);
     let mut positions = crate::indexer::scan::Positions::new(text);
     let mut out = Vec::new();
@@ -198,6 +324,15 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
         });
     }
     out
+}
+
+/// True when `text` opens at least one statement tag. Every entry of
+/// [`crate::core::xml::STATEMENT_TAGS`] is checked, so the gate can only skip a
+/// document that would have produced no action.
+fn has_statement_tag(text: &str) -> bool {
+    crate::core::xml::STATEMENT_TAGS
+        .iter()
+        .any(|tag| text.contains(&format!("<{tag}")))
 }
 
 #[cfg(test)]
@@ -433,6 +568,35 @@ interface M {
         // And it still says nothing about a Java file that has neither source.
         let plain = main.gutter_actions(&java_doc("package a;\nclass A {}\n"));
         assert!(plain.is_empty());
+    }
+
+    #[test]
+    fn providers_gutter_reuses_a_scan_until_the_version_changes() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let mut main = crate::Main;
+        // Same length on purpose: only the annotation's offset differs, so a
+        // memo hit and a fresh scan are distinguishable by the argument.
+        let first = "package a;\ninterface M {\n    @Select(\"select 1\")\n    Object a();\n}\n";
+        let moved = "package a;\ninterface M {\n        @Select(\"select 1\")\nObject a();\n}\n";
+        assert_eq!(
+            first.len(),
+            moved.len(),
+            "the fixture relies on equal length"
+        );
+        let doc = |text: &str, version: u64| Document {
+            path: "/project/MemoMapper.java".to_string(),
+            language: "java".to_string(),
+            version,
+            text: text.to_string(),
+        };
+        let original = main.gutter_actions(&doc(first, 10));
+        assert_eq!(original.len(), 1, "{original:?}");
+        // Same path, version and length: the memo answers, so the stale text is
+        // not scanned. (`version` is the host's invalidation signal.)
+        assert_eq!(main.gutter_actions(&doc(moved, 10)), original);
+        // A new version re-scans and the argument follows the new offset.
+        let rescanned = main.gutter_actions(&doc(moved, 11));
+        assert_ne!(rescanned[0].argument, original[0].argument);
     }
 
     #[test]

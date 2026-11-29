@@ -41,6 +41,18 @@ const WRAPPER_TOKENS: [&str; 4] = [
 /// The factory whose call names the entity in `Wrappers.<User>lambdaQuery()`.
 const WRAPPERS_FACTORY: &str = "Wrappers";
 
+/// `Wrappers.` as a literal: `looks_like_wrapper` runs per statement, so it
+/// must not `format!` on every call (T-D305 §3).
+const WRAPPERS_FACTORY_DOT: &str = "Wrappers.";
+
+/// The constructor forms as literals, for the same reason.
+const WRAPPER_NEW_TOKENS: [&str; 4] = [
+    "new LambdaUpdateWrapper",
+    "new LambdaQueryWrapper",
+    "new UpdateWrapper",
+    "new QueryWrapper",
+];
+
 /// The wrapper's entity class could not be found, so there is no column mapping.
 pub const KEY_ENTITY_UNKNOWN: &str = "wrapper.entity.not_found";
 /// Some field→column mappings (or the table) came from MyBatis-Plus defaults.
@@ -72,15 +84,19 @@ pub const KEY_IBATIS_STATEMENT_REQUIRED: &str = "ibatis.statement.required";
 /// mention both contain it. A chain needs a construction (`new …Wrapper`,
 /// `Wrappers.`) or at least one `.method(…)` call.
 pub fn looks_like_wrapper(text: &str) -> bool {
+    // One sufficient gate first: every token below carries the class suffix, so
+    // a text without it cannot be a chain (T-D305 §3 — the gutter calls this on
+    // every statement of every document).
+    if !text.contains("Wrapper") {
+        return false;
+    }
     let has_token = WRAPPER_TOKENS.iter().any(|token| text.contains(token))
-        || text.contains(&format!("{WRAPPERS_FACTORY}."));
+        || text.contains(WRAPPERS_FACTORY_DOT);
     if !has_token {
         return false;
     }
-    text.contains("Wrappers.")
-        || WRAPPER_TOKENS
-            .iter()
-            .any(|token| text.contains(&format!("new {token}")))
+    text.contains(WRAPPERS_FACTORY_DOT)
+        || WRAPPER_NEW_TOKENS.iter().any(|token| text.contains(token))
         || has_call(text)
 }
 
@@ -424,6 +440,11 @@ const TYPE_TOKENS: [&str; 4] = [
 /// Where a statement's wrapper chain begins (byte offset inside `statement`),
 /// or `None` when the statement is not a chain root.
 fn chain_token_at(statement: &str) -> Option<usize> {
+    // Every token below carries the class suffix; one `contains` skips the
+    // twelve `find`s for the many statements that cannot be a chain.
+    if !statement.contains("Wrapper") {
+        return None;
+    }
     let mut earliest: Option<usize> = None;
     for token in CHAIN_TOKENS.into_iter().chain(TYPE_TOKENS) {
         if let Some(found) = statement.find(token) {
@@ -435,7 +456,13 @@ fn chain_token_at(statement: &str) -> Option<usize> {
 
 /// `statement` from its first wrapper construction on, when that is a chain.
 fn as_chain(statement: &str) -> Option<String> {
-    let text = match chain_token_at(statement) {
+    as_chain_at(statement, chain_token_at(statement))
+}
+
+/// [`as_chain`] with the chain offset already computed, so a caller that needs
+/// the offset too does not scan the statement twice (T-D305 §3).
+fn as_chain_at(statement: &str, at: Option<usize>) -> Option<String> {
+    let text = match at {
         Some(at) => &statement[at..],
         None => statement,
     };
@@ -459,14 +486,20 @@ fn as_chain(statement: &str) -> Option<String> {
 /// is not a chain either: it has neither a construction nor a call.
 pub fn wrapper_chain_starts(java: &str) -> Vec<usize> {
     let mut out = Vec::new();
+    // A document without the class suffix cannot hold a chain; skip the
+    // statement split entirely (T-D305 §3).
+    if !java.contains("Wrapper") {
+        return out;
+    }
     for (start, end) in statements(java) {
         let statement = &java[start..end];
-        // `as_chain` is the single arbiter of "this is a chain": the offset is
-        // only reported when the renderer would accept the same text.
+        // `as_chain_at` is the single arbiter of "this is a chain": the offset
+        // is only reported when the renderer would accept the same text. The
+        // offset is computed once and handed over, not scanned twice.
         let Some(at) = chain_token_at(statement) else {
             continue;
         };
-        if as_chain(statement).is_none() {
+        if as_chain_at(statement, Some(at)).is_none() {
             continue;
         }
         out.push(start + at);

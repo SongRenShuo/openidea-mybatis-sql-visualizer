@@ -1360,6 +1360,85 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The annotated overloads cannot be told apart by name",
         "同名重载都带注解，仅凭方法名无法区分",
     ),
+    // XML mapper rendering (T-D305 §2). The preview pane prints a note as
+    // `[key] <translated sentence>`, so every key `core/xml/*` can raise needs
+    // a sentence that says why this part of the SQL could not be restored —
+    // not just a translation of the key.
+    (
+        "xml.parse.failed",
+        "The mapper XML could not be parsed",
+        "Mapper XML 解析失败，这个文件里的语句都无法还原",
+    ),
+    (
+        "xml.mapper.root_invalid",
+        "Root element is not <mapper>",
+        "根元素不是 <mapper>，这个文件不能当作 Mapper 使用",
+    ),
+    (
+        "xml.statement.not_found",
+        "No statement with that id in the mapper",
+        "Mapper 里没有该 id 的语句，没有可还原的 SQL",
+    ),
+    (
+        "xml.statement.ambiguous",
+        "Several mappers define that statement id; the namespace did not decide it",
+        "多个 Mapper 都定义了该语句 id，又没指明 namespace，无法确定还原哪一个",
+    ),
+    (
+        "xml.statement.duplicate",
+        "Two statements share one id; the later one is kept",
+        "同一个 id 出现两次，只保留后出现的语句",
+    ),
+    (
+        "xml.file.unparseable",
+        "The mapper file could not be read as XML; its statements are skipped",
+        "Mapper 文件不是合法 XML，其中的语句被跳过、无法还原",
+    ),
+    (
+        "xml.include.not_found",
+        "The <include> fragment is not defined in this mapper set",
+        "<include> 引用的片段在 Mapper 集合里找不到，这段 SQL 补不进来",
+    ),
+    (
+        "xml.include.cycle",
+        "The <include> fragments reference each other in a cycle",
+        "<include> 片段循环引用，继续展开会无限递归，这段 SQL 只能截断",
+    ),
+    (
+        "xml.include.too_deep",
+        "The <include> fragments nest deeper than the renderer follows",
+        "<include> 嵌套层数超过上限，更深的片段没有展开",
+    ),
+    (
+        "ognl.unsupported",
+        "The OGNL expression uses a construct the renderer does not support",
+        "OGNL 表达式用了渲染器不支持的写法，判不出真假，依赖它的分支按不成立处理",
+    ),
+    (
+        "ognl.eval_failed",
+        "The OGNL expression could not be evaluated against the parameters",
+        "OGNL 表达式按给定参数求值失败，依赖它的条件与占位符还原不出来",
+    ),
+    (
+        "xml.ew.missing_segment",
+        "`${ew.…}` has no Wrapper segment: no Wrapper condition was supplied, so this part of the SQL is missing",
+        "`${ew.…}` 没有对应的 Wrapper 片段（这次没有提供 Wrapper 查询条件），这段 SQL 还原不出来",
+    ),
+    (
+        "xml.foreach.null_collection",
+        "The <foreach> collection is null: the list was not supplied, so the loop produced no SQL",
+        "<foreach> 的集合为 null（没有传入这个集合），循环一条 SQL 也生成不出来，该条件不完整",
+    ),
+    (
+        "xml.foreach.not_iterable",
+        "The <foreach> collection is not a list, array or map, so the loop cannot expand",
+        "<foreach> 的集合不是列表、数组或 Map，循环无法展开，该条件不完整",
+    ),
+    (
+        "xml.bind.failed",
+        "A <bind> variable could not be evaluated; tests and placeholders that use it are unresolved",
+        "<bind> 变量求值失败，后面引用它的 test 与占位符都还原不出来",
+    ),
     (
         "ibatis.statement.required",
         "This sqlMap holds several statements; name the one to render",
@@ -1886,6 +1965,65 @@ mod tests {
         assert!(
             checked > 20,
             "the scan found only {checked} keys — did `core/gen/java.rs` move?"
+        );
+    }
+
+    /// Every `.rs` file under `dir`, recursively.
+    fn core_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("src/core is readable") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                core_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The string of every `pub const KEY_*: &str = "…";` in `source`.
+    fn declared_key_constants(source: &str) -> Vec<&str> {
+        let mut keys = Vec::new();
+        for (index, _) in source.match_indices("pub const KEY_") {
+            let rest = &source[index..];
+            let Some(eq) = rest.find("= \"") else {
+                continue;
+            };
+            let after = &rest[eq + 3..];
+            let Some(end) = after.find('"') else {
+                continue;
+            };
+            keys.push(&after[..end]);
+        }
+        keys
+    }
+
+    #[test]
+    fn every_core_message_key_constant_has_text() {
+        // The reconciliation the live IDE needed (T-D305 §2): `core/xml/*` had
+        // four note keys and none of them was translated, so the preview pane
+        // printed `xml.foreach.null_collection` verbatim. Scanning the
+        // constants instead of a hand-kept list means a new `KEY_*` cannot ship
+        // untranslated again.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/core");
+        let mut files = Vec::new();
+        core_sources(&root, &mut files);
+        let mut checked = 0;
+        for path in &files {
+            let source = std::fs::read_to_string(path).expect("core source is readable");
+            for key in declared_key_constants(&source) {
+                assert!(
+                    known_keys().any(|known| known == key),
+                    "{}: {key} missing from the i18n table",
+                    path.display()
+                );
+                assert_ne!(t_in("en", key), key, "English text missing for {key}");
+                assert_ne!(t_in("zh-CN", key), key, "Chinese text missing for {key}");
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 30,
+            "the scan found only {checked} KEY_* constants — did `src/core` move?"
         );
     }
 
