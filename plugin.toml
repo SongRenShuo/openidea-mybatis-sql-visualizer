@@ -135,6 +135,17 @@ id = "index-stats"
 title = "Index Stats"
 category = "MyBatis SQL Visualizer"
 
+# The local navigation icons' command (T-D308 §1.C). `nav.localMarkers` draws the
+# icons from the plugin's own scan; clicking one runs this with
+# `<mapper.xml>#<namespace>[.<id>]` or `<Mapper.java>@<byteOffset>`. The pair is
+# resolved through the in-process indexes and opened with `open_location`; an
+# absent counterpart reports that the index has not reached it yet instead of
+# doing nothing.
+[[contributes.commands]]
+id = "mapper-goto"
+title = "Go to Mapper / XML"
+category = "MyBatis SQL Visualizer"
+
 # About-page actions (the reference's About page closes with two buttons).
 # `cache-clear` empties the runtime indexes — the process-wide Java/XML method
 # and statement indexes and their cost counters — plus the pending

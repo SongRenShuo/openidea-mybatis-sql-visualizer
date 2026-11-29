@@ -309,6 +309,7 @@
   "Onboarding": "Onboarding",
   "Language": "Language",
   "在代码左侧显示预览 SQL 图标": "Show the preview SQL icon in the gutter",
+  "本地绘制跳转图标（不等对端索引）": "Draw navigation icons locally (do not wait for the other side's index)",
   "mapper XML 语句": "mapper XML statements",
   "注解 SQL（@Select 族）": "Annotation SQL (@Select family)",
   "JPA / HQL 族": "JPA / HQL family",

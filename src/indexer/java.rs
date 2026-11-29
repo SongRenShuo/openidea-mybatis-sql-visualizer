@@ -830,6 +830,19 @@ pub fn index_java(path: &str, text: &str) -> JavaFacts {
     let Some((body_start, body_end)) = body else {
         return facts;
     };
+    // A plain class needs no member scan: `java_edges` publishes one `type:`
+    // definition for it and nothing else reads its methods (T-D308 §1.B).
+    //
+    // An interface keeps them even when it is not recognised as a mapper: an
+    // XML namespace may name it (`interface UserRepo`), and the method-name jump
+    // plus the same-document `@ResultMap` resolution read these methods. So does
+    // any annotated body and any mapper-named type.
+    let keeps_members = facts.type_kind == Some(TypeKind::Interface)
+        || facts.is_mapper
+        || text[body_start..body_end].contains('@');
+    if !keeps_members {
+        return facts;
+    }
     for (start, end) in member_spans(text, body_start, body_end) {
         let segment = &text[start..end];
         let anns = annotations_of(segment);

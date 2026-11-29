@@ -155,7 +155,7 @@ pub struct SettingDef {
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 144] = [
+pub static DEFINITIONS: [SettingDef; 145] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -1027,6 +1027,14 @@ pub static DEFINITIONS: [SettingDef; 144] = [
     SettingDef {
         key: "nav.showLineMarkers",
         title: "在代码左侧显示预览 SQL 图标",
+        group: "Gutter",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
+        needs_restart: true,
+    },
+    SettingDef {
+        key: "nav.localMarkers",
+        title: "本地绘制跳转图标（不等对端索引）",
         group: "Gutter",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),

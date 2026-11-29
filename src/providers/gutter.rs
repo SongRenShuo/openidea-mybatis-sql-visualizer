@@ -52,6 +52,18 @@ pub const WRAPPER_TOOLTIP_KEY: &str = "preview.gutter.wrapper.tooltip";
 /// The i18n key of the tooltip for an annotated statement.
 pub const ANNOTATION_TOOLTIP_KEY: &str = "preview.gutter.annotation.tooltip";
 
+/// The two navigation icons (T-D308 §1.C): a mapper XML statement row
+/// points into the interface, a mapper interface row points into the XML. Both
+/// SVGs are already declared as `[[contributes.markerIcons]]` for the host's own
+/// markers, which is the only form a gutter icon may name.
+pub const NAV_XML_ICON: &str = "icons/toolbar/mapperStatement.svg";
+pub const NAV_JAVA_ICON: &str = "icons/toolbar/mapperMethod.svg";
+
+/// The navigation tooltips: one per direction. They are not the previews'
+/// ("Preview SQL"): an icon that jumps somewhere must not claim to render.
+pub const NAV_XML_TOOLTIP_KEY: &str = "nav.gutter.xml.tooltip";
+pub const NAV_JAVA_TOOLTIP_KEY: &str = "nav.gutter.java.tooltip";
+
 /// The group switch each source answers to (UI and Actions page).
 pub const WRAPPER_SETTING: &str = "ui.gutter.wrapperChain";
 /// The annotation family's switch.
@@ -72,6 +84,7 @@ impl LanguageFeatures for crate::Main {
             annotations: super::setting_on(ANNOTATION_SETTING),
             wrappers: super::setting_on(WRAPPER_SETTING),
             mapper_xml: super::setting_on(MAPPER_XML_SETTING),
+            local_markers: crate::providers::nav::local_markers(),
             chinese: crate::i18n::is_chinese(),
         };
         if let Some(actions) = memo_get(&key) {
@@ -90,10 +103,13 @@ impl crate::Main {
             // Whole-document prefilter before any other work: neither Java
             // source can fire without an `@` or the wrapper class suffix, so a
             // plain class must not even pay the tooltip lookups (T-D305 §3).
-            if !doc.text.contains('@') && !doc.text.contains("Wrapper") {
+            // The navigation icons are the one source that needs neither.
+            let nav = crate::providers::nav::local_markers();
+            if !nav && !doc.text.contains('@') && !doc.text.contains("Wrapper") {
                 return Vec::new();
             }
-            if !super::setting_on(ANNOTATION_SETTING) && !super::setting_on(WRAPPER_SETTING) {
+            if !nav && !super::setting_on(ANNOTATION_SETTING) && !super::setting_on(WRAPPER_SETTING)
+            {
                 return Vec::new();
             }
             return java_actions(&doc.path, &doc.text, &super::gutter_tooltips());
@@ -103,7 +119,7 @@ impl crate::Main {
         if !super::is_xml(&doc.path) || !doc.text.contains("<mapper") {
             return Vec::new();
         }
-        if !super::setting_on(MAPPER_XML_SETTING) {
+        if !crate::providers::nav::local_markers() && !super::setting_on(MAPPER_XML_SETTING) {
             return Vec::new();
         }
         xml_actions(&doc.path, &doc.text, &super::gutter_tooltips())
@@ -125,6 +141,9 @@ struct MemoKey {
     annotations: bool,
     wrappers: bool,
     mapper_xml: bool,
+    /// The navigation icons have their own switch; a flip changes the answer
+    /// for the same text.
+    local_markers: bool,
     chinese: bool,
 }
 
@@ -174,6 +193,10 @@ pub struct Tooltips {
     pub mapper: String,
     pub wrapper: String,
     pub annotation: String,
+    /// Navigation icons beside the preview ones (T-D308 §1.C). They say where the
+    /// icon jumps, not what it renders.
+    pub nav_xml: String,
+    pub nav_java: String,
 }
 
 /// Every preview button for a Java document, in document order.
@@ -186,7 +209,8 @@ pub struct Tooltips {
 pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
     let annotations_on = super::setting_on(ANNOTATION_SETTING);
     let wrappers_on = super::setting_on(WRAPPER_SETTING);
-    if !annotations_on && !wrappers_on {
+    let nav_on = crate::providers::nav::local_markers();
+    if !annotations_on && !wrappers_on && !nav_on {
         return Vec::new();
     }
 
@@ -272,8 +296,85 @@ pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<G
             ));
         }
     }
+    if nav_on {
+        // Beside, not instead of, the preview icons: the host's icon area is as
+        // wide as the most icons on a line (`iconArea.ts`), so one line can hold
+        // both a preview button and a jump button.
+        out.extend(java_nav_actions(path, text, tooltips));
+    }
     out.sort_by_key(|(offset, _)| *offset);
     out.into_iter().map(|(_, action)| action).collect()
+}
+
+/// The navigation icons of a mapper interface, as `(offset, action)` pairs.
+///
+/// `nav.localMarkers` is on by default and the host then publishes no
+/// `Edges.markers` (T-D308 §1.C): the class row jumps to the mapper XML, every
+/// method row to the statement that implements it. `index_java` already reads
+/// the file for the graph, and the gutter memo keeps the scan for one document
+/// version, so this costs one text pass — not the host's project-wide indexing
+/// pass, which on a large project takes tens of seconds.
+fn java_nav_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<(usize, GutterAction)> {
+    let facts = crate::indexer::index_java(path, text);
+    if !(facts.is_mapper && facts.type_kind == Some(crate::indexer::TypeKind::Interface)) {
+        // Only a mapper interface has a counterpart to jump to; a service class
+        // would draw an icon that answers "not indexed yet" for ever.
+        return Vec::new();
+    }
+    let Some(type_name) = &facts.type_name else {
+        return Vec::new();
+    };
+    let offsets = LineOffsets::new(text);
+    let mut out = Vec::new();
+    let mut push = |name: &crate::indexer::Named, line: u32| {
+        let Some(offset) = offsets.byte_offset(name.range.start) else {
+            return;
+        };
+        out.push((
+            offset,
+            GutterAction {
+                line,
+                icon: Some(NAV_JAVA_ICON.to_string()),
+                tooltip: tooltips.nav_java.clone(),
+                command: crate::commands::mapper_goto::ID.to_string(),
+                argument: Some(format!("{path}@{offset}")),
+            },
+        ));
+    };
+    push(type_name, type_name.range.start.line);
+    for method in &facts.methods {
+        push(&method.name, method.line);
+    }
+    out
+}
+
+/// Line starts, for turning a UTF-16 `Position` back into the byte offset the
+/// commands take.
+struct LineOffsets<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineOffsets<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+        Self { text, starts }
+    }
+
+    /// The byte offset of `at`, or `None` for a line past the end.
+    fn byte_offset(&self, at: openidea_plugin::Position) -> Option<usize> {
+        let start = *self.starts.get(at.line as usize)?;
+        let mut utf16 = 0u32;
+        for (index, ch) in self.text[start..].char_indices() {
+            if utf16 >= at.character || ch == '\n' {
+                return Some(start + index);
+            }
+            utf16 += ch.len_utf16() as u32;
+        }
+        // The column is at or past the line's last character.
+        Some(self.text.len())
+    }
 }
 
 /// One action per mapper statement, on the line of its start tag.
@@ -289,25 +390,52 @@ pub fn actions_for(path: &str, text: &str, tooltip: &str) -> Vec<GutterAction> {
             mapper: tooltip.to_string(),
             wrapper: tooltip.to_string(),
             annotation: tooltip.to_string(),
+            nav_xml: tooltip.to_string(),
+            nav_java: tooltip.to_string(),
         },
     )
 }
 
-/// The mapper XML statements' buttons.
+/// The mapper XML statements' buttons, plus the navigation icons beside them.
+///
+/// A statement row carries the preview button and, when `nav.localMarkers` is
+/// on, the jump button on the same line; the host draws both (`iconArea.ts`
+/// sizes the column for the most icons on any line). The root `<mapper>` row
+/// carries only the jump to the interface.
 pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
-    if !text.contains("<mapper") || !super::setting_on(MAPPER_XML_SETTING) {
+    let preview_on = super::setting_on(MAPPER_XML_SETTING);
+    let nav_on = crate::providers::nav::local_markers();
+    if !text.contains("<mapper") || (!preview_on && !nav_on) {
         return Vec::new();
     }
-    // The `<mapper` check is kept here too: `actions_for` is a public entry that
-    // does not go through `gutter_actions`. A document with no statement tag has
-    // nothing to place an icon on, and skipping the tag scan is much cheaper
-    // than building every element (T-D305 §3).
-    if !has_statement_tag(text) {
+    // `actions_for` is a public entry that does not go through `gutter_actions`;
+    // the substring check above is the one gate both need. A document with no
+    // statement tag may still have the root icon, so the tag scan runs only for
+    // the preview side (T-D305 §3).
+    if !nav_on && !has_statement_tag(text) {
         return Vec::new();
     }
     let elements = crate::indexer::scan::elements(text);
+    let namespace = elements
+        .iter()
+        .find(|element| element.name == "mapper" && element.parent.is_none())
+        .and_then(|element| element.attr("namespace"))
+        .map(|attr| (attr.value.trim(), attr.value_start))
+        .filter(|(name, _)| !name.is_empty());
     let mut positions = crate::indexer::scan::Positions::new(text);
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, GutterAction)> = Vec::new();
+    if nav_on && let Some((namespace, at)) = namespace {
+        out.push((
+            at,
+            GutterAction {
+                line: positions.at(at).line,
+                icon: Some(NAV_XML_ICON.to_string()),
+                tooltip: tooltips.nav_xml.clone(),
+                command: crate::commands::mapper_goto::ID.to_string(),
+                argument: Some(format!("{path}#{namespace}")),
+            },
+        ));
+    }
     for element in &elements {
         if !crate::core::xml::STATEMENT_TAGS.contains(&element.name) {
             continue;
@@ -319,18 +447,38 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
         if id.is_empty() {
             continue;
         }
-        // `element.start` is the `<` of the start tag; `Positions` walks the
-        // text forward, and elements arrive in document order.
-        let line = positions.at(element.start).line;
-        out.push(GutterAction {
-            line,
-            icon: Some(ICON.to_string()),
-            tooltip: tooltips.mapper.clone(),
-            command: COMMAND.to_string(),
-            argument: Some(format!("{path}#{id}")),
-        });
+        if preview_on {
+            // `element.start` is the `<` of the start tag; `Positions` walks the
+            // text forward, and elements arrive in document order.
+            out.push((
+                element.start,
+                GutterAction {
+                    line: positions.at(element.start).line,
+                    icon: Some(ICON.to_string()),
+                    tooltip: tooltips.mapper.clone(),
+                    command: COMMAND.to_string(),
+                    argument: Some(format!("{path}#{id}")),
+                },
+            ));
+        }
+        if nav_on && let Some((namespace, _)) = namespace {
+            let at = attr.value_start;
+            out.push((
+                at,
+                GutterAction {
+                    line: positions.at(at).line,
+                    icon: Some(NAV_XML_ICON.to_string()),
+                    tooltip: tooltips.nav_xml.clone(),
+                    command: crate::commands::mapper_goto::ID.to_string(),
+                    // The qualified id: the command needs the namespace, and the
+                    // document's own may differ from what a bare id suggests.
+                    argument: Some(format!("{path}#{namespace}.{id}")),
+                },
+            ));
+        }
     }
-    out
+    out.sort_by_key(|(offset, _)| *offset);
+    out.into_iter().map(|(_, action)| action).collect()
 }
 
 /// True when `text` opens at least one statement tag. Every entry of
@@ -363,6 +511,8 @@ mod tests {
     #[test]
     fn providers_gutter_mapper_statements_get_one_action_each() {
         let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
         let actions = actions_for("/project/UserMapper.xml", MAPPER, "Preview SQL");
         assert_eq!(actions.len(), 2, "{actions:?}");
         assert_eq!(actions[0].line, 1, "the <select> start tag's line");
@@ -394,7 +544,8 @@ mod tests {
     #[test]
     fn providers_gutter_ignores_non_xml_documents() {
         // `t()` reads the host locale, which needs an installed mock host.
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
         let mut main = crate::Main;
         assert!(
             main.gutter_actions(&doc("/project/UserMapper.java", MAPPER))
@@ -409,7 +560,8 @@ mod tests {
 
     #[test]
     fn providers_gutter_skips_statements_without_an_id() {
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
         let actions = actions_for(
             "/project/a.xml",
             r#"<mapper namespace="a"><select>SELECT 1</select><select id="ok">SELECT 2</select></mapper>"#,
@@ -430,7 +582,8 @@ mod tests {
 
     #[test]
     fn providers_gutter_handles_a_large_document_without_panicking() {
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
         let mut xml = String::from("<mapper namespace=\"a\">\n");
         for index in 0..2000 {
             xml.push_str(&format!(
@@ -481,7 +634,16 @@ public class UserService {
             mapper: "Preview SQL".to_string(),
             wrapper: "Preview the Wrapper".to_string(),
             annotation: "Preview the annotation".to_string(),
+            nav_xml: "Go to the Mapper interface".to_string(),
+            nav_java: "Go to the Mapper XML".to_string(),
         }
+    }
+
+    /// `nav.localMarkers` is on by default; the preview-only tests turn it off so
+    /// their counts describe the preview icons alone (the navigation icons have
+    /// their own tests below).
+    fn preview_only(host: &openidea_plugin::mock::MockHost) {
+        host.set_setting(crate::providers::nav::LOCAL_MARKERS_SETTING, "false");
     }
 
     fn java_doc(text: &str) -> Document {
@@ -495,7 +657,8 @@ public class UserService {
 
     #[test]
     fn providers_gutter_paints_one_icon_per_wrapper_chain_root() {
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
         let actions = java_actions("/project/UserService.java", SERVICE, &tips());
         let wrapper_lines: Vec<u32> = actions
             .iter()
@@ -620,6 +783,99 @@ interface M {
                 .iter()
                 .any(|action| action.tooltip.contains("annotation")),
             "the annotation group is independent"
+        );
+    }
+
+    // Navigation icons beside the preview ones (T-D308 §1.C) ------------
+
+    #[test]
+    fn providers_gutter_puts_the_jump_icon_beside_the_preview_on_each_xml_statement() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        // `nav.localMarkers` defaults to on: the root row and every statement row
+        // carry a jump icon, and every statement row keeps its preview icon.
+        let actions = actions_for("/project/UserMapper.xml", MAPPER, "Preview SQL");
+        assert_eq!(actions.len(), 5, "{actions:?}");
+        // Root first: the document offset decides, and the namespace value comes
+        // before the first statement.
+        assert_eq!(actions[0].line, 0);
+        assert_eq!(actions[0].icon.as_deref(), Some(NAV_XML_ICON));
+        assert_eq!(
+            actions[0].argument.as_deref(),
+            Some("/project/UserMapper.xml#com.example.UserMapper")
+        );
+        assert_eq!(actions[0].command, crate::commands::mapper_goto::ID);
+        // The statement line holds the preview button and, to its right, the
+        // qualified jump.
+        let find_by_id: Vec<&GutterAction> =
+            actions.iter().filter(|action| action.line == 1).collect();
+        assert_eq!(find_by_id.len(), 2, "{find_by_id:?}");
+        assert_eq!(
+            find_by_id[0].argument.as_deref(),
+            Some("/project/UserMapper.xml#findById")
+        );
+        assert_eq!(
+            find_by_id[1].argument.as_deref(),
+            Some("/project/UserMapper.xml#com.example.UserMapper.findById")
+        );
+        assert_eq!(find_by_id[0].icon.as_deref(), Some(ICON));
+        assert_eq!(find_by_id[1].icon.as_deref(), Some(NAV_XML_ICON));
+    }
+
+    #[test]
+    fn providers_gutter_skips_the_jump_icons_when_the_switch_is_off() {
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
+        let actions = actions_for("/project/UserMapper.xml", MAPPER, "Preview SQL");
+        assert_eq!(actions.len(), 2);
+        assert!(actions.iter().all(|action| action.command == COMMAND));
+    }
+
+    #[test]
+    fn providers_gutter_puts_the_jump_icon_on_a_mapper_interface_and_its_methods() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        // `UserMapper` is the first type and a mapper interface: the class row
+        // jumps to the XML file, the method row to its statement. The service
+        // class below it gets nothing (it has no counterpart).
+        let mut main = crate::Main;
+        let actions = main.gutter_actions(&Document {
+            path: "/project/UserMapper.java".to_string(),
+            language: "java".to_string(),
+            version: 1,
+            text: SERVICE.to_string(),
+        });
+        let nav: Vec<&GutterAction> = actions
+            .iter()
+            .filter(|action| action.command == crate::commands::mapper_goto::ID)
+            .collect();
+        assert_eq!(nav.len(), 2, "{nav:?}");
+        assert_eq!(nav[0].line, 2, "the interface declaration");
+        assert_eq!(nav[1].line, 4, "findById");
+        let type_offset = SERVICE.find("UserMapper").unwrap();
+        let method_offset = SERVICE.find("findById").unwrap();
+        assert_eq!(
+            nav[0].argument.as_deref(),
+            Some(format!("/project/UserMapper.java@{type_offset}").as_str())
+        );
+        assert_eq!(
+            nav[1].argument.as_deref(),
+            Some(format!("/project/UserMapper.java@{method_offset}").as_str())
+        );
+        assert_eq!(nav[0].icon.as_deref(), Some(NAV_JAVA_ICON));
+        assert_eq!(nav[0].tooltip, "Go to the Mapper XML statement");
+    }
+
+    #[test]
+    fn providers_gutter_draws_no_jump_icon_on_a_plain_service_class() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let mut main = crate::Main;
+        let actions = main.gutter_actions(&java_doc(
+            "package a;\npublic class UserService {\n  public User find() { return null; }\n}\n",
+        ));
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.command != crate::commands::mapper_goto::ID),
+            "{actions:?}"
         );
     }
 }

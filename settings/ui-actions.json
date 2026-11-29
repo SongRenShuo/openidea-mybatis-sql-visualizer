@@ -7,6 +7,13 @@
       "default": true,
       "description": "关闭后左侧不再出现预览图标，预览命令与右键入口不受影响。"
     },
+    "nav.localMarkers": {
+      "type": "boolean",
+      "title": "本地绘制跳转图标（不等对端索引）",
+      "group": "Gutter",
+      "default": true,
+      "description": "用本机索引直接画出跳转图标，不等对端文件索引完成；关闭后回退到宿主导航图，大工程要等数十秒才出现。"
+    },
     "ui.gutter.mapperXml": {
       "type": "boolean",
       "title": "mapper XML 语句",

@@ -309,6 +309,7 @@
   "Onboarding": "引导",
   "Language": "语言",
   "在代码左侧显示预览 SQL 图标": "在代码左侧显示预览 SQL 图标",
+  "本地绘制跳转图标（不等对端索引）": "本地绘制跳转图标（不等对端索引）",
   "mapper XML 语句": "mapper XML 语句",
   "注解 SQL（@Select 族）": "注解 SQL（@Select 族）",
   "JPA / HQL 族": "JPA / HQL 族",

@@ -19,6 +19,7 @@ pub mod check_sql;
 pub mod common;
 pub mod generate_crud;
 pub mod index_stats;
+pub mod mapper_goto;
 pub mod open_logs;
 pub mod open_workbench;
 pub mod perf_advice;
