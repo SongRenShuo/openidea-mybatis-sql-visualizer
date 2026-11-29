@@ -23,6 +23,7 @@
 //! false)`, and method declarations. Skipping is a decision, not a guess: a
 //! skipped field never reaches the SQL.
 
+use super::inject::EntityIntercepts;
 use super::wrapper::EntityColumns;
 
 /// One Java field of an entity class.
@@ -54,6 +55,13 @@ pub struct EntityModel {
     /// renderer excludes it from `setUpdateEntity`'s column expansion, the way
     /// the reference filters `!it.isId`.
     pub primary_key: Option<String>,
+    /// The `@Version` column (the field's `@TableField` name, else its
+    /// snake_case field name). The wrapper renderer appends the optimistic-lock
+    /// assignment and predicate for it.
+    pub version_column: Option<String>,
+    /// The `@TableLogic` column. Only the annotation's presence is read — the
+    /// compared value is a setting, exactly like the reference.
+    pub logic_delete_column: Option<String>,
 }
 
 impl EntityModel {
@@ -61,6 +69,11 @@ impl EntityModel {
     pub fn columns(&self) -> EntityColumns {
         let mut columns = EntityColumns::new(&self.class_name, &self.table);
         columns.primary_key = self.primary_key.clone();
+        columns.intercepts = EntityIntercepts {
+            version: self.version_column.clone(),
+            logic_delete: self.logic_delete_column.clone(),
+            ..EntityIntercepts::default()
+        };
         for column in &self.columns {
             columns = columns.with_column(&column.field, &column.column, &column.sql_type);
         }
@@ -96,11 +109,23 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
     let mut columns = Vec::new();
     let mut skipped = Vec::new();
     let mut primary_key = None;
+    let mut version_column = None;
+    let mut logic_delete_column = None;
     for (annotations, declaration) in field_declarations(java) {
         match read_field(&annotations, &declaration) {
             Ok(column) => {
                 if primary_key.is_none() && annotation_args(&annotations, "TableId").is_some() {
                     primary_key = Some(column.column.clone());
+                }
+                // First declaration wins: a subclass field hides the parent's
+                // same-named field, and Java's field hiding means the subclass
+                // copy is the one MyBatis-Plus reads. `parse_entity` sees one
+                // class body, so "first" is also "the class itself".
+                if version_column.is_none() && has_annotation(&annotations, "Version") {
+                    version_column = Some(column.column.clone());
+                }
+                if logic_delete_column.is_none() && has_annotation(&annotations, "TableLogic") {
+                    logic_delete_column = Some(column.column.clone());
                 }
                 columns.push(column);
             }
@@ -114,6 +139,8 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
         columns,
         skipped,
         primary_key,
+        version_column,
+        logic_delete_column,
     }
 }
 
@@ -390,6 +417,23 @@ fn annotation_args(annotations: &[String], name: &str) -> Option<String> {
     })
 }
 
+/// True when `@<name>` is present, with or without an argument list.
+///
+/// [`annotation_args`] needs the parentheses, so it cannot see the bare form
+/// (`@Version`, `@TableLogic`) — which is the form these two annotations are
+/// normally written in.
+fn has_annotation(annotations: &[String], name: &str) -> bool {
+    annotations.iter().any(|annotation| {
+        annotation
+            .strip_prefix('@')
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.is_empty() || rest.starts_with('(')
+            })
+    })
+}
+
 /// Every argument list of `@<name>(…)` occurrences, in source order.
 fn annotation_arg_lists(java: &str, name: &str) -> Vec<String> {
     let needle = format!("@{name}");
@@ -616,6 +660,65 @@ class U {
         assert_eq!(columns.table, "sys_user");
         assert_eq!(columns.column_for("userName"), Some("user_name"));
         assert_eq!(columns.column_for("token"), None);
+    }
+
+    #[test]
+    fn version_and_table_logic_are_read_from_the_bare_annotations() {
+        let java = r#"
+@TableName("t_order")
+class Order {
+    @TableId("id") private Long id;
+    @Version private Integer version;
+    @TableLogic private Integer deleted;
+}"#;
+        let model = parse_entity("Order", java);
+        assert_eq!(model.version_column.as_deref(), Some("version"));
+        assert_eq!(model.logic_delete_column.as_deref(), Some("deleted"));
+        let columns = model.columns();
+        assert_eq!(columns.intercepts.version.as_deref(), Some("version"));
+        assert_eq!(columns.intercepts.logic_delete.as_deref(), Some("deleted"));
+        assert_eq!(columns.intercepts.logic_delete_value, "0");
+    }
+
+    #[test]
+    fn version_and_table_logic_columns_follow_table_field_and_snake_case() {
+        let java = r#"
+class Order {
+    @Version @TableField("ver") private Integer version;
+    @TableLogic private Integer isDeleted;
+}"#;
+        let model = parse_entity("Order", java);
+        // `@TableField` renames win, exactly like a plain column.
+        assert_eq!(model.version_column.as_deref(), Some("ver"));
+        // No `@TableField`: the field name's snake_case is the column.
+        assert_eq!(model.logic_delete_column.as_deref(), Some("is_deleted"));
+
+        let renamed = parse_entity(
+            "Order",
+            r#"class Order { @TableLogic @TableField("del_flag") private Integer flag; }"#,
+        );
+        assert_eq!(renamed.logic_delete_column.as_deref(), Some("del_flag"));
+    }
+
+    #[test]
+    fn a_class_without_version_or_table_logic_has_no_intercepts() {
+        let model = parse_entity("User", ENTITY);
+        assert_eq!(model.version_column, None);
+        assert_eq!(model.logic_delete_column, None);
+        assert_eq!(model.columns().intercepts.version, None);
+    }
+
+    #[test]
+    fn the_value_attributes_of_table_logic_are_ignored() {
+        // The reference only tests for the annotation's presence; `value` /
+        // `delval` never reach the rendered condition (the value is a setting).
+        let java = r#"
+class Order {
+    @TableLogic(value = "N", delval = "Y") private String deleted;
+}"#;
+        let model = parse_entity("Order", java);
+        assert_eq!(model.logic_delete_column.as_deref(), Some("deleted"));
+        assert_eq!(model.columns().intercepts.logic_delete_value, "0");
     }
 
     #[test]

@@ -51,6 +51,7 @@ use crate::analyze::{EntityColumns, entity};
 use crate::capture::bridge;
 use crate::commands::common::{self, CliError};
 use crate::core::xml::{Confidence, MapperSet, RenderOutput};
+use crate::settings;
 use crate::views::{log_panel, workbench};
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -607,6 +608,10 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                         columns = columns.with_related(joined_columns);
                     }
                 }
+                // The switch and the logic-delete value are settings, not
+                // annotations: apply them to every projection (the main table
+                // and each joined entity) before the renderer sees it.
+                apply_entity_intercepts(&mut columns);
                 Projection::Read {
                     fully_declared,
                     columns,
@@ -658,6 +663,28 @@ fn entity_projection_single(ctx: &Invocation, class: &str) -> Projection {
     Projection::Read {
         fully_declared: model.fully_declared(),
         columns: model.columns(),
+    }
+}
+
+/// Applies the entity-interception settings to a wrapper projection.
+///
+/// `@Version` has no switch (the reference injects it whenever the entity
+/// declares it). `@TableLogic` has one, and its value is the same setting the
+/// XML path uses (`preview.logicDeleteValue`). The reference also injects into
+/// joined entities, so every `related` projection is walked too.
+fn apply_entity_intercepts(columns: &mut EntityColumns) {
+    let enabled = settings::bool_setting("preview.injectEntityLogicDelete");
+    let value = settings::string_setting("preview.logicDeleteValue");
+    walk_intercepts(columns, enabled, &value);
+}
+
+fn walk_intercepts(columns: &mut EntityColumns, enabled: bool, value: &str) {
+    columns.intercepts.logic_delete_value = value.to_string();
+    if !enabled {
+        columns.intercepts.logic_delete = None;
+    }
+    for related in &mut columns.related {
+        walk_intercepts(related, enabled, value);
     }
 }
 

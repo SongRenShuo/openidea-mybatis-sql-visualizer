@@ -31,6 +31,7 @@ use crate::core::dialect::{Dialect, IdentifierCaseSource};
 
 use super::flag::{FlagKind, FlagOwner, condition_flag};
 use super::fragment;
+use super::inject::{self, EntityIntercepts};
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -64,6 +65,10 @@ pub struct EntityColumns {
     /// reference filters `!it.isId`; `None` expands them all (the honest
     /// approximation when the source never said which column is the id).
     pub primary_key: Option<String>,
+    /// The `@Version` / `@TableLogic` columns this entity declares. The render
+    /// appends the same conditions the reference's statement injection does
+    /// (`analyze::inject`), without touching the chain.
+    pub intercepts: EntityIntercepts,
 }
 
 impl EntityColumns {
@@ -74,6 +79,7 @@ impl EntityColumns {
             columns: Vec::new(),
             related: Vec::new(),
             primary_key: None,
+            intercepts: EntityIntercepts::default(),
         }
     }
 
@@ -623,7 +629,33 @@ pub fn render_with_alias_compact(
     alias: Option<&str>,
     compact: bool,
 ) -> WrapperOutput {
-    render_inner(text, columns, dialect, disabled, alias, false, compact)
+    render_inner(
+        text, columns, dialect, disabled, alias, false, compact, true,
+    )
+}
+
+/// A nested statement (`from(sub)` / a joined sub-table): rendered with the
+/// same rules, but **without** the entity-annotation injection. The injection
+/// belongs to the statement the user wrote, not to a relation or a sub-select
+/// embedded in it (the reference injects into the top-level statement model).
+fn render_nested_with_alias(
+    text: &str,
+    columns: &EntityColumns,
+    dialect: &Dialect,
+    alias: Option<&str>,
+    sub_column_values: bool,
+    compact: bool,
+) -> WrapperOutput {
+    render_inner(
+        text,
+        columns,
+        dialect,
+        &Default::default(),
+        alias,
+        sub_column_values,
+        compact,
+        false,
+    )
 }
 
 /// A `selectSub` lambda rendered as its own statement: method-reference values
@@ -635,15 +667,7 @@ fn render_sub_statement(text: &str, columns: &EntityColumns, dialect: &Dialect) 
     // Sub-selects render compact (single-line): the reference passes
     // `compact = true` to every nested `generate` — the statement lives
     // inside parentheses of the outer one.
-    render_inner(
-        text,
-        columns,
-        dialect,
-        &Default::default(),
-        None,
-        true,
-        true,
-    )
+    render_nested_with_alias(text, columns, dialect, None, true, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -655,6 +679,7 @@ fn render_inner(
     alias: Option<&str>,
     sub_column_values: bool,
     compact: bool,
+    inject_entity_conditions: bool,
 ) -> WrapperOutput {
     // MPJ recognition must come from the whole text, not from the call list: a
     // chain written `JoinWrappers.lambda(User.class)` names its factory in the
@@ -785,16 +810,33 @@ fn render_inner(
     switched_off.extend(disabled.iter().cloned());
     effective.conditions = filter_disabled(&chain.conditions, CONDITION_ID_PREFIX, &switched_off);
 
+    // `@Version` / `@TableLogic` injection. The decision is made on the parsed
+    // chain, not on the filtered copy: a condition the reader merely switched
+    // off still means the source already named the column, so the reference's
+    // duplicate-suppression rule keeps applying. Only the SQL text changes — the
+    // chain the page lists stays untouched (the reference's `toggle = null`).
+    let injection = if confidence == Confidence::Unresolved || !inject_entity_conditions {
+        inject::Injection::default()
+    } else {
+        inject::plan(&chain, columns, chain.main_alias.as_deref(), dialect)
+    };
+
     let sql = match (confidence, chain.kind) {
         (Confidence::Unresolved, _) => None,
-        (_, WrapperKind::Query) => Some(render_select(&effective, columns, dialect, compact)),
+        (_, WrapperKind::Query) => Some(render_select(
+            &effective, columns, dialect, compact, &injection,
+        )),
         // A join-update chain (`JoinWrappers.update(C)`) renders the whole
         // UPDATE — joins, SET and WHERE — the way the reference's
         // `UpdateJoinConverter` does. A plain update wrapper keeps the
         // fragment-only shape: UPDATE/SET come from the mapper.
-        (_, WrapperKind::Update) if mpj => Some(render_update(&effective, dialect, compact)),
-        (_, WrapperKind::Delete) => Some(render_delete(&effective, columns, dialect, compact)),
-        (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact),
+        (_, WrapperKind::Update) if mpj => {
+            Some(render_update(&effective, dialect, compact, &injection))
+        }
+        (_, WrapperKind::Delete) => Some(render_delete(
+            &effective, columns, dialect, compact, &injection,
+        )),
+        (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact, &injection),
     };
     // `comment("…")` renders as `/* … */` at the end of the statement: MP's
     // `sqlComment` is appended last by every injected method (`SelectList`,
@@ -829,6 +871,9 @@ fn render_inner(
         }
     }
     params.extend(param_sources(&effective.conditions));
+    // The injected WHERE condition trails every user condition, so its `?`
+    // comes after theirs.
+    params.extend(injection.params.iter().cloned());
     params.extend(chain.having_params.iter().filter_map(|value| match value {
         Value::Param(source) => Some(source.clone()),
         _ => None,
@@ -839,6 +884,7 @@ fn render_inner(
         Value::Param(source) => Some(source.clone()),
         _ => None,
     }));
+    ctx.notes.extend(injection.notes.iter().cloned());
     WrapperOutput {
         confidence,
         sql,
@@ -1993,14 +2039,7 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
         // the sub-alias so its columns and its conditions agree on one name.
         let sub = {
             let joined = JoinWrappers::rehead(&inner, &entity.class_name);
-            render_with_alias_compact(
-                &joined,
-                &entity,
-                ctx.dialect,
-                &Default::default(),
-                Some(&sub_alias),
-                true,
-            )
+            render_nested_with_alias(&joined, &entity, ctx.dialect, Some(&sub_alias), false, true)
         };
         if sub.confidence == Confidence::Unresolved {
             ctx.unresolved = true;
@@ -2588,12 +2627,12 @@ fn parse_from(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
     let sub_alias = extract_string_call(&body, "setAlias").unwrap_or_else(|| "tb".to_string());
     let inner = remove_call(&body, "setAlias");
     let joined = JoinWrappers::rehead(&inner, &ctx.columns.class_name);
-    let sub = render_with_alias_compact(
+    let sub = render_nested_with_alias(
         &joined,
         ctx.columns,
         ctx.dialect,
-        &Default::default(),
         Some(&sub_alias),
+        false,
         true,
     );
     if sub.confidence != Confidence::Exact {
@@ -3489,6 +3528,7 @@ fn render_select(
     columns: &EntityColumns,
     dialect: &Dialect,
     compact: bool,
+    injection: &inject::Injection,
 ) -> String {
     // The reference defaults to the multi-line layout (`compact = false`):
     // every clause starts on a new line, top-level conditions indent under
@@ -3533,11 +3573,21 @@ fn render_select(
             None => format!("SELECT {}", render_single_table_list(chain, dialect)),
         });
     }
-    for join in &chain.joins {
+    for (index, join) in chain.joins.iter().enumerate() {
         sql.push_str(nl);
-        sql.push_str(&render_join(join, dialect));
+        sql.push_str(&render_join(
+            join,
+            dialect,
+            injection
+                .join_conds
+                .get(index)
+                .and_then(|condition| condition.as_deref()),
+        ));
     }
-    if let Some(where_sql) = render_where(chain, dialect, compact) {
+    if let Some(where_sql) = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    ) {
         sql.push_str(nl);
         sql.push_str(&where_sql);
     }
@@ -3653,14 +3703,31 @@ fn render_select_column(column: &SelectColumn, dialect: &Dialect) -> String {
 
 /// One join clause: `LEFT JOIN <table> <alias> ON <conditions>`, or the raw
 /// fragment form passed through verbatim.
-fn render_join(join: &Join, dialect: &Dialect) -> String {
+///
+/// `on_suffix` is the joined entity's logic-delete condition (`alias.deleted =
+/// 0`): it extends the ON list, or becomes the ON clause when the join declared
+/// none.
+fn render_join(join: &Join, dialect: &Dialect, on_suffix: Option<&str>) -> String {
     if let Some(raw) = &join.raw {
         return format!("{} {raw}", join.kind.sql());
     }
-    let on = if join.on.is_empty() {
+    let mut body = if join.on.is_empty() {
         String::new()
     } else {
-        format!(" ON {}", render_nodes(&join.on, dialect, false))
+        render_nodes(&join.on, dialect, false)
+    };
+    if let Some(suffix) = on_suffix {
+        if body.is_empty() {
+            body = suffix.to_string();
+        } else {
+            body.push_str(" AND ");
+            body.push_str(suffix);
+        }
+    }
+    let on = if body.is_empty() {
+        String::new()
+    } else {
+        format!(" ON {body}")
     };
     let relation = match &join.sub_select {
         Some(sub) => format!("({sub})"),
@@ -3669,8 +3736,18 @@ fn render_join(join: &Join, dialect: &Dialect) -> String {
     format!("{} {} {}{}", join.kind.sql(), relation, join.alias, on)
 }
 
-fn render_fragment(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> Option<String> {
-    let where_part = render_where(chain, dialect, compact)?;
+fn render_fragment(
+    chain: &WrapperChain,
+    dialect: &Dialect,
+    compact: bool,
+    injection: &inject::Injection,
+) -> Option<String> {
+    // A plain update wrapper has no SET list of its own: only the WHERE side of
+    // the optimistic lock can be appended here (see `docs/LIMITS.md`).
+    let where_part = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    )?;
     let mut sql = where_part;
     sql.push_str(&render_clauses(chain, dialect, compact));
     Some(sql)
@@ -3681,16 +3758,28 @@ fn render_fragment(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> Op
 /// then the WHERE, then `last` verbatim at the end. Only `last` carries over
 /// from the tail clauses — GROUP BY/HAVING/ORDER BY are not part of an
 /// UPDATE.
-fn render_update(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> String {
+fn render_update(
+    chain: &WrapperChain,
+    dialect: &Dialect,
+    compact: bool,
+    injection: &inject::Injection,
+) -> String {
     let nl = if compact { " " } else { "\n" };
     let alias = chain.main_alias.as_deref().unwrap_or("t");
     let table = chain.table.as_deref().unwrap_or("");
     let mut sql = format!("UPDATE {} {alias}", quote(table, dialect));
-    for join in &chain.joins {
+    for (index, join) in chain.joins.iter().enumerate() {
         sql.push_str(nl);
-        sql.push_str(&render_join(join, dialect));
+        sql.push_str(&render_join(
+            join,
+            dialect,
+            injection
+                .join_conds
+                .get(index)
+                .and_then(|condition| condition.as_deref()),
+        ));
     }
-    let sets: Vec<String> = chain
+    let mut sets: Vec<String> = chain
         .sets
         .iter()
         .map(|item| match item {
@@ -3702,8 +3791,16 @@ fn render_update(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> Stri
             SetItem::Raw(fragment) => fragment.clone(),
         })
         .collect();
+    // The optimistic lock's assignment trails every `set(…)` call, the way the
+    // reference appends it after the parsed SET list.
+    if let Some(fragment) = &injection.set_fragment {
+        sets.push(fragment.clone());
+    }
     sql.push_str(&format!("{} SET {}", nl, sets.join(", ")));
-    if let Some(where_sql) = render_where(chain, dialect, compact) {
+    if let Some(where_sql) = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    ) {
         sql.push_str(nl);
         sql.push_str(&where_sql);
     }
@@ -3725,6 +3822,7 @@ fn render_delete(
     columns: &EntityColumns,
     dialect: &Dialect,
     compact: bool,
+    injection: &inject::Injection,
 ) -> String {
     let nl = if compact { " " } else { "\n" };
     let alias = chain.main_alias.as_deref().unwrap_or("t");
@@ -3766,11 +3864,21 @@ fn render_delete(
         targets.join(", "),
         quote(table, dialect)
     );
-    for join in &chain.joins {
+    for (index, join) in chain.joins.iter().enumerate() {
         sql.push_str(nl);
-        sql.push_str(&render_join(join, dialect));
+        sql.push_str(&render_join(
+            join,
+            dialect,
+            injection
+                .join_conds
+                .get(index)
+                .and_then(|condition| condition.as_deref()),
+        ));
     }
-    if let Some(where_sql) = render_where(chain, dialect, compact) {
+    if let Some(where_sql) = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    ) {
         sql.push_str(nl);
         sql.push_str(&where_sql);
     }
@@ -6311,6 +6419,233 @@ mod tests {
                 .any(|note| note.contains("no field-to-column projection")),
             "{:?}",
             out.notes
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // T-D304: `@Version` / `@TableLogic` injection
+    // -----------------------------------------------------------------------
+
+    /// Abridged from
+    /// `mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/repro/d254/`
+    /// (`D254BaseEntity.java` / `D254UserEntity.java`): the parent declares
+    /// `@Version` and `@TableLogic`, the child hides both fields with plain
+    /// declarations. MyBatis-Plus reads the child's copy (Java field hiding), so
+    /// the parent's annotations stop applying.
+    const D254_BASE: &str = r#"
+public class D254BaseEntity implements Serializable {
+    @TableId
+    private Long id;
+    @TableField(fill = FieldFill.INSERT)
+    private LocalDateTime createTime;
+    @Version
+    private Integer version;
+    @TableLogic
+    private Integer deleted;
+}"#;
+
+    const D254_USER: &str = r#"
+@TableName("d254_user")
+public class D254UserEntity extends D254BaseEntity {
+    @TableId
+    private Long id;
+    @TableField("created_at")
+    private LocalDateTime createTime;
+    private Integer version;
+    private Integer deleted;
+    private String username;
+}"#;
+
+    /// The same child, but declaring the two annotations itself.
+    ///
+    /// `id` is repeated here only because this branch reads one class body at a
+    /// time (parent-field merging lands with T-D303); the real fixture inherits
+    /// it from `D254BaseEntity`.
+    const D254_USER_ANNOTATED: &str = r#"
+@TableName("d254_user")
+public class D254UserEntity extends D254BaseEntity {
+    @TableId
+    private Long id;
+    @Version
+    private Integer version;
+    @TableLogic
+    private Integer deleted;
+    private String username;
+}"#;
+
+    const D254_ADDRESS: &str = r#"
+@TableName("d254_address")
+public class D254AddressEntity {
+    @TableId
+    private Long id;
+    private Long userId;
+    @TableLogic
+    private Integer deleted;
+}"#;
+
+    fn columns_of(class: &str, java: &str) -> EntityColumns {
+        crate::analyze::entity::parse_entity(class, java).columns()
+    }
+
+    #[test]
+    fn a_parent_annotation_hidden_by_the_subclass_is_not_injected() {
+        // Control: the parent alone carries both annotations, so both
+        // statements do get their injection.
+        let parent = columns_of("D254BaseEntity", D254_BASE);
+        let select = render(
+            "new LambdaQueryWrapper<D254BaseEntity>().eq(D254BaseEntity::getId, 1)",
+            &parent,
+            mysql(),
+        );
+        assert!(
+            one_line(select.sql.as_deref().expect("SQL")).contains("deleted = 0"),
+            "{select:?}"
+        );
+        let update = render(
+            "new LambdaUpdateWrapper<D254BaseEntity>().eq(D254BaseEntity::getId, 1)",
+            &parent,
+            mysql(),
+        );
+        assert_eq!(update.params, vec!["version".to_string()], "{update:?}");
+
+        // The subclass hides both fields, so neither annotation applies.
+        let child = columns_of("D254UserEntity", D254_USER);
+        assert_eq!(child.intercepts.version, None);
+        assert_eq!(child.intercepts.logic_delete, None);
+        let select = render(
+            r#"new LambdaQueryWrapper<D254UserEntity>().eq(D254UserEntity::getUsername, "a")"#,
+            &child,
+            mysql(),
+        );
+        let sql = one_line(select.sql.as_deref().expect("SQL"));
+        assert!(!sql.contains("deleted"), "{sql}");
+        let update = render(
+            r#"new LambdaUpdateWrapper<D254UserEntity>().eq(D254UserEntity::getUsername, "a")"#,
+            &child,
+            mysql(),
+        );
+        let sql = one_line(update.sql.as_deref().expect("SQL"));
+        assert!(!sql.contains("version"), "{sql}");
+        assert!(update.params.is_empty(), "{update:?}");
+    }
+
+    #[test]
+    fn a_subclass_that_declares_the_annotations_gets_them_injected() {
+        let columns = columns_of("D254UserEntity", D254_USER_ANNOTATED);
+        let select = render(
+            r#"new LambdaQueryWrapper<D254UserEntity>().eq(D254UserEntity::getUsername, "a")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(select.sql.as_deref().expect("SQL"));
+        assert!(sql.ends_with("AND deleted = 0"), "{sql}");
+
+        // A join-update is the one shape with a SET list, so both sides of the
+        // optimistic lock are visible there.
+        let update = render(
+            r#"JoinWrappers.update(D254UserEntity.class)
+                .set(D254UserEntity::getUsername, "b")
+                .eq(D254UserEntity::getUsername, "a")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(update.sql.as_deref().expect("SQL"));
+        assert!(
+            sql.contains("SET t.username = 'b', t.version = t.version + 1"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("WHERE t.username = 'a' AND t.version = ?"),
+            "{sql}"
+        );
+        assert_eq!(update.params, vec!["version".to_string()], "{update:?}");
+    }
+
+    #[test]
+    fn a_join_delete_stays_a_delete_and_gains_only_the_logic_delete_condition() {
+        // The reference has no direct test for `delete(wrapper)` + `@TableLogic`
+        // staying a DELETE (plan §2.2-7); this port's only DELETE shape is the
+        // MPJ join delete, so it pins the same rule there.
+        let columns = columns_of("D254UserEntity", D254_USER_ANNOTATED);
+        let out = render(
+            r#"JoinWrappers.delete(D254UserEntity.class)
+                .eq(D254UserEntity::getUsername, "a")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("SQL"));
+        assert!(sql.starts_with("DELETE t FROM d254_user t"), "{sql}");
+        assert!(
+            sql.ends_with("WHERE t.username = 'a' AND t.deleted = 0"),
+            "{sql}"
+        );
+        assert!(!sql.contains("UPDATE"), "{sql}");
+    }
+
+    #[test]
+    fn a_joined_entity_puts_its_logic_delete_on_the_join_on() {
+        let columns = columns_of("D254UserEntity", D254_USER_ANNOTATED)
+            .with_related(columns_of("D254AddressEntity", D254_ADDRESS));
+        let out = render(
+            r#"JoinWrappers.lambda(D254UserEntity.class)
+                .selectAll(D254UserEntity.class)
+                .leftJoin(D254AddressEntity.class, D254AddressEntity::getUserId, D254UserEntity::getId)
+                .eq(D254UserEntity::getUsername, "a")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("SQL"));
+        assert!(
+            sql.contains(
+                "LEFT JOIN d254_address d254AddressEntity \
+                 ON d254AddressEntity.user_id = t.id AND d254AddressEntity.deleted = 0"
+            ),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("WHERE t.username = 'a' AND t.deleted = 0"),
+            "{sql}"
+        );
+    }
+
+    #[test]
+    fn a_nested_sub_select_is_not_injected() {
+        // Hard rule (plan §4): the injection belongs to the statement the user
+        // wrote. A sub-select — here the joined entity's `in(…, sub -> …)` —
+        // keeps its own conditions, even though that entity declares
+        // `@TableLogic` too.
+        let columns = columns_of("D254UserEntity", D254_USER_ANNOTATED)
+            .with_related(columns_of("D254AddressEntity", D254_ADDRESS));
+        let out = render(
+            r#"JoinWrappers.lambda(D254UserEntity.class)
+                .in(D254UserEntity::getId, D254AddressEntity.class, sub -> sub
+                    .eq(D254AddressEntity::getUserId, D254UserEntity::getId))
+                .eq(D254UserEntity::getUsername, "a")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("SQL"));
+        assert_eq!(sql.matches("deleted = 0").count(), 1, "{sql}");
+        assert!(sql.ends_with("t.username = 'a' AND t.deleted = 0"), "{sql}");
+    }
+
+    #[test]
+    fn the_injected_condition_lands_before_order_by_and_last() {
+        // Hard rule (plan §1): the condition joins the top-level WHERE, so a
+        // trailing `ORDER BY` / `last` stays last.
+        let columns = columns_of("D254UserEntity", D254_USER_ANNOTATED);
+        let out = render(
+            r#"new LambdaQueryWrapper<D254UserEntity>()
+                .eq(D254UserEntity::getId, 1)
+                .orderByAsc(D254UserEntity::getId)
+                .last("FOR UPDATE")"#,
+            &columns,
+            mysql(),
+        );
+        let sql = one_line(out.sql.as_deref().expect("SQL"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM d254_user WHERE id = 1 AND deleted = 0 ORDER BY id ASC FOR UPDATE"
         );
     }
 }

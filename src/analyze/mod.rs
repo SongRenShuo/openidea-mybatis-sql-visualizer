@@ -9,11 +9,15 @@
 //!
 //! [`flag`] holds the boolean first-argument decision the wrapper families
 //! share (a condition prefix is not a column).
+//!
+//! [`inject`] simulates the `@Version` / `@TableLogic` injection the reference
+//! applies to its statement model before rendering.
 
 pub mod entity;
 pub mod flag;
 pub mod fragment;
 pub mod group;
+pub mod inject;
 pub mod negate;
 pub mod sources;
 pub mod structure;
