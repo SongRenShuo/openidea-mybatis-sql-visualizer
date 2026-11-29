@@ -774,8 +774,9 @@ fn collect_wrapper_flags(
                 // A leaf's prefix is what the page marks: `always_true` /
                 // `always_false` are fixed, `default_true` is the runtime
                 // expression MP defaults to true (the reference's
-                // `WrapperFlagOutcome`). `AlwaysFalse` never reaches the tree —
-                // the parser drops it — so the page cannot draw it.
+                // `WrapperFlagOutcome`). An `always_false` row is the one the
+                // reference keeps but starts unchecked; the renderer leaves it
+                // out of the SQL (`wrapper::default_off_ids`).
                 let kind = match leaf.flag {
                     Some(crate::analyze::flag::FlagKind::AlwaysTrue) => "always_true",
                     Some(crate::analyze::flag::FlagKind::AlwaysFalse) => "always_false",
@@ -794,16 +795,22 @@ fn collect_wrapper_flags(
 
 /// The wrapper chain's condition rows, each `enabled` unless the reader turned
 /// it off. Ids are tree paths (`c0`, `c0.1`), so a switch survives a re-render.
+///
+/// A `false`-prefixed condition is listed but starts disabled: the reference
+/// keeps the row and starts it unchecked (`flagSource != "false"`), and the
+/// renderer excludes it from the SQL for the same reason. Switching the row on
+/// therefore cannot add it back — the box mirrors what the statement contains.
 fn wrapper_conditions(
     chain: &wrapper::WrapperChain,
     dialect: &dialect::Dialect,
     disabled: &std::collections::BTreeSet<String>,
 ) -> Vec<ConditionView> {
     let flags = wrapper_flags(chain);
+    let default_off = wrapper::default_off_ids(chain);
     wrapper::condition_labels(&chain.conditions, dialect)
         .into_iter()
         .map(|(id, label)| {
-            let enabled = !disabled.contains(&id);
+            let enabled = !disabled.contains(&id) && !default_off.contains(&id);
             let (flag, flag_source) = flags.get(&id).cloned().unwrap_or_default();
             ConditionView {
                 id,
@@ -4691,6 +4698,32 @@ mod tests {
         assert!(!after.conditions[1].enabled);
         // The projection survives the re-render, so the next switch still works.
         assert!(wrapper_context().is_some());
+    }
+
+    /// A `false`-prefixed condition is a row the page draws unchecked: the
+    /// reference keeps it with `defaultEnabled = false` rather than dropping
+    /// it, so the reader can see a condition was written and skipped. It is
+    /// still absent from the SQL and from the parameter list.
+    #[test]
+    fn an_always_false_wrapper_row_is_listed_disabled() {
+        let (_host, _guard) = test_host();
+        let chain = "new LambdaQueryWrapper<User>()\n\
+            .eq(false, User::getStatus, 1)\n\
+            .eq(User::getUsername, username)";
+        let model = wrapper_model(chain, &entity(), false, "MySQL", &Default::default());
+
+        assert!(model.sql.contains("username = ?"), "{}", model.sql);
+        assert!(!model.sql.contains("status"), "{}", model.sql);
+        assert_eq!(model.parameters.len(), 1, "{:?}", model.parameters);
+
+        assert_eq!(model.conditions.len(), 2, "{:?}", model.conditions);
+        assert_eq!(model.conditions[0].label, "status = 1");
+        assert!(!model.conditions[0].enabled, "{:?}", model.conditions[0]);
+        assert_eq!(model.conditions[0].flag, "always_false");
+        assert_eq!(model.conditions[0].flag_source, "false");
+        // The unskipped row is unaffected.
+        assert!(model.conditions[1].enabled, "{:?}", model.conditions[1]);
+        assert_eq!(model.conditions[1].flag, "");
     }
 
     #[test]

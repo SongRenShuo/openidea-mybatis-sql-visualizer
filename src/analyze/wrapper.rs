@@ -431,9 +431,11 @@ pub struct WrapperOutput {
 
 /// The `#name` of every `?` in `sql`, in order, taken from the chain.
 ///
-/// A leaf renders its values in order, and every leaf in `conditions` renders
-/// (a skipped `eq(false, …)` never reaches the tree), so walking the tree the
-/// way `render_nodes` does yields exactly the placeholders' order.
+/// A leaf renders its values in order, and every leaf in the tree passed in
+/// renders, so walking the tree the way `render_nodes` does yields exactly the
+/// placeholders' order. Callers pass the tree the statement was built from: a
+/// `false`-prefixed condition stays in `chain.conditions` for the page's list,
+/// but it is filtered out before this walk, so it contributes no parameter.
 pub fn param_sources(nodes: &[CondNode]) -> Vec<String> {
     let mut out = Vec::new();
     for node in nodes {
@@ -501,6 +503,44 @@ fn render_group_body(inner: &[CondNode], negated: bool, dialect: &Dialect) -> St
 /// The prefix every condition id starts with, so a page can tell a wrapper row
 /// from a mapper `<if>` id at a glance.
 const CONDITION_ID_PREFIX: &str = "c";
+
+/// The ids of the leaves a `false` condition prefix switches off.
+///
+/// The reference keeps such a row in the list and starts it unchecked
+/// (`RawTemplate(…, defaultEnabled = flagSource != "false", …)`,
+/// `QueryWrapperParser.kt:1278`): a `eq(false, User::getAge, 18)` is visible as
+/// a skipped condition instead of vanishing. Rendering has to agree with that
+/// row — the condition never reaches the statement and contributes no
+/// parameter — so the ids are collected once here and merged into whatever the
+/// reader switched off.
+///
+/// The ids follow [`filter_disabled`]'s rule exactly: a node's position in the
+/// *original* tree, a group's children prefixed with the group's id plus a dot.
+pub fn default_off_ids(chain: &WrapperChain) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    collect_default_off(&chain.conditions, CONDITION_ID_PREFIX, &mut out);
+    out
+}
+
+fn collect_default_off(
+    nodes: &[CondNode],
+    prefix: &str,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for (index, node) in nodes.iter().enumerate() {
+        let id = format!("{prefix}{index}");
+        match node {
+            CondNode::Leaf(leaf) => {
+                if leaf.flag == Some(FlagKind::AlwaysFalse) {
+                    out.insert(id);
+                }
+            }
+            CondNode::Group { inner, .. } => {
+                collect_default_off(inner, &format!("{id}."), out);
+            }
+        }
+    }
+}
 
 /// The tree with the branches the reader switched off removed. Ids are the
 /// positions in the *original* tree, so a switch keeps meaning the same node
@@ -736,9 +776,14 @@ fn render_inner(
     };
 
     // The SQL comes from the switched-on branches only; the chain keeps the
-    // whole tree so the page can still list what the reader switched off.
+    // whole tree so the page can still list what the reader switched off. A
+    // `false` condition prefix starts its row off (the reference's
+    // `defaultEnabled = false`), so its ids join the switched-off set instead
+    // of the leaf being dropped at parse time.
     let mut effective = chain.clone();
-    effective.conditions = filter_disabled(&chain.conditions, CONDITION_ID_PREFIX, disabled);
+    let mut switched_off = default_off_ids(&chain);
+    switched_off.extend(disabled.iter().cloned());
+    effective.conditions = filter_disabled(&chain.conditions, CONDITION_ID_PREFIX, &switched_off);
 
     let sql = match (confidence, chain.kind) {
         (Confidence::Unresolved, _) => None,
@@ -1383,7 +1428,6 @@ fn parse_calls(
                 if let Some(op) = op_of(name) {
                     match parse_leaf(op, &call.args, *pending, ctx) {
                         LeafOutcome::Node(node) => nodes.push(CondNode::Leaf(node)),
-                        LeafOutcome::Skip => {}
                         LeafOutcome::Failed => {}
                     }
                 } else if STRUCTURAL_METHODS.contains(&name) {
@@ -3082,7 +3126,6 @@ fn op_of(name: &str) -> Option<Op> {
 
 enum LeafOutcome {
     Node(Condition),
-    Skip,
     Failed,
 }
 
@@ -3095,12 +3138,20 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
         _ => 2,
     };
 
-    // Conditional form `eq(boolean condition, column, value)`: skip when false.
+    // Conditional form `eq(boolean condition, column, value)`: the condition is
+    // kept either way, `false` included.
     //
-    // The prefix is decided by [`condition_flag`], not by `parse_bool`: the
-    // reference's `analyzeFlag` accepts a runtime boolean expression too
-    // (`eq(StringUtils.hasText(x), User::getStatus, "A")`). Its value is
-    // unknown, so the condition renders as if it held and the result says so.
+    // The reference's `analyzeFlag` does not drop a `false` condition: the row
+    // stays in the list with `defaultEnabled = false` (`flagSource != "false"`),
+    // so the reader still sees that a condition was written and skipped. The
+    // same `AlwaysFalse` flag is what [`default_off_ids`] turns into "not
+    // rendered", which is why the statement — and the parameter list — stay
+    // exactly as they were when the parser dropped the call.
+    //
+    // The prefix is decided by [`condition_flag`], not by `parse_bool`: it also
+    // accepts a runtime boolean expression (`eq(StringUtils.hasText(x),
+    // User::getStatus, "A")`). Its value is unknown, so the condition renders
+    // as if it held and the result says so.
     // Arity is the guard — one argument more than the method's own shape.
     let mut args: &[String] = raw_args;
     let mut flag: Option<FlagKind> = None;
@@ -3110,7 +3161,6 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
             .first()
             .and_then(|a| condition_flag(a, FlagOwner::Condition))
         {
-            Some(FlagKind::AlwaysFalse) => return LeafOutcome::Skip,
             Some(kind) => {
                 if kind == FlagKind::Runtime {
                     ctx.partial = true;
@@ -3148,21 +3198,26 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
         .skip(1)
         .map(|a| parse_value_in(a, ctx))
         .collect();
+    // A condition the `false` prefix switches off never reaches the statement,
+    // so its values must not degrade the result: reporting `wrapper.param_value`
+    // for a `?` the SQL does not contain would describe a placeholder that is
+    // not there. The values are still parsed — the row's label shows them.
+    let switched_off = flag == Some(FlagKind::AlwaysFalse);
     for v in &values {
-        if v.is_param() {
+        if v.is_param() && !switched_off {
             ctx.partial = true;
             push_key(ctx, "wrapper.param_value");
         }
     }
 
     match op {
-        Op::Between | Op::NotBetween if values.len() != 2 => {
+        Op::Between | Op::NotBetween if values.len() != 2 && !switched_off => {
             ctx.partial = true;
             push_key(ctx, "wrapper.between_arity");
             ctx.notes
                 .push("between needs exactly two values".to_string());
         }
-        Op::In | Op::NotIn if values.is_empty() => {
+        Op::In | Op::NotIn if values.is_empty() && !switched_off => {
             ctx.partial = true;
             push_key(ctx, "wrapper.empty_in");
             ctx.notes
@@ -5587,8 +5642,10 @@ mod tests {
         assert_eq!(leaf.flag, None);
     }
 
-    /// The literal prefix keeps its fixed meaning: `true` renders, `false`
-    /// never reaches the statement.
+    /// The literal prefix keeps its fixed meaning: `true` renders, a `false`
+    /// one never reaches the statement — but its row stays in the tree so the
+    /// page can list it as a skipped condition (the reference's
+    /// `defaultEnabled = flagSource != "false"`).
     #[test]
     fn a_literal_boolean_prefix_keeps_its_fixed_meaning() {
         let out = render(
@@ -5612,10 +5669,56 @@ mod tests {
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user")
         );
-        assert!(
-            out.chain.conditions.is_empty(),
-            "{:?}",
-            out.chain.conditions
+        assert_eq!(
+            out.chain.conditions,
+            vec![CondNode::Leaf(Condition {
+                connector: Connector::And,
+                op: Op::Eq,
+                column: "status".to_string(),
+                values: vec![Value::Str("A".to_string())],
+                flag: Some(FlagKind::AlwaysFalse),
+                flag_source: Some("false".to_string()),
+            })]
+        );
+        assert!(param_sources(&out.chain.conditions).is_empty());
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    /// A `false` prefix is a *row*, not a condition: the statement keeps only
+    /// the branches that can hold, and the skipped one contributes no `?`.
+    #[test]
+    fn an_always_false_condition_contributes_no_parameter() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(false, User::getAge, 18).eq(true, User::getStatus, "A").eq(User::getName, name)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = out.sql.as_deref().map(one_line).expect("SQL");
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE status = 'A' AND name = ?"
+        );
+        // The skipped `18` is not a parameter and not a placeholder.
+        assert_eq!(out.params, vec!["name".to_string()], "{out:?}");
+        assert_eq!(sql.matches('?').count(), out.params.len());
+        // All three rows are still there, in written order, with their flags.
+        let flags: Vec<(String, Option<FlagKind>)> = out
+            .chain
+            .conditions
+            .iter()
+            .map(|node| match node {
+                CondNode::Leaf(leaf) => (leaf.column.clone(), leaf.flag),
+                CondNode::Group { .. } => panic!("expected leaves: {:?}", out.chain.conditions),
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("age".to_string(), Some(FlagKind::AlwaysFalse)),
+                ("status".to_string(), Some(FlagKind::AlwaysTrue)),
+                ("name".to_string(), None),
+            ]
         );
     }
 
