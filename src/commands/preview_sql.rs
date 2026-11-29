@@ -570,8 +570,13 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
 enum Projection {
     /// The class was read; `fully_declared` is false when the table or a column
     /// came from MyBatis-Plus defaults, which makes the render `partial`.
+    ///
+    /// `columns` is boxed: the projection carries the entity's columns, the
+    /// joined entities, the unread ancestors and the intercepts (about 320
+    /// bytes), so inlining it would size this enum — and `Input` with it —
+    /// after its rarest case.
     Read {
-        columns: EntityColumns,
+        columns: Box<EntityColumns>,
         fully_declared: bool,
         /// Ancestors the class extends but whose source the project index could
         /// not supply (a base class in a jar, a second-party package, a name the
@@ -602,7 +607,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                 // table name for the join clause. A class the project cannot
                 // resolve is simply absent from the list; the renderer then
                 // refuses with the class named, rather than guessing a table.
-                let mut columns = columns;
+                let mut columns = *columns;
                 for joined in sources::wrapper_join_classes(text) {
                     if joined == class || columns.find(&joined).is_some() {
                         continue;
@@ -612,7 +617,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                         ..
                     } = read_class_chain(ctx, &joined)
                     {
-                        columns = columns.with_related(joined_columns);
+                        columns = columns.with_related(*joined_columns);
                     }
                 }
                 // The switch and the logic-delete value are settings, not
@@ -621,7 +626,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                 apply_entity_intercepts(&mut columns);
                 Projection::Read {
                     fully_declared,
-                    columns,
+                    columns: Box::new(columns),
                     unread_parents,
                 }
             }
@@ -704,7 +709,7 @@ fn read_class_chain(ctx: &Invocation, class: &str) -> Projection {
     columns.unread_parents = unread_parents.clone();
     Projection::Read {
         fully_declared: model.fully_declared(),
-        columns,
+        columns: Box::new(columns),
         unread_parents,
     }
 }
@@ -1072,7 +1077,7 @@ fn wrapper_model(
             model.source = label.to_string();
             let context = workbench::WrapperContext {
                 text: text.to_string(),
-                columns: columns.clone(),
+                columns: columns.as_ref().clone(),
                 derived,
             };
             (model, label.to_string(), Some(context))
