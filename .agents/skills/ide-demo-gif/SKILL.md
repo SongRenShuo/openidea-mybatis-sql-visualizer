@@ -177,7 +177,8 @@ python .agents/skills/ide-demo-gif/scripts/deliver.py record/perf/tN.gif --out r
     「输出: MyBatis SQL Visualizer」编辑器页签，且**成功时不自动弹出**（只有失败才 reveal）。
     想录命令输出，得先手动把那个页签点出来。
 12. **预览页签的「性能建议」只是一行文本**，点不开；明细要走 `perf-advice` 命令。
-13. **`preview.presentation` 默认 `dialog`**（ROADMAP 里写的 `tab` 与代码不符）；弹窗里「执行 SQL」恒禁用。
+13. **`preview.presentation` 默认 `dialog`**（宿主在主窗内画的弹窗，不是页签）；弹窗里「执行 SQL」恒禁用。
+    想让片子走页签形态，改设置到 `tab` 再重启 IDE。
 14. **录制期别动工具窗宽度**：宽度一改，页签 x、页内工具栏 x、对话框居中位置全部作废。
 
 ## 素材清单实况（2026-11-30 首次录制）
