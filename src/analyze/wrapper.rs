@@ -3156,26 +3156,22 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     let mut args: &[String] = raw_args;
     let mut flag: Option<FlagKind> = None;
     let mut flag_source: Option<String> = None;
-    if args.len() > base {
-        match args
+    if args.len() > base
+        && let Some(kind) = args
             .first()
             .and_then(|a| condition_flag(a, FlagOwner::Condition))
-        {
-            Some(kind) => {
-                if kind == FlagKind::Runtime {
-                    ctx.partial = true;
-                    push_key(ctx, "wrapper.condition_runtime");
-                    ctx.notes.push(format!(
-                        "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
-                        args[0].trim()
-                    ));
-                }
-                flag = Some(kind);
-                flag_source = Some(args[0].trim().to_string());
-                args = &args[1..];
-            }
-            None => {}
+    {
+        if kind == FlagKind::Runtime {
+            ctx.partial = true;
+            push_key(ctx, "wrapper.condition_runtime");
+            ctx.notes.push(format!(
+                "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
+                args[0].trim()
+            ));
         }
+        flag = Some(kind);
+        flag_source = Some(args[0].trim().to_string());
+        args = &args[1..];
     }
 
     let column = match args.first() {
