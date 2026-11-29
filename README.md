@@ -15,8 +15,6 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 - Gitee：https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer
 - GitHub：https://github.com/SongRenShuo/mybatis-plus-sql-visualizer
 
-用着顺手的话，留一条真实评价比什么都管用：[JetBrains Marketplace 评分](https://plugins.jetbrains.com/plugin/33633-mybatis-sql-visualizer/reviews)。
-
 两个版本的渲染引擎是同一份：引擎不复制进本仓，只钉版本与 sha256（`engine/ENGINE_VERSION`），由 `process:java` 启动，两边对「一条语句是什么意思」给出同样的结论。引擎起不来或版本对不上时自动降级为纯文本模式并在界面明示。本仓只做 OpenIDEA 平台侧的事——界面对接、索引、捕获通道、MCP。
 
 ## 能解决什么问题
