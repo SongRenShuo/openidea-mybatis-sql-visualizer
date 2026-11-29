@@ -476,7 +476,7 @@ fn annotation_by_class(
     method: Option<&str>,
     caret: Option<usize>,
 ) -> Result<Input, CliError> {
-    let path = resolve_class_path(ctx, class).ok_or_else(|| {
+    let path = resolve_class_path(ctx, class, None).ok_or_else(|| {
         CliError::new(
             KEY_ANNOTATION_CLASS_UNKNOWN,
             format!("{class}: no Java class of that name is in the project index"),
@@ -492,19 +492,125 @@ fn annotation_by_class(
 }
 
 /// The first indexed class of that name, as a readable Java path.
-fn resolve_class_path(ctx: &Invocation, class: &str) -> Option<String> {
+///
+/// `hint` is the file the name was written in. A multi-module workspace declares
+/// the same simple name once per module — the demo project alone has six
+/// `User` classes — and the index returns them in score order, so taking the
+/// first one silently renders against another module's table and columns. The
+/// hint picks the class the compiler would pick (see [`prefer_candidate`]).
+fn resolve_class_path(ctx: &Invocation, class: &str, hint: Option<&ClassHint>) -> Option<String> {
     let project = common::project(ctx).ok()?;
     let simple = entity::simple_name(class);
     let qualified = format!(".{simple}");
     let symbols = project.symbols(&simple, 50).ok()?;
-    symbols
+    let candidates: Vec<String> = symbols
         .iter()
         .filter(|symbol| symbol.kind.eq_ignore_ascii_case("class"))
         .filter(|symbol| {
             symbol.name == simple || symbol.name == class || symbol.name.ends_with(&qualified)
         })
         .map(|symbol| symbol.location.path.clone())
-        .find(|path| path.to_ascii_lowercase().ends_with(".java"))
+        .filter(|path| path.to_ascii_lowercase().ends_with(".java"))
+        .collect();
+    match candidates.len() {
+        0 => None,
+        1 => candidates.into_iter().next(),
+        _ => {
+            let pick = prefer_candidate(&candidates, &simple, hint).unwrap_or(0);
+            candidates.into_iter().nth(pick)
+        }
+    }
+}
+
+/// Where a class name was written: the file whose imports decide *which* class
+/// of that name is meant.
+struct ClassHint {
+    path: String,
+    text: String,
+}
+
+impl ClassHint {
+    /// Reads the hint file; an unreadable file is simply no hint.
+    fn read(ctx: &Invocation, path: &str) -> Option<Self> {
+        if !path.to_ascii_lowercase().ends_with(".java") {
+            return None;
+        }
+        common::read_file(ctx, path).ok().map(|text| Self {
+            path: path.to_string(),
+            text,
+        })
+    }
+}
+
+/// Picks the candidate the referencing file means, or `None` when nothing tells
+/// them apart.
+///
+/// Order: an explicit `import a.b.C;` beats everything (it is what the compiler
+/// resolves), then the class living in the same directory (same package), then
+/// the one sharing the most leading directories (same module). A tie stays a
+/// tie: the caller then keeps the index's own order instead of inventing a
+/// preference.
+fn prefer_candidate(paths: &[String], simple: &str, hint: Option<&ClassHint>) -> Option<usize> {
+    let hint = hint?;
+    if let Some(imported) = imported_class(&hint.text, simple) {
+        let needle = format!("{}.java", imported.replace('.', "/"));
+        let needle = normalize_path(&needle);
+        if let Some(index) = paths
+            .iter()
+            .position(|path| normalize_path(path).ends_with(&needle))
+        {
+            return Some(index);
+        }
+    }
+    let dir = parent_dir(&hint.path);
+    if let Some(index) = paths.iter().position(|path| parent_dir(path) == dir) {
+        return Some(index);
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (index, path) in paths.iter().enumerate() {
+        let score = shared_dir_prefix(&dir, &parent_dir(path));
+        if score > 0 && best.is_none_or(|(top, _)| score > top) {
+            best = Some((score, index));
+        }
+    }
+    best.map(|(_, index)| index)
+}
+
+/// The fully-qualified name `text` imports `simple` from (`import a.b.C;`).
+///
+/// Wildcard imports are skipped: `import a.b.*;` cannot say which `C` is meant,
+/// and the caller's next tier (same package, same module) is a better answer
+/// than a guess.
+fn imported_class(text: &str, simple: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("import ")?.trim();
+        let rest = rest.trim_end_matches(';').trim();
+        if rest.starts_with("static ") || rest.ends_with(".*") {
+            return None;
+        }
+        (entity::simple_name(rest) == simple).then(|| rest.to_string())
+    })
+}
+
+/// Lower-cased path with one separator, for suffix and prefix comparison.
+fn normalize_path(path: &str) -> String {
+    path.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn parent_dir(path: &str) -> String {
+    let normalized = normalize_path(path);
+    normalized
+        .rsplit_once('/')
+        .map(|(dir, _)| dir.to_string())
+        .unwrap_or_default()
+}
+
+/// How many leading directories two paths share.
+fn shared_dir_prefix(left: &str, right: &str) -> usize {
+    left.split('/')
+        .zip(right.split('/'))
+        .take_while(|(a, b)| a == b)
+        .count()
 }
 
 /// Text from a selection or inline argument: content decides.
@@ -595,8 +701,13 @@ enum Projection {
 /// The wrapper route: read the entity class, then let the renderer decide.
 fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input {
     let class = sources::wrapper_entity_class(text);
+    // The file the chain was written in decides which `User` is meant; without
+    // a readable file the lookup keeps the index order it always had.
+    let hint = source
+        .as_deref()
+        .and_then(|path| ClassHint::read(ctx, path));
     let projection = match class.as_deref() {
-        Some(class) => match read_class_chain(ctx, class) {
+        Some(class) => match read_class_chain(ctx, class, hint.as_ref()) {
             Projection::Read {
                 columns,
                 fully_declared,
@@ -615,7 +726,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                     if let Projection::Read {
                         columns: joined_columns,
                         ..
-                    } = read_class_chain(ctx, &joined)
+                    } = read_class_chain(ctx, &joined, hint.as_ref())
                     {
                         columns = columns.with_related(*joined_columns);
                     }
@@ -663,11 +774,20 @@ const MAX_PARENT_LEVELS: usize = 8;
 ///
 /// This is also the per-entity projection MPJ joins need; it never recurses
 /// into `leftJoin(Car.class, …)`, which is the caller's fan-out.
-fn read_class_chain(ctx: &Invocation, class: &str) -> Projection {
+///
+/// `hint` is the file the chain was written in: it decides which `User` is meant
+/// when several modules declare one. Each level becomes the hint for its own
+/// parent, so `BaseEntity` resolves inside the package that declares the class
+/// extending it rather than the first one the index lists.
+fn read_class_chain(ctx: &Invocation, class: &str, hint: Option<&ClassHint>) -> Projection {
     let mut texts: Vec<String> = Vec::new();
     let mut unread_parents: Vec<String> = Vec::new();
     let mut visited: BTreeSet<String> = BTreeSet::new();
     let mut current = Some(class.to_string());
+    let mut level_hint: Option<ClassHint> = hint.map(|hint| ClassHint {
+        path: hint.path.clone(),
+        text: hint.text.clone(),
+    });
     while let Some(name) = current {
         let simple = entity::simple_name(&name);
         if !visited.insert(simple.clone()) {
@@ -678,7 +798,7 @@ fn read_class_chain(ctx: &Invocation, class: &str) -> Projection {
             unread_parents.push(simple);
             break;
         }
-        let Some(path) = resolve_class_path(ctx, &name) else {
+        let Some(path) = resolve_class_path(ctx, &name, level_hint.as_ref()) else {
             // The first class missing is the whole projection missing; an
             // ancestor missing leaves the rest of the chain readable.
             if texts.is_empty() {
@@ -695,6 +815,11 @@ fn read_class_chain(ctx: &Invocation, class: &str) -> Projection {
             break;
         };
         current = entity::superclass_of(&java);
+        // The body just read is the hint for the class it extends.
+        level_hint = Some(ClassHint {
+            path: path.clone(),
+            text: java.clone(),
+        });
         texts.push(java);
     }
 
@@ -1757,6 +1882,97 @@ public class User {
                 model["sql"],
                 "SELECT * FROM sys_user
 WHERE status = 'A'"
+            );
+        });
+    }
+
+    /// A service class in module `a` that imports module `b`'s entity, while the
+    /// index lists module `c`'s same-named entity first — the shape that made the
+    /// real demo project render `sys_user` for a chain written against `user`.
+    const SERVICE_IMPORTING_USER: &str = r#"package a;
+
+import b.entity.User;
+
+public class UserServiceImpl {
+    public java.util.List<User> listByUsername(String name) {
+        return mapper.selectList(new LambdaQueryWrapper<User>().eq(User::getUsername, name));
+    }
+}
+"#;
+
+    const USER_OF_MODULE_B: &str = r#"package b.entity;
+
+@TableName("user_b")
+public class User {
+    @TableField("username")
+    private String username;
+}
+"#;
+
+    const USER_OF_MODULE_C: &str = r#"package c.entity;
+
+@TableName("user_c")
+public class User {
+    private Integer age;
+}
+"#;
+
+    #[test]
+    fn a_wrapper_chain_reads_the_entity_its_file_imports_not_the_first_namesake() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/a/UserServiceImpl.java", SERVICE_IMPORTING_USER);
+            host.add_file("/project/b/entity/User.java", USER_OF_MODULE_B);
+            host.add_file("/project/c/entity/User.java", USER_OF_MODULE_C);
+            // The wrong one first: the index's own order must not decide.
+            host.set_symbols(
+                "/project",
+                vec![
+                    symbol_of("User", "/project/c/entity/User.java"),
+                    symbol_of("User", "/project/b/entity/User.java"),
+                ],
+            );
+            run(&host.invocation(), Some("/project/a/UserServiceImpl.java")).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(
+                model["sql"],
+                "SELECT * FROM user_b
+WHERE username = ?",
+                "{model}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_namesake_in_the_same_package_wins_without_an_import() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/b/entity/User.java", USER_OF_MODULE_B);
+            host.add_file(
+                "/project/b/entity/UserServiceImpl.java",
+                &SERVICE_IMPORTING_USER.replace("import b.entity.User;\n\n", ""),
+            );
+            host.add_file("/project/c/entity/User.java", USER_OF_MODULE_C);
+            host.set_symbols(
+                "/project",
+                vec![
+                    symbol_of("User", "/project/c/entity/User.java"),
+                    symbol_of("User", "/project/b/entity/User.java"),
+                ],
+            );
+            run(
+                &host.invocation(),
+                Some("/project/b/entity/UserServiceImpl.java"),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(
+                model["sql"],
+                "SELECT * FROM user_b
+WHERE username = ?",
+                "{model}"
             );
         });
     }
