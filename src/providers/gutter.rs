@@ -29,6 +29,9 @@
 //! `docs/registration/L35a.md`); without the declaration the host never calls
 //! this function.
 
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use openidea_plugin::language_features::{Document, GutterAction, LanguageFeatures};
 
 /// The command a button runs (matches `[[contributes.commands]] id`).
@@ -58,6 +61,31 @@ pub const MAPPER_XML_SETTING: &str = "ui.gutter.mapperXml";
 
 impl LanguageFeatures for crate::Main {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        // A complete scan is memoised: the host's `gutter-actions` budget is
+        // 50 ms soft / 500 ms hard and a soft timeout **drops** the result
+        // (T-D305 §3). With the scan already in the memo, the next request for
+        // the same document version answers O(1) instead of scanning again.
+        let key = MemoKey {
+            path: doc.path.clone(),
+            version: doc.version,
+            len: doc.text.len(),
+            annotations: super::setting_on(ANNOTATION_SETTING),
+            wrappers: super::setting_on(WRAPPER_SETTING),
+            mapper_xml: super::setting_on(MAPPER_XML_SETTING),
+            chinese: crate::i18n::is_chinese(),
+        };
+        if let Some(actions) = memo_get(&key) {
+            return actions;
+        }
+        let actions = Arc::new(self.scan(doc));
+        memo_put(key, &actions);
+        (*actions).clone()
+    }
+}
+
+impl crate::Main {
+    /// The uncached scan (the memo's value side).
+    fn scan(&self, doc: &Document) -> Vec<GutterAction> {
         if doc.language == "java" || super::is_java(&doc.path) {
             // Whole-document prefilter before any other work: neither Java
             // source can fire without an `@` or the wrapper class suffix, so a
@@ -79,6 +107,58 @@ impl LanguageFeatures for crate::Main {
             return Vec::new();
         }
         xml_actions(&doc.path, &doc.text, &super::gutter_tooltips())
+    }
+}
+
+/// The identity of one complete scan.
+///
+/// `version` is the host's document version, so an edit invalidates the entry;
+/// the three booleans are the group switches and `chinese` keeps a UI-language
+/// flip from returning tooltips in the old language. `len` is a cheap guard for
+/// a host that hands over a new text without bumping the version: a different
+/// length can never be the same document.
+#[derive(Clone, PartialEq, Eq)]
+struct MemoKey {
+    path: String,
+    version: u64,
+    len: usize,
+    annotations: bool,
+    wrappers: bool,
+    mapper_xml: bool,
+    chinese: bool,
+}
+
+/// How many scans are kept. Eight covers the editors a user has open at once
+/// without letting the cache grow with the project.
+const MEMO_CAPACITY: usize = 8;
+
+fn memo() -> &'static Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>> {
+    static MEMO: OnceLock<Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// The cached actions for `key`, moved to the front so the list stays
+/// most-recent-first.
+fn memo_get(key: &MemoKey) -> Option<Vec<GutterAction>> {
+    let mut entries = memo().lock().ok()?;
+    let index = entries.iter().position(|(known, _)| known == key)?;
+    let (_, actions) = entries.remove(index)?;
+    let out = (*actions).clone();
+    entries.push_front((key.clone(), actions));
+    Some(out)
+}
+
+/// Stores `actions` for `key`, evicting the oldest entry over capacity.
+fn memo_put(key: MemoKey, actions: &Arc<Vec<GutterAction>>) {
+    let Ok(mut entries) = memo().lock() else {
+        return;
+    };
+    if let Some(index) = entries.iter().position(|(known, _)| *known == key) {
+        entries.remove(index);
+    }
+    entries.push_front((key, Arc::clone(actions)));
+    while entries.len() > MEMO_CAPACITY {
+        entries.pop_back();
     }
 }
 
@@ -488,6 +568,35 @@ interface M {
         // And it still says nothing about a Java file that has neither source.
         let plain = main.gutter_actions(&java_doc("package a;\nclass A {}\n"));
         assert!(plain.is_empty());
+    }
+
+    #[test]
+    fn providers_gutter_reuses_a_scan_until_the_version_changes() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let mut main = crate::Main;
+        // Same length on purpose: only the annotation's offset differs, so a
+        // memo hit and a fresh scan are distinguishable by the argument.
+        let first = "package a;\ninterface M {\n    @Select(\"select 1\")\n    Object a();\n}\n";
+        let moved = "package a;\ninterface M {\n        @Select(\"select 1\")\nObject a();\n}\n";
+        assert_eq!(
+            first.len(),
+            moved.len(),
+            "the fixture relies on equal length"
+        );
+        let doc = |text: &str, version: u64| Document {
+            path: "/project/MemoMapper.java".to_string(),
+            language: "java".to_string(),
+            version,
+            text: text.to_string(),
+        };
+        let original = main.gutter_actions(&doc(first, 10));
+        assert_eq!(original.len(), 1, "{original:?}");
+        // Same path, version and length: the memo answers, so the stale text is
+        // not scanned. (`version` is the host's invalidation signal.)
+        assert_eq!(main.gutter_actions(&doc(moved, 10)), original);
+        // A new version re-scans and the argument follows the new offset.
+        let rescanned = main.gutter_actions(&doc(moved, 11));
+        assert_ne!(rescanned[0].argument, original[0].argument);
     }
 
     #[test]
