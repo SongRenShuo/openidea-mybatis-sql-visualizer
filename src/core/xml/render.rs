@@ -4,7 +4,9 @@
 //! with a single space (`StringJoiner(" ")`), the final SQL is trimmed at both
 //! ends, and a `<trim>` body keeps its own literal whitespace (only the
 //! `prefix`/`suffix` step removes the overridden prefix/suffix). Nothing is
-//! re-formatted or squeezed beyond that.
+//! re-formatted or squeezed beyond that, except that whitespace-only lines the
+//! template left behind (a skipped `<if>` and the like) are dropped at the
+//! exit — see [`strip_blank_lines`].
 //!
 //! `${...}` tokens are substituted during the walk (`ew.*` fragments are
 //! spliced verbatim; every other expression goes through the restricted OGNL
@@ -220,7 +222,122 @@ fn rewrite_name(content: &str, name: &str, replacement: &str) -> Option<String> 
 pub fn render_tree(node: &SqlNode, ctx: &mut RenderCtx) -> String {
     let mut root = RootSink { buf: String::new() };
     render_node(node, ctx, &mut root, "");
-    root.buf.trim().to_string()
+    strip_blank_lines(root.buf.trim())
+}
+
+/// Where the line scanner is when it reaches a newline.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LexState {
+    Normal,
+    SingleQuote,
+    DoubleQuote,
+    Backtick,
+    LineComment,
+    BlockComment,
+}
+
+/// Drops lines that carry nothing but whitespace, unless they sit inside a
+/// string literal or a comment (T-D305 §1).
+///
+/// MBG-style templates put every `<if>` / `<where>` / `<foreach>` on its own
+/// line, so a branch that renders nothing leaves its indentation behind and the
+/// rendered SQL grows blank lines between the real clauses. The cleanup is
+/// line-based but literal-aware: a blank line inside `'…'`, `"…"`, `` `…` ``,
+/// a `--` / `#` comment or a `/* … */` block is kept, because removing it would
+/// change the SQL (a string value) or the comment block. Only whitespace is
+/// removed; no other character is moved or rewritten.
+fn strip_blank_lines(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut line = String::new();
+    let mut state = LexState::Normal;
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            let keep = state != LexState::Normal || !line.trim().is_empty();
+            if keep {
+                out.push_str(&line);
+                out.push('\n');
+            }
+            line.clear();
+            if state == LexState::LineComment {
+                state = LexState::Normal;
+            }
+            continue;
+        }
+        match state {
+            LexState::Normal => match c {
+                '\'' => {
+                    state = LexState::SingleQuote;
+                    line.push(c);
+                }
+                '"' => {
+                    state = LexState::DoubleQuote;
+                    line.push(c);
+                }
+                '`' => {
+                    state = LexState::Backtick;
+                    line.push(c);
+                }
+                // `#{…}` is a MyBatis placeholder, not a comment.
+                '#' if chars.peek() != Some(&'{') => {
+                    state = LexState::LineComment;
+                    line.push(c);
+                }
+                '-' if chars.peek() == Some(&'-') => {
+                    line.push(c);
+                    line.push(chars.next().unwrap_or('-'));
+                    state = LexState::LineComment;
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    line.push(c);
+                    line.push(chars.next().unwrap_or('*'));
+                    state = LexState::BlockComment;
+                }
+                _ => line.push(c),
+            },
+            LexState::SingleQuote | LexState::DoubleQuote => {
+                line.push(c);
+                let quote = if state == LexState::SingleQuote {
+                    '\''
+                } else {
+                    '"'
+                };
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        line.push(escaped);
+                    }
+                } else if c == quote {
+                    if chars.peek() == Some(&quote) {
+                        line.push(chars.next().unwrap_or(quote));
+                    } else {
+                        state = LexState::Normal;
+                    }
+                }
+            }
+            LexState::Backtick => {
+                line.push(c);
+                if c == '`' {
+                    if chars.peek() == Some(&'`') {
+                        line.push(chars.next().unwrap_or('`'));
+                    } else {
+                        state = LexState::Normal;
+                    }
+                }
+            }
+            LexState::LineComment => line.push(c),
+            LexState::BlockComment => {
+                line.push(c);
+                if c == '*' && chars.peek() == Some(&'/') {
+                    line.push(chars.next().unwrap_or('/'));
+                    state = LexState::Normal;
+                }
+            }
+        }
+    }
+    if !line.trim().is_empty() || state != LexState::Normal {
+        out.push_str(&line);
+    }
+    out
 }
 
 /// The id of a condition node: its position in the tree, dotted.
@@ -1139,6 +1256,51 @@ mod tests {
         let mut ctx = RenderCtx::new(&json!({}));
         ctx.conditions = map;
         assert_eq!(render_tree(&node, &mut ctx), "A");
+    }
+
+    // Blank-line cleanup (T-D305 §1) ---------------------------------------
+
+    #[test]
+    fn blank_lines_left_by_unexpanded_branches_are_dropped() {
+        // MBG puts every element on its own line, so a branch that renders
+        // nothing leaves its indentation behind: the render used to keep
+        // `\n     \n` between `FROM user` and `order by id`.
+        let body = "\n    SELECT * FROM user\n    <where>\n      <if test=\"id != null\">\n        AND id = #{id}\n      </if>\n      <if test=\"name != null\">\n        AND name = #{name}\n      </if>\n    </where>\n    order by id\n  ";
+        let (sql, _, _) = render(body, json!({}));
+        assert_eq!(sql, "SELECT * FROM user\n    order by id");
+        assert!(!sql.lines().any(|line| line.trim().is_empty()));
+    }
+
+    #[test]
+    fn an_empty_foreach_leaves_no_blank_line() {
+        let body = "\n    SELECT * FROM t WHERE 1 = 1\n    <if test=\"ids != null\">\n      AND id IN\n      <foreach collection=\"ids\" item=\"id\" open=\"(\" separator=\",\" close=\")\">\n        #{id}\n      </foreach>\n    </if>\n    order by id\n  ";
+        let (sql, _, ctx) = render(body, json!({"ids": []}));
+        assert!(
+            !ctx.partial,
+            "an empty (not null) collection is not partial"
+        );
+        let lines: Vec<&str> = sql.lines().collect();
+        assert_eq!(lines.len(), 3, "no blank line survives: {sql:?}");
+        assert_eq!(lines[1].trim(), "AND id IN");
+        assert_eq!(lines[2], "    order by id");
+    }
+
+    #[test]
+    fn a_blank_line_inside_a_multiline_string_literal_survives() {
+        // The empty line between the two newlines sits inside `'…'`; dropping
+        // it would change the bound value.
+        let (sql, _, _) = render("SELECT 'a\n\nb' AS s\n\nFROM t", json!({}));
+        assert_eq!(sql, "SELECT 'a\n\nb' AS s\nFROM t");
+    }
+
+    #[test]
+    fn blank_lines_inside_comments_survive_while_outer_ones_go() {
+        let (sql, _, _) = render("SELECT 1 /* first\n\nsecond */\n\nFROM t", json!({}));
+        assert_eq!(sql, "SELECT 1 /* first\n\nsecond */\nFROM t");
+        // A `--` block keeps its lines verbatim; only the blank line after it
+        // is dropped.
+        let (sql, _, _) = render("-- reason: unsupported\nSELECT 1\n\nFROM t", json!({}));
+        assert_eq!(sql, "-- reason: unsupported\nSELECT 1\nFROM t");
     }
 
     #[test]
