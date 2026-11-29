@@ -5511,6 +5511,50 @@ mod tests {
         assert_eq!(field_from_getter("getURL"), "URL");
     }
 
+    /// 验收回归（2026-11-29 真机夹具）：与 `null` 比较的首参在一元方法上
+    /// 同样要被识别成条件前缀，而不是被当成列名。`isNull` 自己的形状只吃一个
+    /// 参数，因此两个实参里的第一个只能是条件。
+    #[test]
+    fn a_null_comparison_prefix_on_a_unary_method_is_stripped() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().isNull(name == null, User::getName)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE name IS NULL")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    /// 同一夹具的另一形态：逻辑与（`a != null && !a.isEmpty()`）作首参。
+    #[test]
+    fn a_logical_and_prefix_is_stripped() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(name != null && !name.isEmpty(), User::getName, name)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE name = ?")
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.condition_runtime".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
     #[test]
     fn in_with_a_list_literal_is_not_guessed_and_becomes_a_param() {
         // `Arrays.asList(...)` is not a literal we evaluate — it is a `?`.
