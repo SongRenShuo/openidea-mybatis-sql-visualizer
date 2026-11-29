@@ -565,7 +565,15 @@ impl DocumentIndexer for crate::Main {
         // `nav.showLineMarkers` off: publish no gutter markers. The setting is
         // read at index time, so it applies to files indexed after the change
         // (the settings page already says a reopen is needed).
-        if !crate::providers::setting_on(crate::providers::nav::MARKERS_SETTING) {
+        //
+        // `nav.localMarkers` on (the default): also publish none, because the
+        // plugin draws the navigation icons itself from the current document
+        // (`providers::gutter`) and the host's markers would duplicate them.
+        // Every other edge — definitions, references, aliases — is published as
+        // before, so `definition` and the host's own navigation keep working.
+        if !crate::providers::setting_on(crate::providers::nav::MARKERS_SETTING)
+            || crate::providers::nav::local_markers()
+        {
             edges.markers.clear();
         }
         edges
@@ -623,12 +631,23 @@ public interface UserMapper {
             symbols: Vec::new(),
         };
         let mut plugin = crate::Main;
+        // `nav.localMarkers` is on by default and the plugin draws the icons
+        // itself, so the host's markers are withheld on purpose.
+        assert!(
+            crate::indexer::DocumentIndexer::index(&mut plugin, &document)
+                .markers
+                .is_empty(),
+            "nav.localMarkers 默认开启：本机绘制图标，不发布宿主标记"
+        );
+        // With the local icons off, the host's markers come back…
+        host.set_setting(crate::providers::nav::LOCAL_MARKERS_SETTING, "false");
         assert!(
             !crate::indexer::DocumentIndexer::index(&mut plugin, &document)
                 .markers
                 .is_empty(),
-            "on by default"
+            "回退宿主导航图"
         );
+        // …and `nav.showLineMarkers` still clears them.
         host.set_setting(crate::providers::nav::MARKERS_SETTING, "false");
         assert!(
             crate::indexer::DocumentIndexer::index(&mut plugin, &document)
@@ -774,6 +793,10 @@ public interface UserMapper {
                 .iter()
                 .any(|anchor| anchor.key == "java:com.acme.UserMapper#findById"),
             "the method definition is still published"
+        );
+        assert!(
+            edges.markers.is_empty(),
+            "`nav.localMarkers` draws the icons itself, so no host markers"
         );
         let java = java_methods();
         let hit = java

@@ -1,6 +1,7 @@
-//! `definition` for mapper XML and Java (T3-2); the gutter markers are the
-//! document indexer's (`indexer::build_edges` → `Edges.markers`, drawn by the
-//! host from its own graph).
+//! `definition` for mapper XML and Java (T3-2). The gutter icons are drawn by
+//! the plugin itself (`providers::gutter`) while `nav.localMarkers` is on — the
+//! default; with it off they are the document indexer's (`Edges.markers`),
+//! which the host draws from its own graph once the counterpart file is indexed.
 //!
 //! A document answers inside the editing budget, so it never searches the
 //! project. Two kinds of answer are on offer:

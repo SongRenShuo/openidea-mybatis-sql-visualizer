@@ -11,6 +11,7 @@
 //! | --- | --- | --- |
 //! | `nav.enabled` | `true` | `definition` (Ctrl+B) |
 //! | `nav.showLineMarkers` | `true` | gutter markers, read while indexing: the markers are the document indexer's `Edges.markers`, drawn by the host |
+//! | `nav.localMarkers` | `true` | draw the navigation icons from this document's own scan instead of the host's graph; the indexer then publishes no `Edges.markers` (T-D308) |
 //! | `injections.enabled` | `true` | SQL `Injections` inside mapper XML |
 //! | `sql.dialect` | unset | dialect for quote checks in diagnostics |
 //!
@@ -75,6 +76,8 @@ pub(crate) fn gutter_tooltips() -> gutter::Tooltips {
         mapper: crate::i18n::t(gutter::TOOLTIP_KEY),
         wrapper: crate::i18n::t(gutter::WRAPPER_TOOLTIP_KEY),
         annotation: crate::i18n::t(gutter::ANNOTATION_TOOLTIP_KEY),
+        nav_xml: crate::i18n::t(gutter::NAV_XML_TOOLTIP_KEY),
+        nav_java: crate::i18n::t(gutter::NAV_JAVA_TOOLTIP_KEY),
     }
 }
 

@@ -1142,6 +1142,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Preview the SQL of this annotation",
         "预览该注解的 SQL",
     ),
+    // T-D308: the navigation icons beside the preview ones. They say where the
+    // icon jumps — the other side of the mapper pair — not what it renders.
+    (
+        "nav.gutter.xml.tooltip",
+        "Go to the mapper interface / its method",
+        "跳转到 Mapper 接口 / 对应方法",
+    ),
+    (
+        "nav.gutter.java.tooltip",
+        "Go to the Mapper XML statement",
+        "跳转到 Mapper XML 语句",
+    ),
+    (
+        "nav.goto.not_indexed",
+        "The counterpart is not indexed yet; try again in a moment",
+        "对端文件尚未索引完成，稍后再试",
+    ),
+    (
+        "nav.goto.unresolved",
+        "This position names nothing to jump to",
+        "这个位置没有可跳转的目标",
+    ),
     (
         "preview.error.no_input",
         "Nothing to preview: pass a mapper path, `path#statement` or SQL text, or open a file in the editor.",

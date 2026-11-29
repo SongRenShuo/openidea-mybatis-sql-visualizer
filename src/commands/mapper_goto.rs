@@ -1,0 +1,379 @@
+//! `mapper-goto`: the command behind the local navigation icons (T-D308 §1.C).
+//!
+//! The host draws the line markers it resolves from its own graph, and that
+//! graph is only filled once the counterpart file has been indexed — tens of
+//! seconds on a large project (`nav.localMarkers` clears those markers and draws
+//! the icons from the plugin's own scan instead). This command is what the icon
+//! does when clicked: resolve the pair through the in-process indexes and call
+//! `host::open_location`.
+//!
+//! ## Argument matrix
+//!
+//! | argument | what it means |
+//! | --- | --- |
+//! | `<mapper.xml>#<namespace>` | the root `<mapper>` row → the interface type |
+//! | `<mapper.xml>#<namespace>.<id>` | an `<select\|insert\|update\|delete>` row → the interface method |
+//! | `<mapper.xml>#<id>` | the same, with the namespace read from the file |
+//! | `<Mapper.java>@<offset>` | the interface type row or a method row → the XML file / statement |
+//!
+//! Nothing is guessed: an absent target reports that the counterpart is not
+//! indexed yet (or that the position names nothing), never a silent no-op.
+
+use openidea_plugin::{Error, Invocation, Position, host};
+
+use crate::commands::common::{self, CliError};
+use crate::indexer;
+
+/// Matches `[[contributes.commands]] id` in `plugin.toml`.
+pub const ID: &str = "mapper-goto";
+
+/// What the command accepts as `arg` (also the text of a missing-argument error).
+pub const USAGE: &str = "<mapper.xml>#<namespace>[.<statement>] | <Mapper.java>@<byteOffset>";
+
+/// The counterpart file is not in the project index (yet). The indexer feeds it
+/// on project open and on every change, so "later" is a real answer.
+pub const KEY_NOT_INDEXED: &str = "nav.goto.not_indexed";
+
+/// The position resolved to a document, but names neither the interface nor a
+/// statement.
+pub const KEY_UNRESOLVED: &str = "nav.goto.unresolved";
+
+/// Dispatch entry: a hit jumps and says nothing (the editor is the surface); a
+/// miss goes to the Output channel through [`common::fail`].
+pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    match go_to(ctx, arg) {
+        Ok(()) => Ok(None),
+        Err(err) => common::fail(err),
+    }
+}
+
+fn go_to(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
+    let raw = common::required_arg(arg).map_err(|error| {
+        if error.key == common::KEY_MISSING_ARG {
+            common::missing_arg(USAGE)
+        } else {
+            error
+        }
+    })?;
+    if let Some((path, offset)) = split_java_arg(raw) {
+        return from_java(ctx, &path, offset);
+    }
+    if let Some((path, reference)) = split_xml_arg(raw) {
+        return from_xml(ctx, &path, &reference);
+    }
+    Err(CliError::new(
+        KEY_UNRESOLVED,
+        format!("`{raw}` is not `path#statement` or `path@offset`; usage: {USAGE}"),
+    ))
+}
+
+/// `path.java@<offset>`: the argument a Java navigation icon passes.
+fn split_java_arg(arg: &str) -> Option<(String, usize)> {
+    let (path, offset) = arg.rsplit_once('@')?;
+    let path = path.trim();
+    let offset = offset.trim();
+    if path.is_empty() || path.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if !path.to_ascii_lowercase().ends_with(".java") {
+        return None;
+    }
+    if offset.is_empty() || !offset.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    Some((path.to_string(), offset.parse().ok()?))
+}
+
+/// `path.xml#<reference>`: the argument an XML navigation icon passes.
+fn split_xml_arg(arg: &str) -> Option<(String, String)> {
+    let (path, reference) = arg.rsplit_once('#')?;
+    let path = path.trim().strip_prefix('@').unwrap_or(path.trim());
+    let reference = reference.trim();
+    if path.is_empty() || reference.is_empty() || path.chars().any(char::is_whitespace) {
+        return None;
+    }
+    if !path.to_ascii_lowercase().ends_with(".xml") {
+        return None;
+    }
+    Some((path.to_string(), reference.to_string()))
+}
+
+/// The XML side: a statement id (bare or qualified) jumps to the interface
+/// method, the root namespace to the interface type.
+fn from_xml(ctx: &Invocation, path: &str, reference: &str) -> Result<(), CliError> {
+    let text = common::read_file(ctx, path)?;
+    let facts = indexer::index_xml(path, &text);
+    let namespace = facts.namespace.as_ref().map(|named| named.name.as_str());
+
+    // The root row: the icon on `<mapper namespace>`.
+    if namespace == Some(reference) {
+        return jump_to_class(reference, path);
+    }
+    // `namespace.id`, with the namespace the file declares: stripping the known
+    // prefix keeps an id that itself contains a dot intact.
+    if let Some(namespace) = namespace
+        && let Some(id) = reference.strip_prefix(&format!("{namespace}."))
+        && !id.is_empty()
+    {
+        return jump_to_method(namespace, id, path);
+    }
+    // A bare id that the file declares: the file's namespace decides.
+    if let Some(namespace) = namespace
+        && facts
+            .statements
+            .iter()
+            .any(|statement| statement.id.as_ref().is_some_and(|id| id.name == reference))
+    {
+        return jump_to_method(namespace, reference, path);
+    }
+    // `namespace.id` from anywhere (a qualified id may name another mapper's
+    // statement).
+    if let Some((qualified, id)) = reference.rsplit_once('.')
+        && !qualified.is_empty()
+        && !id.is_empty()
+    {
+        return jump_to_method(qualified, id, path);
+    }
+    // A bare id the document does not declare: its own namespace is the only
+    // reading left, and an empty answer is honest.
+    match namespace {
+        Some(namespace) => jump_to_method(namespace, reference, path),
+        None => Err(CliError::new(KEY_UNRESOLVED, not_indexed(path, reference))),
+    }
+}
+
+fn not_indexed(path: &str, reference: &str) -> String {
+    format!("{path}: no interface method for `{reference}` is indexed yet")
+}
+
+/// Jump to the type `namespace` names.
+fn jump_to_class(namespace: &str, source: &str) -> Result<(), CliError> {
+    let java = indexer::java_methods();
+    let Some(hit) = java
+        .class_location(namespace)
+        .first()
+        .map(|location| (location.file.clone(), location.line, location.character))
+    else {
+        return Err(CliError::new(
+            KEY_NOT_INDEXED,
+            format!("{source}: the interface `{namespace}` is not indexed yet"),
+        ));
+    };
+    drop(java);
+    open(&hit.0, hit.1, hit.2)
+}
+
+/// Jump to the interface method `namespace#id` names.
+fn jump_to_method(namespace: &str, id: &str, source: &str) -> Result<(), CliError> {
+    let java = indexer::java_methods();
+    let Some(hit) = java
+        .resolve_statement(namespace, id)
+        .first()
+        .map(|location| (location.file.clone(), location.line, location.character))
+    else {
+        return Err(CliError::new(
+            KEY_NOT_INDEXED,
+            format!(
+                "{source}: `{namespace}#{id}` has no indexed method yet (the interface may still be indexing)"
+            ),
+        ));
+    };
+    drop(java);
+    open(&hit.0, hit.1, hit.2)
+}
+
+/// The Java side: the interface type row jumps to the mapper XML file, a method
+/// row to the statement that implements it.
+fn from_java(ctx: &Invocation, path: &str, offset: usize) -> Result<(), CliError> {
+    let text = common::read_file(ctx, path)?;
+    let facts = indexer::index_java(path, &text);
+    let at = openidea_plugin::text::position(&text, offset);
+    if let Some(type_name) = &facts.type_name
+        && contains(&type_name.range, at)
+        && let Some(fqn) = facts.fqn.as_deref()
+    {
+        let xml = indexer::xml_statements();
+        let Some(file) = xml
+            .files_for_namespace(fqn)
+            .first()
+            .map(|file| file.to_string())
+        else {
+            return Err(CliError::new(
+                KEY_NOT_INDEXED,
+                format!("{path}@{offset}: no mapper XML declares `{fqn}` yet"),
+            ));
+        };
+        drop(xml);
+        return open(&file, 0, 0);
+    }
+    let Some(fqn) = facts.fqn.as_deref() else {
+        return Err(CliError::new(
+            KEY_UNRESOLVED,
+            format!("{path}@{offset}: the type is not recognised"),
+        ));
+    };
+    let method = facts
+        .methods
+        .iter()
+        .find(|method| contains(&method.name.range, at));
+    let Some(method) = method else {
+        return Err(CliError::new(
+            KEY_UNRESOLVED,
+            format!("{path}@{offset}: names neither the interface nor one of its methods"),
+        ));
+    };
+    let xml = indexer::xml_statements();
+    let Some(hit) = xml
+        .lookup(fqn, &method.name.name)
+        .first()
+        .map(|location| (location.file.clone(), location.line, location.character))
+    else {
+        return Err(CliError::new(
+            KEY_NOT_INDEXED,
+            format!(
+                "{path}@{offset}: no mapper XML declares `{fqn}.{}` yet",
+                method.name.name
+            ),
+        ));
+    };
+    drop(xml);
+    open(&hit.0, hit.1, hit.2)
+}
+
+fn contains(range: &openidea_plugin::Range, at: Position) -> bool {
+    range.start <= at && at < range.end
+}
+
+/// Opens `path` at a 0-based line and UTF-16 column.
+fn open(path: &str, line: u32, character: u32) -> Result<(), CliError> {
+    host::open_location(path, line, character).map_err(|error| {
+        CliError::new(
+            common::KEY_FILE_UNREADABLE,
+            format!("{path}:{line}:{character}: {error}"),
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    const JAVA: &str = "package com.acme;\n\npublic interface UserMapper {\n  User findById(Long id);\n  int ping();\n}\n";
+    const XML: &str = "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
+
+    fn index_pair() {
+        indexer::clear_indexes();
+        indexer::index_source("/project/mapper/UserMapper.java", JAVA);
+        indexer::index_source("/project/mapper/UserMapper.xml", XML);
+    }
+
+    #[test]
+    fn commands_mapper_goto_xml_statement_opens_the_interface_method() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        index_pair();
+        host.add_file("/project/mapper/UserMapper.xml", XML);
+
+        run(
+            &host.invocation(),
+            Some("/project/mapper/UserMapper.xml#com.acme.UserMapper.findById"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [("/project/mapper/UserMapper.java".to_string(), 3, 7)],
+            "the method row, and the caret on the name (not the line start)"
+        );
+        assert!(
+            !host.output().contains_key(common::CHANNEL),
+            "a hit says nothing"
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_xml_root_opens_the_interface_type() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        index_pair();
+        host.add_file("/project/mapper/UserMapper.xml", XML);
+        run(
+            &host.invocation(),
+            Some("/project/mapper/UserMapper.xml#com.acme.UserMapper"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [("/project/mapper/UserMapper.java".to_string(), 2, 17)]
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_java_method_opens_the_xml_statement() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        index_pair();
+        host.add_file("/project/mapper/UserMapper.java", JAVA);
+        let offset = JAVA.find("findById").unwrap();
+        run(
+            &host.invocation(),
+            Some(&format!("/project/mapper/UserMapper.java@{offset}")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [("/project/mapper/UserMapper.xml".to_string(), 1, 14)]
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_java_type_opens_the_mapper_file() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        index_pair();
+        host.add_file("/project/mapper/UserMapper.java", JAVA);
+        let offset = JAVA.find("UserMapper {").unwrap();
+        run(
+            &host.invocation(),
+            Some(&format!("/project/mapper/UserMapper.java@{offset}")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [("/project/mapper/UserMapper.xml".to_string(), 0, 0)]
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_reports_an_unindexed_counterpart_instead_of_silence() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        indexer::clear_indexes();
+        host.add_file("/project/mapper/UserMapper.xml", XML);
+        let err = run(
+            &host.invocation(),
+            Some("/project/mapper/UserMapper.xml#com.acme.UserMapper.findById"),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_NOT_INDEXED)),
+            "{err:?}"
+        );
+        assert!(host.output()[common::CHANNEL].contains(KEY_NOT_INDEXED));
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_rejects_an_argument_it_cannot_read() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MISSING_ARG)));
+        let err = run(&host.invocation(), Some("SELECT 1")).unwrap_err();
+        assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_UNRESOLVED)));
+    }
+}
