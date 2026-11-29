@@ -1070,6 +1070,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Scan to join the SQL Visualizer group. If the group QR code has expired, add the author's WeChat instead.",
         "扫码加入 SQL Visualizer 交流群；群码失效时可添加作者微信。",
     ),
+    // The community entry's one-line guidance: this build has no QR asset to
+    // render in a dialog, so the notification names where the codes live.
+    (
+        "view.logs.community.guide",
+        "Scan the author's WeChat or the community group QR code on the project page. Both are time-limited; if the group code has expired, add the author and ask to be invited.",
+        "扫码加作者微信或加入交流群，二维码在插件主页的「交流群」一节。两张都是限时码，群码失效时直接加作者微信，作者拉你进群。",
+    ),
     // In-panel sheets (L2): the settings gear, the community entry and the
     // help entry open an overlay inside the log panel instead of only writing
     // to the Output channel. The settings sheet lists the current values; the
@@ -1219,6 +1226,138 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.stop.waiting",
         "Stopped waiting for the target application",
         "已停止等待目标应用",
+    ),
+    // Capture status and dial failures (T-D306 §3). The commands print these
+    // as `-- <sentence> [key]` in the Output channel, so each entry has to read
+    // as a status line on its own; before this the bracket held the only text
+    // the user could see.
+    (
+        "capture.status.not_connected",
+        "No capture connection is open: the plugin is not receiving SQL from any application",
+        "当前没有打开的捕获连接，插件没有在接收任何应用发来的 SQL",
+    ),
+    (
+        "capture.status.file_hint",
+        "No live capture? Read an exported console log with capture-open-log <log path>",
+        "没有实时捕获时，可以用 capture-open-log <日志路径> 直接读一份导出的控制台日志",
+    ),
+    (
+        "capture.open_log.no_entries",
+        "No SQL statement was found in this log file",
+        "这份日志里没有找到 SQL 语句",
+    ),
+    (
+        "capture.open_log.page_limited",
+        "The log holds more entries than the panel buffer; raise logs.pageSize to load more",
+        "日志条数超过面板缓冲上限，调大 logs.pageSize 可以载入更多",
+    ),
+    (
+        "capture.poll.not_connected",
+        "No capture connection is open, so this poll had nothing to fetch",
+        "没有打开的捕获连接，这次轮询没有事件可拉取",
+    ),
+    (
+        "capture.view.unavailable",
+        "The SQL log view could not be opened",
+        "打不开 SQL 日志面板",
+    ),
+    (
+        "capture.port.invalid",
+        "The port is not usable: give a whole number between 1 and 65535",
+        "端口不可用：请填 1 到 65535 之间的整数",
+    ),
+    (
+        "capture.port.guidance",
+        "Start the target application with the agent's port set (port=17890); the agent refuses port 0",
+        "启动目标应用时带上 agent 端口（形如 port=17890），agent 不接受 0 端口",
+    ),
+    (
+        "capture.start.already_connected",
+        "A capture connection is already open; stop it before starting another",
+        "已经有一个捕获连接在跑，先停止再重新开始",
+    ),
+    (
+        "capture.stop.not_connected",
+        "No capture connection is open, so there was nothing to stop",
+        "当前没有打开的捕获连接，没有需要停止的连接",
+    ),
+    (
+        "capture.ws.bad_url",
+        "The capture address is malformed; it must look like ws://127.0.0.1:17890/mpsv",
+        "捕获地址格式不对，应形如 ws://127.0.0.1:17890/mpsv",
+    ),
+    (
+        "capture.ws.too_many",
+        "The WebSocket budget is used up; close one capture connection before opening another",
+        "WebSocket 连接数已用满，先关掉一个再开新的",
+    ),
+    (
+        "capture.ws.host_error",
+        "The host refused the WebSocket call; the detail on this line carries the host's reason",
+        "宿主拒绝了这次 WebSocket 调用，原因见这一行后面的明细",
+    ),
+    (
+        "capture.ws.give_up",
+        "Reconnect attempts are used up; start capture again once the application is up",
+        "重连次数已用完，等应用起来后重新开始捕获",
+    ),
+    (
+        "capture.agent.config_watchdog",
+        "The agent stopped by itself: no CONFIG frame arrived within 15 seconds",
+        "agent 自己停了：15 秒内没收到 CONFIG 帧",
+    ),
+    // Command output (T-D306 §3): the argument helpers, the byte cap and the
+    // empty-result notes. `render_log.*` and `render_xml.*` sit here because
+    // they are reported by the same `-- error [key]: detail` path.
+    (
+        "cmd.arg.missing",
+        "This command needs an argument",
+        "这条命令需要参数",
+    ),
+    (
+        "cmd.arg.empty",
+        "The argument is empty; give a value",
+        "参数是空的，请给出实际内容",
+    ),
+    (
+        "cmd.file.unreadable",
+        "The file could not be read; check that the path is inside the project and is a text file",
+        "文件读不出来，请确认路径在工程内，且是文本文件",
+    ),
+    (
+        "cmd.project.missing",
+        "No project is open in this window; open one before running this command",
+        "这个窗口没有打开任何工程，先打开一个工程再执行这条命令",
+    ),
+    (
+        "cmd.json.invalid",
+        "The JSON argument could not be parsed; check its shape and quoted strings",
+        "JSON 参数解析不了，请检查结构与引号",
+    ),
+    (
+        "cmd.output.truncated",
+        "The output was truncated at 200 KB; narrow the input to see the rest",
+        "输出超过 200 KB 被截断，缩小输入范围才能看到剩下的内容",
+    ),
+    (
+        "render_log.no_entries",
+        "No SQL entry could be parsed from this log",
+        "这份日志里解析不出 SQL 条目",
+    ),
+    (
+        "render_log.page_limited",
+        "Only the first `logs.pageSize` entries are shown; raise logs.pageSize for more",
+        "只显示前 `logs.pageSize` 条，想看更多请调大该设置",
+    ),
+    (
+        "render_xml.no_statements",
+        "No statement to render: the mapper holds none, or the id in the argument matches none",
+        "没有可渲染的语句：mapper 里没有语句，或参数里的语句 id 对不上",
+    ),
+    (
+        "check_sql.no_sql",
+        "No SQL text was found to check",
+        "没有找到要检查的 SQL 文本",
     ),
     // SQL suppression rules (lane E): the declared dialog `sqlv-suppress`.
     // Wording follows the reference bundle's `log.suppress.*` keys.
@@ -1438,6 +1577,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "xml.bind.failed",
         "A <bind> variable could not be evaluated; tests and placeholders that use it are unresolved",
         "<bind> 变量求值失败，后面引用它的 test 与占位符都还原不出来",
+    ),
+    // The parser's own rejections (T-D306 §3): these come from
+    // `core/xml/script.rs` as `BuildError.message_key`, so the preview pane and
+    // the commands print them with the same `[key] sentence` shape.
+    (
+        "xml.choose.multiple_otherwise",
+        "A <choose> has more than one <otherwise>; MyBatis uses the first and the rest never run",
+        "<choose> 里有多个 <otherwise>，MyBatis 只用第一个，后面的永远不会生效",
+    ),
+    (
+        "xml.script.root_invalid",
+        "Annotation SQL is wrapped in <script> but its root element is something else, so nothing expands",
+        "注解里的 SQL 用 <script> 包裹，但根元素不是 <script>，内容展开不出来",
+    ),
+    (
+        "xml.unknown_element",
+        "This element is not one MyBatis knows inside a statement, so the SQL it should add is missing",
+        "这个标签不是 MyBatis 语句里认识的元素，它本该生成的那段 SQL 会缺失",
     ),
     (
         "ibatis.statement.required",
