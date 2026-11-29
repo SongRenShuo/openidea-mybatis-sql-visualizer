@@ -1,15 +1,15 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.11.30-beta.1"
+version = "2026.11.30-beta.2"
 description = """写代码时不用启动应用：mapper XML、注解 SQL、iBatis 2.x sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链（联表、联表更新与删除、子查询）直接还原成数据库真正会收到的那条 SQL，参数自动回填。｜ 运行后，SQL 日志页签实时看真实执行：Java agent 增强捕获（Application / Spring Boot / JAR 运行配置），或把 MyBatis / iBatis / Hibernate / JdbcTemplate 四族控制台日志粘进面板还原；真实参数与耗时放在一起，同结构聚类、去重、慢查询高亮、N+1 疑似检测，双击跳回源码。｜ 每条结果先过检查：方言写法、不安全的写操作、性能规则与回滚计划。｜ 判不出来就标 unresolved 并给原因，绝不猜——服务未启，SQL 先知。｜ 工具窗五页签：SQL 日志、日志转 SQL、SQL 转 Java、历史、SQL 预览。｜ 12 个只读 MCP 工具把同一引擎交给 AI 智能体。｜ 交流群二维码：SQL 日志面板工具栏的对话气泡图标。｜ 权限用途（设置 › 插件 › 已安装 › 本插件的 Permissions 可随时勾选或取消）：读项目是还原 SQL 的根基；增强捕获需 java.agent 与 net:127.0.0.1（拒绝时用「日志转 SQL」粘贴还原，无需权限）；process:java 只用于启动哈希校验过的本地引擎 jar（EXPLAIN 与预览执行）；剪贴板两项只服务复制与导入。"""
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.11.30-beta.1 — 快速预览改为停靠面板：开关式，跟随选中行，可就地编辑与「恢复并跟随」
-2026.11.30-beta.1 — 渲染与校验命令不再抢开 Output 页签；只有构建号、索引统计这类诊断命令和错误才弹
-2026.11.30-beta.1 — 插件标识改为 songrenshuo.mybatis-sql-visualizer：装过旧版的请先卸载旧版
-2026.11.30-beta.1 — 发行版索引每日自动同步官方插件市场；本仓另提供一份含本插件的自建索引
-2026.11.30-beta.1 — 内测版：安装后可在插件页看到「预发布」标记，正式版发布后照常升级"""
+change-notes = """2026.11.30-beta.2 — Wrapper 条件补齐原版方法：notLike 系、notBetween、nested / not / func、orderBy 组、first、comment、allEq
+2026.11.30-beta.2 — 布尔条件首参（运行时变量、方法调用）按成立渲染并标 partial，不再整链无 SQL
+2026.11.30-beta.2 — 修复恒假布尔前缀条件把整条 where 丢弃的问题
+2026.11.30-beta.2 — 预览页签标出每个条件的三档来源，点击 chip 不再翻转条件勾选
+2026.11.30-beta.2 — 内测版：安装后可在插件页看到「预发布」标记，正式版发布后照常升级"""
 homepage = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer"
 license = "Apache-2.0"
 categories = ["tools"]

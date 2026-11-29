@@ -3,6 +3,23 @@
 发行说明的唯一来源，`.oiplugin` 的 change notes 由它生成。
 每条一行、一版不超过八条：用户在升级弹窗里能一眼看完。
 
+## [2026.11.30-beta.2]
+
+第二个内测版。装了 `2026.11.30-beta.1` 的用户会收到升级提示。
+
+### 新增
+
+- Wrapper 条件补齐原版口径：`notLike` / `notLikeLeft` / `notLikeRight`、`notBetween`、`nested` / `not` / `func`、`orderBy` / `orderByStr` / `groupByStr`、`first`、`comment`，以及按原版收成带括号组的 `allEq`。
+- 布尔条件首参（`eq(condition, col, val)` 里的 `condition`）接受任意运行时表达式（`StringUtils.hasText(x)`、`q.getStatus() != null`），按「成立」渲染并降 `partial`——它到底参不参与要到运行期才知道，预览与实际执行的语句可能差这一个过滤条件。
+
+### 修复
+
+- 恒假的布尔前缀条件过去会把整条 where 丢掉，现在按原版不参与渲染。
+
+### 变更
+
+- 预览页签给每个条件标出三档来源（恒真 / 恒假 / 运行时），点击 chip 不再翻转条件勾选。
+
 ## [2026.11.30-beta.1]
 
 内测版。装了 `2026.11.29` 的用户会收到升级提示；装了本版的用户，正式版发布后照常升级。

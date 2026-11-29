@@ -6,7 +6,7 @@
 
 MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启动应用就能把 mapper XML、注解 SQL、MyBatis-Plus / MPJ Wrapper 链和 iBatis 2.x `<sqlMap>` 还原成数据库真正会收到的那条 SQL，参数自动回填；运行应用后，Java agent 增强捕获与控制台日志把真实参数、耗时放在一起看。每条结果都先过检查：方言写法、不安全的写操作、21 条性能规则——判不出来的直接标 `unresolved` 并给原因，不猜。
 
-[官网与在线文档](https://sql-visualizer.jvtools.cn) · [插件市场](https://plugins.jetbrains.com/plugin/33633-mybatis-sql-visualizer) · [快速开始](https://sql-visualizer.jvtools.cn/guide/getting-started) · [原版更新记录](https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/blob/master/CHANGELOG.md) · [问题反馈](https://sql-visualizer.jvtools.cn/about/feedback)
+[官网与在线文档](https://sql-visualizer.jvtools.cn) · [快速开始](https://sql-visualizer.jvtools.cn/guide/getting-started) · [原版更新记录](https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/blob/master/CHANGELOG.md) · [问题反馈](https://sql-visualizer.jvtools.cn/about/feedback)
 
 ## 这是哪一版
 
