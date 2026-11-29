@@ -27,8 +27,8 @@
 
 ## 提 PR 的具体步骤
 
-**第一步已经完成**：`2026.11.30-beta.1` 是按新 id 构建的包，双端字节一致
-（sha256 `69bde5fb5f4b5abf5df054d2461636753ab472dd50f38f6f9b62f5f4b935721d`），
+**第一步已经完成**：新 id 的包已发过两轮内测（现为 `2026.11.30-beta.2`），双端字节一致
+（sha256 `a98367d1ff938236f1322e1f27fe0d8a8abe52879d1a993d788ed1238287830b`），
 包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
 
 **仍不能提**，卡在第二件事：这一版带 `-beta` 后缀，而按
@@ -50,7 +50,7 @@
 
 ### 解锁顺序（缺一不可）
 
-1. ~~**发一版按新 id 构建的包**~~ ✅ 2026-11-30 完成：`2026.11.30-beta.1`。
+1. ~~**发一版按新 id 构建的包**~~ ✅ 2026-11-30 完成（`2026.11.30-beta.1` → `beta.2`）。
    正式版 `2026.11.30` 仍按同一套流程发（改 `plugin.toml` + `Cargo.toml` 的 version →
    提交推 master → `git tag <版本>` → 推 tag → `release.yml` 是唯一构建者）。确认包内
    `plugin.toml` 的 `id` 已是 `songrenshuo.mybatis-sql-visualizer`：

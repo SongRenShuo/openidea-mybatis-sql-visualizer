@@ -13,8 +13,8 @@
 
 ## 前置条件（缺一不可）
 
-1. **已发布的签名包**：新 id 的包已于 2026-11-30 发出（`2026.11.30-beta.1`，双端字节一致，
-   sha256 `69bde5fb…`，包内 `id = songrenshuo.mybatis-sql-visualizer`）。这一版带 `-beta`，
+1. **已发布的签名包**：新 id 的包已于 2026-11-30 发出（现为 `2026.11.30-beta.2`，双端字节一致，
+   sha256 `a98367d1…`，包内 `id = songrenshuo.mybatis-sql-visualizer`）。这一版带 `-beta`，
    按版本号规范不能上架市场；等正式版 `2026.11.30` 发布后用它回填。
    **不要**再引用 2026.11.29 那份包——它的包内 id 是旧名 `mybatis-plus-`，而登记仓 CI 与宿主
    都比对「包内 id = 登记 id」，一提交就红。所以 `upstream/plugins/*.toml` 的 `[[versions]]`

@@ -1,7 +1,7 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
 version = "2026.11.30-beta.2"
-description = """写代码时不用启动应用：mapper XML、注解 SQL、iBatis 2.x sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链（联表、联表更新与删除、子查询）直接还原成数据库真正会收到的那条 SQL，参数自动回填。｜ 运行后，SQL 日志页签实时看真实执行：Java agent 增强捕获（Application / Spring Boot / JAR 运行配置），或把 MyBatis / iBatis / Hibernate / JdbcTemplate 四族控制台日志粘进面板还原；真实参数与耗时放在一起，同结构聚类、去重、慢查询高亮、N+1 疑似检测，双击跳回源码。｜ 每条结果先过检查：方言写法、不安全的写操作、性能规则与回滚计划。｜ 判不出来就标 unresolved 并给原因，绝不猜——服务未启，SQL 先知。｜ 工具窗五页签：SQL 日志、日志转 SQL、SQL 转 Java、历史、SQL 预览。｜ 12 个只读 MCP 工具把同一引擎交给 AI 智能体。｜ 交流群二维码：SQL 日志面板工具栏的对话气泡图标。｜ 权限用途（设置 › 插件 › 已安装 › 本插件的 Permissions 可随时勾选或取消）：读项目是还原 SQL 的根基；增强捕获需 java.agent 与 net:127.0.0.1（拒绝时用「日志转 SQL」粘贴还原，无需权限）；process:java 只用于启动哈希校验过的本地引擎 jar（EXPLAIN 与预览执行）；剪贴板两项只服务复制与导入。"""
+description = """写代码时不启动应用：mapper XML、注解 SQL、iBatis sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链直接还原成数据库真正会收到的那条 SQL，参数自动回填；Mapper 接口与 XML 语句双向跳转，语句行悬停即预览。运行后，SQL 日志页签用 Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测。每条结果先过方言、无界写、性能与回滚检查；判不出来标 unresolved 并给原因，绝不猜。五个页签、12 个只读 MCP 工具。权限缺失时相应功能降级并在界面说明：增强捕获需 java.agent 与 127.0.0.1，拒绝时可用「日志转 SQL」粘贴还原。"""
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
