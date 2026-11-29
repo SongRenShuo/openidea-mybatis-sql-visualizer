@@ -758,6 +758,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The line is too long to parse.",
         "行文本过长，未解析。",
     ),
+    // The MCP `render_logs` payload carries this in `message_keys` when the
+    // text held no entry, so the calling agent reads it with no context from
+    // this plugin's UI.
+    (
+        "log.parse.no_entries",
+        "No log entry could be parsed from the text; check that it is a SQL log (MyBatis, p6spy or Hibernate format).",
+        "这段文本里解析不出日志条目。请确认它是 SQL 日志（MyBatis、p6spy 或 Hibernate 格式）。",
+    ),
     // SQL log panel tabs (lane L22, docs/registration/L22.md).
     ("view.logs.tab.logs", "SQL Logs", "SQL 日志"),
     ("view.logs.tab.log_to_sql", "Log → SQL", "日志 → SQL"),
@@ -1070,6 +1078,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Scan to join the SQL Visualizer group. If the group QR code has expired, add the author's WeChat instead.",
         "扫码加入 SQL Visualizer 交流群；群码失效时可添加作者微信。",
     ),
+    // The community entry's one-line guidance: this build has no QR asset to
+    // render in a dialog, so the notification names where the codes live.
+    (
+        "view.logs.community.guide",
+        "Scan the author's WeChat or the community group QR code on the project page. Both are time-limited; if the group code has expired, add the author and ask to be invited.",
+        "扫码加作者微信或加入交流群，二维码在插件主页的「交流群」一节。两张都是限时码，群码失效时直接加作者微信，作者拉你进群。",
+    ),
     // In-panel sheets (L2): the settings gear, the community entry and the
     // help entry open an overlay inside the log panel instead of only writing
     // to the Output channel. The settings sheet lists the current values; the
@@ -1219,6 +1234,138 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.stop.waiting",
         "Stopped waiting for the target application",
         "已停止等待目标应用",
+    ),
+    // Capture status and dial failures (T-D306 §3). The commands print these
+    // as `-- <sentence> [key]` in the Output channel, so each entry has to read
+    // as a status line on its own; before this the bracket held the only text
+    // the user could see.
+    (
+        "capture.status.not_connected",
+        "No capture connection is open: the plugin is not receiving SQL from any application",
+        "当前没有打开的捕获连接，插件没有在接收任何应用发来的 SQL",
+    ),
+    (
+        "capture.status.file_hint",
+        "No live capture? Read an exported console log with capture-open-log <log path>",
+        "没有实时捕获时，可以用 capture-open-log <日志路径> 直接读一份导出的控制台日志",
+    ),
+    (
+        "capture.open_log.no_entries",
+        "No SQL statement was found in this log file",
+        "这份日志里没有找到 SQL 语句",
+    ),
+    (
+        "capture.open_log.page_limited",
+        "The log holds more entries than the panel buffer; raise logs.pageSize to load more",
+        "日志条数超过面板缓冲上限，调大 logs.pageSize 可以载入更多",
+    ),
+    (
+        "capture.poll.not_connected",
+        "No capture connection is open, so this poll had nothing to fetch",
+        "没有打开的捕获连接，这次轮询没有事件可拉取",
+    ),
+    (
+        "capture.view.unavailable",
+        "The SQL log view could not be opened",
+        "打不开 SQL 日志面板",
+    ),
+    (
+        "capture.port.invalid",
+        "The port is not usable: give a whole number between 1 and 65535",
+        "端口不可用：请填 1 到 65535 之间的整数",
+    ),
+    (
+        "capture.port.guidance",
+        "Start the target application with the agent's port set (port=17890); the agent refuses port 0",
+        "启动目标应用时带上 agent 端口（形如 port=17890），agent 不接受 0 端口",
+    ),
+    (
+        "capture.start.already_connected",
+        "A capture connection is already open; stop it before starting another",
+        "已经有一个捕获连接在跑，先停止再重新开始",
+    ),
+    (
+        "capture.stop.not_connected",
+        "No capture connection is open, so there was nothing to stop",
+        "当前没有打开的捕获连接，没有需要停止的连接",
+    ),
+    (
+        "capture.ws.bad_url",
+        "The capture address is malformed; it must look like ws://127.0.0.1:17890/mpsv",
+        "捕获地址格式不对，应形如 ws://127.0.0.1:17890/mpsv",
+    ),
+    (
+        "capture.ws.too_many",
+        "The WebSocket budget is used up; close one capture connection before opening another",
+        "WebSocket 连接数已用满，先关掉一个再开新的",
+    ),
+    (
+        "capture.ws.host_error",
+        "The host refused the WebSocket call; the detail on this line carries the host's reason",
+        "宿主拒绝了这次 WebSocket 调用，原因见这一行后面的明细",
+    ),
+    (
+        "capture.ws.give_up",
+        "Reconnect attempts are used up; start capture again once the application is up",
+        "重连次数已用完，等应用起来后重新开始捕获",
+    ),
+    (
+        "capture.agent.config_watchdog",
+        "The agent stopped by itself: no CONFIG frame arrived within 15 seconds",
+        "agent 自己停了：15 秒内没收到 CONFIG 帧",
+    ),
+    // Command output (T-D306 §3): the argument helpers, the byte cap and the
+    // empty-result notes. `render_log.*` and `render_xml.*` sit here because
+    // they are reported by the same `-- error [key]: detail` path.
+    (
+        "cmd.arg.missing",
+        "This command needs an argument",
+        "这条命令需要参数",
+    ),
+    (
+        "cmd.arg.empty",
+        "The argument is empty; give a value",
+        "参数是空的，请给出实际内容",
+    ),
+    (
+        "cmd.file.unreadable",
+        "The file could not be read; check that the path is inside the project and is a text file",
+        "文件读不出来，请确认路径在工程内，且是文本文件",
+    ),
+    (
+        "cmd.project.missing",
+        "No project is open in this window; open one before running this command",
+        "这个窗口没有打开任何工程，先打开一个工程再执行这条命令",
+    ),
+    (
+        "cmd.json.invalid",
+        "The JSON argument could not be parsed; check its shape and quoted strings",
+        "JSON 参数解析不了，请检查结构与引号",
+    ),
+    (
+        "cmd.output.truncated",
+        "The output was truncated at 200 KB; narrow the input to see the rest",
+        "输出超过 200 KB 被截断，缩小输入范围才能看到剩下的内容",
+    ),
+    (
+        "render_log.no_entries",
+        "No SQL entry could be parsed from this log",
+        "这份日志里解析不出 SQL 条目",
+    ),
+    (
+        "render_log.page_limited",
+        "Only the first `logs.pageSize` entries are shown; raise logs.pageSize for more",
+        "只显示前 `logs.pageSize` 条，想看更多请调大该设置",
+    ),
+    (
+        "render_xml.no_statements",
+        "No statement to render: the mapper holds none, or the id in the argument matches none",
+        "没有可渲染的语句：mapper 里没有语句，或参数里的语句 id 对不上",
+    ),
+    (
+        "check_sql.no_sql",
+        "No SQL text was found to check",
+        "没有找到要检查的 SQL 文本",
     ),
     // SQL suppression rules (lane E): the declared dialog `sqlv-suppress`.
     // Wording follows the reference bundle's `log.suppress.*` keys.
@@ -1438,6 +1585,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "xml.bind.failed",
         "A <bind> variable could not be evaluated; tests and placeholders that use it are unresolved",
         "<bind> 变量求值失败，后面引用它的 test 与占位符都还原不出来",
+    ),
+    // The parser's own rejections (T-D306 §3): these come from
+    // `core/xml/script.rs` as `BuildError.message_key`, so the preview pane and
+    // the commands print them with the same `[key] sentence` shape.
+    (
+        "xml.choose.multiple_otherwise",
+        "A <choose> has more than one <otherwise>; MyBatis uses the first and the rest never run",
+        "<choose> 里有多个 <otherwise>，MyBatis 只用第一个，后面的永远不会生效",
+    ),
+    (
+        "xml.script.root_invalid",
+        "Annotation SQL is wrapped in <script> but its root element is something else, so nothing expands",
+        "注解里的 SQL 用 <script> 包裹，但根元素不是 <script>，内容展开不出来",
+    ),
+    (
+        "xml.unknown_element",
+        "This element is not one MyBatis knows inside a statement, so the SQL it should add is missing",
+        "这个标签不是 MyBatis 语句里认识的元素，它本该生成的那段 SQL 会缺失",
     ),
     (
         "ibatis.statement.required",
@@ -1882,6 +2047,353 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "A batch INSERT needs at least one row.",
         "批量 INSERT 至少要一行。",
     ),
+    // Generator and rollback rejections (T-D306 追加). A `GenError` reaches the
+    // Output as `-- error [key]: detail` and the MCP `generate_crud` /
+    // `rollback_plan` envelope as `error.message_key`, so every rejection needs
+    // a sentence saying what is missing and what to change.
+    (
+        "gen.error.empty_sql",
+        "There is no SQL to work with: the input is empty.",
+        "没有可用的 SQL：输入是空的，请先给出要处理的语句。",
+    ),
+    (
+        "gen.error.no_columns",
+        "The table has no columns (or none writable), so nothing can be generated.",
+        "表没有列（或没有可写的列），生成不出内容。请在表描述里补上列定义。",
+    ),
+    (
+        "gen.error.no_primary_key",
+        "No primary key: a row cannot be located, so no CRUD or rollback SQL can be generated.",
+        "没有主键，定位不到具体某一行，CRUD 与回滚 SQL 都生成不出来。请在表描述里标出主键。",
+    ),
+    (
+        "gen.error.unknown_dialect",
+        "That dialect is not supported, so quoting and pagination would be a guess.",
+        "不支持这个方言，引号与分页的写法只能靠猜。请在设置里选一个受支持的方言。",
+    ),
+    (
+        "gen.error.empty_column_name",
+        "A column has an empty name, but every column needs one.",
+        "有一列的列名是空的。每列都必须有名字，请补上后再生成。",
+    ),
+    // Rollback plan refusals: a plan reverses exactly one UPDATE / DELETE that
+    // locates its rows by the primary key, and any missing piece stops it.
+    (
+        "gen.rollback.multi_statement",
+        "The SQL holds more than one statement; a rollback plan reverses exactly one UPDATE or DELETE.",
+        "这段 SQL 里有多个语句。一份回滚计划只对应一条 UPDATE 或 DELETE，请拆开后逐条生成。",
+    ),
+    (
+        "gen.rollback.not_dml",
+        "Only UPDATE and DELETE can be reversed; this statement has no change to undo.",
+        "只有 UPDATE 和 DELETE 能生成回滚计划，这条语句没有可撤销的数据改动。",
+    ),
+    (
+        "gen.rollback.table_required",
+        "The statement names no target table, so there is nothing to restore.",
+        "语句里找不到目标表，回滚不知道要恢复哪些行。请确认语句里的表名。",
+    ),
+    (
+        "gen.rollback.table_mismatch",
+        "The statement touches a different table than the table description given.",
+        "语句操作的表和给出的表描述不是同一张，请确认两边的表名一致。",
+    ),
+    (
+        "gen.rollback.where_required",
+        "No WHERE clause: a rollback would have to restore the whole table, so the plan is refused.",
+        "没有 WHERE 条件。这样的回滚要恢复整张表，风险太大，所以拒绝生成。请先补上定位条件。",
+    ),
+    (
+        "gen.rollback.where_without_primary_key",
+        "The WHERE clause does not constrain every primary key column with equality, so rows cannot be located reliably.",
+        "WHERE 没有用等值条件覆盖全部主键列，定位不到确定的行。请把主键列都写成「列 = 值」。",
+    ),
+    (
+        "gen.rollback.no_set_columns",
+        "The UPDATE's SET clause has no column that can be parsed, so there is nothing to restore.",
+        "UPDATE 的 SET 子句里解析不出任何列，回滚没有可恢复的字段。请检查 SET 子句的写法。",
+    ),
+    (
+        "gen.rollback.primary_key_update",
+        "The UPDATE changes a primary key column; the before-image is keyed by it, so the plan is refused.",
+        "UPDATE 改的是主键列。回滚要靠主键定位原行，主键一变就对不上，所以拒绝生成。",
+    ),
+    // A note, not a refusal: the plan's reverse statements take `?` placeholders
+    // from the row's old values, which the caller has to read first.
+    (
+        "gen.rollback.before_image_required",
+        "Run the snapshot query before the forward statement: the reverse SQL's ? placeholders are filled from the listed columns in order.",
+        "执行原语句之前，先跑给出的快照查询：回滚 SQL 里的 ? 按列出的列顺序，填入这些列的旧值。",
+    ),
+    // Performance rule advice (T-D306 §3). A finding reaches the preview pane
+    // and the MCP payload as `[rule_id] message_key detail`, so the text has to
+    // read as advice the user can act on ("the index is not used, do this"),
+    // not as a translation of the rule's name. `perf.index.*` is the reason of
+    // an index suggestion and is always `partial`: derived from the SQL text
+    // alone, without statistics.
+    (
+        "perf.missing_where",
+        "UPDATE or DELETE has no WHERE clause: it touches every row in the table.",
+        "UPDATE / DELETE 没有 WHERE 条件，会改动全表的数据。确认这是有意的整表操作，否则先补上过滤条件。",
+    ),
+    (
+        "perf.leading_wildcard",
+        "LIKE starts with a wildcard, so no index can serve the search.",
+        "LIKE 以 % 开头，索引用不上，只能全表扫。能改成前缀匹配（abc%）就改，否则考虑全文检索或前缀索引。",
+    ),
+    (
+        "perf.function_on_column",
+        "A function wraps a column in WHERE, so the index on that column is bypassed.",
+        "WHERE 里对列套了函数，这一列上的索引用不上。把函数挪到值的一侧，例如用范围条件代替 DATE(col) = …。",
+    ),
+    (
+        "perf.implicit_type_conversion",
+        "A column is compared with a value of another type, so the column's index is bypassed.",
+        "列和不同类型的值比较，数据库要做隐式类型转换，这一列的索引用不上。把值换成列的类型，例如数字列别传字符串。",
+    ),
+    (
+        "perf.implicit_type_conversion.heuristic",
+        "Guessed from the column name, not from the schema: confirm the column type before acting.",
+        "这是按列名推断的，没有读到表结构。先对照实际列类型，再决定要不要改。",
+    ),
+    (
+        "perf.dialect_quote_mismatch",
+        "The identifier quotes do not match the dialect, so these names are read as something else.",
+        "标识符的引号和当前方言不匹配，数据库会把它们当成别的东西。改成该方言支持的引号风格，或换用对方言的标识符。",
+    ),
+    (
+        "perf.dialect_quote_mismatch_ansi_quotes",
+        "The quotes are ambiguous in this dialect: ANSI double quotes may be read as string literals.",
+        "这个方言里双引号有歧义，既可能当标识符也可能当字符串。写明方言，或改用该方言自己的标识符引号。",
+    ),
+    (
+        "perf.select_star",
+        "SELECT * reads every column; list the columns the caller actually needs.",
+        "SELECT * 会把所有列都取回来。写出真正要用的列，少读数据，也不怕表结构改动。",
+    ),
+    (
+        "perf.select_star_with_join",
+        "SELECT * across a join brings columns from every joined table.",
+        "多表 JOIN 还用了 SELECT *，各表的列会全部带回来。写明需要的列，尤其是同名列要加别名。",
+    ),
+    (
+        "perf.order_by_without_limit",
+        "ORDER BY without a row limit sorts every matched row.",
+        "排序没有配行数限制，会把所有命中的行都排一遍。加上 LIMIT，或者说明这里确实要全量排序。",
+    ),
+    (
+        "perf.order_by_rand",
+        "ORDER BY RAND()/RANDOM() builds a random value per row and cannot use an index.",
+        "ORDER BY RAND() 会给每一行生成随机值再排序，用不上索引，数据量大时很慢。改成按主键取随机区间。",
+    ),
+    (
+        "perf.offset_pagination",
+        "A large OFFSET makes the database walk every skipped row.",
+        "分页的 OFFSET 很大时，数据库要把跳过的行逐个数过去。改成基于上一页最后一行的键集分页（WHERE id > 上一页末值）。",
+    ),
+    (
+        "perf.union_instead_of_union_all",
+        "UNION de-duplicates the whole result; UNION ALL skips that when duplicates are acceptable.",
+        "UNION 会额外做一次全局去重。两边不可能重复时改用 UNION ALL，能省掉排序去重的开销。",
+    ),
+    (
+        "perf.group_by_without_aggregate",
+        "GROUP BY has no aggregate function, so the grouping only de-duplicates rows.",
+        "GROUP BY 里没有聚合函数，分组只起到去重作用。如果本意就是去重，用 DISTINCT 更直接。",
+    ),
+    (
+        "perf.aggregate_without_group",
+        "An aggregate is used without GROUP BY, so the whole table counts as one group.",
+        "用了聚合函数却没有 GROUP BY，全表算作一组，只会返回一行。如果本意是分组统计，补上 GROUP BY。",
+    ),
+    (
+        "perf.having_without_group",
+        "HAVING without GROUP BY filters one implicit group; the condition belongs in WHERE.",
+        "没有 GROUP BY 却用了 HAVING，它过滤的是全表这一组。条件能放进 WHERE 就放进去，能先用索引过滤。",
+    ),
+    (
+        "perf.multiple_group_by_orders",
+        "GROUP BY and ORDER BY list many columns; every extra column adds a sort key.",
+        "GROUP BY 和 ORDER BY 的列很多，排序键越多越慢。确认这些列都必要，能去掉的先去掉。",
+    ),
+    (
+        "perf.distinct_with_join",
+        "DISTINCT over a join de-duplicates the whole result; the join is probably repeating rows.",
+        "JOIN 之后用了 DISTINCT，通常说明关联出了一对多的重复行。先确认关联条件能不能唯一确定一行。",
+    ),
+    (
+        "perf.join_without_on",
+        "A JOIN has no ON condition, which pairs every row with every row.",
+        "JOIN 没有 ON 条件，等于把两张表做笛卡尔积。补上关联条件；确实要全组合就写 CROSS JOIN 表明意图。",
+    ),
+    (
+        "perf.correlated_subquery",
+        "The subquery references the outer table, so it runs once per outer row.",
+        "子查询引用了外层表的列，外层每扫一行它就执行一次。改成 JOIN 或先算中间结果，通常快得多。",
+    ),
+    (
+        "perf.subquery_depth",
+        "Subqueries nest more than two levels deep; both the plan and the reading get worse.",
+        "子查询嵌套超过两层，执行计划和可读性都会变差。尽量拆成 JOIN 或分步的中间结果。",
+    ),
+    (
+        "perf.nested_subquery_in_select",
+        "A subquery in the select list runs for every returned row.",
+        "SELECT 列表里的子查询会按返回行数逐行执行。能改成 JOIN 或一次聚合就先改。",
+    ),
+    (
+        "perf.no_limit_large_result",
+        "A multi-table query with no WHERE and no row limit can return a very large result.",
+        "多表关联既没有 WHERE 也没有行数限制，可能一次返回大量数据。补上过滤条件或 LIMIT 再跑。",
+    ),
+    (
+        "perf.in_clause_overflow",
+        "The IN list is long; matching it row by row is slow and can hit the SQL length limit.",
+        "IN 列表很长，逐值匹配开销大，还可能撞上 SQL 长度上限。考虑改成临时表关联或分批查询。",
+    ),
+    (
+        "perf.or_condition_count",
+        "The WHERE clause has more than three OR conditions, which easily defeats index range scans.",
+        "WHERE 里的 OR 超过三个，索引范围扫描容易失效。能合并的条件合并，或拆成几个查询用 UNION ALL。",
+    ),
+    (
+        "perf.not_in",
+        "NOT IN returns no row at all when the list contains NULL; NOT EXISTS is safe.",
+        "NOT IN 只要列表里出现 NULL 就一行都不返回。改用 NOT EXISTS，或者先把这个列表里的 NULL 去掉。",
+    ),
+    (
+        "perf.null_comparison",
+        "Comparing a column with = NULL or <> NULL never matches; NULL needs IS NULL.",
+        "用 = NULL 或 <> NULL 比较永远不成立。改成 IS NULL / IS NOT NULL。",
+    ),
+    (
+        "perf.between_on_dates",
+        "BETWEEN on a DATETIME column drops the tail of the end day; a DATE column is fine.",
+        "DATETIME 列用 BETWEEN 会漏掉结束那天的后半段。改成 >= 当天零点 AND < 次日零点；列本身是 DATE 就没这个问题。",
+    ),
+    (
+        "perf.temporary_table",
+        "The query reads or creates a temporary table; temporary tables usually have no index.",
+        "查询里用了临时表，临时表一般没有索引，执行计划也会退步。确认能不能换成子查询或普通表。",
+    ),
+    (
+        "perf.index.suggest_single",
+        "A single-column index on this column would serve the equality filter.",
+        "这一列常做等值过滤，可以给它建单列索引。",
+    ),
+    (
+        "perf.index.suggest_composite",
+        "A composite index on these columns, equality columns first, matches this filter.",
+        "这几列一起过滤，按「等值列在前、范围列在后」建复合索引更合适。",
+    ),
+    (
+        "perf.index.suggest_order_by",
+        "An index on the ORDER BY columns would let the database skip the sort.",
+        "给这几个排序列建索引，数据库就不必再单独排序。",
+    ),
+    // Engine, EXPLAIN and MCP keys (T-D306 追加). The engine side returns
+    // `messageKey`; this plugin owns key → text, so a missing entry is a raw key
+    // in an MCP payload or in the degrade line the UI shows.
+    (
+        "engine.crashed",
+        "The engine process exited unexpectedly; the plugin fell back to plain-text mode.",
+        "引擎进程意外退出，插件退回了纯文本模式。可以重启后再试。",
+    ),
+    (
+        "engine.download.disabled",
+        "The engine jar is missing and automatic download is off, so only plain-text mode is available.",
+        "引擎 jar 不在，自动下载又是关闭的，只能退回纯文本模式。可以打开自动下载，或手工放入引擎 jar。",
+    ),
+    (
+        "engine.download.failed",
+        "Downloading the engine jar failed; the plugin fell back to plain-text mode.",
+        "引擎 jar 下载失败，插件退回了纯文本模式。检查网络或代理后重试。",
+    ),
+    (
+        "engine.sha256.malformed",
+        "The pinned engine checksum is not a valid SHA-256, so no jar is trusted.",
+        "引擎校验值的记录格式不对（引擎版本文件损坏），因此不再信任任何 jar。请恢复配套的版本文件。",
+    ),
+    (
+        "engine.sha256.mismatch",
+        "The engine jar does not match its pinned checksum, so it is not started.",
+        "引擎 jar 与记录的校验值不符，不予启动。请重新获取插件配套的那一版引擎。",
+    ),
+    (
+        "engine.spawn.failed",
+        "The engine process could not be started; only plain-text mode is available.",
+        "引擎进程起不来，只能退回纯文本模式。检查本机 Java 是否可用。",
+    ),
+    (
+        "engine.handshake.failed",
+        "The engine process started but did not answer the version handshake in time.",
+        "引擎进程起来了，但没在时限内回应版本握手。重试一次；仍然失败就换回配套的引擎版本。",
+    ),
+    (
+        "engine.version.mismatch",
+        "The engine reports a different version than this plugin expects.",
+        "引擎报告的版本与本插件要求的版本不一致。请换成插件配套的引擎版本。",
+    ),
+    (
+        "engine.explain.unavailable",
+        "No EXPLAIN result was supplied and the plugin cannot run SQL itself, so no plan can be produced.",
+        "没有传入 EXPLAIN 结果，而插件本身不执行 SQL，所以拿不到执行计划。请把数据库返回的计划内容一起传进来。",
+    ),
+    (
+        "explain.error.timeout",
+        "The database timed out while planning the statement.",
+        "数据库在执行计划阶段超时了。可以缩小查询范围，或调大超时后重试。",
+    ),
+    (
+        "explain.error.permission",
+        "The connection is not allowed to EXPLAIN this statement.",
+        "这个连接没有 EXPLAIN 这条语句的权限。换一个有权限的账号再试。",
+    ),
+    (
+        "explain.error.syntax",
+        "The database rejected the statement's syntax, so there is nothing to plan.",
+        "数据库报了语法错误，没有可生成的执行计划。先修好 SQL 再试。",
+    ),
+    (
+        "explain.error.connection",
+        "The database connection failed, so the plan could not be produced.",
+        "连不上数据库，执行计划拿不到。检查连接配置与网络。",
+    ),
+    (
+        "explain.error.other",
+        "The database returned an error this plugin does not classify.",
+        "数据库返回了插件未分类的错误，详情见后面的原始信息。",
+    ),
+    (
+        "explain.reject.writeStatement",
+        "EXPLAIN runs SELECT / WITH / VALUES / TABLE only; a write is refused before it reaches the database.",
+        "EXPLAIN 只接受 SELECT / WITH / VALUES / TABLE，写语句还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.multiStatement",
+        "EXPLAIN runs one statement; split the text before asking for a plan.",
+        "EXPLAIN 一次只跑一条语句，请先拆开再生成计划。",
+    ),
+    (
+        "explain.reject.dialect",
+        "This dialect has no EXPLAIN support in this build, so no plan can be produced.",
+        "这个方言在当前版本不支持 EXPLAIN，生成不了执行计划。",
+    ),
+    (
+        "mcp.error.invalid_arguments",
+        "The tool call's arguments are invalid; the detail names the field that failed.",
+        "工具调用的参数不合法，具体是哪一项见后面的明细。",
+    ),
+    (
+        "mcp.error.unknown_tool",
+        "No tool with that name is registered; check the tool list.",
+        "没有注册这个名称的工具，请对照工具列表再调用。",
+    ),
+    (
+        "mapper.result_map.not_found",
+        "The statement names a resultMap that no mapper document defines, so its columns cannot be mapped.",
+        "语句引用的 resultMap 在所有 mapper 文档里都找不到，结果列映射不出来。检查 id，或补上这个 resultMap。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
@@ -1970,7 +2482,7 @@ mod tests {
 
     /// Every `.rs` file under `dir`, recursively.
     fn core_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("src/core is readable") {
+        for entry in std::fs::read_dir(dir).expect("the source directory is readable") {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 core_sources(&path, out);
@@ -1981,6 +2493,10 @@ mod tests {
     }
 
     /// The string of every `pub const KEY_*: &str = "…";` in `source`.
+    ///
+    /// Values that are not dotted keys are dropped: the constant is also
+    /// *described* in doc comments (`pub const KEY_*: &str = "…"`), and an
+    /// unfiltered read would take that placeholder as a key.
     fn declared_key_constants(source: &str) -> Vec<&str> {
         let mut keys = Vec::new();
         for (index, _) in source.match_indices("pub const KEY_") {
@@ -1992,7 +2508,10 @@ mod tests {
             let Some(end) = after.find('"') else {
                 continue;
             };
-            keys.push(&after[..end]);
+            let value = &after[..end];
+            if looks_dotted(value) {
+                keys.push(value);
+            }
         }
         keys
     }
@@ -2024,6 +2543,317 @@ mod tests {
         assert!(
             checked >= 30,
             "the scan found only {checked} KEY_* constants — did `src/core` move?"
+        );
+    }
+
+    /// The key prefixes that can reach a reader. The scan below is limited to
+    /// dotted literals starting with one of these: `settings.rs` and the
+    /// fixtures are full of dotted strings that are setting keys, column names
+    /// or Java method paths, and widening the sweep to all of them would drown
+    /// the reconciliation in exclusions. A new prefix has to be added here,
+    /// which is the review step that keeps it from shipping raw.
+    ///
+    /// Prefixes are matched on whole segments, so `engine.download` covers
+    /// `engine.download.failed` but not the setting `engine.downloadUrl`. That
+    /// is deliberate for the engine family: `engine.autoDownload` and the other
+    /// seven `engine.*` setting keys, plus the wire codes `engine.failed` /
+    /// `engine.timeout` / `engine.ok`, are not message keys and are left out by
+    /// name rather than listed in the exclusion table.
+    const KEY_PREFIXES: &[&str] = &[
+        "capture",
+        "cmd",
+        "perf",
+        "render_log",
+        "render_xml",
+        "view",
+        "wrapper",
+        "xml",
+        "gen",
+        "log.parse",
+        "mcp.error",
+        "explain.error",
+        "explain.reject",
+        "engine.crashed",
+        "engine.download",
+        "engine.explain",
+        "engine.handshake",
+        "engine.sha256",
+        "engine.spawn",
+        "engine.version",
+        "mapper",
+        "diag",
+    ];
+
+    /// Dotted literals that look like a key but are not one, with the reason.
+    ///
+    /// Kept short on purpose: every entry is a place where the reader could
+    /// expect text and will not get it. Three are settings, three are Java or
+    /// console fixture substrings that tests search for, one is a test-only
+    /// message key, and two are diagnostic codes (the diagnostic carries its
+    /// own English `message` next to the code).
+    const NOT_I18N_KEYS: &[(&str, &str)] = &[
+        (
+            "capture.port",
+            "setting key (settings.rs SettingDef), read by the capture bridge; never localised",
+        ),
+        (
+            "capture.start",
+            "test assertion: the Output must mention one of the two capture families",
+        ),
+        (
+            "capture.ws",
+            "test assertion: same `contains` check as capture.start",
+        ),
+        (
+            "wrapper.eq",
+            "Java source fixture, used as a `find()` anchor in a preview_sql test",
+        ),
+        (
+            "wrapper.orderByDesc",
+            "Java source fixture, used as a `find()` anchor in an analyze test",
+        ),
+        (
+            "gen.test",
+            "test-only message key, passed to `GenError::unresolved` by a unit test",
+        ),
+        (
+            "diag.quote_style",
+            "diagnostic code; the Diagnostic carries its own English `message`",
+        ),
+        (
+            "diag.unknown_column",
+            "diagnostic code; the Diagnostic carries its own English `message`",
+        ),
+    ];
+
+    /// String-literal contents in `source`, with comments, raw strings and
+    /// char literals skipped.
+    ///
+    /// A real lexer rather than a quote split: the sources contain char
+    /// literals (`c == '"'`), raw strings (`r#"…"#`) and escaped quotes, and
+    /// misreading any of them would shift every literal after it.
+    fn string_literals(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i = source[i..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| i + offset);
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let mut depth = 1;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some((start, hashes)) = raw_string_head(bytes, i) {
+                let mut end = start;
+                loop {
+                    let Some(offset) = source[end..].find('"') else {
+                        end = bytes.len();
+                        break;
+                    };
+                    end += offset;
+                    let tail = &bytes[(end + 1).min(bytes.len())..];
+                    if tail.len() >= hashes && tail[..hashes].iter().all(|byte| *byte == b'#') {
+                        break;
+                    }
+                    end += 1;
+                }
+                out.push(&source[start..end]);
+                i = (end + 1 + hashes).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                out.push(&source[start..end.min(bytes.len())]);
+                i = (end + 1).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                // A char literal (`'"'`, `'\''`) or a lifetime.
+                let close = if bytes.get(i + 1) == Some(&b'\\') {
+                    Some(i + 3)
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                i = match close {
+                    Some(end) if bytes.get(end) == Some(&b'\'') => end + 1,
+                    _ => i + 1,
+                };
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// `(index of the opening quote, number of `#`)` when `start` begins a raw
+    /// string (`r"…"`, `r#"…"#`, `br#"…"#`).
+    fn raw_string_head(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+        let mut i = start;
+        if bytes.get(i) == Some(&b'b') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'r') {
+            return None;
+        }
+        i += 1;
+        let mut hashes = 0;
+        while bytes.get(i) == Some(&b'#') {
+            hashes += 1;
+            i += 1;
+        }
+        (bytes.get(i) == Some(&b'"')).then_some((i + 1, hashes))
+    }
+
+    /// The key a literal carries: the whole literal (`"perf.select_star"`) or
+    /// the bracketed one in a formatted line (`"… [capture.ws.give_up]"`).
+    fn key_literal(text: &str) -> Option<&str> {
+        if is_key_family(text) {
+            return Some(text);
+        }
+        let open = text.find('[')?;
+        let rest = &text[open + 1..];
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        is_key_family(inner).then_some(inner)
+    }
+
+    /// `prefix.segment(.segment)*` with a prefix from [`KEY_PREFIXES`]. A
+    /// literal equal to the prefix is accepted too (`engine.crashed` is a key
+    /// whose last segment is part of the prefix).
+    fn is_key_family(text: &str) -> bool {
+        looks_dotted(text)
+            && KEY_PREFIXES.iter().any(|prefix| {
+                text.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
+    }
+
+    /// `segment(.segment)+`, every segment ASCII alphanumeric or `_`.
+    fn looks_dotted(text: &str) -> bool {
+        let mut segments = text.split('.');
+        let Some(first) = segments.next() else {
+            return false;
+        };
+        if first.is_empty()
+            || !first
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return false;
+        }
+        let mut dotted = 0;
+        for segment in segments {
+            if segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return false;
+            }
+            dotted += 1;
+        }
+        dotted > 0
+    }
+
+    #[test]
+    fn every_key_literal_that_reaches_a_reader_has_text() {
+        // T-D306 §4: T-D305's test only read `pub const KEY_*` under
+        // `src/core`. A key written straight into `t("…")`,
+        // `message_key: "…"` or a helper argument (`finding("id", "perf.x")`)
+        // escaped it, so the 32 `perf.*` rule ids and the capture/command keys
+        // still reached readers as raw keys.
+        for (key, why) in NOT_I18N_KEYS {
+            assert!(
+                !known_keys().any(|known| known == *key),
+                "{key} is excluded ({why}) and also has a table entry"
+            );
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        core_sources(&root, &mut files);
+        let mut checked: usize = 0;
+        let mut excluded_seen = vec![false; NOT_I18N_KEYS.len()];
+        for path in &files {
+            let source = std::fs::read_to_string(path).expect("source is readable");
+            // This module's own test code holds the prefix vocabulary below,
+            // and a prefix like `log.parse` would read back as a key. Test code
+            // is not shipped text; the fixtures in other modules stay visible
+            // on purpose, because NOT_I18N_KEYS exists to record them.
+            let source = if path.file_name().is_some_and(|name| name == "i18n.rs") {
+                source
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or(&source)
+                    .to_string()
+            } else {
+                source
+            };
+            let literals = string_literals(&source);
+            for key in declared_key_constants(&source) {
+                checked += 1;
+                assert!(
+                    known_keys().any(|known| known == key),
+                    "{}: {key} is returned as a message key but has no text",
+                    path.display()
+                );
+                assert_ne!(t_in("en", key), key, "English text missing for {key}");
+                assert_ne!(t_in("zh-CN", key), key, "Chinese text missing for {key}");
+            }
+            for literal in literals {
+                let Some(key) = key_literal(literal) else {
+                    continue;
+                };
+                checked += 1;
+                if let Some(index) = NOT_I18N_KEYS.iter().position(|(skip, _)| *skip == key) {
+                    excluded_seen[index] = true;
+                    continue;
+                }
+                assert!(
+                    known_keys().any(|known| known == key),
+                    "{}: `{key}` reaches a reader as a message key but has no text",
+                    path.display()
+                );
+                assert_ne!(t_in("en", key), key, "English text missing for {key}");
+                assert_ne!(t_in("zh-CN", key), key, "Chinese text missing for {key}");
+            }
+        }
+        for (index, (key, why)) in NOT_I18N_KEYS.iter().enumerate() {
+            assert!(
+                excluded_seen[index],
+                "NOT_I18N_KEYS still lists {key} ({why}) but no source literal uses it"
+            );
+        }
+        assert!(
+            checked >= 1300,
+            "the scan found only {checked} key literals — did the source layout change?"
+        );
+        assert!(
+            NOT_I18N_KEYS.len() <= 8,
+            "the exclusion table grew to {} entries; that size means key-like strings are \
+             being written where the table cannot see them",
+            NOT_I18N_KEYS.len()
         );
     }
 
