@@ -83,22 +83,47 @@ pub fn xml_statements() -> MutexGuard<'static, XmlStatementIndex> {
 /// never doubles a file's entries.
 pub fn index_source(path: &str, text: &str) -> usize {
     let started = std::time::Instant::now();
+    let contributed = index_text(path, text);
+    record_cost(started, text.len());
+    contributed
+}
+
+/// The location index a path belongs to, parsed from its text.
+fn index_text(path: &str, text: &str) -> usize {
     let lower = path.to_ascii_lowercase();
-    let contributed = if lower.ends_with(".java") {
+    if lower.ends_with(".java") {
         java_methods().add_file(path, text)
     } else if lower.ends_with(".xml") {
         xml_statements().add_file(path, text)
     } else {
         0
+    }
+}
+
+/// Feeds one document into the process indexes, reusing `facts` where the
+/// location index can read them instead of scanning the text again
+/// (T-D308 §1.B).
+pub fn index_prepared(path: &str, text: &str, facts: Option<&Facts>) -> usize {
+    let started = std::time::Instant::now();
+    let contributed = match facts {
+        Some(Facts::Xml(xml)) => xml_statements().add_facts(xml),
+        Some(Facts::Java(java)) if java_facts_cover_file(text) => {
+            java_methods().add_facts(java, text.len())
+        }
+        _ => index_text(path, text),
     };
-    // Cost counters only: they never gate anything, they are what `index-stats`
-    // reports when someone asks whether a big project pays for this.
+    record_cost(started, text.len());
+    contributed
+}
+
+/// Cost counters only: they never gate anything, they are what `index-stats`
+/// reports when someone asks whether a big project pays for this.
+fn record_cost(started: std::time::Instant, len: usize) {
     let micros = started.elapsed().as_micros() as u64;
     COST.documents.fetch_add(1, Ordering::Relaxed);
-    COST.bytes.fetch_add(text.len() as u64, Ordering::Relaxed);
+    COST.bytes.fetch_add(len as u64, Ordering::Relaxed);
     COST.micros.fetch_add(micros, Ordering::Relaxed);
     COST.slowest_micros.fetch_max(micros, Ordering::Relaxed);
-    contributed
 }
 
 /// Empties both indexes (the test harness; the host refills them on open).
@@ -243,6 +268,77 @@ pub fn facts_for(path: &str, text: &str) -> Option<Facts> {
     } else {
         None
     }
+}
+
+/// Directory names never indexed, wherever they appear in a path.
+///
+/// `target`/`build`/`out`/`bin`/`node_modules` are build output, the dot
+/// directories are tooling metadata, and `.worktrees` keeps a development
+/// checkout's other lanes out of its own index. One list for the Java index, the
+/// XML index and the document indexer, so all three refuse the same paths.
+pub(crate) fn excluded_path(path: &str) -> bool {
+    const EXCLUDED: [&str; 9] = [
+        "target",
+        "build",
+        "out",
+        "bin",
+        "node_modules",
+        ".git",
+        ".gradle",
+        ".worktrees",
+        ".idea",
+    ];
+    path.replace('\\', "/")
+        .split('/')
+        .any(|segment| EXCLUDED.contains(&segment))
+}
+
+/// The XML prefix an ordinary mapper names its root in. A file whose first
+/// 16 KiB has no `<mapper` is not a mapper (a `pom.xml`, a log config, a DTD), so
+/// it is not parsed at all (T-D308 §1.B).
+const XML_HEAD: usize = 16 * 1024;
+
+fn head_names_mapper(text: &str) -> bool {
+    let mut end = XML_HEAD.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].contains("<mapper")
+}
+
+/// The facts one document's graph needs, without parsing a document that cannot
+/// contribute.
+///
+/// * an excluded path (build output, tooling metadata) is not parsed: the
+///   location indexes refuse it too, and the host's graph should not carry its
+///   types;
+/// * an XML file whose head does not name `<mapper` answers empty facts, which
+///   is what a full parse would say minus the cost;
+/// * everything else is parsed once and shared with the location index.
+pub fn prepare_facts(path: &str, text: &str) -> Option<Facts> {
+    if excluded_path(path) {
+        return None;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".xml") {
+        if !head_names_mapper(text) {
+            return Some(Facts::Xml(XmlFacts {
+                path: path.to_owned(),
+                ..XmlFacts::default()
+            }));
+        }
+        return Some(Facts::Xml(index_xml(path, text)));
+    }
+    if lower.ends_with(".java") {
+        return Some(Facts::Java(index_java(path, text)));
+    }
+    None
+}
+
+/// True when the parsed facts describe the whole file, so the location index can
+/// take them instead of scanning the text again.
+fn java_facts_cover_file(text: &str) -> bool {
+    java_methods::facts_cover_file(text)
 }
 
 pub fn mapper_key(namespace: &str) -> String {
@@ -390,8 +486,9 @@ fn java_edges(facts: &JavaFacts) -> Edges {
     // file would add one definition per method for a Java↔Java jump the
     // language server already answers, and a large repository then blows the
     // host's 200,000-anchor graph budget ("navigation association limit
-    // reached"), which drops the whole plugin graph.
-    if !facts.is_mapper {
+    // reached"), which drops the whole plugin graph (T-D308 §1.B: a class named
+    // like a mapper gets its `type:` definition and nothing more).
+    if !facts.is_mapper || facts.type_kind != Some(TypeKind::Interface) {
         return edges;
     }
     edges
@@ -458,10 +555,13 @@ impl DocumentIndexer for crate::Main {
         // changed file — so the panel never needs a workspace scan of its own,
         // and both indexes cap themselves (files, bytes) and count what they
         // refused instead of growing without bound.
-        index_source(&doc.path, &doc.text);
-        let mut edges = facts_for(&doc.path, &doc.text)
-            .map(|facts| build_edges(&facts))
-            .unwrap_or_default();
+        //
+        // T-D308 §1.B: the facts are parsed once and the location index reads
+        // them when it can (`index_prepared`), and a document that cannot
+        // contribute to the graph is not parsed at all (`prepare_facts`).
+        let facts = prepare_facts(&doc.path, &doc.text);
+        index_prepared(&doc.path, &doc.text, facts.as_ref());
+        let mut edges = facts.as_ref().map(build_edges).unwrap_or_default();
         // `nav.showLineMarkers` off: publish no gutter markers. The setting is
         // read at index time, so it applies to files indexed after the change
         // (the settings page already says a reopen is needed).
@@ -649,6 +749,93 @@ public interface UserMapper {
                 .lookup_unique("com.acme.UserMapper#findById")
                 .is_none()
         );
+        clear_indexes();
+    }
+
+    #[test]
+    fn the_document_indexer_fills_the_location_index_from_the_same_parse() {
+        // T-D308 §1.B: a single mapper interface is described completely by the
+        // graph facts, so `add_facts` fills the location index instead of a
+        // second scan (`scan_file`). Arity comes from the facts' parameters.
+        let _guard = crate::views::test_state_lock();
+        let _host = openidea_plugin::mock::MockHost::install();
+        clear_indexes();
+        let document = Document {
+            path: "/p/src/main/java/com/acme/UserMapper.java".into(),
+            text:
+                "package com.acme;\n\npublic interface UserMapper {\n  User findById(Long id);\n}\n"
+                    .into(),
+            symbols: Vec::new(),
+        };
+        let edges = DocumentIndexer::index(&mut crate::Main, &document);
+        assert!(
+            edges
+                .definitions
+                .iter()
+                .any(|anchor| anchor.key == "java:com.acme.UserMapper#findById"),
+            "the method definition is still published"
+        );
+        let java = java_methods();
+        let hit = java
+            .lookup_unique("com.acme.UserMapper#findById")
+            .expect("the method is indexed");
+        assert_eq!(hit.display_line(), 4);
+        assert_eq!(hit.arity, 1, "the parameter count came from the facts");
+        drop(java);
+        assert!(
+            !java_methods()
+                .class_location("com.acme.UserMapper")
+                .is_empty(),
+            "the type declaration is indexed too"
+        );
+        clear_indexes();
+    }
+
+    #[test]
+    fn a_file_the_facts_cannot_describe_keeps_the_recursive_scan() {
+        // A nested type (and an enum body) is outside what `index_java` reads, so
+        // the document indexer falls back to `add_file` and the inner methods
+        // stay addressable.
+        let _guard = crate::views::test_state_lock();
+        let _host = openidea_plugin::mock::MockHost::install();
+        clear_indexes();
+        let document = Document {
+            path: "/p/OuterMapper.java".into(),
+            text: "package com.acme;\npublic interface OuterMapper {\n  interface Inner { int innerCount(); }\n  int outerCount();\n}\n".into(),
+            symbols: Vec::new(),
+        };
+        DocumentIndexer::index(&mut crate::Main, &document);
+        assert!(
+            java_methods()
+                .lookup_unique("com.acme.OuterMapper.Inner#innerCount")
+                .is_some(),
+            "the nested type's method survives the fallback"
+        );
+        assert!(
+            java_methods()
+                .lookup_unique("com.acme.OuterMapper#outerCount")
+                .is_some()
+        );
+        clear_indexes();
+    }
+
+    #[test]
+    fn an_excluded_path_never_reaches_the_graph() {
+        // Build output is refused by both indexes and must not publish a type
+        // definition for the host's graph either (T-D308 §1.B).
+        let _guard = crate::views::test_state_lock();
+        let _host = openidea_plugin::mock::MockHost::install();
+        clear_indexes();
+        let document = Document {
+            path: "/p/target/generated/com/acme/GenMapper.java".into(),
+            text: "package com.acme;\npublic interface GenMapper { int ping(); }\n".into(),
+            symbols: Vec::new(),
+        };
+        let edges = DocumentIndexer::index(&mut crate::Main, &document);
+        assert!(edges.definitions.is_empty());
+        assert!(edges.markers.is_empty());
+        assert!(edges.references.is_empty());
+        assert_eq!(index_stats().java_skipped, 1, "still counted as refused");
         clear_indexes();
     }
 

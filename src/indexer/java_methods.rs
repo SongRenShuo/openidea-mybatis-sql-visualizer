@@ -33,21 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::log::SourceRef;
 
-/// Directory names never indexed, wherever they appear in a path.
-///
-/// `target`/`build`/`out`/`node_modules` are build output; `.worktrees` keeps a
-/// development checkout's other lanes out of its own index.
-const EXCLUDED_DIRS: [&str; 9] = [
-    "target",
-    "build",
-    "out",
-    "bin",
-    "node_modules",
-    ".git",
-    ".gradle",
-    ".worktrees",
-    ".idea",
-];
+use super::JavaFacts;
 
 /// Keyword-led statements that are not method declarations.
 const NOT_METHODS: [&str; 12] = [
@@ -228,17 +214,11 @@ impl JavaMethodIndex {
             self.skipped += 1;
             return 0;
         }
-        let known = self.files.contains_key(path);
-        let too_many_files = !known && self.files.len() >= self.budget.max_files;
-        let over_total = self.bytes.saturating_add(text.len()) > self.budget.max_total_bytes;
-        if text.len() > self.budget.max_file_bytes
-            || too_many_files
-            || (over_total && !mapper_named(path))
-        {
+        if !self.within_budget(path, text.len()) {
             self.skipped += 1;
             return 0;
         }
-        if known {
+        if self.files.contains_key(path) {
             self.remove_file(path);
         }
 
@@ -246,6 +226,88 @@ impl JavaMethodIndex {
         if truncated {
             self.skipped += 1;
         }
+        self.store(path, text.len(), locations, declared, class_locations)
+    }
+
+    /// Indexes facts the document graph already parsed, so one document costs
+    /// one parse (T-D308 §1.B).
+    ///
+    /// Only valid when [`facts_cover_file`] says those facts describe everything
+    /// the file declares; otherwise the caller keeps [`Self::add_file`], whose
+    /// recursive scan also reaches nested types and enum bodies.
+    pub fn add_facts(&mut self, facts: &JavaFacts, text_len: usize) -> usize {
+        let path = facts.path.as_str();
+        if !path.to_ascii_lowercase().ends_with(".java") || excluded_path(path) {
+            self.skipped += 1;
+            return 0;
+        }
+        if !self.within_budget(path, text_len) {
+            self.skipped += 1;
+            return 0;
+        }
+        if self.files.contains_key(path) {
+            self.remove_file(path);
+        }
+
+        let Some(fqn) = facts.fqn.as_deref() else {
+            self.store(path, text_len, Vec::new(), Vec::new(), Vec::new());
+            return 0;
+        };
+        let simple = facts
+            .type_name
+            .as_ref()
+            .map(|name| name.name.as_str())
+            .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn));
+        let (line, character) = facts
+            .type_name
+            .as_ref()
+            .map(|name| (name.range.start.line, name.range.start.character))
+            .unwrap_or((0, 0));
+        let locations: Vec<JavaMethodLocation> = facts
+            .methods
+            .iter()
+            .filter(|method| method.name.name != simple)
+            .map(|method| JavaMethodLocation {
+                file: path.to_owned(),
+                fqn: fqn.to_owned(),
+                class_simple: simple.to_owned(),
+                method: method.name.name.clone(),
+                line: method.name.range.start.line,
+                character: method.name.range.start.character,
+                arity: method.params.len(),
+            })
+            .collect();
+        let declared = vec![(simple.to_owned(), fqn.to_owned())];
+        let class_locations = vec![JavaClassLocation {
+            file: path.to_owned(),
+            fqn: fqn.to_owned(),
+            class_simple: simple.to_owned(),
+            line,
+            character,
+        }];
+        self.store(path, text_len, locations, declared, class_locations)
+    }
+
+    /// The per-file limits `add_file` / `add_facts` share.
+    fn within_budget(&self, path: &str, text_len: usize) -> bool {
+        let known = self.files.contains_key(path);
+        let too_many_files = !known && self.files.len() >= self.budget.max_files;
+        let over_total = self.bytes.saturating_add(text_len) > self.budget.max_total_bytes;
+        text_len <= self.budget.max_file_bytes
+            && !too_many_files
+            && !(over_total && !mapper_named(path))
+    }
+
+    /// Stores one file's scan result, replacing an earlier version of the same
+    /// path.
+    fn store(
+        &mut self,
+        path: &str,
+        text_len: usize,
+        locations: Vec<JavaMethodLocation>,
+        declared: Vec<(String, String)>,
+        class_locations: Vec<JavaClassLocation>,
+    ) -> usize {
         let mut slots = Vec::with_capacity(locations.len());
         for location in locations {
             let index = self.methods.len();
@@ -268,11 +330,11 @@ impl JavaMethodIndex {
                 .insert(location.fqn.clone(), location.clone());
             class_fqns.push(location.fqn.clone());
         }
-        self.bytes += text.len();
+        self.bytes += text_len;
         self.files.insert(
             path.to_owned(),
             FileSlot {
-                bytes: text.len(),
+                bytes: text_len,
                 methods: slots.clone(),
                 declared,
                 class_fqns,
@@ -501,10 +563,7 @@ pub(crate) fn dotted_suffix_matches(written: &str, real: &str) -> bool {
 
 /// True when any path segment is a build-output or tooling directory.
 fn excluded_path(path: &str) -> bool {
-    let normalised = path.replace('\\', "/");
-    normalised
-        .split('/')
-        .any(|segment| EXCLUDED_DIRS.contains(&segment))
+    super::excluded_path(path)
 }
 
 /// One file's scan result: its methods, the `(simple, fqn)` of every type it
@@ -516,6 +575,31 @@ type ScannedFile = (
     Vec<JavaClassLocation>,
     bool,
 );
+
+/// True when the file declares exactly one plain type and no nested type: the
+/// shape [`super::index_java`] describes completely.
+///
+/// [`JavaMethodIndex::add_facts`] may only be used then. An enum (its constant
+/// list is not a member list), a nested type, a second top-level type or an
+/// unbalanced body all need [`scan_file`]'s recursive walk, so they answer
+/// `false` and the caller stays with [`JavaMethodIndex::add_file`].
+pub(crate) fn facts_cover_file(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let Some((kind, _, _, open)) = next_type_decl(text, 0, text.len()) else {
+        return false;
+    };
+    if !matches!(
+        kind,
+        TypeKind::Class | TypeKind::Interface | TypeKind::Record
+    ) {
+        return false;
+    }
+    let Some(close) = matching(bytes, open) else {
+        return false;
+    };
+    next_type_decl(text, open + 1, close).is_none()
+        && next_type_decl(text, close + 1, text.len()).is_none()
+}
 
 /// Reads one file into a [`ScannedFile`].
 fn scan_file(path: &str, text: &str) -> ScannedFile {

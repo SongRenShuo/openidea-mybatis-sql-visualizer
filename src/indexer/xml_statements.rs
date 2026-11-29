@@ -19,6 +19,7 @@
 
 use std::collections::HashMap;
 
+use super::XmlFacts;
 use super::java_methods::dotted_suffix_matches;
 use super::xml::index_xml;
 
@@ -57,6 +58,10 @@ pub struct XmlStatementIndex {
     by_id: HashMap<String, Vec<usize>>,
     statements: Vec<Option<XmlStatementLocation>>,
     files: HashMap<String, Vec<usize>>,
+    /// `namespace` → the files that declare it, statements or not. A mapper
+    /// interface's jump to its XML needs the file even when the file holds no
+    /// statement yet (T-D308 §1.C).
+    namespaces: HashMap<String, Vec<String>>,
     skipped: usize,
 }
 
@@ -90,24 +95,51 @@ impl XmlStatementIndex {
     /// Re-adding the same path replaces that file's statements. A file that
     /// declares no `<mapper namespace>` contributes nothing.
     pub fn add_file(&mut self, path: &str, text: &str) -> usize {
+        if !self.accepts(path) {
+            self.skipped += 1;
+            return 0;
+        }
+        let facts = index_xml(path, text);
+        self.insert_facts(&facts)
+    }
+
+    /// Indexes facts already parsed for the document graph, so one document
+    /// costs one parse (T-D308 §1.B).
+    ///
+    /// Same rules as [`Self::add_file`]: an excluded or non-XML path counts as
+    /// skipped, a new file over the cap is refused, and a known path is
+    /// replaced.
+    pub fn add_facts(&mut self, facts: &XmlFacts) -> usize {
+        if !self.accepts(&facts.path) {
+            self.skipped += 1;
+            return 0;
+        }
+        self.insert_facts(facts)
+    }
+
+    /// The path and capacity gates `add_file` / `add_facts` share.
+    fn accepts(&self, path: &str) -> bool {
         if !path.to_ascii_lowercase().ends_with(".xml") || excluded_path(path) {
-            self.skipped += 1;
-            return 0;
+            return false;
         }
-        let known = self.files.contains_key(path);
-        if !known && self.files.len() >= MAX_FILES {
-            self.skipped += 1;
-            return 0;
-        }
-        if known {
+        self.files.contains_key(path) || self.files.len() < MAX_FILES
+    }
+
+    /// Stores one document's statements, replacing an earlier version of the
+    /// same path.
+    fn insert_facts(&mut self, facts: &XmlFacts) -> usize {
+        let path = facts.path.as_str();
+        if self.files.contains_key(path) {
             self.remove_file(path);
         }
-
-        let facts = index_xml(path, text);
         let Some(namespace) = facts.namespace.as_ref().map(|named| named.name.clone()) else {
             self.files.insert(path.to_owned(), Vec::new());
             return 0;
         };
+        let recorded = self.namespaces.entry(namespace.clone()).or_default();
+        if !recorded.iter().any(|known| known == path) {
+            recorded.push(path.to_owned());
+        }
         let mut slots = Vec::new();
         for statement in &facts.statements {
             let Some(id) = &statement.id else { continue };
@@ -132,6 +164,10 @@ impl XmlStatementIndex {
         let Some(slots) = self.files.remove(path) else {
             return 0;
         };
+        self.namespaces.retain(|_, files| {
+            files.retain(|known| known != path);
+            !files.is_empty()
+        });
         let mut removed = 0;
         for slot in slots {
             if self.statements.get(slot).is_some_and(Option::is_some) {
@@ -199,6 +235,31 @@ impl XmlStatementIndex {
         let only = self.lookup(namespace, id);
         (only.len() == 1).then(|| only[0])
     }
+
+    /// The mapper XML files that declare `namespace`, sorted by path.
+    ///
+    /// Used by the interface→XML jump: the interface's fully qualified name is
+    /// the XML's namespace, and a mapper with no statement is still the file to
+    /// open. Namespace matching is the same rule [`Self::lookup`] uses.
+    pub fn files_for_namespace(&self, namespace: &str) -> Vec<&str> {
+        let namespace = namespace.trim();
+        if namespace.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<&str> = Vec::new();
+        for (real, files) in &self.namespaces {
+            if !namespace_matches(namespace, real) {
+                continue;
+            }
+            for file in files {
+                if !out.contains(&file.as_str()) {
+                    out.push(file.as_str());
+                }
+            }
+        }
+        out.sort_unstable();
+        out
+    }
 }
 
 /// Does `written` (FQN or Spring-abbreviated FQN) denote `real`?
@@ -208,23 +269,10 @@ fn namespace_matches(written: &str, real: &str) -> bool {
 
 /// True when any path segment is a build-output or tooling directory.
 ///
-/// The same list the Java side uses; kept local so this module does not have to
-/// widen `java_methods`' visibility for one predicate.
+/// The one list lives in [`super::excluded_path`] so the document indexer,
+/// the Java index and this one refuse the same paths.
 fn excluded_path(path: &str) -> bool {
-    const EXCLUDED: [&str; 9] = [
-        "target",
-        "build",
-        "out",
-        "bin",
-        "node_modules",
-        ".git",
-        ".gradle",
-        ".worktrees",
-        ".idea",
-    ];
-    path.replace('\\', "/")
-        .split('/')
-        .any(|segment| EXCLUDED.contains(&segment))
+    super::excluded_path(path)
 }
 
 #[cfg(test)]
