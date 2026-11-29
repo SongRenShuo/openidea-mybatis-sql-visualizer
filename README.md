@@ -77,7 +77,7 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 | 项目视图右键 | 选中文件即作为命令参数，日志文件不必手抄路径 |
 | 代码左侧图标 | mapper XML 语句、`@Select` 族注解、Wrapper 链根三处预览图标；Mapper 接口 ↔ XML 语句定义跳转 |
 | 文件图标与高亮 | `*Mapper.xml` 专属文件图标；mapper XML 内 SQL 注入高亮与 INSERT 列 inlay（默认开启） |
-| 设置页 | `MyBatis SQL Visualizer`，8 页（UI and Actions / Shortcuts / SQL Preview / Table Name Mapping / SQL Log / MCP Tools / About / Engine）、142 项，schema 见 `settings/*.json` |
+| 设置页 | `MyBatis SQL Visualizer`，8 页（UI and Actions / Shortcuts / SQL Preview / Table Name Mapping / SQL Log / MCP Tools / About / Engine）、144 项，schema 见 `settings/*.json` |
 | 快捷键 | `Alt+Shift+Q` 打开 SQL 预览 |
 
 每条渲染结果都带置信度：`exact` / `partial` / `unresolved`。判不出来就写 `unresolved` 并给原因和补充入口，不猜；MCP 工具也不把 `partial` 当 `exact` 返回。

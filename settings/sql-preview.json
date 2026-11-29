@@ -131,6 +131,13 @@
       "default": "0",
       "description": "注入为「AND deleted = {值}」的值（默认 0，可按业务调整，如 1）。"
     },
+    "preview.injectEntityLogicDelete": {
+      "type": "boolean",
+      "title": "实体逻辑删除自动追加（Wrapper 预览）",
+      "group": "MyBatis Plus",
+      "default": true,
+      "description": "Wrapper 预览读到实体 @TableLogic 时，查询 / 删除追加 AND 逻辑删除列 = 值。默认开启：能读到注解才注入，与原版一致；值取「逻辑删除值」。"
+    },
     "preview.injectTenantLine": {
       "type": "boolean",
       "title": "多租户实体查询/更新/删除自动追加 `AND tenant_id = ?`",
