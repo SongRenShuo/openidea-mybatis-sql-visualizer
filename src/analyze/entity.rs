@@ -369,25 +369,21 @@ pub fn simple_name(class_name: &str) -> String {
     name.rsplit(['.', '$']).next().unwrap_or(name).to_string()
 }
 
-/// MyBatis-Plus's `camelToUnderline`: `userName` → `user_name`,
-/// `URLPath` → `url_path`, `userID` → `user_id`.
+/// MyBatis-Plus's `StringUtils.camelToUnderline` (3.3.1 / 3.5.2 / 3.5.18 are
+/// byte-for-byte the same): every upper-case letter after the first character
+/// gets an underscore, then everything is lower-cased. It is the naive rule —
+/// a run of capitals is *not* one word — so `URLPath` → `u_r_l_path`,
+/// `userID` → `user_i_d`, `UserDO` → `user_d_o`, while `userName` →
+/// `user_name`. Both the table and the column defaults come from it, so this
+/// is what the library really queries for an entity with no `@TableName` /
+/// `@TableField`.
 pub fn camel_to_snake(name: &str) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    let mut out = String::with_capacity(chars.len() + 4);
-    for (index, ch) in chars.iter().enumerate() {
-        if ch.is_uppercase() {
-            let previous = index.checked_sub(1).map(|i| chars[i]);
-            let next = chars.get(index + 1);
-            let boundary = previous.is_some_and(|p| p.is_lowercase() || p.is_numeric())
-                || (previous.is_some_and(|p| p.is_uppercase())
-                    && next.is_some_and(|n| n.is_lowercase()));
-            if boundary && !out.is_empty() && !out.ends_with('_') {
-                out.push('_');
-            }
-            out.extend(ch.to_lowercase());
-        } else {
-            out.push(*ch);
+    let mut out = String::with_capacity(name.len() + 4);
+    for (index, ch) in name.chars().enumerate() {
+        if index > 0 && ch.is_uppercase() {
+            out.push('_');
         }
+        out.extend(ch.to_lowercase());
     }
     out
 }
@@ -881,11 +877,15 @@ class U {
 
     #[test]
     fn camel_to_snake_matches_the_library_rule() {
+        // `camelToUnderline` puts an underscore before every capital after the
+        // first character; a run of capitals is not collapsed into one word.
         assert_eq!(camel_to_snake("userName"), "user_name");
         assert_eq!(camel_to_snake("createdAt"), "created_at");
-        assert_eq!(camel_to_snake("userID"), "user_id");
+        assert_eq!(camel_to_snake("userID"), "user_i_d");
         assert_eq!(camel_to_snake("id"), "id");
-        assert_eq!(camel_to_snake("URLPath"), "url_path");
+        assert_eq!(camel_to_snake("URL"), "u_r_l");
+        assert_eq!(camel_to_snake("URLPath"), "u_r_l_path");
+        assert_eq!(camel_to_snake("UserDO"), "user_d_o");
         assert_eq!(camel_to_snake("a1B"), "a1_b");
     }
 
