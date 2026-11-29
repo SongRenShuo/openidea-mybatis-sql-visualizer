@@ -149,8 +149,13 @@ fn providers_gutter_markers_are_published_as_index_keys() {
     // marker anchors, and the host resolves them against its own graph. The
     // XML side says `java:<namespace>#<id>` per statement row and
     // `type:<namespace>` for the root; the Java side says `stmt:<ns>.<id>`.
+    //
+    // This is the switch-off behavior: with `nav.localMarkers` on (the
+    // default) the plugin draws the jump icons itself and publishes bare
+    // edges, which the last assertion pins.
     let _guard = serial();
-    let _host = openidea_plugin::mock::MockHost::install();
+    let host = openidea_plugin::mock::MockHost::install();
+    host.set_setting(nav::LOCAL_MARKERS_SETTING, "false");
     let mut plugin = openidea_plugin_mybatis_plus_sql_visualizer::Main;
 
     let xml = index_doc(XML_PATH, XML);
@@ -185,6 +190,17 @@ fn providers_gutter_markers_are_published_as_index_keys() {
             ("stmt:com.acme.mapper.UserMapper.touch", 3),
         ],
         "interface declaration, then both methods"
+    );
+
+    // Default: the local icon path draws the jump icons from the in-process
+    // index, so nothing is published for the host to draw again.
+    host.set_setting(nav::LOCAL_MARKERS_SETTING, "true");
+    let edges =
+        openidea_plugin::indexing::DocumentIndexer::index(&mut plugin, &index_doc(XML_PATH, XML));
+    assert!(
+        edges.markers.is_empty(),
+        "the local path owns the icons; a published marker would draw a second one: {:?}",
+        edges.markers
     );
 }
 
