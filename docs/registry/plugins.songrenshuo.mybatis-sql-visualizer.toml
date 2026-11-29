@@ -12,7 +12,7 @@ suggest = ["pom.xml"]
 #
 # 2026-11-29 改名：插件 id 由 `songrenshuo.mybatis-plus-sql-visualizer` 改为
 # `songrenshuo.mybatis-sql-visualizer`（文件名跟着改，上游登记仓以文件名作插件键）。
-# 已发布的 2026.11.29 包**包内 id 仍是旧名**，宿主安装时会比对「包内 id = 索引 id」
+# `2026.11.29` 包**包内 id 是旧名**（该发行版与 tag 已于 2026-11-29 从两端删除），宿主安装时会比对「包内 id = 索引 id」
 # （`crates/ide-host/src/plugins/market.rs` 的 `verify_market_package`，id/version/digest
 # 三者在 438 行一次性比较），签名也是对着 id 签的（`crates/ide-extension/src/package.rs`
 # 的 `signed_message`，消息首段就是 id）。因此这里不放一条指向旧包的 `[[versions]]`

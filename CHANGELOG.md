@@ -38,6 +38,10 @@
 
 首个正式版。`0.1.0` 是切换前的试验版，已撤下，其功能并入本版。
 
+> **本版已撤下（2026-11-29）**：包内插件 id 仍是改名前的 `songrenshuo.mybatis-plus-sql-visualizer`，
+> 宿主按「包内 id = 索引 id」校验会判不符（`verify_market_package`），故 GitHub 与 Gitee 的发行版
+> 与 tag 均已删除，不再提供下载。内容已进入 `2026.11.30-beta` 内测线，正式版 `2026.11.30` 发布后照常升级。
+
 ### 新增
 
 - 16 个命令：渲染 mapper XML、校验 SQL、性能建议、生成 CRUD、回滚计划、渲染 SQL 日志、捕获启停与状态、打开日志、索引统计，以及预览 SQL（mapper 语句 / 路径 / 行内 SQL / 当前编辑器 / 注解 SQL / iBatis 2 / MyBatis-Plus Wrapper 链）与差异预览（原文↔SQL）；mapper 语句行的 gutter 按钮、`Alt+Shift+Q`、右键三处入口。

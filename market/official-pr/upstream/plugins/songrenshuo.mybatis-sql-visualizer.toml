@@ -2,8 +2,8 @@ repository = "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer"
 suggest = ["pom.xml", "build.gradle.kts"]
 
 # 2026-11-29 改名：插件 id 由 `songrenshuo.mybatis-plus-sql-visualizer` 改为
-# `songrenshuo.mybatis-sql-visualizer`。已发布的 2026.11.29 包包内 id 仍是旧名，
-# 而登记仓 CI 会下载包、跑 `check`、比对 id 与验签，所以这条不能再指向旧包。
+# `songrenshuo.mybatis-sql-visualizer`。旧名那版 `2026.11.29` 的包内 id 是旧名（发行版与
+# tag 已从两端删除），而登记仓 CI 会下载包、跑 `check`、比对 id 与验签，所以不能再指向它。
 #
 # 2026-11-30：新 id 的包已发出两轮内测（现为 2026.11.30-beta.2，sha256 a98367d1…，双端一致）。
 # 它带 -beta 后缀，上架市场的版本必须去掉后缀，所以正式版 2026.11.30 发布后再

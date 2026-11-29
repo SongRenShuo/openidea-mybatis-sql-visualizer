@@ -28,10 +28,11 @@ sha256 = "<sha256 of that package>"
 ```
 
 The plugin id is `songrenshuo.mybatis-sql-visualizer` since 2026-11-29 (it was
-`songrenshuo.mybatis-plus-sql-visualizer` before). The published 2026.11.29
-package still has the old id inside, and both the registry CI and the IDE compare
-the package's id with the entry's id — so this table stays empty until the first
-package built under the new id ships.
+`songrenshuo.mybatis-plus-sql-visualizer` before). The 2026.11.29 release has been
+withdrawn — release and tag deleted on both mirrors — because its package carries
+the old id inside, and both the registry CI and the IDE compare the package's id
+with the entry's id. So this table stays empty until the first package built under
+the new id ships.
 
 Keep the `suggest` list aligned with what the plugin is for (mapper projects); the
 marketplace shows the repository as the homepage when the manifest names none.
