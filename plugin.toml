@@ -40,6 +40,17 @@ activation = ["on-command:*", "on-event:websocket-ready"]
 #   source files, which is the whole point of the plugin. It cannot write anything.
 # - storage: the SQL history tab persists snapshots in the plugin's own key-value
 #   store (per project, max 10 files / 512 KB each). No project files are touched.
+# API 1.19（平台 #6830，2026-11-29 合并）会往这里加两样东西。**必须等 1.19 的 IDE/CLI 发布后，
+# 与 `engines.openidea` 一起改，不能只改一半**：
+#   - `[capabilities.reasons]`：每个能力一句「插件自己怎么说」，显示在授权对话框与「设置 › 插件」
+#     详情里，位于宿主说明下方。校验是 `needs_api("capabilities.reasons", 19)`——只加 reasons 而不把
+#     floor 抬到 `^1.19`，1.19 宿主会**拒绝加载**本插件；反过来只抬 floor 不加 reasons，就白白让
+#     全体已装用户重新授权一次。键必须出现在下面 required / optional 里（`java.agent` 是由 agent
+#     二进制派生的，不在两个列表里，写它的 reason 会被判 "not under required or optional"）。
+#   - `host::open_settings(Option<&str>)` / `host::open_permissions()`：日志面板齿轮改用它直接跳到
+#     「SQL 日志」子页，替代现在面板内弹的设置摘要。这两个是 1.19 的新 WIT 接口，链进 1.19 SDK 的
+#     wasm 在 1.18 宿主上连实例化都会失败，所以 SDK tag 与 engines 必须同步升。
+# 当前仍钉 `^1.18`：本地与 CI 的 CLI 都是 0.1.55（plugin API 1.18.0），`^1.19` 会被 check 直接拒绝。
 [capabilities]
 required = ["project.read", "events", "storage"]
 # clipboard: the log panel and the workbench copy/export SQL. Refusing it only
