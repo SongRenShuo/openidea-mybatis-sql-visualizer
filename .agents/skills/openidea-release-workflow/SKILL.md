@@ -35,10 +35,16 @@ sha256 分别 `681a61ac…`（本地）与 `241b0a2b…`（CI）。登记表填�
 | 位置 | `plugin.toml` 的 `version`；`Cargo.toml` 的 `package.version` 必须**逐字一致** |
 | tag | 即版本号原文，**不带 `v` 前缀** |
 | 频率 | 一日一版；同日热修并入次日，禁四段（`2026.11.29.1`） |
-| `-beta.N` | 规则保留**未启用**——本仓无自更新通道，后缀没有承载物 |
+| `-beta.N` | **已启用**（自 `2026.11.30-beta.1`）。同一基号同日多轮内测用它递增：`beta.1` → `beta.2` |
 
-版本号还出现在两处，必须同步改：`settings/about.json` 与 `src/settings.rs` 的 `about.buildNumber` 前缀
-（`cargo test settings::` 有守卫，漏改会红）。
+`-beta.N` 的两条边界：**上架市场（登记 PR）的版本必须去掉后缀**，所以 beta 不发登记、只发双通道；
+semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11.30`），装了 beta 的用户在正式版
+发布后照常收到升级，不会倒灌。
+
+**版本号出现在五处，必须同步**：`plugin.toml`、`Cargo.toml`、`Cargo.lock`、`settings/about.json`、
+`src/settings.rs` 的 `about.buildNumber` 前缀（`cargo test settings::` 有守卫，漏改会红）。
+`Cargo.lock` 不用手改：改完 `Cargo.toml` 后跑一次 `cargo test` / `cargo metadata` 它就跟着变，
+提交时带上即可。
 
 门禁：`bash scripts/check-version-format.sh`（CI 的 static 作业也跑）。它校验两处逐字一致 + 日期制形态 + 月日范围，
 15 条自测在 `scripts/check-version-format.test.sh`。
@@ -48,11 +54,15 @@ sha256 分别 `681a61ac…`（本地）与 `241b0a2b…`（CI）。登记表填�
 
 ## 2 发版前置检查
 
-1. `git status --porcelain` 干净、在 master。
+1. `git status --porcelain` 干净、在 master。**并行会话可能在这个工作树里切分支或留半截 merge**——先看
+   `git branch --show-current` 与 `git status`，不在 master 或带 `UU` 冲突就换独立工作树，别在别人车道上提交。
 2. 两处版本号一致：`bash scripts/check-version-format.sh` 退出 0。
-3. 版本号 = 今天（规范要求「版本号即发布当天日期」）。跨午夜时问用户要哪个日期，别自己猜。
+3. 版本号 = 发布当天日期。跨午夜时问用户要哪个日期，别自己猜；**用户明确指定日期时按用户的**
+   （2026-11-29 发 `2026.11.30-beta.1` 就是用户指定的，规范里的「当天」让位于用户决定）。
+   同一天再发一轮内测就递增 `-beta.N`，不要新建日期段。
 4. `git tag -l <版本>` 为空（已存在会被 `release.yml` 拒绝或需要强推）。
-5. 本地自验全绿：`bash scripts/release-smoke.sh`（加 `--fast` 跳过全量测试）。
+5. 本地自验全绿：`bash scripts/release-smoke.sh`（加 `--fast` 跳过全量测试）。它跑
+   `fmt` → 版本号门禁 → 清单门禁 → 全量 `cargo test` → `build` → `check`，**不产出包**。
 6. `openidea-plugin check .` 回显的版本号正确。
 
 ## 3 CHANGELOG 与 change-notes
@@ -111,6 +121,32 @@ gh run view <run_id> --log-failed          # 红了先看这个
 
 CI 一轮约 3~5 分钟，用后台任务跑 `gh run watch <run_id> --exit-status`，别前台干等。
 
+### 内测标记怎么传到两端
+
+`meta` 步骤按版本号里有没有 `-` 写出 `prerelease=true|false`，两端都用它：
+
+- GitHub：`gh release create --prerelease`；重跑时对已存在的 Release 走 `gh release edit --prerelease`，
+  所以「先发成正式、再补标记」也能纠正。
+- Gitee：只在 `PRERELEASE` 非空时把 `prerelease` 塞进请求（空值会被拒，见 §9）。
+
+**这个步骤输出必须在 `package` 作业的 `outputs:` 块里声明**，否则 `needs.package.outputs.prerelease`
+读到空串——而空串在 `[ = "true" ]` 里静默等于「不是内测版」，GitHub 那边就打上 `prerelease: false`，
+全程没有任何报错。2026-11-30 就是这样发的第一版 beta。
+
+### 重跑已有的 tag（不重新打 tag）
+
+```sh
+gh workflow run release --repo <owner>/<repo> -f tag=<版本>
+```
+
+两点容易误解：
+
+- **工作流文件取默认分支的**（`workflow_dispatch` 就是这么工作的），**代码取 `inputs.tag` 指向的提交**
+  （`release.yml` 里 `ref: ${{ github.event.inputs.tag || github.ref }}`）。所以**只改 CI 逻辑不用重打 tag**：
+  把工作流修到 master，再 dispatch 同一个 tag 即可，产物仍是那个 tag 的源码构建的。
+- 重跑是幂等的：Release 已存在就 `--clobber` 换资产、附件同名先删后传。Gitee 侧同理，先查
+  `tag_name` 是否已有发行版，有就走 PATCH（不是再 POST，POST 会报「该标签已经存在发行版」）。
+
 ## 6 三方 sha256 校验（不执行不算发布完成）
 
 ```sh
@@ -121,11 +157,17 @@ gh run view <run_id> --log | grep -E "sha256 " | tail -1
 gh release view <版本> --json assets    # digest 字段即 sha256
 
 # 两端下载物各算一遍（别复用本地文件）
-TOKEN=$(python -c "import json;print(json.load(open('.local/gitee-token.json'))['gitee_personal_access_token'])")
-curl -fsSL -o /tmp/gh.oiplugin   "https://github.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
-curl -fsSL -o /tmp/ge.oiplugin   "https://gitee.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
-sha256sum /tmp/gh.oiplugin /tmp/ge.oiplugin
+W="$LOCALAPPDATA/Temp/vfy"; mkdir -p "$W"
+curl -fsSL -o "$W/gh.oiplugin" "https://github.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
+curl -fsSL -o "$W/ge.oiplugin" "https://gitee.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
+sha256sum "$W/gh.oiplugin" "$W/ge.oiplugin"
 ```
+
+**Git Bash 的路径坑**：`/tmp/...` 在 Git Bash 里是 MSYS 虚拟路径，Windows 版 python 打不开
+（`FileNotFoundError`）。下载与校验统一放 `"$LOCALAPPDATA/Temp/<子目录>"`，两边都能用。
+
+顺带一枪：`gh release view --json assets` 里的 `digest` 字段就是资产 sha256，不用另发请求；
+但**最终结论仍以「下载物实算」为准**——只认元数据等于信了服务端自述。
 
 **三处一致才算发布完成**：CI 自报 = GitHub 资产 = Gitee 资产。任一不等就是 blocker，先查是不是又出现了第二个构建者。
 
@@ -157,13 +199,38 @@ id 之后，旧包的条目不能留。
 用户填自建地址就替换掉官方那份）。官方那一半由 `.github/workflows/market-refresh.yml`
 **每日自动合并**（03:17 UTC + 手动触发），发版时**不用**手工同步官方插件列表。
 
-发版时要手工做的只有自己那一条：`scripts/build-index.sh` 用签名私钥重建，它需要新包的
-`download` 与 `digest`，而 `digest` 只能从包里算——这一步必须在 CI 出包之后本地做，
-私钥不经过 CI。
+发版时要手工做的只有自己那一条。**别指望 `scripts/build-index.sh`**——它要从 `dist/` 里的 `.oiplugin`
+读 digest，而按 §0 本地根本不打这个包，目录里永远只有 `plugin.wasm`。实际做法是**手改那一条**，
+改完再用脚本的守卫校验结构：
+
+| 字段 | 改成什么 |
+|---|---|
+| `id` | 包内 `manifest.id`（**必须相等**，宿主按 `(id, version, digest)` 三元组比对） |
+| `version` | 新版本号原文 |
+| `download` | 指向**实测能下到字节**的那个发行版附件（本仓条目走 Gitee，避开国内直连 GitHub raw 不稳） |
+| `digest` | §6 实测的三方一致哈希 |
+| `capabilities` | 与包内清单一致。`java.agent` 由 `[[contributes.javaAgents]]` 声明，`check` 会列在能力清单里，索引漏了也算不符 |
+| `notes` | 这一版的实际变更，一段一行，前缀写新版本号 |
+
+改完三道自查：
+
+```sh
+python -c "import json;json.load(open('market/index.json',encoding='utf-8'))"   # 结构没坏
+bash scripts/refresh-market.test.sh                                            # 13 条守卫星仍绿
+curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/master/market/index.json"   # 推完看线上
+```
+
+最后一枪是**端到端**：从线上索引里取 `download` 拉包、算哈希、与条目 `digest` 比。索引条目写对但
+`download` 指向不存在的附件时，前三道自查全绿，用户点下载却必然 404——只有这一枪能发现。
 
 界线：**自己的条目 = 发版动作，官方那一半 = 每日自动**，两者由同一次 merge 落到同一个
 文件，但只有前者需要人。守卫与本地自测见 `scripts/refresh-market.py` 的注释和
 `scripts/refresh-market.test.sh`。
+
+### beta 不进登记表
+
+登记 PR 只收去掉后缀的版本（§1）。beta 发完，登记材料里的 `[[versions]]` 保持注释、
+`download`/`digest` 保持 `null`，等正式版再填；那时候旧 beta 的哈希不搬用，一个版本对一条登记。
 
 ### 提 PR 被官方收录之后
 
@@ -185,11 +252,15 @@ id 之后，旧包的条目不能留。
 |---|---|
 | **两个构建者** | 见 §0。本地包与 CI 包哈希必然不同 |
 | **Gitee 400** | CI 的 `GITEE_TOKEN` secret 必须能写**本仓**。原版仓的 token 若「选择仓库」范围不含本仓，建 release 报 `curl: (22) ... 400`；手动用有效 token 复现能成功即证明是 token 问题。换法：`echo "$TOKEN" \| gh secret set GITEE_TOKEN` |
+| **`prerelease` 空值被拒** | `--data-urlencode "prerelease="` 返回 `{"messages":["prerelease is invalid"]}`。只在值非空时追加该参数 |
+| **改标记必须 PATCH** | 对已有 tag 再 POST 报 `{"message":"验证错误，该标签已经存在发行版"}`。PATCH 是整条替换，`tag_name`/`name`/`body` 三必填，漏一个就 400 |
+| **步骤输出漏声明** | `needs.<job>.outputs.<k>` 只有在作业 `outputs:` 块里声明过才有值。漏了是空串，`[ = "true" ]` 判假，静默发成正式版 |
 | **删 tag 连带删发行版** | Gitee 的发行版挂在 tag 上，`git push origin :refs/tags/<tag>` 会一并清掉发行版，无需单独调 releases 接口（实测 404 确认已不存在） |
 | **`Both mirrors` 被跳过** | 它排在 Gitee 上传之后，Gitee 一红这步就 skipped——三方校验形同虚设。所以 Gitee token 必须一次修对 |
 | **tag glob** | `release.yml` 用 `tags: ['[0-9]*']` 匹配数字开头的版本 tag。字符类在此处可用（`v[0-9]*` 在生产验证过） |
 | **`gh release create` 接受无 v tag** | 实测通过（2026-11-29 首轮） |
-| **跨午夜** | 实施跨过午夜时版本号该填哪天，是用户决定，别自己猜 |
+| **跨午夜 / 用户指定日期** | 版本号该填哪天是用户决定，别自己猜；用户说了日期就按用户的（§2） |
+| **索引条目不会自动跟包** | 索引跟**已发布的包**走，不跟清单走。发了新 id 或新版本，`market/index.json` 不会自己变，必须按 §7 手改并做端到端验证 |
 
 ## 9 Gitee API 速查
 
