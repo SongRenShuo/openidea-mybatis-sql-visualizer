@@ -190,10 +190,14 @@
    日志粘进「日志转 SQL」页签（无需任何权限）。因此点「捕捉」后要先启动应用（agent 由平台注入）
    插件才能拨上；若安装时拒授了捕获相关权限，`capture-start` 当场报「增强捕获不可用」并指向
    粘贴兜底，不会显示成「等待目标应用启动」让用户干等。
-22. **概览页描述只能是清单内联文本**：平台文档里的 `description-file`（包内 Markdown 文件，
-   同目录 `description.zh-CN.md` 作中文版）在 1.18 文档中已写明，但字段本身是 2026-11-29 的
-   提交 `10242d2e5` 才进平台的，**晚于我们依赖的 0.1.55 / 宿主版本**：`openidea-plugin check`
-   报 `unknown field`，宿主 `openidea.exe` 里也 grep 不到这个字符串。清单是严格反序列化的，
-   加了这一个字段会让整个 `plugin.toml` 解析失败、插件加载不起来，所以本版仍把描述写在
-   `description` 里。等宿主升到含该提交的版本，再把长描述挪进 `description.md` +
-   `description.zh-CN.md`（英文为基、`.<tag>.` 为本地化版本），内联那行留给列表卡片。
+22. **详情页描述只有一整段纯文本，设置子页顺序也不受清单控制**：平台对 #6745 的第三轮回复里
+   说 #6776（描述按 Markdown 渲染、`description-file` 包内 Markdown）、#6828（子页按 manifest
+   数组序）都已合并，但这两个提交（`10242d2e5`、`04e68f6a1`）都**晚于 v0.1.55**，而我们依赖的
+   宿主正是 0.1.55：`openidea.exe` 里 grep 不到 `pluginMarkdown` / `DOMPurify` /
+   `description.zh-CN` 任何一项，`openidea-plugin check` 也把 `description-file` 判成
+   `unknown field`（清单严格反序列化，多一个未知字段会让整个 `plugin.toml` 解析失败、插件加载
+   不起来）。因此在 0.1.55 上：描述里的 `- ` 列表与空行分段会原样显示，所以 `description` 只写
+   一整段、不用任何 Markdown 语法（纯文本与将来的 Markdown 渲染下观感一致）；设置子页顺序由
+   宿主自行决定，数组序只是提前按目标排好。宿主升到含这两个提交的版本后，长描述挪进
+   `description.md` + `description.zh-CN.md`（英文为基、`.<tag>.` 为本地化版本），内联那行留给
+   列表卡片。

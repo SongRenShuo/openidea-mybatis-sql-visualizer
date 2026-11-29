@@ -1,17 +1,12 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
 version = "2026.11.30-beta.2"
-# 详情页描述按 Markdown 渲染（平台 #6776 已合并，2026-11-29）：用空行分段、用 `- ` 写列表；
-# 单个换行仍按 Markdown 规则并成空格，所以分段必须靠空行，不能靠软换行。
-description = """写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。
-
-- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus / MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数
-- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览
-- 运行后用 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测
-- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜
-- 五个页签、12 个只读 MCP 工具
-
-权限缺失时相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时可用「日志转 SQL」粘贴还原。"""
+# 详情页描述按**纯文本**渲染：宿主 0.1.55 里还没有 #6776（Markdown 渲染 + `description-file`，
+# 提交 10242d2e5，晚于 v0.1.55），`- ` 列表和空行分段会被原样显示成破折号、换行被并成空格。
+# 所以这里只写一整段、不用任何 Markdown 语法——纯文本和将来的 Markdown 渲染下观感一致。
+# 等宿主升到含 #6776 的版本，再把长描述挪进 `description.md` + `description.zh-CN.md`（见
+# docs/LIMITS.md §22），这一行留给列表卡片。
+description = "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。mapper XML、注解 SQL、iBatis sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链都能直接还原成 SQL 并回填参数；Mapper 接口与 XML 语句双向跳转，语句行悬停即预览；运行后在 SQL 日志页签捕获（Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志），带聚类去重、慢查询与 N+1 检测；每条结果先过方言、无界写、性能与回滚检查，判不出来标 unresolved 并给原因，绝不猜。共五个页签、12 个只读 MCP 工具。权限缺失时相应功能降级并在界面说明：增强捕获需要 java.agent 与 127.0.0.1，拒绝时可用「日志转 SQL」粘贴还原。"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
@@ -292,9 +287,10 @@ height = 600
 # IntelliJ edition keeps out of its settings tree. Keys are unchanged; only the
 # page they live on moved.
 #
-# 子页顺序＝**本文件里 pages 的书写顺序**（平台 #6828，2026-11-29 合并；不需要 `order`
-# 字段）。前七页按原版 groupWeight 50/45/40/30/20/15/10 排，Engine 是 OpenIDEA 独有，
-# 排最后。要调顺序就调数组，别指望标题字母序。
+# 子页顺序：平台 #6828（提交 04e68f6a1，晚于 v0.1.55）改成**按本文件里 pages 的书写顺序**，
+# 不需要 `order` 字段。宿主 0.1.55 还没有这个改动，数组序暂时不决定显示顺序；下面的数组已按
+# 目标序写好——前七页跟原版 groupWeight 50/45/40/30/20/15/10，Engine 是 OpenIDEA 独有排最后
+# ——宿主一升级就生效。要调顺序就调数组，别指望标题字母序。
 [contributes.settings]
 title = "MyBatis SQL Visualizer"
 
