@@ -21,9 +21,25 @@
 //! IntelliJ edition: the SQL in a mapper is only useful if you can jump between
 //! its statement, its fragment and the Java method. Turning them off leaves
 //! rendering untouched.
+//!
+//! ## The edit budget
+//!
+//! `definition` runs under 50 ms soft / 500 ms hard, and a hard timeout kills
+//! the plugin instance (T-D308 §0.3). Two rules keep a large document inside
+//! it:
+//!
+//! * **position prefilter** — when the caret is not in an attribute value that
+//!   names a target (`id`, `namespace`, `refid`, `resultMap`, `extends`) or on a
+//!   Java identifier, the answer is empty without parsing anything;
+//! * **facts memo** — the parsed facts are kept for eight documents keyed by
+//!   `(path, version, text.len())`, so a repeated request for the same version
+//!   answers O(1) instead of re-reading the file.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::indexer::scan::{self, Positions};
-use crate::indexer::{index_java, index_xml};
+use crate::indexer::{JavaFacts, XmlFacts, index_java, index_xml};
 use openidea_plugin::providers::{Document, Providers};
 use openidea_plugin::{Location, Position, Range};
 
@@ -33,6 +49,94 @@ pub const SETTING: &str = "nav.enabled";
 /// read while indexing (`indexer::DocumentIndexer`), so it takes effect on the
 /// next index of a file.
 pub const MARKERS_SETTING: &str = "nav.showLineMarkers";
+/// Draw the navigation icons from the plugin's own scan instead of waiting for
+/// the counterpart file to be indexed into the host's graph. On by default: the
+/// host's indexing pass is bounded by a 31 s timer floor on a large project
+/// (T-D308 §0.2), and an icon that appears with the editor costs one text scan.
+pub const LOCAL_MARKERS_SETTING: &str = "nav.localMarkers";
+
+/// True when the plugin draws the navigation icons itself. The indexer then
+/// publishes no `Edges.markers` for the host to draw (see
+/// [`crate::indexer::DocumentIndexer`]); turning the switch off restores the
+/// host-drawn markers unchanged.
+pub fn local_markers() -> bool {
+    super::setting_on(LOCAL_MARKERS_SETTING)
+}
+
+/// The identity of one parse.
+///
+/// `version` is the host's document version, so an edit invalidates the entry;
+/// `len` guards a host that hands over new text without bumping the version: a
+/// different length can never be the same document. The language is part of the
+/// key so an `.xml` and a `.java` of the same path length cannot collide.
+#[derive(Clone, PartialEq, Eq)]
+struct FactsKey {
+    path: String,
+    version: u64,
+    len: usize,
+    java: bool,
+}
+
+/// How many documents keep their facts. Eight covers the editors a user has open
+/// at once without letting the cache grow with the project.
+const FACTS_CAPACITY: usize = 8;
+
+fn facts_key(doc: &Document, java: bool) -> FactsKey {
+    FactsKey {
+        path: doc.path.clone(),
+        version: doc.version,
+        len: doc.text.len(),
+        java,
+    }
+}
+
+/// Most-recent-first facts cache.
+type FactsStore<T> = Mutex<VecDeque<(FactsKey, Arc<T>)>>;
+
+static XML_FACTS: OnceLock<FactsStore<XmlFacts>> = OnceLock::new();
+static JAVA_FACTS: OnceLock<FactsStore<JavaFacts>> = OnceLock::new();
+
+fn xml_store() -> &'static FactsStore<XmlFacts> {
+    XML_FACTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn java_store() -> &'static FactsStore<JavaFacts> {
+    JAVA_FACTS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// The facts parsed for `key`, reusing the entry already there or calling
+/// `parse` once and storing the result.
+fn memoized<T>(store: &'static FactsStore<T>, key: FactsKey, parse: impl FnOnce() -> T) -> Arc<T> {
+    {
+        let Ok(mut entries) = store.lock() else {
+            return Arc::new(parse());
+        };
+        if let Some(index) = entries.iter().position(|(known, _)| *known == key) {
+            let (_, facts) = entries.remove(index).expect("the index just matched");
+            entries.push_front((key, Arc::clone(&facts)));
+            return facts;
+        }
+    }
+    let facts = Arc::new(parse());
+    if let Ok(mut entries) = store.lock() {
+        entries.retain(|(known, _)| *known != key);
+        entries.push_front((key, Arc::clone(&facts)));
+        while entries.len() > FACTS_CAPACITY {
+            entries.pop_back();
+        }
+    }
+    facts
+}
+
+fn xml_facts(doc: &Document) -> Arc<XmlFacts> {
+    let key = facts_key(doc, false);
+    memoized(xml_store(), key, || index_xml(&doc.path, &doc.text))
+}
+
+fn java_facts(doc: &Document) -> Arc<JavaFacts> {
+    let key = facts_key(doc, true);
+    memoized(java_store(), key, || index_java(&doc.path, &doc.text))
+}
 
 impl Providers for crate::Main {
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
@@ -50,12 +154,125 @@ pub fn definition_in(doc: &Document, at: Position) -> Vec<Location> {
         return Vec::new();
     };
     if super::is_xml(&doc.path) {
-        xml_definition(doc, offset)
+        if !xml_position_matters(&doc.text, offset) {
+            return Vec::new();
+        }
+        let facts = xml_facts(doc);
+        xml_definition(doc, offset, &facts)
     } else if super::is_java(&doc.path) {
-        java_definition(doc, at)
+        if !java_position_matters(&doc.text, offset) {
+            return Vec::new();
+        }
+        let facts = java_facts(doc);
+        java_definition(doc, at, &facts)
     } else {
         Vec::new()
     }
+}
+
+/// The attributes whose value `definition` can turn into a target: the root
+/// namespace, a statement `id`, an `include refid`, and the three `resultMap`
+/// spellings (`resultMap=`, `extends=`).
+const XML_TARGET_ATTRS: [&str; 5] = ["id", "namespace", "refid", "resultMap", "extends"];
+
+/// True when `b` can be part of an XML attribute name.
+fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+}
+
+/// The attribute name written before `=` at `eq`, when it is one of
+/// [`XML_TARGET_ATTRS`].
+fn target_name_before_eq(bytes: &[u8], eq: usize) -> bool {
+    let mut i = eq;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    let end = i;
+    while i > 0 && name_byte(bytes[i - 1]) {
+        i -= 1;
+    }
+    let name = &bytes[i..end];
+    XML_TARGET_ATTRS
+        .iter()
+        .any(|known| known.as_bytes() == name)
+}
+
+/// True when the quote at `open` opens the value of a target attribute.
+fn target_name_before_quote(bytes: &[u8], open: usize) -> bool {
+    let mut i = open;
+    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+        i -= 1;
+    }
+    if i == 0 || bytes[i - 1] != b'=' {
+        // A closing quote from an earlier value: the caret sits between
+        // attributes, not inside one.
+        return false;
+    }
+    target_name_before_eq(bytes, i - 1)
+}
+
+/// The caret inside a quoted value that starts at `open`.
+fn quoted_value(bytes: &[u8], open: usize, offset: usize) -> bool {
+    let quote = bytes[open];
+    let mut i = offset;
+    while let Some(&byte) = bytes.get(i) {
+        if byte == b'<' || byte == b'>' {
+            return false;
+        }
+        if byte == quote {
+            // `i == offset` is the closing quote itself: `scan` ends the value
+            // before it, so the caret answers nothing.
+            return i > offset && target_name_before_quote(bytes, open);
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when the caret at `offset` sits inside a value `definition` reads.
+///
+/// Pure and allocation-free: walking back to the opening delimiter costs one
+/// attribute, and the forward check one value. A false positive only costs the
+/// parse the memo would have paid anyway; a false negative would lose a jump, so
+/// the walk is deliberately permissive about what it does not recognise (text
+/// content that happens to spell `id='…'` still parses).
+fn xml_position_matters(text: &str, offset: usize) -> bool {
+    let bytes = text.as_bytes();
+    if offset == 0 || offset > bytes.len() {
+        return false;
+    }
+    let mut i = offset;
+    while i > 0 {
+        match bytes[i - 1] {
+            b'"' | b'\'' => return quoted_value(bytes, i - 1, offset),
+            b'=' => return target_name_before_eq(bytes, i - 1),
+            // The caret is in text content or before the tag: no attribute value
+            // can reach it.
+            b'<' | b'>' => return false,
+            _ => i -= 1,
+        }
+    }
+    false
+}
+
+/// True when the caret sits on a Java token.
+///
+/// `index_java` answers for a `@ResultMap("…")` string and for method names, so
+/// whitespace, brackets and dots never carry a target. Stray quotes are left
+/// alone (a result-map id can hold any character), because a false positive only
+/// costs one parse.
+fn java_position_matters(text: &str, offset: usize) -> bool {
+    let Some(rest) = text.get(offset..) else {
+        return false;
+    };
+    let Some(byte) = rest.chars().next() else {
+        return false;
+    };
+    !byte.is_whitespace()
+        && !matches!(
+            byte,
+            '<' | '>' | '=' | '"' | '\'' | '(' | ')' | '{' | '}' | '[' | ']' | ';' | ',' | '.'
+        )
 }
 
 fn location(doc: &Document, range: Range) -> Location {
@@ -109,9 +326,8 @@ fn inside(attr: &scan::Attr<'_>, offset: usize) -> bool {
     attr.value_start <= offset && offset < attr.value_end
 }
 
-fn xml_definition(doc: &Document, offset: usize) -> Vec<Location> {
+fn xml_definition(doc: &Document, offset: usize, facts: &XmlFacts) -> Vec<Location> {
     let text = &doc.text;
-    let facts = index_xml(&doc.path, text);
     let elements = scan::elements(text);
     let mut out = Vec::new();
     for element in &elements {
@@ -178,8 +394,7 @@ fn value_at<'a>(element: &scan::Element<'a>, name: &str, offset: usize) -> Optio
     inside(attr, offset).then_some(attr.value)
 }
 
-fn java_definition(doc: &Document, at: Position) -> Vec<Location> {
-    let facts = index_java(&doc.path, &doc.text);
+fn java_definition(doc: &Document, at: Position, facts: &JavaFacts) -> Vec<Location> {
     let mut out = Vec::new();
     for method in &facts.methods {
         for reference in &method.result_maps {
@@ -363,6 +578,93 @@ public interface UserMapper {
         let result_map = Providers::definition(&mut plugin, &doc(XML), at(XML, "BaseMap\">"));
         assert_eq!(result_map.len(), 1);
         assert_eq!(result_map[0].range.start.line, 5);
+    }
+
+    #[test]
+    fn the_xml_prefilter_opens_only_on_target_attribute_values() {
+        // The caret must be inside a value `definition` reads; anything else
+        // answers empty without parsing (T-D308 §1.A).
+        let text = XML;
+        let inside = |needle: &str, skip: usize| {
+            let at = text.find(needle).expect("needle in text") + skip;
+            xml_position_matters(text, at)
+        };
+        assert!(inside("com.acme.UserMapper", 1), "namespace value");
+        assert!(inside("cols\"/>", 1), "include refid value");
+        assert!(inside("BaseMap\"", 1), "resultMap value");
+        // Attribute names, text content, and the space between attributes are
+        // not values.
+        assert!(!inside("resultMap", 0), "the attribute name itself");
+        assert!(!inside("select <include", 2), "text content");
+        assert!(!inside("\"/>", 0), "the closing quote");
+        assert!(!xml_position_matters(text, 0));
+        assert!(!xml_position_matters(text, text.len()));
+
+        // Single quotes and an unquoted value are the same attribute syntax
+        // `scan` accepts, so the filter must recognise them too.
+        let single = "<mapper namespace='n'><select id='find'>x</select></mapper>";
+        let ns = single.find("'n'").unwrap() + 1;
+        assert!(xml_position_matters(single, ns));
+        let unquoted = "<mapper namespace=n><select id=find>x</select></mapper>";
+        let id = unquoted.find("=find").unwrap() + 3;
+        assert!(xml_position_matters(unquoted, id));
+        // `resultType` is not a jump target.
+        let other =
+            "<mapper namespace=\"n\"><select id=\"s\" resultType=\"com.X\">x</select></mapper>";
+        let value = other.find("com.X").unwrap() + 1;
+        assert!(!xml_position_matters(other, value));
+    }
+
+    #[test]
+    fn the_java_prefilter_ignores_non_tokens() {
+        let text = "public interface M {\n  int findById(int id);\n}\n";
+        assert!(java_position_matters(text, text.find("findById").unwrap()));
+        // Whitespace, punctuation and the end of the text are not tokens.
+        assert!(!java_position_matters(text, text.find(" int ").unwrap()));
+        assert!(!java_position_matters(text, text.find('{').unwrap()));
+        assert!(!java_position_matters(text, text.len()));
+        assert!(!java_position_matters(
+            text,
+            text.find("findById").unwrap() + 8
+        ));
+    }
+
+    #[test]
+    fn a_repeat_request_for_the_same_version_reuses_the_facts() {
+        // Same length on purpose: only the fragment's id differs, so a memo hit
+        // and a fresh parse are distinguishable by whether the include resolves.
+        const RESOLVED: &str = r#"<mapper namespace="n">
+  <sql id="fragB">a</sql>
+  <select id="s"><include refid="fragB"/></select>
+</mapper>"#;
+        const UNRESOLVED: &str = r#"<mapper namespace="n">
+  <sql id="fragA">a</sql>
+  <select id="s"><include refid="fragB"/></select>
+</mapper>"#;
+        assert_eq!(RESOLVED.len(), UNRESOLVED.len(), "the fixture relies on it");
+        let document = |text: &str, version: u64| Document {
+            path: "/p/td308/MemoMapper.xml".into(),
+            language: "xml".into(),
+            version,
+            text: text.into(),
+        };
+        let at = |text: &str| at(text, "fragB\"/>");
+
+        assert_eq!(
+            definition_in(&document(RESOLVED, 901), at(RESOLVED)).len(),
+            1
+        );
+        // A fresh parse of `UNRESOLVED` finds no `fragB` definition…
+        assert!(
+            definition_in(&document(UNRESOLVED, 902), at(UNRESOLVED)).is_empty(),
+            "a different version is parsed again"
+        );
+        // …while the same (path, version, len) answers from the memo.
+        assert_eq!(
+            definition_in(&document(UNRESOLVED, 901), at(UNRESOLVED)).len(),
+            1,
+            "the cached facts answered"
+        );
     }
 
     #[test]
