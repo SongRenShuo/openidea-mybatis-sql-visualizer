@@ -62,6 +62,7 @@ mod tests {
 
     #[test]
     fn commands_index_stats_reports_counts_and_cost() {
+        let _guard = indexer::test_index_lock();
         let host = MockHost::install();
         indexer::clear_indexes();
         indexer::index_source(

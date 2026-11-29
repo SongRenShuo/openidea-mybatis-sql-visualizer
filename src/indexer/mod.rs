@@ -76,12 +76,32 @@ pub fn xml_statements() -> MutexGuard<'static, XmlStatementIndex> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The test lock for the two process-wide indexes.
+///
+/// Both are `static` (the host fills them through [`DocumentIndexer`]), so a
+/// test that clears and then indexes is observable by every other test in the
+/// same binary — `cargo test` runs them in parallel. Two `clear_indexes` calls
+/// interleaved with a lookup is what made `index_stats` report
+/// `java 0 files / 0 methods` and `mapper_goto` lose its mapper on CI while
+/// passing locally.
+///
+/// It is the same lock the panel and workbench stores use
+/// ([`crate::views::test_state_lock`]), not a second one: a command indexes and
+/// then pushes, so two locks would give a lock-order inversion and a deadlock
+/// where there used to be a race. Production never takes it.
+#[cfg(test)]
+pub(crate) fn test_index_lock() -> crate::views::StateLockGuard {
+    crate::views::test_state_lock()
+}
+
 /// Feeds one document's text into the index its extension belongs to.
 ///
 /// Returns how many methods or statements it contributed (0 for anything
 /// else). Re-indexing a path replaces what it contributed before, so a save
 /// never doubles a file's entries.
 pub fn index_source(path: &str, text: &str) -> usize {
+    #[cfg(test)]
+    crate::views::assert_state_lock_held("indexer::index_source");
     let started = std::time::Instant::now();
     let contributed = index_text(path, text);
     record_cost(started, text.len());
@@ -104,6 +124,8 @@ fn index_text(path: &str, text: &str) -> usize {
 /// location index can read them instead of scanning the text again
 /// (T-D308 §1.B).
 pub fn index_prepared(path: &str, text: &str, facts: Option<&Facts>) -> usize {
+    #[cfg(test)]
+    crate::views::assert_state_lock_held("indexer::index_prepared");
     let started = std::time::Instant::now();
     let contributed = match facts {
         Some(Facts::Xml(xml)) => xml_statements().add_facts(xml),
@@ -128,6 +150,8 @@ fn record_cost(started: std::time::Instant, len: usize) {
 
 /// Empties both indexes (the test harness; the host refills them on open).
 pub fn clear_indexes() {
+    #[cfg(test)]
+    crate::views::assert_state_lock_held("indexer::clear_indexes");
     *java_methods() = JavaMethodIndex::new();
     *xml_statements() = XmlStatementIndex::new();
     COST.documents.store(0, Ordering::Relaxed);

@@ -59,6 +59,7 @@ mod tests {
 
     #[test]
     fn reports_counts_and_cost_for_a_fresh_index() {
+        let _guard = indexer::test_index_lock();
         indexer::clear_indexes();
         indexer::index_source(
             "/p/src/main/java/com/acme/UserMapper.java",

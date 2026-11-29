@@ -2359,12 +2359,10 @@ mod tests {
         assert_eq!(row["request_id"], "abc123");
     }
 
-    #[test]
-    fn a_five_thousand_row_push_stays_within_the_budget() {
-        let (host, _guard) = test_host();
-        host.set_setting("logs.pageSize", "5000");
+    /// Builds `rows` rows of the two-line MyBatis shape the panel parses.
+    fn log_text_of(rows: usize) -> String {
         let mut text = String::new();
-        for index in 0..5000 {
+        for index in 0..rows {
             text.push_str(&format!(
                 "2026-11-25 21:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] \
                  c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT c{index} FROM t WHERE id = ?\n"
@@ -2374,15 +2372,16 @@ mod tests {
                  c.e.m.mapper.UserMapper.selectById : ==> Parameters: {index}(Integer)\n"
             ));
         }
-        set_log_text(&text);
-        // Warm the parse once (a real session parses on the first push), then
-        // measure a full push of 5k rows: parse + rows + focus + index queries
-        // + JSON. The index is empty here, which is the common case; a filled
-        // index only replaces empty hash lookups with small ones.
+        text
+    }
+
+    /// Sets `text` as the log, warms the parse once (a real session parses on the
+    /// first push), then returns the fastest of three full pushes: parse + rows +
+    /// focus + index queries + JSON. The index is empty here, which is the common
+    /// case; a filled index only replaces empty hash lookups with small ones.
+    fn fastest_push_of(text: &str) -> (std::time::Duration, Value) {
+        set_log_text(text);
         let _ = push_state();
-        // Three pushes, keep the fastest: the full suite runs tests in parallel,
-        // and a single reading on a loaded machine can cross the bound without
-        // the work itself getting slower.
         let mut best = std::time::Duration::MAX;
         let mut state = Value::Null;
         for _ in 0..3 {
@@ -2390,16 +2389,52 @@ mod tests {
             state = build_state();
             best = best.min(started.elapsed());
         }
+        (best, state)
+    }
+
+    #[test]
+    fn a_five_thousand_row_push_stays_within_the_budget() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "5000");
+        let (best, state) = fastest_push_of(&log_text_of(5000));
         println!("5k-row push (best of 3): {best:?}");
         assert_eq!(state["rows"].as_array().unwrap().len(), 5000);
         // Measured ~180 ms for 5000 shown rows in a debug build (the shipped
-        // wasm is optimised); with the IDE open and the suite running in
-        // parallel the best of three sits at ~400 ms, so the bound is 800 ms.
-        // It still catches a quadratic regression (seconds), which is what this
-        // guards; the default cap is 50 rows, two orders of magnitude cheaper.
+        // wasm is optimised); this machine reads ~425 ms with nothing else
+        // running, and a loaded suite pushed it past the old 800 ms bound.
+        // The number is therefore a sanity ceiling only (a quadratic push is
+        // seconds, so 1.5 s still catches it) — the *shape* of the cost is
+        // guarded by `doubling_the_rows_does_not_more_than_triple_the_push`,
+        // which compares two readings taken under the same load and cannot be
+        // moved by a busy machine.
         assert!(
-            best < std::time::Duration::from_millis(800),
+            best < std::time::Duration::from_millis(1500),
             "5k-row push took {best:?}"
+        );
+    }
+
+    /// The budget above is a wall-clock reading, so a busy machine can cross it
+    /// without the work getting slower — that is how this test went red on CI
+    /// while passing locally. The shape of the cost is the part that must hold
+    /// regardless of load: **twice the rows must not cost much more than twice
+    /// the time**. Both readings come from the same process under the same load,
+    /// so contention cancels out, and a quadratic regression (4× for 2× rows)
+    /// trips the 3× bound while linear work (measured ~1.9×) stays far below it.
+    #[test]
+    fn doubling_the_rows_does_not_more_than_triple_the_push() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "5000");
+        let (half, _) = fastest_push_of(&log_text_of(2500));
+        let (full, state) = fastest_push_of(&log_text_of(5000));
+        assert_eq!(state["rows"].as_array().unwrap().len(), 5000);
+        println!(
+            "2.5k {half:?} → 5k {full:?} (ratio {:.2})",
+            full.as_secs_f64() / half.as_secs_f64()
+        );
+        assert!(
+            full.as_secs_f64() < half.as_secs_f64() * 3.0,
+            "doubling the rows cost {full:?} against {half:?} for half — that is \
+             super-linear work, not load"
         );
     }
 

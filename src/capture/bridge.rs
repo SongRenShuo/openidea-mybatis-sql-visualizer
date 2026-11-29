@@ -468,10 +468,11 @@ pub(crate) fn reset_for_tests() {
     let _ = disconnect();
 }
 
-/// Resets the capture session **without** taking the test lock. Only for tests
-/// that already hold it (`views::test_state_lock`) — taking it twice on one
-/// thread is a deadlock, not an error, because `std::sync::Mutex` is not
-/// reentrant.
+/// Resets the capture session **without** taking the test lock. For tests that
+/// already hold it (`views::test_state_lock`) and must not run the reset side
+/// effects a second time. (Taking the lock again is safe now — it is reentrant
+/// per thread and a nested take holds nothing — so this exists for the reset,
+/// not for the lock.)
 #[cfg(test)]
 pub(crate) fn reset_capture_for_tests() {
     let _ = disconnect();

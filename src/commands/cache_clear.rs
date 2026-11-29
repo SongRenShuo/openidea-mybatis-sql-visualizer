@@ -51,6 +51,7 @@ mod tests {
 
     #[test]
     fn commands_cache_clear_reports_and_empties_the_indexes() {
+        let _guard = indexer::test_index_lock();
         let host = MockHost::install();
         indexer::clear_indexes();
         indexer::index_source(
