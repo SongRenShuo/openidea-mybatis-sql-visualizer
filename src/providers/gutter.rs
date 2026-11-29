@@ -132,8 +132,15 @@ struct MemoKey {
 /// without letting the cache grow with the project.
 const MEMO_CAPACITY: usize = 8;
 
-fn memo() -> &'static Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>> {
-    static MEMO: OnceLock<Mutex<VecDeque<(MemoKey, Arc<Vec<GutterAction>>)>>> = OnceLock::new();
+/// One cached scan: the identity it was produced for, and the actions shared
+/// with every caller that reads the same document version.
+type MemoEntry = (MemoKey, Arc<Vec<GutterAction>>);
+
+/// The scan cache itself, most-recent-first.
+type MemoStore = Mutex<VecDeque<MemoEntry>>;
+
+fn memo() -> &'static MemoStore {
+    static MEMO: OnceLock<MemoStore> = OnceLock::new();
     MEMO.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
