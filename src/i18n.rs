@@ -2293,7 +2293,7 @@ mod tests {
 
     /// Every `.rs` file under `dir`, recursively.
     fn core_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).expect("src/core is readable") {
+        for entry in std::fs::read_dir(dir).expect("the source directory is readable") {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 core_sources(&path, out);
@@ -2304,6 +2304,10 @@ mod tests {
     }
 
     /// The string of every `pub const KEY_*: &str = "…";` in `source`.
+    ///
+    /// Values that are not dotted keys are dropped: the constant is also
+    /// *described* in doc comments (`pub const KEY_*: &str = "…"`), and an
+    /// unfiltered read would take that placeholder as a key.
     fn declared_key_constants(source: &str) -> Vec<&str> {
         let mut keys = Vec::new();
         for (index, _) in source.match_indices("pub const KEY_") {
@@ -2315,7 +2319,10 @@ mod tests {
             let Some(end) = after.find('"') else {
                 continue;
             };
-            keys.push(&after[..end]);
+            let value = &after[..end];
+            if looks_dotted(value) {
+                keys.push(value);
+            }
         }
         keys
     }
@@ -2347,6 +2354,268 @@ mod tests {
         assert!(
             checked >= 30,
             "the scan found only {checked} KEY_* constants — did `src/core` move?"
+        );
+    }
+
+    /// The key families that can reach a reader. The scan below is limited to
+    /// dotted literals starting with one of these: `settings.rs` and the
+    /// renderer fixtures are full of dotted strings that are setting keys,
+    /// column names or Java method paths, and widening the sweep to all of them
+    /// would drown the reconciliation in exclusions. A new family has to be
+    /// added here, which is the review step that keeps it from shipping raw.
+    const KEY_FAMILIES: &[&str] = &[
+        "capture",
+        "cmd",
+        "core",
+        "perf",
+        "render_log",
+        "render_xml",
+        "view",
+        "wrapper",
+        "xml",
+    ];
+
+    /// Dotted literals that look like a key but are not one, with the reason.
+    ///
+    /// Kept short on purpose: every entry is a place where the reader could
+    /// expect text and will not get it. `capture.port` is a setting, and the
+    /// other four are substrings of Java/console fixtures that tests search for.
+    const NOT_I18N_KEYS: &[(&str, &str)] = &[
+        (
+            "capture.port",
+            "setting key (settings.rs SettingDef), read by the capture bridge; never localised",
+        ),
+        (
+            "capture.start",
+            "test assertion: the Output must mention one of the two capture families",
+        ),
+        (
+            "capture.ws",
+            "test assertion: same `contains` check as capture.start",
+        ),
+        (
+            "wrapper.eq",
+            "Java source fixture, used as a `find()` anchor in a preview_sql test",
+        ),
+        (
+            "wrapper.orderByDesc",
+            "Java source fixture, used as a `find()` anchor in an analyze test",
+        ),
+    ];
+
+    /// String-literal contents in `source`, with comments, raw strings and
+    /// char literals skipped.
+    ///
+    /// A real lexer rather than a quote split: the sources contain char
+    /// literals (`c == '"'`), raw strings (`r#"…"#`) and escaped quotes, and
+    /// misreading any of them would shift every literal after it.
+    fn string_literals(source: &str) -> Vec<&str> {
+        let bytes = source.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i = source[i..]
+                    .find('\n')
+                    .map_or(bytes.len(), |offset| i + offset);
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let mut depth = 1;
+                i += 2;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if let Some((start, hashes)) = raw_string_head(bytes, i) {
+                let mut end = start;
+                loop {
+                    let Some(offset) = source[end..].find('"') else {
+                        end = bytes.len();
+                        break;
+                    };
+                    end += offset;
+                    let tail = &bytes[(end + 1).min(bytes.len())..];
+                    if tail.len() >= hashes && tail[..hashes].iter().all(|byte| *byte == b'#') {
+                        break;
+                    }
+                    end += 1;
+                }
+                out.push(&source[start..end]);
+                i = (end + 1 + hashes).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += if bytes[end] == b'\\' { 2 } else { 1 };
+                }
+                out.push(&source[start..end.min(bytes.len())]);
+                i = (end + 1).min(bytes.len());
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                // A char literal (`'"'`, `'\''`) or a lifetime.
+                let close = if bytes.get(i + 1) == Some(&b'\\') {
+                    Some(i + 3)
+                } else if bytes.get(i + 2) == Some(&b'\'') {
+                    Some(i + 2)
+                } else {
+                    None
+                };
+                i = match close {
+                    Some(end) if bytes.get(end) == Some(&b'\'') => end + 1,
+                    _ => i + 1,
+                };
+                continue;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// `(index of the opening quote, number of `#`)` when `start` begins a raw
+    /// string (`r"…"`, `r#"…"#`, `br#"…"#`).
+    fn raw_string_head(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+        let mut i = start;
+        if bytes.get(i) == Some(&b'b') {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'r') {
+            return None;
+        }
+        i += 1;
+        let mut hashes = 0;
+        while bytes.get(i) == Some(&b'#') {
+            hashes += 1;
+            i += 1;
+        }
+        (bytes.get(i) == Some(&b'"')).then_some((i + 1, hashes))
+    }
+
+    /// The key a literal carries: the whole literal (`"perf.select_star"`) or
+    /// the bracketed one in a formatted line (`"… [capture.ws.give_up]"`).
+    fn key_literal(text: &str) -> Option<&str> {
+        if is_key_family(text) {
+            return Some(text);
+        }
+        let open = text.find('[')?;
+        let rest = &text[open + 1..];
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        is_key_family(inner).then_some(inner)
+    }
+
+    /// `family.segment(.segment)*` with a family from [`KEY_FAMILIES`].
+    fn is_key_family(text: &str) -> bool {
+        looks_dotted(text)
+            && text
+                .split('.')
+                .next()
+                .is_some_and(|first| KEY_FAMILIES.contains(&first))
+    }
+
+    /// `segment(.segment)+`, every segment ASCII alphanumeric or `_`.
+    fn looks_dotted(text: &str) -> bool {
+        let mut segments = text.split('.');
+        let Some(first) = segments.next() else {
+            return false;
+        };
+        if first.is_empty()
+            || !first
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return false;
+        }
+        let mut dotted = 0;
+        for segment in segments {
+            if segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                return false;
+            }
+            dotted += 1;
+        }
+        dotted > 0
+    }
+
+    #[test]
+    fn every_key_literal_that_reaches_a_reader_has_text() {
+        // T-D306 §4: T-D305's test only read `pub const KEY_*` under
+        // `src/core`. A key written straight into `t("…")`,
+        // `message_key: "…"` or a helper argument (`finding("id", "perf.x")`)
+        // escaped it, so the 32 `perf.*` rule ids and the capture/command keys
+        // still reached readers as raw keys.
+        for (key, why) in NOT_I18N_KEYS {
+            assert!(
+                !known_keys().any(|known| known == *key),
+                "{key} is excluded ({why}) and also has a table entry"
+            );
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        core_sources(&root, &mut files);
+        let mut checked: usize = 0;
+        let mut excluded_seen = vec![false; NOT_I18N_KEYS.len()];
+        for path in &files {
+            let source = std::fs::read_to_string(path).expect("source is readable");
+            let literals = string_literals(&source);
+            for key in declared_key_constants(&source) {
+                checked += 1;
+                assert!(
+                    known_keys().any(|known| known == key),
+                    "{}: {key} is returned as a message key but has no text",
+                    path.display()
+                );
+                assert_ne!(t_in("en", key), key, "English text missing for {key}");
+                assert_ne!(t_in("zh-CN", key), key, "Chinese text missing for {key}");
+            }
+            for literal in literals {
+                let Some(key) = key_literal(literal) else {
+                    continue;
+                };
+                checked += 1;
+                if let Some(index) = NOT_I18N_KEYS.iter().position(|(skip, _)| *skip == key) {
+                    excluded_seen[index] = true;
+                    continue;
+                }
+                assert!(
+                    known_keys().any(|known| known == key),
+                    "{}: `{key}` reaches a reader as a message key but has no text",
+                    path.display()
+                );
+                assert_ne!(t_in("en", key), key, "English text missing for {key}");
+                assert_ne!(t_in("zh-CN", key), key, "Chinese text missing for {key}");
+            }
+        }
+        for (index, (key, why)) in NOT_I18N_KEYS.iter().enumerate() {
+            assert!(
+                excluded_seen[index],
+                "NOT_I18N_KEYS still lists {key} ({why}) but no source literal uses it"
+            );
+        }
+        assert!(
+            checked >= 1000,
+            "the scan found only {checked} key literals — did the source layout change?"
+        );
+        assert!(
+            NOT_I18N_KEYS.len() <= 8,
+            "the exclusion table grew to {} entries; that size means key-like strings are \
+             being written where the table cannot see them",
+            NOT_I18N_KEYS.len()
         );
     }
 
