@@ -2039,6 +2039,172 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "A batch INSERT needs at least one row.",
         "批量 INSERT 至少要一行。",
     ),
+    // Performance rule advice (T-D306 §3). A finding reaches the preview pane
+    // and the MCP payload as `[rule_id] message_key detail`, so the text has to
+    // read as advice the user can act on ("the index is not used, do this"),
+    // not as a translation of the rule's name. `perf.index.*` is the reason of
+    // an index suggestion and is always `partial`: derived from the SQL text
+    // alone, without statistics.
+    (
+        "perf.missing_where",
+        "UPDATE or DELETE has no WHERE clause: it touches every row in the table.",
+        "UPDATE / DELETE 没有 WHERE 条件，会改动全表的数据。确认这是有意的整表操作，否则先补上过滤条件。",
+    ),
+    (
+        "perf.leading_wildcard",
+        "LIKE starts with a wildcard, so no index can serve the search.",
+        "LIKE 以 % 开头，索引用不上，只能全表扫。能改成前缀匹配（abc%）就改，否则考虑全文检索或前缀索引。",
+    ),
+    (
+        "perf.function_on_column",
+        "A function wraps a column in WHERE, so the index on that column is bypassed.",
+        "WHERE 里对列套了函数，这一列上的索引用不上。把函数挪到值的一侧，例如用范围条件代替 DATE(col) = …。",
+    ),
+    (
+        "perf.implicit_type_conversion",
+        "A column is compared with a value of another type, so the column's index is bypassed.",
+        "列和不同类型的值比较，数据库要做隐式类型转换，这一列的索引用不上。把值换成列的类型，例如数字列别传字符串。",
+    ),
+    (
+        "perf.implicit_type_conversion.heuristic",
+        "Guessed from the column name, not from the schema: confirm the column type before acting.",
+        "这是按列名推断的，没有读到表结构。先对照实际列类型，再决定要不要改。",
+    ),
+    (
+        "perf.dialect_quote_mismatch",
+        "The identifier quotes do not match the dialect, so these names are read as something else.",
+        "标识符的引号和当前方言不匹配，数据库会把它们当成别的东西。改成该方言支持的引号风格，或换用对方言的标识符。",
+    ),
+    (
+        "perf.dialect_quote_mismatch_ansi_quotes",
+        "The quotes are ambiguous in this dialect: ANSI double quotes may be read as string literals.",
+        "这个方言里双引号有歧义，既可能当标识符也可能当字符串。写明方言，或改用该方言自己的标识符引号。",
+    ),
+    (
+        "perf.select_star",
+        "SELECT * reads every column; list the columns the caller actually needs.",
+        "SELECT * 会把所有列都取回来。写出真正要用的列，少读数据，也不怕表结构改动。",
+    ),
+    (
+        "perf.select_star_with_join",
+        "SELECT * across a join brings columns from every joined table.",
+        "多表 JOIN 还用了 SELECT *，各表的列会全部带回来。写明需要的列，尤其是同名列要加别名。",
+    ),
+    (
+        "perf.order_by_without_limit",
+        "ORDER BY without a row limit sorts every matched row.",
+        "排序没有配行数限制，会把所有命中的行都排一遍。加上 LIMIT，或者说明这里确实要全量排序。",
+    ),
+    (
+        "perf.order_by_rand",
+        "ORDER BY RAND()/RANDOM() builds a random value per row and cannot use an index.",
+        "ORDER BY RAND() 会给每一行生成随机值再排序，用不上索引，数据量大时很慢。改成按主键取随机区间。",
+    ),
+    (
+        "perf.offset_pagination",
+        "A large OFFSET makes the database walk every skipped row.",
+        "分页的 OFFSET 很大时，数据库要把跳过的行逐个数过去。改成基于上一页最后一行的键集分页（WHERE id > 上一页末值）。",
+    ),
+    (
+        "perf.union_instead_of_union_all",
+        "UNION de-duplicates the whole result; UNION ALL skips that when duplicates are acceptable.",
+        "UNION 会额外做一次全局去重。两边不可能重复时改用 UNION ALL，能省掉排序去重的开销。",
+    ),
+    (
+        "perf.group_by_without_aggregate",
+        "GROUP BY has no aggregate function, so the grouping only de-duplicates rows.",
+        "GROUP BY 里没有聚合函数，分组只起到去重作用。如果本意就是去重，用 DISTINCT 更直接。",
+    ),
+    (
+        "perf.aggregate_without_group",
+        "An aggregate is used without GROUP BY, so the whole table counts as one group.",
+        "用了聚合函数却没有 GROUP BY，全表算作一组，只会返回一行。如果本意是分组统计，补上 GROUP BY。",
+    ),
+    (
+        "perf.having_without_group",
+        "HAVING without GROUP BY filters one implicit group; the condition belongs in WHERE.",
+        "没有 GROUP BY 却用了 HAVING，它过滤的是全表这一组。条件能放进 WHERE 就放进去，能先用索引过滤。",
+    ),
+    (
+        "perf.multiple_group_by_orders",
+        "GROUP BY and ORDER BY list many columns; every extra column adds a sort key.",
+        "GROUP BY 和 ORDER BY 的列很多，排序键越多越慢。确认这些列都必要，能去掉的先去掉。",
+    ),
+    (
+        "perf.distinct_with_join",
+        "DISTINCT over a join de-duplicates the whole result; the join is probably repeating rows.",
+        "JOIN 之后用了 DISTINCT，通常说明关联出了一对多的重复行。先确认关联条件能不能唯一确定一行。",
+    ),
+    (
+        "perf.join_without_on",
+        "A JOIN has no ON condition, which pairs every row with every row.",
+        "JOIN 没有 ON 条件，等于把两张表做笛卡尔积。补上关联条件；确实要全组合就写 CROSS JOIN 表明意图。",
+    ),
+    (
+        "perf.correlated_subquery",
+        "The subquery references the outer table, so it runs once per outer row.",
+        "子查询引用了外层表的列，外层每扫一行它就执行一次。改成 JOIN 或先算中间结果，通常快得多。",
+    ),
+    (
+        "perf.subquery_depth",
+        "Subqueries nest more than two levels deep; both the plan and the reading get worse.",
+        "子查询嵌套超过两层，执行计划和可读性都会变差。尽量拆成 JOIN 或分步的中间结果。",
+    ),
+    (
+        "perf.nested_subquery_in_select",
+        "A subquery in the select list runs for every returned row.",
+        "SELECT 列表里的子查询会按返回行数逐行执行。能改成 JOIN 或一次聚合就先改。",
+    ),
+    (
+        "perf.no_limit_large_result",
+        "A multi-table query with no WHERE and no row limit can return a very large result.",
+        "多表关联既没有 WHERE 也没有行数限制，可能一次返回大量数据。补上过滤条件或 LIMIT 再跑。",
+    ),
+    (
+        "perf.in_clause_overflow",
+        "The IN list is long; matching it row by row is slow and can hit the SQL length limit.",
+        "IN 列表很长，逐值匹配开销大，还可能撞上 SQL 长度上限。考虑改成临时表关联或分批查询。",
+    ),
+    (
+        "perf.or_condition_count",
+        "The WHERE clause has more than three OR conditions, which easily defeats index range scans.",
+        "WHERE 里的 OR 超过三个，索引范围扫描容易失效。能合并的条件合并，或拆成几个查询用 UNION ALL。",
+    ),
+    (
+        "perf.not_in",
+        "NOT IN returns no row at all when the list contains NULL; NOT EXISTS is safe.",
+        "NOT IN 只要列表里出现 NULL 就一行都不返回。改用 NOT EXISTS，或者先把这个列表里的 NULL 去掉。",
+    ),
+    (
+        "perf.null_comparison",
+        "Comparing a column with = NULL or <> NULL never matches; NULL needs IS NULL.",
+        "用 = NULL 或 <> NULL 比较永远不成立。改成 IS NULL / IS NOT NULL。",
+    ),
+    (
+        "perf.between_on_dates",
+        "BETWEEN on a DATETIME column drops the tail of the end day; a DATE column is fine.",
+        "DATETIME 列用 BETWEEN 会漏掉结束那天的后半段。改成 >= 当天零点 AND < 次日零点；列本身是 DATE 就没这个问题。",
+    ),
+    (
+        "perf.temporary_table",
+        "The query reads or creates a temporary table; temporary tables usually have no index.",
+        "查询里用了临时表，临时表一般没有索引，执行计划也会退步。确认能不能换成子查询或普通表。",
+    ),
+    (
+        "perf.index.suggest_single",
+        "A single-column index on this column would serve the equality filter.",
+        "这一列常做等值过滤，可以给它建单列索引。",
+    ),
+    (
+        "perf.index.suggest_composite",
+        "A composite index on these columns, equality columns first, matches this filter.",
+        "这几列一起过滤，按「等值列在前、范围列在后」建复合索引更合适。",
+    ),
+    (
+        "perf.index.suggest_order_by",
+        "An index on the ORDER BY columns would let the database skip the sort.",
+        "给这几个排序列建索引，数据库就不必再单独排序。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
