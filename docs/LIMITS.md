@@ -201,3 +201,17 @@
    宿主自行决定，数组序只是提前按目标排好。宿主升到含这两个提交的版本后，长描述挪进
    `description.md` + `description.zh-CN.md`（英文为基、`.<tag>.` 为本地化版本），内联那行留给
    列表卡片。
+23. **实体父类字段：工程内可读的祖先照常合并，读不到的祖先不再被说成「字段不存在」**（2026-11-29）。
+   Wrapper 的字段→列投影沿 `extends` 向上读，父类字段在前、子类同名覆盖（`@TableField`/`@TableId`
+   随字段生效，与 IntelliJ 版同一口径）；接口不追（接口没有实例字段），循环继承与超过 8 层的链在
+   那一层停下。祖先源码不在工程索引里时（基类在 jar、二方包，或 `extends Model<SysConfig>` 这类框架
+   基类），这条链仍按 `unresolved` 处理、不出 SQL——**变的是原因**：note 从
+   `cannot map … (field not in EntityColumns)` 改成「`X` extends `Base` whose source is not in the
+   project index, so a field declared there cannot be ruled out」（message key
+   `wrapper.column_unmapped_parent`）。这类基类的字段请显式写 `@TableField` 列名，或让基类源码进
+   工程索引。
+   两条输入通道的缺列含义不同，看报错形态就能分辨：面板/gutter 预览（`preview-sql`）的列来自工程索引
+   读实体源码，缺列属于上一条；MCP `sqlv_render_sql`（kind=wrapper）的列由调用方在 `entity.columns`
+   里显式给出，缺列是调用方给漏了，工具没有工程上下文、也不会替你补——把父类的列一起列进去即可。
+   判别方法：面板输出渲染成 `[wrapper.render.note] 包装器渲染说明（…）`，MCP 返回的是
+   `message_keys` 数组。

@@ -41,6 +41,7 @@
 //! documented degradation (a user who refuses the capability can still run the
 //! command from the gutter or with a path).
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use openidea_plugin::{Document, Error, Invocation, Position, Range, host};
@@ -571,6 +572,11 @@ enum Projection {
     Read {
         columns: EntityColumns,
         fully_declared: bool,
+        /// Ancestors the class extends but whose source the project index could
+        /// not supply (a base class in a jar, a second-party package, a name the
+        /// index does not know). The renderer uses this to explain an unmapped
+        /// field instead of asserting the field does not exist.
+        unread_parents: Vec<String>,
     },
     /// No indexed class of that name.
     Unknown,
@@ -584,10 +590,11 @@ enum Projection {
 fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input {
     let class = sources::wrapper_entity_class(text);
     let projection = match class.as_deref() {
-        Some(class) => match entity_projection(ctx, class) {
+        Some(class) => match read_class_chain(ctx, class) {
             Projection::Read {
                 columns,
                 fully_declared,
+                unread_parents,
             } => {
                 // MPJ: every entity the chain joins needs its own projection —
                 // the renderer maps `Car::getDeviceId` against it and takes its
@@ -602,7 +609,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                     if let Projection::Read {
                         columns: joined_columns,
                         ..
-                    } = entity_projection_single(ctx, &joined)
+                    } = read_class_chain(ctx, &joined)
                     {
                         columns = columns.with_related(joined_columns);
                     }
@@ -610,6 +617,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
                 Projection::Read {
                     fully_declared,
                     columns,
+                    unread_parents,
                 }
             }
             other => other,
@@ -625,39 +633,74 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
     }
 }
 
-/// The field/column projection of `class`, read from its source in the project.
-fn entity_projection(ctx: &Invocation, class: &str) -> Projection {
-    let Some(path) = resolve_class_path(ctx, class) else {
-        return Projection::Unknown;
-    };
-    let Ok(java) = common::read_file(ctx, &path) else {
-        return Projection::Unreadable;
-    };
-    let model = entity::parse_entity(class, &java);
-    if model.columns.is_empty() {
-        return Projection::NoColumns;
-    }
-    Projection::Read {
-        fully_declared: model.fully_declared(),
-        columns: model.columns(),
-    }
-}
+/// How many class bodies one lookup reads at most: the class itself plus its
+/// ancestors. A hierarchy deeper than this is rare, and each level costs one
+/// index query plus one file read inside the command's tight budget.
+const MAX_PARENT_LEVELS: usize = 8;
 
-/// One entity's projection, without the join fan-out (which would recurse).
-fn entity_projection_single(ctx: &Invocation, class: &str) -> Projection {
-    let Some(path) = resolve_class_path(ctx, class) else {
-        return Projection::Unknown;
-    };
-    let Ok(java) = common::read_file(ctx, &path) else {
-        return Projection::Unreadable;
-    };
-    let model = entity::parse_entity(class, &java);
-    if model.columns.is_empty() {
+/// The field/column projection of `class`, with every ancestor the project
+/// index can hand over.
+///
+/// The walk follows `extends` from the class up — subclasses first — reading
+/// each body and merging as it goes ([`entity::parse_entity_chain`]). Two
+/// cases end it early and are *not* the same as "no such field":
+///
+/// - an ancestor the index cannot resolve, or whose file cannot be read, is
+///   recorded in `unread_parents`: a field may live there, so the renderer
+///   must not blame the field;
+/// - a name that appears twice (`A extends B extends A`) stops the walk instead
+///   of looping.
+///
+/// This is also the per-entity projection MPJ joins need; it never recurses
+/// into `leftJoin(Car.class, …)`, which is the caller's fan-out.
+fn read_class_chain(ctx: &Invocation, class: &str) -> Projection {
+    let mut texts: Vec<String> = Vec::new();
+    let mut unread_parents: Vec<String> = Vec::new();
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut current = Some(class.to_string());
+    while let Some(name) = current {
+        let simple = entity::simple_name(&name);
+        if !visited.insert(simple.clone()) {
+            // Already read: the chain loops back on itself.
+            break;
+        }
+        if texts.len() == MAX_PARENT_LEVELS {
+            unread_parents.push(simple);
+            break;
+        }
+        let Some(path) = resolve_class_path(ctx, &name) else {
+            // The first class missing is the whole projection missing; an
+            // ancestor missing leaves the rest of the chain readable.
+            if texts.is_empty() {
+                return Projection::Unknown;
+            }
+            unread_parents.push(simple);
+            break;
+        };
+        let Ok(java) = common::read_file(ctx, &path) else {
+            if texts.is_empty() {
+                return Projection::Unreadable;
+            }
+            unread_parents.push(simple);
+            break;
+        };
+        current = entity::superclass_of(&java);
+        texts.push(java);
+    }
+
+    let bodies: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let model = entity::parse_entity_chain(class, &bodies);
+    // No column and no unread ancestor: the class really declares nothing this
+    // reader maps. With an unread ancestor the renderer explains the gap.
+    if model.columns.is_empty() && unread_parents.is_empty() {
         return Projection::NoColumns;
     }
+    let mut columns = model.columns();
+    columns.unread_parents = unread_parents.clone();
     Projection::Read {
         fully_declared: model.fully_declared(),
-        columns: model.columns(),
+        columns,
+        unread_parents,
     }
 }
 
@@ -989,6 +1032,7 @@ fn wrapper_model(
         Projection::Read {
             columns,
             fully_declared,
+            ..
         } => {
             let derived = !fully_declared;
             let mut model = workbench::wrapper_model(
@@ -1711,6 +1755,163 @@ WHERE age = 18"
                 model["reason"]
                     .as_str()
                     .is_some_and(|reason| reason.contains("wrapper.column.derived")),
+                "{model}"
+            );
+        });
+    }
+
+    // The entity inheritance chain (T-D303) ------------------------------
+
+    const PARENT_ENTITY: &str = r#"
+public class BaseEntity {
+    private String username;
+
+    private Integer age;
+}
+"#;
+
+    const CHILD_ENTITY: &str = r#"
+@TableName("sys_user")
+public class User extends BaseEntity {
+    private String status;
+}
+"#;
+
+    #[test]
+    fn commands_preview_sql_reads_a_parent_entity_from_the_index() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/entity/User.java", CHILD_ENTITY);
+            host.add_file("/project/entity/BaseEntity.java", PARENT_ENTITY);
+            host.set_symbols(
+                "/project",
+                vec![
+                    symbol_of("User", "/project/entity/User.java"),
+                    symbol_of("BaseEntity", "/project/entity/BaseEntity.java"),
+                ],
+            );
+            run(
+                &host.invocation(),
+                Some(
+                    r#"new LambdaQueryWrapper<User>()
+                        .eq(User::getUsername, "a")
+                        .eq(User::getAge, 18)"#,
+                ),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "partial", "{model}");
+            let sql = model["sql"].as_str().unwrap_or_default();
+            assert!(
+                compact(sql).contains("SELECT * FROM sys_user WHERE username = 'a' AND age = 18"),
+                "{model}"
+            );
+            let reason = model["reason"].as_str().unwrap_or_default();
+            assert!(!reason.contains("cannot map"), "{reason}");
+            assert!(!reason.contains("column_unmapped"), "{reason}");
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_reports_an_unreadable_parent_not_a_missing_field() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            // Only the subclass is indexed: `BaseEntity` is what a jar-shipped
+            // base class looks like to this reader.
+            host.add_file("/project/entity/User.java", CHILD_ENTITY);
+            host.set_symbols(
+                "/project",
+                vec![symbol_of("User", "/project/entity/User.java")],
+            );
+            run(
+                &host.invocation(),
+                Some(r#"new LambdaQueryWrapper<User>().eq(User::getUsername, "a")"#),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "unresolved", "{model}");
+            assert_eq!(model["sql"], "", "{model}");
+            let reason = model["reason"].as_str().unwrap_or_default();
+            assert!(
+                reason.contains("wrapper.column_unmapped_parent"),
+                "{reason}"
+            );
+            assert!(
+                reason.contains("`BaseEntity` whose source is not in the project index"),
+                "{reason}"
+            );
+            assert!(!reason.contains("field not in EntityColumns"), "{reason}");
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_merges_both_sides_of_an_mpj_join_chain() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file(
+                "/project/entity/UserDO.java",
+                r#"
+@TableName("user")
+public class UserDO extends BaseDO {
+    private String name;
+}
+"#,
+            );
+            host.add_file(
+                "/project/entity/BaseDO.java",
+                "public class BaseDO { private Long id; }",
+            );
+            host.add_file(
+                "/project/entity/Car.java",
+                r#"
+@TableName("car")
+public class Car extends CarBase {
+    private Long userId;
+}
+"#,
+            );
+            host.add_file(
+                "/project/entity/CarBase.java",
+                "public class CarBase { private Long deviceId; }",
+            );
+            host.set_symbols(
+                "/project",
+                vec![
+                    symbol_of("UserDO", "/project/entity/UserDO.java"),
+                    symbol_of("BaseDO", "/project/entity/BaseDO.java"),
+                    symbol_of("Car", "/project/entity/Car.java"),
+                    symbol_of("CarBase", "/project/entity/CarBase.java"),
+                ],
+            );
+            run(
+                &host.invocation(),
+                Some(
+                    r#"JoinWrappers.lambda(UserDO.class)
+                        .selectAll(UserDO.class)
+                        .leftJoin(Car.class, Car::getUserId, UserDO::getId)
+                        .eq(Car::getDeviceId, 1)"#,
+                ),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "partial", "{model}");
+            let sql = compact(model["sql"].as_str().unwrap_or_default());
+            // Both parents contributed: `id` from `BaseDO`, `device_id` from
+            // `CarBase`.
+            assert!(sql.contains("FROM `user` t"), "{model}");
+            assert!(
+                sql.contains("LEFT JOIN car car ON car.user_id = t.id"),
+                "{model}"
+            );
+            assert!(sql.contains("t.device_id = 1"), "{model}");
+            assert!(
+                !model["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("cannot map"),
                 "{model}"
             );
         });

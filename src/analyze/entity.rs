@@ -48,6 +48,12 @@ pub struct EntityModel {
     /// True when `@TableName` named the table.
     pub table_declared: bool,
     pub columns: Vec<EntityColumn>,
+    /// Every field name this class declares, in declaration order, skipped ones
+    /// included. The inheritance merge uses it as the placeholder set: a name a
+    /// subclass declares is taken, so the parent's same-named field — column or
+    /// not — never enters the projection (MyBatis-Plus keys the table on the
+    /// subclass's declaration).
+    pub declared_names: Vec<String>,
     /// Fields that were skipped, each with the reason (`static`, `collection`, …).
     pub skipped: Vec<String>,
     /// The column `@TableId` names, when any field declared it. The join-update
@@ -65,6 +71,56 @@ impl EntityModel {
             columns = columns.with_column(&column.field, &column.column, &column.sql_type);
         }
         columns
+    }
+
+    /// Merges the projection of the class this one extends.
+    ///
+    /// `self` is the subclass, so its declaration wins field by field and the
+    /// parent's columns lead the result — the order the reference reader
+    /// produces (`EntityFieldCollector.kt`, parents in front, subclass last).
+    /// A name `self` declares blocks the parent's same-named field even when
+    /// `self` does not turn it into a column: a subclass `static` field hides
+    /// the parent's instance field instead of handing its column back.
+    ///
+    /// The table, `table_declared` and `class_name` stay the subclass's:
+    /// `@TableName` is read from the entity the wrapper names, never a parent.
+    pub fn absorb_parent(&mut self, parent: &EntityModel) {
+        let blocked = |field: &str| self.declared_names.iter().any(|name| name == field);
+        let mut columns: Vec<EntityColumn> = parent
+            .columns
+            .iter()
+            .filter(|column| !blocked(&column.field))
+            .cloned()
+            .collect();
+        columns.extend(self.columns.iter().cloned());
+
+        let mut declared_names: Vec<String> = parent
+            .declared_names
+            .iter()
+            .filter(|name| !blocked(name))
+            .cloned()
+            .collect();
+        declared_names.extend(self.declared_names.iter().cloned());
+
+        let mut skipped: Vec<String> = parent
+            .skipped
+            .iter()
+            .filter(|entry| {
+                self.declared_names
+                    .iter()
+                    .all(|name| !mentions(entry, name))
+            })
+            .cloned()
+            .collect();
+        skipped.extend(self.skipped.iter().cloned());
+
+        self.columns = columns;
+        self.declared_names = declared_names;
+        self.skipped = skipped;
+        self.primary_key = self
+            .primary_key
+            .clone()
+            .or_else(|| parent.primary_key.clone());
     }
 
     /// True when every column and the table came from an annotation, so the
@@ -85,7 +141,9 @@ impl EntityModel {
 
 /// Reads `class_name`'s projection from its source text.
 ///
-/// `class_name` may be qualified; only its last segment is kept.
+/// `class_name` may be qualified; only its last segment is kept. Only this
+/// class's body is read — a field it inherits is not in the result. Use
+/// [`parse_entity_chain`] for the whole chain.
 pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
     let simple = simple_name(class_name);
     let declared_table = annotation_value(java, "TableName");
@@ -94,17 +152,30 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
         None => camel_to_snake(&simple),
     };
     let mut columns = Vec::new();
+    let mut declared_names = Vec::new();
     let mut skipped = Vec::new();
     let mut primary_key = None;
-    for (annotations, declaration) in field_declarations(java) {
-        match read_field(&annotations, &declaration) {
-            Ok(column) => {
-                if primary_key.is_none() && annotation_args(&annotations, "TableId").is_some() {
+    for raw in raw_fields(java) {
+        if let Some(name) = &raw.name {
+            // A name is claimed by its first declaration: a later statement with
+            // the same name is not a second column.
+            if declared_names.iter().any(|taken| taken == name) {
+                continue;
+            }
+            declared_names.push(name.clone());
+        }
+        match raw.column {
+            Some(column) => {
+                if primary_key.is_none() && raw.table_id {
                     primary_key = Some(column.column.clone());
                 }
                 columns.push(column);
             }
-            Err(reason) => skipped.push(reason),
+            None => {
+                if let Some(reason) = raw.skip {
+                    skipped.push(reason);
+                }
+            }
         }
     }
     EntityModel {
@@ -112,9 +183,184 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
         table,
         table_declared: declared_table.is_some(),
         columns,
+        declared_names,
         skipped,
         primary_key,
     }
+}
+
+/// Reads a whole inheritance chain in one model.
+///
+/// `texts` is ordered **subclass first**: `texts[0]` is the class the wrapper
+/// names, each further item is the next ancestor up. The result carries
+/// `class_name`'s name and table and the columns of every level, parents in
+/// front (see [`EntityModel::absorb_parent`]). Levels the caller could not read
+/// are simply absent, which is why the command layer also reports
+/// `unread_parents` — an absent parent must never read as "no such field".
+pub fn parse_entity_chain(class_name: &str, texts: &[&str]) -> EntityModel {
+    let simple = simple_name(class_name);
+    let mut levels: Vec<EntityModel> = Vec::with_capacity(texts.len());
+    for (depth, text) in texts.iter().enumerate() {
+        // Only the class the caller named keeps its own name: an ancestor's
+        // name feeds nothing but its own table, which the merge drops.
+        let name = if depth == 0 {
+            simple.clone()
+        } else {
+            superclass_of(text).unwrap_or_else(|| simple.clone())
+        };
+        levels.push(parse_entity(&name, text));
+    }
+    let mut merged: Option<EntityModel> = None;
+    // Root first: each step merges the level already accumulated (the parent)
+    // into the next level down (the child), so the child's declarations win.
+    for model in levels.into_iter().rev() {
+        merged = Some(match merged {
+            None => model,
+            Some(parent) => {
+                let mut child = model;
+                child.absorb_parent(&parent);
+                child
+            }
+        });
+    }
+    match merged {
+        Some(model) => model,
+        None => parse_entity(&simple, ""),
+    }
+}
+
+/// The simple name of the direct superclass in a class header:
+/// `class User extends BaseEntity` → `Some("BaseEntity")`.
+///
+/// Generic arguments are dropped (`BaseEntity<Long>` → `BaseEntity`) and a
+/// qualified name keeps its last segment (`com.x.BaseEntity` → `BaseEntity`),
+/// which is what the project lookup matches on. `implements` is not followed —
+/// an interface declares no instance field — and a type that is not declared
+/// with `class` (an `interface`, `enum` or `record`) yields `None`.
+pub fn superclass_of(java: &str) -> Option<String> {
+    let bytes = java.as_bytes();
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut declared_with_class = false;
+    let mut extends_at: Option<usize> = None;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => index = skip_quoted(bytes, index, b'"'),
+            b'\'' => index = skip_quoted(bytes, index, b'\''),
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            // A `{` outside parentheses opens the class body: the header ended.
+            b'{' if paren == 0 => break,
+            b'(' => {
+                paren += 1;
+                index += 1;
+            }
+            b')' => {
+                paren = (paren - 1).max(0);
+                index += 1;
+            }
+            b'<' => {
+                angle += 1;
+                index += 1;
+            }
+            b'>' => {
+                angle = (angle - 1).max(0);
+                index += 1;
+            }
+            _ => match header_word(java, index) {
+                // A type parameter's bound (`<T extends Comparable<T>>`) is
+                // inside angle brackets and is not this class's superclass.
+                Some("extends") if paren == 0 && angle == 0 => {
+                    extends_at = Some(index + "extends".len());
+                    index += "extends".len();
+                }
+                Some("class") if paren == 0 && angle == 0 => {
+                    declared_with_class = true;
+                    index += "class".len();
+                }
+                Some(word @ ("interface" | "enum" | "record")) if paren == 0 && angle == 0 => {
+                    declared_with_class = false;
+                    index += word.len();
+                }
+                Some(word) => index += word.len(),
+                None => index += 1,
+            },
+        }
+    }
+    if !declared_with_class {
+        return None;
+    }
+    let start = extends_at?;
+    let mut cursor = start;
+    // Whitespace and block comments may sit between `extends` and the name.
+    loop {
+        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'/') && bytes.get(cursor + 1) == Some(&b'*') {
+            cursor += 2;
+            while cursor + 1 < bytes.len() && !(bytes[cursor] == b'*' && bytes[cursor + 1] == b'/')
+            {
+                cursor += 1;
+            }
+            cursor = (cursor + 2).min(bytes.len());
+            continue;
+        }
+        break;
+    }
+    let name_start = cursor;
+    while cursor < bytes.len()
+        && (bytes[cursor].is_ascii_alphanumeric() || matches!(bytes[cursor], b'_' | b'$' | b'.'))
+    {
+        cursor += 1;
+    }
+    let qualified = java.get(name_start..cursor)?.trim_end_matches('.');
+    if qualified.is_empty() {
+        return None;
+    }
+    Some(simple_name(qualified))
+}
+
+/// The identifier starting at `index`, when a word starts there.
+fn header_word(java: &str, index: usize) -> Option<&str> {
+    let bytes = java.as_bytes();
+    let first = *bytes.get(index)?;
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return None;
+    }
+    if index > 0 {
+        let previous = bytes[index - 1];
+        if previous.is_ascii_alphanumeric() || matches!(previous, b'_' | b'$') {
+            return None;
+        }
+    }
+    let mut end = index;
+    while end < bytes.len()
+        && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'_' | b'$'))
+    {
+        end += 1;
+    }
+    java.get(index..end)
+}
+
+/// Whether a skip entry names `field` (`collection field: roles` → `roles`).
+/// Skip reasons embed the declaration, so the name is matched as a whole word.
+fn mentions(entry: &str, field: &str) -> bool {
+    entry
+        .split(|ch: char| !(ch.is_alphanumeric() || ch == '_' || ch == '$'))
+        .any(|word| word == field)
 }
 
 /// `com.example.user.User` → `User`; also strips a trailing `.class`.
@@ -321,40 +567,76 @@ fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
     bytes.len()
 }
 
-/// Turns one class-body statement into a column, or the reason it is not one.
-fn read_field(annotations: &[String], declaration: &str) -> Result<EntityColumn, String> {
+/// One class-body statement before the column decision is final.
+///
+/// The split matters for inheritance: the name is known even when the
+/// statement never becomes a column, so a subclass `static` field can still
+/// claim its name and keep the parent's same-named instance field out of the
+/// projection (the reference collector's order — placeholder first, filter
+/// second, `EntityFieldCollector.kt`).
+struct RawField {
+    /// The field name, when the statement declares one.
+    name: Option<String>,
+    /// The column, when the statement is a mapped field.
+    column: Option<EntityColumn>,
+    /// Why the statement is not a column (`static`, `collection`, …).
+    skip: Option<String>,
+    /// True when the statement carries `@TableId(…)`.
+    table_id: bool,
+}
+
+/// Every class-body statement of `java`, decided but not yet deduplicated.
+fn raw_fields(java: &str) -> Vec<RawField> {
+    field_declarations(java)
+        .iter()
+        .map(|(annotations, declaration)| read_raw_field(annotations, declaration))
+        .collect()
+}
+
+/// Turns one class-body statement into a [`RawField`].
+fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
+    let skipped = |name: Option<String>, reason: String| RawField {
+        name,
+        column: None,
+        skip: Some(reason),
+        table_id: false,
+    };
     // Drop the initializer; a field's name precedes `=`. A `(` before it means
     // this is a method declaration (an interface-style entity), not a field.
     let head = declaration.split('=').next().unwrap_or(declaration).trim();
     if head.contains('(') {
-        return Err(format!("method: {}", declaration.trim()));
+        return skipped(None, format!("method: {}", declaration.trim()));
     }
     let tokens: Vec<&str> = head.split_whitespace().collect();
     if tokens.len() < 2 {
-        return Err(format!("not a field: {}", declaration.trim()));
+        return skipped(None, format!("not a field: {}", declaration.trim()));
     }
+    let field = tokens[tokens.len() - 1].trim_matches(|c: char| c == ';' || c == ',');
+    if !is_identifier(field) {
+        return skipped(None, format!("no field name: {}", declaration.trim()));
+    }
+    let name = Some(field.to_string());
     if tokens.iter().any(|token| {
         matches!(
             *token,
             "static" | "transient" | "class" | "interface" | "enum"
         )
     }) {
-        return Err(format!("static or nested type: {}", declaration.trim()));
-    }
-    let field = tokens[tokens.len() - 1].trim_matches(|c: char| c == ';' || c == ',');
-    if !is_identifier(field) {
-        return Err(format!("no field name: {}", declaration.trim()));
+        return skipped(
+            name,
+            format!("static or nested type: {}", declaration.trim()),
+        );
     }
     let java_type = tokens[tokens.len() - 2];
     if java_type.contains('<') || java_type.ends_with("[]") && !java_type.starts_with("byte") {
-        return Err(format!("collection field: {field}"));
+        return skipped(name, format!("collection field: {field}"));
     }
 
     // `@TableField(exist = false)` is not a column.
     if annotation_args(annotations, "TableField").is_some_and(|args| {
         args.contains("exist") && (args.contains("exist = false") || args.contains("exist=false"))
     }) {
-        return Err(format!("@TableField(exist = false): {field}"));
+        return skipped(name, format!("@TableField(exist = false): {field}"));
     }
     let declared = annotation_args(annotations, "TableField")
         .and_then(|args| first_string(&args))
@@ -363,12 +645,17 @@ fn read_field(annotations: &[String], declaration: &str) -> Result<EntityColumn,
         Some(column) => column.clone(),
         None => camel_to_snake(field),
     };
-    Ok(EntityColumn {
-        field: field.to_string(),
-        column,
-        sql_type: sql_type_for(java_type),
-        declared: declared.is_some(),
-    })
+    RawField {
+        name,
+        column: Some(EntityColumn {
+            field: field.to_string(),
+            column,
+            sql_type: sql_type_for(java_type),
+            declared: declared.is_some(),
+        }),
+        skip: None,
+        table_id: annotation_args(annotations, "TableId").is_some(),
+    }
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -624,5 +911,287 @@ class U {
         assert!(model.columns.is_empty());
         assert_eq!(model.table, "empty");
         assert!(parse_entity("Empty", "").columns.is_empty());
+    }
+
+    // -----------------------------------------------------------------
+    // Inheritance (T-D303): `extends` is followed, `implements` is not.
+    // -----------------------------------------------------------------
+
+    const BASE: &str = r#"
+package com.example.entity;
+
+public class BaseEntity {
+    private String username;
+
+    private Integer age;
+}
+"#;
+
+    const USER: &str = r#"
+package com.example.entity;
+
+import com.baomidou.mybatisplus.annotation.TableName;
+
+@TableName("sys_user")
+public class User extends BaseEntity {
+    private String status;
+}
+"#;
+
+    #[test]
+    fn superclass_of_reads_every_class_header_shape() {
+        // Plain.
+        assert_eq!(
+            superclass_of("public class User extends BaseEntity { }").as_deref(),
+            Some("BaseEntity")
+        );
+        // Generic arguments are dropped from both sides.
+        assert_eq!(
+            superclass_of("class User<T> extends BaseEntity<Long> implements Serializable { }")
+                .as_deref(),
+            Some("BaseEntity")
+        );
+        // A qualified name keeps its last segment.
+        assert_eq!(
+            superclass_of("class User extends com.x.y.BaseEntity { }").as_deref(),
+            Some("BaseEntity")
+        );
+        // The header may break across lines, annotations and all.
+        assert_eq!(
+            superclass_of("@TableName(\"t\")\npublic final class User\n    extends\n        BaseEntity\n    implements Serializable\n{ }")
+                .as_deref(),
+            Some("BaseEntity")
+        );
+        // No extends at all.
+        assert_eq!(
+            superclass_of("class User implements Serializable { }"),
+            None
+        );
+        assert_eq!(superclass_of(""), None);
+    }
+
+    #[test]
+    fn superclass_of_ignores_type_bounds_comments_and_non_class_types() {
+        // `<T extends Comparable<T>>` is a type parameter's bound, not a parent.
+        assert_eq!(
+            superclass_of("class User<T extends Comparable<T>> extends BaseEntity { }").as_deref(),
+            Some("BaseEntity")
+        );
+        assert_eq!(
+            superclass_of("class User extends /* inline */ BaseEntity { }").as_deref(),
+            Some("BaseEntity")
+        );
+        // An interface extends interfaces: no instance field to inherit.
+        assert_eq!(
+            superclass_of("public interface Node extends Base { }"),
+            None
+        );
+        assert_eq!(superclass_of("public enum Kind implements Code { }"), None);
+    }
+
+    #[test]
+    fn two_generation_chain_puts_the_parent_fields_first() {
+        let model = parse_entity_chain("User", &[USER, BASE]);
+        assert_eq!(model.class_name, "User");
+        assert_eq!(model.table, "sys_user");
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["username", "age", "status"], "{model:?}");
+        assert_eq!(model.columns[0].column, "username");
+        assert_eq!(model.columns[1].column, "age");
+        assert_eq!(model.columns[2].column, "status");
+    }
+
+    #[test]
+    fn three_generation_chain_keeps_every_level() {
+        let root = "class Root { private String tenant; }";
+        let middle = "class Middle extends Root { private String code; }";
+        let leaf = "class Leaf extends Middle { private String name; }";
+        let model = parse_entity_chain("Leaf", &[leaf, middle, root]);
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["tenant", "code", "name"], "{model:?}");
+    }
+
+    #[test]
+    fn a_subclass_declaration_wins_over_the_parent_namesake() {
+        let parent = r#"class BaseEntity {
+            @TableField("base_status")
+            private String status;
+            private String username;
+        }"#;
+        let child = r#"class User extends BaseEntity {
+            @TableField("user_status")
+            private String status;
+        }"#;
+        let model = parse_entity_chain("User", &[child, parent]);
+        let statuses: Vec<&EntityColumn> = model
+            .columns
+            .iter()
+            .filter(|column| column.field == "status")
+            .collect();
+        assert_eq!(statuses.len(), 1, "{model:?}");
+        assert_eq!(statuses[0].column, "user_status");
+        assert!(
+            model
+                .columns
+                .iter()
+                .any(|column| column.field == "username")
+        );
+    }
+
+    #[test]
+    fn parent_skip_rules_apply_to_the_parent_body_too() {
+        let parent = r#"class BaseEntity {
+            private static final long serialVersionUID = 1L;
+            private transient String cache;
+            private java.util.List<Role> roles;
+            @TableField(exist = false)
+            private String token;
+            private String username;
+        }"#;
+        let child = "class User extends BaseEntity { private String status; }";
+        let model = parse_entity_chain("User", &[child, parent]);
+        let skipped = model.skipped.join("\n");
+        assert!(skipped.contains("serialVersionUID"), "{skipped}");
+        assert!(skipped.contains("cache"), "{skipped}");
+        assert!(skipped.contains("roles"), "{skipped}");
+        assert!(skipped.contains("token"), "{skipped}");
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["username", "status"], "{model:?}");
+    }
+
+    #[test]
+    fn a_subclass_static_field_claims_its_name_before_the_filter() {
+        // The reference collects names first and filters after
+        // (`EntityFieldCollectorTest.kt`: the subclass `static` field hides the
+        // parent's instance field; the column is not produced at all).
+        let parent = r#"class BaseEntity {
+            private String status;
+            private String username;
+        }"#;
+        let child = r#"class User extends BaseEntity {
+            private static String status;
+            private String nickname;
+        }"#;
+        let model = parse_entity_chain("User", &[child, parent]);
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["username", "nickname"], "{model:?}");
+        assert!(model.declared_names.iter().any(|name| name == "status"));
+        assert!(model.skipped.iter().any(|reason| reason.contains("status")));
+    }
+
+    #[test]
+    fn the_primary_key_is_inherited_when_the_subclass_declares_none() {
+        let parent = r#"class BaseEntity {
+            @TableId("id")
+            private Long id;
+        }"#;
+        let child = "class User extends BaseEntity { private String status; }";
+        let model = parse_entity_chain("User", &[child, parent]);
+        assert_eq!(model.primary_key.as_deref(), Some("id"), "{model:?}");
+
+        // The subclass's own `@TableId` stays authoritative.
+        let own = r#"class User extends BaseEntity {
+            @TableId("uid")
+            private Long id;
+        }"#;
+        let model = parse_entity_chain("User", &[own, parent]);
+        assert_eq!(model.primary_key.as_deref(), Some("uid"), "{model:?}");
+    }
+
+    #[test]
+    fn fully_declared_follows_the_merged_projection() {
+        let derived_parent = r#"class BaseEntity {
+            private String username;
+        }"#;
+        let child = r#"@TableName("sys_user")
+        class User extends BaseEntity { }"#;
+        assert!(!parse_entity_chain("User", &[child, derived_parent]).fully_declared());
+
+        let declared_parent = r#"class BaseEntity {
+            @TableField("user_name")
+            private String username;
+        }"#;
+        assert!(parse_entity_chain("User", &[child, declared_parent]).fully_declared());
+    }
+
+    // The demo project's T-D254 repro pair, fields and annotations only:
+    // `mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/repro/d254/`
+    // `D254BaseEntity.java` and `D254UserEntity.java`.
+    const D254_BASE: &str = r#"
+package cn.song.mybatisplusdemo.repro.d254;
+
+public class D254BaseEntity {
+    private static final long serialVersionUID = 1L;
+    public static final String TABLE_NAME = "d254_user";
+    private static final String LOG_TAG = "d254";
+
+    @TableId("id")
+    private Long id;
+
+    @TableField(fill = FieldFill.INSERT)
+    private LocalDateTime createTime;
+
+    @Version
+    private Integer version;
+
+    @TableLogic
+    private Integer deleted;
+}
+"#;
+
+    const D254_USER: &str = r#"
+package cn.song.mybatisplusdemo.repro.d254;
+
+@TableName("d254_user")
+public class D254UserEntity extends D254BaseEntity {
+    public static final String VERSION_TAG = "v1";
+
+    @TableField("created_at")
+    private LocalDateTime createTime;
+
+    private Integer version;
+
+    private Integer deleted;
+
+    private String username;
+
+    private String nickname;
+}
+"#;
+
+    #[test]
+    fn the_demo_parent_child_pair_pins_placeholders_override_and_the_id() {
+        let model = parse_entity_chain("D254UserEntity", &[D254_USER, D254_BASE]);
+        assert_eq!(model.table, "d254_user");
+        // Parent fields first; the subclass's same-named fields replace the
+        // parent's in place (its columns come after the remaining parent ones).
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(
+            fields,
+            [
+                "id",
+                "createTime",
+                "version",
+                "deleted",
+                "username",
+                "nickname"
+            ],
+            "{model:?}"
+        );
+        // The subclass's `@TableField` names the column.
+        assert_eq!(model.columns[1].column, "created_at");
+        // The three parent constants are static, and the placeholder order is
+        // what keeps them out instead of letting `LOG_TAG` shadow a field.
+        let skipped = model.skipped.join("\n");
+        for constant in ["serialVersionUID", "TABLE_NAME", "LOG_TAG", "VERSION_TAG"] {
+            assert!(skipped.contains(constant), "{constant}: {skipped}");
+            assert!(model.columns.iter().all(|c| c.field != constant));
+        }
+        // `@TableId` is inherited from the parent.
+        assert_eq!(model.primary_key.as_deref(), Some("id"));
+        assert!(
+            !model.fully_declared(),
+            "version/deleted derive their columns"
+        );
     }
 }

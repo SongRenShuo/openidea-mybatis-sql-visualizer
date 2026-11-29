@@ -1471,6 +1471,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "有字段没有映射到列",
     ),
     (
+        "wrapper.column_unmapped_parent",
+        "A field is not mapped to a column and a parent class of the entity could not be read",
+        "有字段没有映射到列，且实体的父类源码读不到",
+    ),
+    (
         "wrapper.unsupported_method",
         "A wrapper method is not rendered",
         "有包装器方法未参与渲染",

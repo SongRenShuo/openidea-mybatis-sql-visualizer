@@ -64,6 +64,13 @@ pub struct EntityColumns {
     /// reference filters `!it.isId`; `None` expands them all (the honest
     /// approximation when the source never said which column is the id).
     pub primary_key: Option<String>,
+    /// Ancestors of this entity whose source the project index could not
+    /// supply (a base class in a jar, a second-party package, a name the index
+    /// does not hold). Empty means the projection saw the whole chain, so an
+    /// unmapped field really does not exist; non-empty means a field declared
+    /// in one of these classes cannot be ruled out, and the note says so
+    /// instead of asserting the field is missing.
+    pub unread_parents: Vec<String>,
 }
 
 impl EntityColumns {
@@ -74,6 +81,7 @@ impl EntityColumns {
             columns: Vec::new(),
             related: Vec::new(),
             primary_key: None,
+            unread_parents: Vec::new(),
         }
     }
 
@@ -679,6 +687,8 @@ fn render_inner(
         sub_column_values,
         dialect,
         set_entity_seq: 0,
+        unmapped_class: String::new(),
+        unmapped_parents: Vec::new(),
     };
 
     let calls = extract_calls(text);
@@ -889,6 +899,12 @@ pub(super) struct Ctx<'a> {
     /// (`query.id` then `query#2.id`) instead of letting the second silently
     /// overwrite the first in the parameter panel.
     pub(super) set_entity_seq: usize,
+    /// The entity the last column lookup failed on, and the ancestors of that
+    /// entity whose source the project index could not supply. The failure
+    /// note reads these so a field that may live in an unreadable base class
+    /// is never reported as "not a field".
+    pub(super) unmapped_class: String,
+    pub(super) unmapped_parents: Vec<String>,
 }
 
 /// The methods whose effect cannot be left out of the SQL: dropping them
@@ -3179,10 +3195,26 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
             Some(c) => c,
             None => {
                 ctx.unresolved = true;
-                push_key(ctx, "wrapper.unknown_field");
-                ctx.notes.push(format!(
-                    "cannot map `{raw}` to a column (field not in EntityColumns)"
-                ));
+                if ctx.unmapped_parents.is_empty() {
+                    push_key(ctx, "wrapper.unknown_field");
+                    ctx.notes.push(format!(
+                        "cannot map `{raw}` to a column (field not in EntityColumns)"
+                    ));
+                } else {
+                    // The field may well exist — in an ancestor the project
+                    // index could not supply. Asserting "no such field" here
+                    // would be a wrong reason for a right verdict.
+                    push_key(ctx, "wrapper.column_unmapped_parent");
+                    let parents = ctx.unmapped_parents.join("` → `");
+                    let class = if ctx.unmapped_class.is_empty() {
+                        ctx.columns.class_name.clone()
+                    } else {
+                        ctx.unmapped_class.clone()
+                    };
+                    ctx.notes.push(format!(
+                        "cannot map `{raw}` to a column: `{class}` extends `{parents}` whose source is not in the project index, so a field declared there cannot be ruled out"
+                    ));
+                }
                 return LeafOutcome::Failed;
             }
         },
@@ -3381,6 +3413,10 @@ fn is_ident(s: &str) -> bool {
 /// Map a wrapper condition argument (a lambda field ref or a `QueryWrapper`
 /// column string) to the real column.
 pub(super) fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
+    // Every lookup starts clean: the failure note below reads the entity that
+    // failed, never a previous one.
+    ctx.unmapped_class.clear();
+    ctx.unmapped_parents.clear();
     if let Some((recv, getter)) = parse_field_ref(raw) {
         let field = field_from_getter(&getter);
         if ctx.mpj {
@@ -3399,7 +3435,11 @@ pub(super) fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
                 ctx.partial = false;
                 return None;
             };
-            let column = entity.column_for(&field)?;
+            let Some(column) = entity.column_for(&field) else {
+                ctx.unmapped_class = recv.clone();
+                ctx.unmapped_parents = entity.unread_parents.clone();
+                return None;
+            };
             // Inside an ON lambda the column takes its OWN entity's alias (the
             // reference's A47 rule — `ON t.user_id = t.id` is the very defect
             // A47 fixed); everywhere else the reference prefixes condition
@@ -3419,7 +3459,14 @@ pub(super) fn resolve_column(raw: &str, ctx: &mut Ctx) -> Option<String> {
                 ctx.columns.class_name
             ));
         }
-        ctx.columns.column_for(&field).map(str::to_string)
+        match ctx.columns.column_for(&field) {
+            Some(column) => Some(column.to_string()),
+            None => {
+                ctx.unmapped_class = ctx.columns.class_name.clone();
+                ctx.unmapped_parents = ctx.columns.unread_parents.clone();
+                None
+            }
+        }
     } else if ctx.mpj {
         // The string forms of `MPJQueryWrapper` / `JoinWrappers.query`: a
         // fragment that already names its table (`"t.id"`) passes through; a
@@ -6311,6 +6358,105 @@ mod tests {
                 .any(|note| note.contains("no field-to-column projection")),
             "{:?}",
             out.notes
+        );
+    }
+
+    /// The user's own chain from the T-D303 report: every column it names is
+    /// declared by `BaseEntity`, and before the parent was read each one came
+    /// back as `cannot map … (field not in EntityColumns)`.
+    const INHERITED_CHAIN: &str = r#"new LambdaQueryWrapper<User>()
+        .eq(StringUtils.hasText(query.getUsername()), User::getUsername, query.getUsername())
+        .eq(query.getStatus() != null, User::getStatus, query.getStatus())
+        .ne(query.getAge() != null, User::getAge, query.getAge())"#;
+
+    const INHERITED_BASE: &str = r#"class BaseEntity {
+        private String username;
+        private Integer age;
+    }"#;
+
+    const INHERITED_USER: &str = r#"@TableName("sys_user")
+    class User extends BaseEntity {
+        private String status;
+    }"#;
+
+    #[test]
+    fn a_parent_field_maps_to_its_column_instead_of_failing() {
+        use crate::analyze::entity;
+        let model = entity::parse_entity_chain("User", &[INHERITED_USER, INHERITED_BASE]);
+        let columns = model.columns();
+        assert!(columns.unread_parents.is_empty());
+        let out = render(INHERITED_CHAIN, &columns, mysql());
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert!(
+            out.notes.iter().all(|note| !note.contains("cannot map")),
+            "{:?}",
+            out.notes
+        );
+        assert!(
+            !out.message_keys
+                .iter()
+                .any(|key| key.contains("column_unmapped")),
+            "{:?}",
+            out.message_keys
+        );
+        let sql = one_line(out.sql.as_deref().expect("a partial render carries SQL"));
+        assert_eq!(
+            sql,
+            "SELECT * FROM sys_user WHERE username = ? AND status = ? AND age <> ?"
+        );
+    }
+
+    #[test]
+    fn an_unreadable_parent_changes_the_reason_not_the_verdict() {
+        let mut columns =
+            EntityColumns::new("User", "sys_user").with_column("status", "status", "varchar");
+        columns.unread_parents = vec!["BaseEntity".to_string()];
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getUsername, "x")"#,
+            &columns,
+            mysql(),
+        );
+        // The column still cannot be named, so still no SQL — only the reason
+        // stops blaming the field.
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert!(out.sql.is_none());
+        assert!(
+            out.message_keys
+                .iter()
+                .any(|key| key == "wrapper.column_unmapped_parent"),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(
+            out.notes.iter().any(|note| note
+                .contains("extends `BaseEntity` whose source is not in the project index")),
+            "{:?}",
+            out.notes
+        );
+        assert!(
+            out.notes
+                .iter()
+                .all(|note| !note.contains("field not in EntityColumns")),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    #[test]
+    fn an_unreadable_parent_leaves_a_mapped_field_alone() {
+        let mut with_parent = cols();
+        with_parent.unread_parents = vec!["BaseEntity".to_string()];
+        let chain = r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A")"#;
+        let out = render(chain, &with_parent, mysql());
+        let baseline = render(chain, &cols(), mysql());
+        assert_eq!(out.confidence, baseline.confidence, "{out:?}");
+        assert_eq!(out.notes, baseline.notes);
+        assert!(
+            out.message_keys
+                .iter()
+                .all(|key| key != "wrapper.column_unmapped_parent"),
+            "{:?}",
+            out.message_keys
         );
     }
 }
