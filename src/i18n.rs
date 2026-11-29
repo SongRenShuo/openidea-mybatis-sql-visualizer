@@ -758,6 +758,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The line is too long to parse.",
         "行文本过长，未解析。",
     ),
+    // The MCP `render_logs` payload carries this in `message_keys` when the
+    // text held no entry, so the calling agent reads it with no context from
+    // this plugin's UI.
+    (
+        "log.parse.no_entries",
+        "No log entry could be parsed from the text; check that it is a SQL log (MyBatis, p6spy or Hibernate format).",
+        "这段文本里解析不出日志条目。请确认它是 SQL 日志（MyBatis、p6spy 或 Hibernate 格式）。",
+    ),
     // SQL log panel tabs (lane L22, docs/registration/L22.md).
     ("view.logs.tab.logs", "SQL Logs", "SQL 日志"),
     ("view.logs.tab.log_to_sql", "Log → SQL", "日志 → SQL"),
@@ -2039,6 +2047,84 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "A batch INSERT needs at least one row.",
         "批量 INSERT 至少要一行。",
     ),
+    // Generator and rollback rejections (T-D306 追加). A `GenError` reaches the
+    // Output as `-- error [key]: detail` and the MCP `generate_crud` /
+    // `rollback_plan` envelope as `error.message_key`, so every rejection needs
+    // a sentence saying what is missing and what to change.
+    (
+        "gen.error.empty_sql",
+        "There is no SQL to work with: the input is empty.",
+        "没有可用的 SQL：输入是空的，请先给出要处理的语句。",
+    ),
+    (
+        "gen.error.no_columns",
+        "The table has no columns (or none writable), so nothing can be generated.",
+        "表没有列（或没有可写的列），生成不出内容。请在表描述里补上列定义。",
+    ),
+    (
+        "gen.error.no_primary_key",
+        "No primary key: a row cannot be located, so no CRUD or rollback SQL can be generated.",
+        "没有主键，定位不到具体某一行，CRUD 与回滚 SQL 都生成不出来。请在表描述里标出主键。",
+    ),
+    (
+        "gen.error.unknown_dialect",
+        "That dialect is not supported, so quoting and pagination would be a guess.",
+        "不支持这个方言，引号与分页的写法只能靠猜。请在设置里选一个受支持的方言。",
+    ),
+    (
+        "gen.error.empty_column_name",
+        "A column has an empty name, but every column needs one.",
+        "有一列的列名是空的。每列都必须有名字，请补上后再生成。",
+    ),
+    // Rollback plan refusals: a plan reverses exactly one UPDATE / DELETE that
+    // locates its rows by the primary key, and any missing piece stops it.
+    (
+        "gen.rollback.multi_statement",
+        "The SQL holds more than one statement; a rollback plan reverses exactly one UPDATE or DELETE.",
+        "这段 SQL 里有多个语句。一份回滚计划只对应一条 UPDATE 或 DELETE，请拆开后逐条生成。",
+    ),
+    (
+        "gen.rollback.not_dml",
+        "Only UPDATE and DELETE can be reversed; this statement has no change to undo.",
+        "只有 UPDATE 和 DELETE 能生成回滚计划，这条语句没有可撤销的数据改动。",
+    ),
+    (
+        "gen.rollback.table_required",
+        "The statement names no target table, so there is nothing to restore.",
+        "语句里找不到目标表，回滚不知道要恢复哪些行。请确认语句里的表名。",
+    ),
+    (
+        "gen.rollback.table_mismatch",
+        "The statement touches a different table than the table description given.",
+        "语句操作的表和给出的表描述不是同一张，请确认两边的表名一致。",
+    ),
+    (
+        "gen.rollback.where_required",
+        "No WHERE clause: a rollback would have to restore the whole table, so the plan is refused.",
+        "没有 WHERE 条件。这样的回滚要恢复整张表，风险太大，所以拒绝生成。请先补上定位条件。",
+    ),
+    (
+        "gen.rollback.where_without_primary_key",
+        "The WHERE clause does not constrain every primary key column with equality, so rows cannot be located reliably.",
+        "WHERE 没有用等值条件覆盖全部主键列，定位不到确定的行。请把主键列都写成「列 = 值」。",
+    ),
+    (
+        "gen.rollback.no_set_columns",
+        "The UPDATE's SET clause has no column that can be parsed, so there is nothing to restore.",
+        "UPDATE 的 SET 子句里解析不出任何列，回滚没有可恢复的字段。请检查 SET 子句的写法。",
+    ),
+    (
+        "gen.rollback.primary_key_update",
+        "The UPDATE changes a primary key column; the before-image is keyed by it, so the plan is refused.",
+        "UPDATE 改的是主键列。回滚要靠主键定位原行，主键一变就对不上，所以拒绝生成。",
+    ),
+    // A note, not a refusal: the plan's reverse statements take `?` placeholders
+    // from the row's old values, which the caller has to read first.
+    (
+        "gen.rollback.before_image_required",
+        "Run the snapshot query before the forward statement: the reverse SQL's ? placeholders are filled from the listed columns in order.",
+        "执行原语句之前，先跑给出的快照查询：回滚 SQL 里的 ? 按列出的列顺序，填入这些列的旧值。",
+    ),
     // Performance rule advice (T-D306 §3). A finding reaches the preview pane
     // and the MCP payload as `[rule_id] message_key detail`, so the text has to
     // read as advice the user can act on ("the index is not used, do this"),
@@ -2205,6 +2291,109 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "An index on the ORDER BY columns would let the database skip the sort.",
         "给这几个排序列建索引，数据库就不必再单独排序。",
     ),
+    // Engine, EXPLAIN and MCP keys (T-D306 追加). The engine side returns
+    // `messageKey`; this plugin owns key → text, so a missing entry is a raw key
+    // in an MCP payload or in the degrade line the UI shows.
+    (
+        "engine.crashed",
+        "The engine process exited unexpectedly; the plugin fell back to plain-text mode.",
+        "引擎进程意外退出，插件退回了纯文本模式。可以重启后再试。",
+    ),
+    (
+        "engine.download.disabled",
+        "The engine jar is missing and automatic download is off, so only plain-text mode is available.",
+        "引擎 jar 不在，自动下载又是关闭的，只能退回纯文本模式。可以打开自动下载，或手工放入引擎 jar。",
+    ),
+    (
+        "engine.download.failed",
+        "Downloading the engine jar failed; the plugin fell back to plain-text mode.",
+        "引擎 jar 下载失败，插件退回了纯文本模式。检查网络或代理后重试。",
+    ),
+    (
+        "engine.sha256.malformed",
+        "The pinned engine checksum is not a valid SHA-256, so no jar is trusted.",
+        "引擎校验值的记录格式不对（引擎版本文件损坏），因此不再信任任何 jar。请恢复配套的版本文件。",
+    ),
+    (
+        "engine.sha256.mismatch",
+        "The engine jar does not match its pinned checksum, so it is not started.",
+        "引擎 jar 与记录的校验值不符，不予启动。请重新获取插件配套的那一版引擎。",
+    ),
+    (
+        "engine.spawn.failed",
+        "The engine process could not be started; only plain-text mode is available.",
+        "引擎进程起不来，只能退回纯文本模式。检查本机 Java 是否可用。",
+    ),
+    (
+        "engine.handshake.failed",
+        "The engine process started but did not answer the version handshake in time.",
+        "引擎进程起来了，但没在时限内回应版本握手。重试一次；仍然失败就换回配套的引擎版本。",
+    ),
+    (
+        "engine.version.mismatch",
+        "The engine reports a different version than this plugin expects.",
+        "引擎报告的版本与本插件要求的版本不一致。请换成插件配套的引擎版本。",
+    ),
+    (
+        "engine.explain.unavailable",
+        "No EXPLAIN result was supplied and the plugin cannot run SQL itself, so no plan can be produced.",
+        "没有传入 EXPLAIN 结果，而插件本身不执行 SQL，所以拿不到执行计划。请把数据库返回的计划内容一起传进来。",
+    ),
+    (
+        "explain.error.timeout",
+        "The database timed out while planning the statement.",
+        "数据库在执行计划阶段超时了。可以缩小查询范围，或调大超时后重试。",
+    ),
+    (
+        "explain.error.permission",
+        "The connection is not allowed to EXPLAIN this statement.",
+        "这个连接没有 EXPLAIN 这条语句的权限。换一个有权限的账号再试。",
+    ),
+    (
+        "explain.error.syntax",
+        "The database rejected the statement's syntax, so there is nothing to plan.",
+        "数据库报了语法错误，没有可生成的执行计划。先修好 SQL 再试。",
+    ),
+    (
+        "explain.error.connection",
+        "The database connection failed, so the plan could not be produced.",
+        "连不上数据库，执行计划拿不到。检查连接配置与网络。",
+    ),
+    (
+        "explain.error.other",
+        "The database returned an error this plugin does not classify.",
+        "数据库返回了插件未分类的错误，详情见后面的原始信息。",
+    ),
+    (
+        "explain.reject.writeStatement",
+        "EXPLAIN runs SELECT / WITH / VALUES / TABLE only; a write is refused before it reaches the database.",
+        "EXPLAIN 只接受 SELECT / WITH / VALUES / TABLE，写语句还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.multiStatement",
+        "EXPLAIN runs one statement; split the text before asking for a plan.",
+        "EXPLAIN 一次只跑一条语句，请先拆开再生成计划。",
+    ),
+    (
+        "explain.reject.dialect",
+        "This dialect has no EXPLAIN support in this build, so no plan can be produced.",
+        "这个方言在当前版本不支持 EXPLAIN，生成不了执行计划。",
+    ),
+    (
+        "mcp.error.invalid_arguments",
+        "The tool call's arguments are invalid; the detail names the field that failed.",
+        "工具调用的参数不合法，具体是哪一项见后面的明细。",
+    ),
+    (
+        "mcp.error.unknown_tool",
+        "No tool with that name is registered; check the tool list.",
+        "没有注册这个名称的工具，请对照工具列表再调用。",
+    ),
+    (
+        "mapper.result_map.not_found",
+        "The statement names a resultMap that no mapper document defines, so its columns cannot be mapped.",
+        "语句引用的 resultMap 在所有 mapper 文档里都找不到，结果列映射不出来。检查 id，或补上这个 resultMap。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
@@ -2357,29 +2546,51 @@ mod tests {
         );
     }
 
-    /// The key families that can reach a reader. The scan below is limited to
+    /// The key prefixes that can reach a reader. The scan below is limited to
     /// dotted literals starting with one of these: `settings.rs` and the
-    /// renderer fixtures are full of dotted strings that are setting keys,
-    /// column names or Java method paths, and widening the sweep to all of them
-    /// would drown the reconciliation in exclusions. A new family has to be
-    /// added here, which is the review step that keeps it from shipping raw.
-    const KEY_FAMILIES: &[&str] = &[
+    /// fixtures are full of dotted strings that are setting keys, column names
+    /// or Java method paths, and widening the sweep to all of them would drown
+    /// the reconciliation in exclusions. A new prefix has to be added here,
+    /// which is the review step that keeps it from shipping raw.
+    ///
+    /// Prefixes are matched on whole segments, so `engine.download` covers
+    /// `engine.download.failed` but not the setting `engine.downloadUrl`. That
+    /// is deliberate for the engine family: `engine.autoDownload` and the other
+    /// seven `engine.*` setting keys, plus the wire codes `engine.failed` /
+    /// `engine.timeout` / `engine.ok`, are not message keys and are left out by
+    /// name rather than listed in the exclusion table.
+    const KEY_PREFIXES: &[&str] = &[
         "capture",
         "cmd",
-        "core",
         "perf",
         "render_log",
         "render_xml",
         "view",
         "wrapper",
         "xml",
+        "gen",
+        "log.parse",
+        "mcp.error",
+        "explain.error",
+        "explain.reject",
+        "engine.crashed",
+        "engine.download",
+        "engine.explain",
+        "engine.handshake",
+        "engine.sha256",
+        "engine.spawn",
+        "engine.version",
+        "mapper",
+        "diag",
     ];
 
     /// Dotted literals that look like a key but are not one, with the reason.
     ///
     /// Kept short on purpose: every entry is a place where the reader could
-    /// expect text and will not get it. `capture.port` is a setting, and the
-    /// other four are substrings of Java/console fixtures that tests search for.
+    /// expect text and will not get it. Three are settings, three are Java or
+    /// console fixture substrings that tests search for, one is a test-only
+    /// message key, and two are diagnostic codes (the diagnostic carries its
+    /// own English `message` next to the code).
     const NOT_I18N_KEYS: &[(&str, &str)] = &[
         (
             "capture.port",
@@ -2400,6 +2611,18 @@ mod tests {
         (
             "wrapper.orderByDesc",
             "Java source fixture, used as a `find()` anchor in an analyze test",
+        ),
+        (
+            "gen.test",
+            "test-only message key, passed to `GenError::unresolved` by a unit test",
+        ),
+        (
+            "diag.quote_style",
+            "diagnostic code; the Diagnostic carries its own English `message`",
+        ),
+        (
+            "diag.unknown_column",
+            "diagnostic code; the Diagnostic carries its own English `message`",
         ),
     ];
 
@@ -2516,13 +2739,15 @@ mod tests {
         is_key_family(inner).then_some(inner)
     }
 
-    /// `family.segment(.segment)*` with a family from [`KEY_FAMILIES`].
+    /// `prefix.segment(.segment)*` with a prefix from [`KEY_PREFIXES`]. A
+    /// literal equal to the prefix is accepted too (`engine.crashed` is a key
+    /// whose last segment is part of the prefix).
     fn is_key_family(text: &str) -> bool {
         looks_dotted(text)
-            && text
-                .split('.')
-                .next()
-                .is_some_and(|first| KEY_FAMILIES.contains(&first))
+            && KEY_PREFIXES.iter().any(|prefix| {
+                text.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            })
     }
 
     /// `segment(.segment)+`, every segment ASCII alphanumeric or `_`.
@@ -2572,6 +2797,19 @@ mod tests {
         let mut excluded_seen = vec![false; NOT_I18N_KEYS.len()];
         for path in &files {
             let source = std::fs::read_to_string(path).expect("source is readable");
+            // This module's own test code holds the prefix vocabulary below,
+            // and a prefix like `log.parse` would read back as a key. Test code
+            // is not shipped text; the fixtures in other modules stay visible
+            // on purpose, because NOT_I18N_KEYS exists to record them.
+            let source = if path.file_name().is_some_and(|name| name == "i18n.rs") {
+                source
+                    .split("#[cfg(test)]")
+                    .next()
+                    .unwrap_or(&source)
+                    .to_string()
+            } else {
+                source
+            };
             let literals = string_literals(&source);
             for key in declared_key_constants(&source) {
                 checked += 1;
@@ -2608,7 +2846,7 @@ mod tests {
             );
         }
         assert!(
-            checked >= 1000,
+            checked >= 1300,
             "the scan found only {checked} key literals — did the source layout change?"
         );
         assert!(
