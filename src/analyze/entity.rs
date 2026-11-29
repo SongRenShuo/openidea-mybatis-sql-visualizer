@@ -23,6 +23,7 @@
 //! false)`, and method declarations. Skipping is a decision, not a guess: a
 //! skipped field never reaches the SQL.
 
+use super::inject::EntityIntercepts;
 use super::wrapper::EntityColumns;
 
 /// One Java field of an entity class.
@@ -60,6 +61,13 @@ pub struct EntityModel {
     /// renderer excludes it from `setUpdateEntity`'s column expansion, the way
     /// the reference filters `!it.isId`.
     pub primary_key: Option<String>,
+    /// The `@Version` column (the field's `@TableField` name, else its
+    /// snake_case field name). The wrapper renderer appends the optimistic-lock
+    /// assignment and predicate for it.
+    pub version_column: Option<String>,
+    /// The `@TableLogic` column. Only the annotation's presence is read — the
+    /// compared value is a setting, exactly like the reference.
+    pub logic_delete_column: Option<String>,
 }
 
 impl EntityModel {
@@ -67,6 +75,11 @@ impl EntityModel {
     pub fn columns(&self) -> EntityColumns {
         let mut columns = EntityColumns::new(&self.class_name, &self.table);
         columns.primary_key = self.primary_key.clone();
+        columns.intercepts = EntityIntercepts {
+            version: self.version_column.clone(),
+            logic_delete: self.logic_delete_column.clone(),
+            ..EntityIntercepts::default()
+        };
         for column in &self.columns {
             columns = columns.with_column(&column.field, &column.column, &column.sql_type);
         }
@@ -86,12 +99,26 @@ impl EntityModel {
     /// `@TableName` is read from the entity the wrapper names, never a parent.
     pub fn absorb_parent(&mut self, parent: &EntityModel) {
         let blocked = |field: &str| self.declared_names.iter().any(|name| name == field);
-        let mut columns: Vec<EntityColumn> = parent
+        let absorbed: Vec<EntityColumn> = parent
             .columns
             .iter()
             .filter(|column| !blocked(&column.field))
             .cloned()
             .collect();
+        // A parent's `@Version` / `@TableLogic` carries over only when its field
+        // survived: a child that hides the field decides the annotations too
+        // (the D254 fixture is exactly this shape).
+        let version_from_parent = parent
+            .version_column
+            .as_ref()
+            .filter(|column| absorbed.iter().any(|absorbed| &absorbed.column == *column))
+            .cloned();
+        let logic_from_parent = parent
+            .logic_delete_column
+            .as_ref()
+            .filter(|column| absorbed.iter().any(|absorbed| &absorbed.column == *column))
+            .cloned();
+        let mut columns = absorbed;
         columns.extend(self.columns.iter().cloned());
 
         let mut declared_names: Vec<String> = parent
@@ -121,6 +148,12 @@ impl EntityModel {
             .primary_key
             .clone()
             .or_else(|| parent.primary_key.clone());
+        if self.version_column.is_none() {
+            self.version_column = version_from_parent;
+        }
+        if self.logic_delete_column.is_none() {
+            self.logic_delete_column = logic_from_parent;
+        }
     }
 
     /// True when every column and the table came from an annotation, so the
@@ -155,6 +188,8 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
     let mut declared_names = Vec::new();
     let mut skipped = Vec::new();
     let mut primary_key = None;
+    let mut version_column = None;
+    let mut logic_delete_column = None;
     for raw in raw_fields(java) {
         if let Some(name) = &raw.name {
             // A name is claimed by its first declaration: a later statement with
@@ -168,6 +203,16 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
             Some(column) => {
                 if primary_key.is_none() && raw.table_id {
                     primary_key = Some(column.column.clone());
+                }
+                // First declaration wins: a subclass field hides the parent's
+                // same-named field, and Java's field hiding means the subclass
+                // copy is the one MyBatis-Plus reads. `parse_entity` sees one
+                // class body, so "first" is also "the class itself".
+                if version_column.is_none() && raw.version {
+                    version_column = Some(column.column.clone());
+                }
+                if logic_delete_column.is_none() && raw.logic_delete {
+                    logic_delete_column = Some(column.column.clone());
                 }
                 columns.push(column);
             }
@@ -186,6 +231,8 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
         declared_names,
         skipped,
         primary_key,
+        version_column,
+        logic_delete_column,
     }
 }
 
@@ -579,6 +626,10 @@ struct RawField {
     skip: Option<String>,
     /// True when the statement carries `@TableId(…)`.
     table_id: bool,
+    /// True when the statement carries `@Version`.
+    version: bool,
+    /// True when the statement carries `@TableLogic`.
+    logic_delete: bool,
 }
 
 /// Every class-body statement of `java`, decided but not yet deduplicated.
@@ -596,6 +647,8 @@ fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
         column: None,
         skip: Some(reason),
         table_id: false,
+        version: false,
+        logic_delete: false,
     };
     // Drop the initializer; a field's name precedes `=`. A `(` before it means
     // this is a method declaration (an interface-style entity), not a field.
@@ -651,6 +704,8 @@ fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
         }),
         skip: None,
         table_id: annotation_args(annotations, "TableId").is_some(),
+        version: has_annotation(annotations, "Version"),
+        logic_delete: has_annotation(annotations, "TableLogic"),
     }
 }
 
@@ -670,6 +725,23 @@ fn annotation_args(annotations: &[String], name: &str) -> Option<String> {
         let rest = rest.strip_prefix(name)?;
         let inner = rest.trim().strip_prefix('(')?.strip_suffix(')')?;
         Some(inner.to_string())
+    })
+}
+
+/// True when `@<name>` is present, with or without an argument list.
+///
+/// [`annotation_args`] needs the parentheses, so it cannot see the bare form
+/// (`@Version`, `@TableLogic`) — which is the form these two annotations are
+/// normally written in.
+fn has_annotation(annotations: &[String], name: &str) -> bool {
+    annotations.iter().any(|annotation| {
+        annotation
+            .strip_prefix('@')
+            .and_then(|rest| rest.strip_prefix(name))
+            .is_some_and(|rest| {
+                let rest = rest.trim_start();
+                rest.is_empty() || rest.starts_with('(')
+            })
     })
 }
 
@@ -906,6 +978,65 @@ class U {
     }
 
     #[test]
+    fn version_and_table_logic_are_read_from_the_bare_annotations() {
+        let java = r#"
+@TableName("t_order")
+class Order {
+    @TableId("id") private Long id;
+    @Version private Integer version;
+    @TableLogic private Integer deleted;
+}"#;
+        let model = parse_entity("Order", java);
+        assert_eq!(model.version_column.as_deref(), Some("version"));
+        assert_eq!(model.logic_delete_column.as_deref(), Some("deleted"));
+        let columns = model.columns();
+        assert_eq!(columns.intercepts.version.as_deref(), Some("version"));
+        assert_eq!(columns.intercepts.logic_delete.as_deref(), Some("deleted"));
+        assert_eq!(columns.intercepts.logic_delete_value, "0");
+    }
+
+    #[test]
+    fn version_and_table_logic_columns_follow_table_field_and_snake_case() {
+        let java = r#"
+class Order {
+    @Version @TableField("ver") private Integer version;
+    @TableLogic private Integer isDeleted;
+}"#;
+        let model = parse_entity("Order", java);
+        // `@TableField` renames win, exactly like a plain column.
+        assert_eq!(model.version_column.as_deref(), Some("ver"));
+        // No `@TableField`: the field name's snake_case is the column.
+        assert_eq!(model.logic_delete_column.as_deref(), Some("is_deleted"));
+
+        let renamed = parse_entity(
+            "Order",
+            r#"class Order { @TableLogic @TableField("del_flag") private Integer flag; }"#,
+        );
+        assert_eq!(renamed.logic_delete_column.as_deref(), Some("del_flag"));
+    }
+
+    #[test]
+    fn a_class_without_version_or_table_logic_has_no_intercepts() {
+        let model = parse_entity("User", ENTITY);
+        assert_eq!(model.version_column, None);
+        assert_eq!(model.logic_delete_column, None);
+        assert_eq!(model.columns().intercepts.version, None);
+    }
+
+    #[test]
+    fn the_value_attributes_of_table_logic_are_ignored() {
+        // The reference only tests for the annotation's presence; `value` /
+        // `delval` never reach the rendered condition (the value is a setting).
+        let java = r#"
+class Order {
+    @TableLogic(value = "N", delval = "Y") private String deleted;
+}"#;
+        let model = parse_entity("Order", java);
+        assert_eq!(model.logic_delete_column.as_deref(), Some("deleted"));
+        assert_eq!(model.columns().intercepts.logic_delete_value, "0");
+    }
+
+    #[test]
     fn a_bodyless_class_yields_no_columns_and_never_panics() {
         let model = parse_entity("Empty", "public class Empty { }");
         assert!(model.columns.is_empty());
@@ -1096,6 +1227,42 @@ public class User extends BaseEntity {
         }"#;
         let model = parse_entity_chain("User", &[own, parent]);
         assert_eq!(model.primary_key.as_deref(), Some("uid"), "{model:?}");
+    }
+
+    #[test]
+    fn a_parent_version_or_logic_delete_carries_over_unless_the_child_hides_it() {
+        // The parent declares both annotations; a child that only adds fields of
+        // its own keeps them.
+        let parent = r#"class BaseEntity {
+            @Version
+            private Integer version;
+            @TableLogic
+            private Integer deleted;
+        }"#;
+        let open = r#"@TableName("sys_user")
+        class User extends BaseEntity { private String username; }"#;
+        let model = parse_entity_chain("User", &[open, parent]);
+        assert_eq!(
+            model.version_column.as_deref(),
+            Some("version"),
+            "{model:?}"
+        );
+        assert_eq!(
+            model.logic_delete_column.as_deref(),
+            Some("deleted"),
+            "{model:?}"
+        );
+
+        // A child that hides a same-named field decides the annotations too: the
+        // parent's copy is not the one MyBatis-Plus reads (the D254 fixture).
+        let hidden = r#"@TableName("sys_user")
+        class User extends BaseEntity {
+            private Integer version;
+            private Integer deleted;
+        }"#;
+        let model = parse_entity_chain("User", &[hidden, parent]);
+        assert_eq!(model.version_column, None, "{model:?}");
+        assert_eq!(model.logic_delete_column, None, "{model:?}");
     }
 
     #[test]

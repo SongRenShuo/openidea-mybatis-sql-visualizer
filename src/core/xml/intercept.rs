@@ -266,7 +266,10 @@ fn pagination_clause(style: PaginationStyle, page: Page) -> (String, Vec<Injecte
 }
 
 /// The statement's own literal: a number stays bare, anything else is quoted.
-fn literal(value: &str) -> String {
+///
+/// `pub(crate)` so the wrapper path's `@Version` / `@TableLogic` injection
+/// (`analyze::inject`) reuses this escaping instead of growing a second copy.
+pub(crate) fn literal(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("null") {
         return "NULL".to_string();
@@ -321,7 +324,10 @@ fn first_word(sql: &str) -> String {
 /// Appends `condition` as a WHERE conjunct: an existing WHERE gets `AND`, a
 /// statement without one gets `WHERE`, and both keep any trailing clause
 /// (`ORDER BY`, `GROUP BY`, `LIMIT`, …) after the condition.
-fn append_condition(sql: &str, condition: &str) -> String {
+///
+/// `pub(crate)` so the wrapper path's injection (`analyze::inject`) makes the
+/// same `AND` / `WHERE` decision from one place.
+pub(crate) fn append_condition(sql: &str, condition: &str) -> String {
     let words = scan_words(sql);
     let has_where = words
         .iter()

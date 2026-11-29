@@ -155,7 +155,7 @@ pub struct SettingDef {
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 143] = [
+pub static DEFINITIONS: [SettingDef; 144] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -241,6 +241,17 @@ pub static DEFINITIONS: [SettingDef; 143] = [
         group: "MyBatis Plus",
         kind: Kind::String,
         default: DefaultValue::Str("0"),
+        needs_restart: false,
+    },
+    // The wrapper path reads `@TableLogic` off the entity, so it can tell
+    // whether the project uses the interceptor; it starts on like the
+    // reference. The XML path above cannot, which is why its switch stays off.
+    SettingDef {
+        key: "preview.injectEntityLogicDelete",
+        title: "实体逻辑删除自动追加（Wrapper 预览）",
+        group: "MyBatis Plus",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
@@ -1756,9 +1767,22 @@ mod tests {
     }
 
     #[test]
+    fn the_entity_logic_delete_switch_starts_on_like_the_reference() {
+        // The wrapper path reads `@TableLogic` off the entity, so it knows
+        // whether the project uses the interceptor; the reference starts this
+        // one on (`PluginSettings.kt:191-196`). The XML path's switch above
+        // stays off because it cannot know.
+        let def = definition("preview.injectEntityLogicDelete").expect("the entity switch exists");
+        assert_eq!(def.default, DefaultValue::Bool(true));
+        assert_eq!(def.group, "MyBatis Plus");
+        assert!(!def.needs_restart, "read on the next render");
+    }
+
+    #[test]
     fn the_setting_helpers_read_the_declared_default() {
         let _host = MockHost::install();
         assert!(!bool_setting("preview.injectLogicDelete"));
+        assert!(bool_setting("preview.injectEntityLogicDelete"));
         assert_eq!(string_setting("preview.logicDeleteColumn"), "deleted");
         assert_eq!(integer_setting("preview.paginationSize"), 10);
         assert_eq!(string_setting("no.such.key"), "");

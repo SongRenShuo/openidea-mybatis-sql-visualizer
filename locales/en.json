@@ -367,6 +367,7 @@
   "逻辑删除实体查询/删除自动追加 `AND deleted = 0`": "Logic-delete entities: append `AND deleted = 0` to queries/deletes",
   "逻辑删除列名": "Logic-delete column",
   "逻辑删除值": "Logic-delete value",
+  "实体逻辑删除自动追加（Wrapper 预览）": "Logic-delete entities in wrapper previews: append the logic-delete condition",
   "多租户实体查询/更新/删除自动追加 `AND tenant_id = ?`": "Tenant line: append `AND tenant_id = ?` to entity queries/updates/deletes",
   "租户列名": "Tenant column",
   "租户列默认值": "Tenant value",
