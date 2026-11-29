@@ -1,7 +1,17 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
 version = "2026.11.30-beta.2"
-description = """写代码时不启动应用：mapper XML、注解 SQL、iBatis sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链直接还原成数据库真正会收到的那条 SQL，参数自动回填；Mapper 接口与 XML 语句双向跳转，语句行悬停即预览。运行后，SQL 日志页签用 Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测。每条结果先过方言、无界写、性能与回滚检查；判不出来标 unresolved 并给原因，绝不猜。五个页签、12 个只读 MCP 工具。权限缺失时相应功能降级并在界面说明：增强捕获需 java.agent 与 127.0.0.1，拒绝时可用「日志转 SQL」粘贴还原。"""
+# 详情页描述按 Markdown 渲染（平台 #6776 已合并，2026-11-29）：用空行分段、用 `- ` 写列表；
+# 单个换行仍按 Markdown 规则并成空格，所以分段必须靠空行，不能靠软换行。
+description = """写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。
+
+- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus / MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数
+- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览
+- 运行后用 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测
+- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜
+- 五个页签、12 个只读 MCP 工具
+
+权限缺失时相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时可用「日志转 SQL」粘贴还原。"""
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
@@ -268,9 +278,12 @@ height = 600
 # Settings: one node named after the plugin, split into pages like the IntelliJ
 # edition's `Tools › SQL Visualizer` (UI and Actions / Shortcuts / SQL Preview /
 # Table Name Mapping / SQL Log / MCP Tools / About), plus an Engine page the
-# IntelliJ edition keeps out of its settings tree. Page order follows the
-# reference's group weights (50/45/40/30/20/15/10). Keys are unchanged; only the
+# IntelliJ edition keeps out of its settings tree. Keys are unchanged; only the
 # page they live on moved.
+#
+# 子页顺序＝**本文件里 pages 的书写顺序**（平台 #6828，2026-11-29 合并；不需要 `order`
+# 字段）。前七页按原版 groupWeight 50/45/40/30/20/15/10 排，Engine 是 OpenIDEA 独有，
+# 排最后。要调顺序就调数组，别指望标题字母序。
 [contributes.settings]
 title = "MyBatis SQL Visualizer"
 
