@@ -12,10 +12,22 @@ node_modules/
 .local/*
 !.local/README.md
 # 演示动图录制的过程产物（见 .agents/skills/ide-demo-gif）。交付三件套进 assets/demo/；
-# 场景脚本与 record/BASELINE.md 显式 git add，其余本地产物不进仓。
+# 场景脚本、record/rec.py 与 record/BASELINE.md 显式 git add，其余本地产物不进仓。
 record/perf/
 record/shots/
 record/templates/
 record/tmp/
 record/deliver/
 record/_elev_run.log
+# 通用基建的本地工作副本：权威源在 .agents/skills/ide-demo-gif/scripts/，这里只 `cp` 下来用，
+# 提交副本会与权威源漂移。
+record/assemble.py
+record/black_underlay.py
+record/clipread.py
+record/deliver.py
+record/gifkit.py
+record/locate.py
+record/scene_template.py
+record/shot.py
+record/verify.py
+__pycache__/

@@ -1,0 +1,26 @@
+==>  Preparing: SELECT id,username,email,status FROM user WHERE status = ? AND age >= ? ORDER BY id DESC
+==> Parameters: 1(Integer), 18(Integer)
+<==      Total: 3
+==>  Preparing: SELECT id,order_no,user_id,amount FROM orders WHERE user_id = ? AND order_no = ?
+==> Parameters: 1001(Long), NO20261130001(String)
+<==      Total: 1
+==>  Preparing: SELECT count(*) FROM user WHERE dept_id = ?
+==> Parameters: 12(Long)
+<==    Columns: count(*)
+<==        Row: 4218
+<==      Total: 1
+==>  Preparing: SELECT id,username FROM user WHERE id = ?
+==> Parameters: 1(Long)
+<==      Total: 1
+==>  Preparing: SELECT id,username FROM user WHERE id = ?
+==> Parameters: 2(Long)
+<==      Total: 1
+==>  Preparing: SELECT id,username FROM user WHERE id = ?
+==> Parameters: 3(Long)
+<==      Total: 1
+==>  Preparing: SELECT id,username FROM user WHERE id = ?
+==> Parameters: 4(Long)
+<==      Total: 1
+==>  Preparing: SELECT id,username FROM user WHERE id = ?
+==> Parameters: 5(Long)
+<==      Total: 1

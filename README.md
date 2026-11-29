@@ -8,6 +8,14 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 
 [官网与在线文档](https://sql-visualizer.jvtools.cn) · [快速开始](https://sql-visualizer.jvtools.cn/guide/getting-started) · [原版更新记录](https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/blob/master/CHANGELOG.md) · [问题反馈](https://sql-visualizer.jvtools.cn/about/feedback)
 
+## 先看动图
+
+![工具窗五个页签总览](assets/demo/panel-overview.gif)
+
+![Wrapper 链预览：勾选条件、填写参数，SQL 实时变化](assets/demo/preview-wrapper.gif)
+
+图都在 `assets/demo/`：同名 `.mp4`（体积约 GIF 的三分之一，网页可优先用它）与 `.webp`（视频未就绪时的封面）。
+
 ## 这是哪一版
 
 本仓是 IntelliJ 插件 **MyBatis SQL Visualizer** 的 OpenIDEA 端口。两个版本同名、同图标，区别只在宿主平台。功能更全、日常在用的那一版在这里（主仓在 Gitee，GitHub 是镜像）：
@@ -38,6 +46,8 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 - **iBatis 2.x**：`<sqlMap>` 语句预览，`#name#` 占位与动态条件标签可交互。
 - **参数回填**：`?` 按类型回填标量、集合与日期；未填写的参数保留 `?`，填完即得可执行 SQL。
 
+![mapper XML 语句预览：取消 if 条件，WHERE 随之消失](assets/demo/preview-xml.gif)
+
 静态预览不等于运行结果：运行时分支、数据库内容、无法静态求值的变量需要手动提供参数。JPA / HQL / Criteria 的静态预览本版没有（平台无类型推断，见已知限制），日志侧的 Hibernate 四族还原不受影响。
 
 ### 运行期：捕获与日志
@@ -46,12 +56,18 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 - **四族日志还原**：MyBatis（`Preparing:` / `Parameters:`）、iBatis、Hibernate（`Hibernate:` + binding parameter）、JdbcTemplate（`Executing prepared SQL statement`），按线程分桶还原并发日志。
 - **工具窗五页签**：SQL 日志、日志转 SQL、SQL 转 Java、历史（快照存插件自有 storage）、SQL 预览。慢查询阈值、同结构聚类、去重与屏蔽规则可在设置里调。
 
+![日志转 SQL：粘一段控制台日志，还原出带真实参数的语句](assets/demo/log-to-sql.gif)
+
 ### 检查、生成与回滚
 
 - **检查**：方言引号不匹配、未知列、无界 UPDATE / DELETE、破坏性 DDL，共 21 条性能规则与 0–100 复杂度评分；诊断默认关闭，每条规则可单独开关，无 schema 时不猜。
 - **生成**：实体类生成 CRUD SQL（自增主键默认不选，可选必配全选/全不选）；单表 SELECT 反向生成 `LambdaQueryWrapper` 链；不可映射的结构给降级提示，不冒充完整支持。
 - **回滚预案**：UPDATE / DELETE 的快照 + 逆向语句；缺主键直接拒绝，缺修改前数据时不会凭空生成恢复 SQL。
 - **EXPLAIN**：引擎侧语句包装与计划结果模型已在 PostgreSQL 16、PostgreSQL 17、SQL Server 2022 三个真实库只读验证；写语句结构化拒绝。
+
+![检查：没有 WHERE 的 UPDATE 被标成严重，补上条件后建议消失](assets/demo/check-sql.gif)
+
+![SQL 转 Java：一条单表 SELECT 生成 Wrapper 链](assets/demo/sql-to-java.gif)
 
 ### MCP：给 AI 的确定性工具
 
@@ -81,6 +97,8 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 | 快捷键 | `Alt+Shift+Q` 打开 SQL 预览 |
 
 每条渲染结果都带置信度：`exact` / `partial` / `unresolved`。判不出来就写 `unresolved` 并给原因和补充入口，不猜；MCP 工具也不把 `partial` 当 `exact` 返回。
+
+![Mapper 接口方法 ↔ XML 语句双向跳转](assets/demo/nav-mapper.gif)
 
 ## 安装
 
