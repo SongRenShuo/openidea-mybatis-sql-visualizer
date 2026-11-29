@@ -88,6 +88,15 @@
    （`unresolved`，不出 SQL）：`join("关键字")` 自定义关键字；`selectSub`/
    `selectFunc` 子查询含运行期参数或 `{i}` 值、`selectCollection` 子/孙表不在投影
    （原版猜 snake_case 表名，本仓不猜）。
+   实体注解注入（2026-11-29，原版 `injectLogicDeleteCondition` /
+   `injectOptimisticLockCondition` 语义）：查询 / 删除读到实体 `@TableLogic` 时在顶层 WHERE
+   末尾追加逻辑删除条件，联表 SELECT 的副表条件进该 JOIN 的 ON；联表 UPDATE 读到 `@Version`
+   时 SET 末尾加自增、WHERE 末尾加版本条件。逻辑删除值取设置项
+   （`preview.logicDeleteValue`），不读 `@TableLogic(value/delval)`，也不读工程 yml；
+   UPDATE 不注入逻辑删除；显式 `set` / 条件已写该列时整体跳过；注入项只出现在 SQL 文本里，
+   不进条件勾选区。**普通 `LambdaUpdateWrapper` 只渲染条件片段，乐观锁只能在 WHERE 侧加
+   `version = ?`，SET 侧加不上**（SET 来自 mapper，本仓不出 UPDATE 骨架）；方法级批量
+   （`updateById` / `deleteById` / `removeByIds`）不在渲染范围。
 3. **Wrapper 渲染在 wasm 侧**：引擎 jar 的 `render` 只覆盖日志/检查/性能三类；
    `LambdaQueryWrapper` 文本→链由 `src/analyze` 解析（无 PSI 的类型推断），
    `unresolved` 时只给原因，不出 Java 代码。
