@@ -256,6 +256,7 @@ curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/ma
 | **改标记必须 PATCH** | 对已有 tag 再 POST 报 `{"message":"验证错误，该标签已经存在发行版"}`。PATCH 是整条替换，`tag_name`/`name`/`body` 三必填，漏一个就 400 |
 | **步骤输出漏声明** | `needs.<job>.outputs.<k>` 只有在作业 `outputs:` 块里声明过才有值。漏了是空串，`[ = "true" ]` 判假，静默发成正式版 |
 | **删 tag 连带删发行版** | Gitee 的发行版挂在 tag 上，`git push origin :refs/tags/<tag>` 会一并清掉发行版，无需单独调 releases 接口（实测 404 确认已不存在） |
+| **Gitee 没有删 tag 的 API** | 公开 v5 的 tags 只有 `GET` / `POST` 两个端点，调 `DELETE /repos/<o>/<r>/tags/<tag>` 返回的是**HTML 404 页**（形态本身就是「路由不存在」，别误判成权限）。企业版另有 `tags/destroy`。撤版要连 tag 一起撤就 `git push origin :refs/tags/<tag>`，或去网页「标签」页手删（2026-11-29 实测；原版仓 87 个 tag 一个没删，它的 `--delete-only` 也只删发行版） |
 | **`Both mirrors` 被跳过** | 它排在 Gitee 上传之后，Gitee 一红这步就 skipped——三方校验形同虚设。所以 Gitee token 必须一次修对 |
 | **tag glob** | `release.yml` 用 `tags: ['[0-9]*']` 匹配数字开头的版本 tag。字符类在此处可用（`v[0-9]*` 在生产验证过） |
 | **`gh release create` 接受无 v tag** | 实测通过（2026-11-29 首轮） |
