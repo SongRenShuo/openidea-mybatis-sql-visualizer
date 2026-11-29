@@ -11,7 +11,7 @@ node_modules/
 # 父目录被排除时无法再包含子文件，故必须 .local/* 而非 .local/。
 .local/*
 !.local/README.md
-# 演示动图录制的过程产物（见 .agents/skills/ide-demo-gif）。交付三件套进 docs/demo/；
+# 演示动图录制的过程产物（见 .agents/skills/ide-demo-gif）。交付三件套进 assets/demo/；
 # 场景脚本与 record/BASELINE.md 显式 git add，其余本地产物不进仓。
 record/perf/
 record/shots/
