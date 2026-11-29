@@ -59,11 +59,23 @@ pub const MAPPER_XML_SETTING: &str = "ui.gutter.mapperXml";
 impl LanguageFeatures for crate::Main {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
         if doc.language == "java" || super::is_java(&doc.path) {
+            // Whole-document prefilter before any other work: neither Java
+            // source can fire without an `@` or the wrapper class suffix, so a
+            // plain class must not even pay the tooltip lookups (T-D305 §3).
+            if !doc.text.contains('@') && !doc.text.contains("Wrapper") {
+                return Vec::new();
+            }
+            if !super::setting_on(ANNOTATION_SETTING) && !super::setting_on(WRAPPER_SETTING) {
+                return Vec::new();
+            }
             return java_actions(&doc.path, &doc.text, &super::gutter_tooltips());
         }
         // Cheap gates first: a non-mapper XML must not even cost the locale
         // lookup the tooltip needs.
         if !super::is_xml(&doc.path) || !doc.text.contains("<mapper") {
+            return Vec::new();
+        }
+        if !super::setting_on(MAPPER_XML_SETTING) {
             return Vec::new();
         }
         xml_actions(&doc.path, &doc.text, &super::gutter_tooltips())
@@ -85,21 +97,44 @@ pub struct Tooltips {
 /// chain icon there (its `WrapperAnchorDetector` yields to the annotation), and
 /// so does this function.
 pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
-    let mut positions = crate::indexer::scan::Positions::new(text);
     let annotations_on = super::setting_on(ANNOTATION_SETTING);
     let wrappers_on = super::setting_on(WRAPPER_SETTING);
+    if !annotations_on && !wrappers_on {
+        return Vec::new();
+    }
 
-    let statements = crate::analyze::sources::annotation_statements(text);
-    let annotated: Vec<(usize, usize)> = statements
-        .iter()
-        .map(|statement| {
-            (
-                statement.annotation_start,
-                crate::analyze::sources::annotation_end(text, statement),
-            )
-        })
-        .collect();
+    // The chain roots are needed for the wrapper icons and for the suppression
+    // check alike, so they come first. An empty list means no annotated method
+    // span is ever consulted.
+    let chain_starts = if wrappers_on {
+        crate::analyze::sources::wrapper_chain_starts(text)
+    } else {
+        Vec::new()
+    };
 
+    let statements = if annotations_on || !chain_starts.is_empty() {
+        crate::analyze::sources::annotation_statements(text)
+    } else {
+        Vec::new()
+    };
+
+    // `annotation_end` walks the method body per statement, which is only worth
+    // it when there is a chain root to suppress (T-D305 §3).
+    let annotated: Vec<(usize, usize)> = if chain_starts.is_empty() {
+        Vec::new()
+    } else {
+        statements
+            .iter()
+            .map(|statement| {
+                (
+                    statement.annotation_start,
+                    crate::analyze::sources::annotation_end(text, statement),
+                )
+            })
+            .collect()
+    };
+
+    let mut positions = crate::indexer::scan::Positions::new(text);
     let mut out: Vec<(usize, GutterAction)> = Vec::new();
     if annotations_on {
         for statement in &statements {
@@ -124,13 +159,17 @@ pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<G
         }
     }
     if wrappers_on {
-        for offset in crate::analyze::sources::wrapper_chain_starts(text) {
+        // Both lists are in document order and method spans do not overlap, so
+        // one cursor answers "is this root inside an annotated method" instead
+        // of a scan per root (T-D305 §3).
+        let mut span = 0usize;
+        for offset in chain_starts {
+            while span < annotated.len() && annotated[span].1 <= offset {
+                span += 1;
+            }
             // A chain root inside an annotated method is that method's SQL: the
             // annotation icon already opens it.
-            if annotated
-                .iter()
-                .any(|(start, end)| offset >= *start && offset < *end)
-            {
+            if span < annotated.len() && offset >= annotated[span].0 {
                 continue;
             }
             let line = positions.at(offset).line;
@@ -172,6 +211,13 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
     if !text.contains("<mapper") || !super::setting_on(MAPPER_XML_SETTING) {
         return Vec::new();
     }
+    // The `<mapper` check is kept here too: `actions_for` is a public entry that
+    // does not go through `gutter_actions`. A document with no statement tag has
+    // nothing to place an icon on, and skipping the tag scan is much cheaper
+    // than building every element (T-D305 §3).
+    if !has_statement_tag(text) {
+        return Vec::new();
+    }
     let elements = crate::indexer::scan::elements(text);
     let mut positions = crate::indexer::scan::Positions::new(text);
     let mut out = Vec::new();
@@ -198,6 +244,15 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
         });
     }
     out
+}
+
+/// True when `text` opens at least one statement tag. Every entry of
+/// [`crate::core::xml::STATEMENT_TAGS`] is checked, so the gate can only skip a
+/// document that would have produced no action.
+fn has_statement_tag(text: &str) -> bool {
+    crate::core::xml::STATEMENT_TAGS
+        .iter()
+        .any(|tag| text.contains(&format!("<{tag}")))
 }
 
 #[cfg(test)]

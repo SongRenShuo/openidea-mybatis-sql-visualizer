@@ -128,16 +128,57 @@ pub fn parse_annotations(java_text: &str) -> Vec<AnnotatedStatement> {
             kind,
             is_script: sql.trim_start().starts_with("<script>"),
             sql,
-            line: line_of(java_text, i),
+            // Filled by `fill_lines` once every statement is collected: counting
+            // newlines from the file start per statement is quadratic on a file
+            // with many annotations (T-D305 §3).
+            line: 0,
             annotation_start: i,
             annotation_end,
-            method_line: method_start.map(|p| line_of(java_text, p)),
+            method_line: None,
             method_name,
             method_start,
         });
         i = annotation_end;
     }
+    fill_lines(java_text, &mut out);
     out
+}
+
+/// Numbers `line` and `method_line` in one forward pass each.
+///
+/// The statements arrive in document order, so a cursor that only moves forward
+/// costs one newline scan per file instead of one per statement. `line` stays
+/// 1-based and `method_line` stays `None` when no method follows, so callers see
+/// exactly the values [`line_of`] produced.
+fn fill_lines(text: &str, statements: &mut [AnnotatedStatement]) {
+    let mut cursor = 0usize;
+    let mut line = 1usize;
+    for statement in statements.iter_mut() {
+        advance_line(text, &mut cursor, &mut line, statement.annotation_start);
+        statement.line = line;
+    }
+    let mut cursor = 0usize;
+    let mut line = 1usize;
+    for statement in statements.iter_mut() {
+        let Some(start) = statement.method_start else {
+            continue;
+        };
+        advance_line(text, &mut cursor, &mut line, start);
+        statement.method_line = Some(line);
+    }
+}
+
+/// Moves `cursor`/`line` forward to `to`. A target behind the cursor (which the
+/// document order rules out) falls back to the direct count, so a caller with a
+/// surprising offset still gets the right line.
+fn advance_line(text: &str, cursor: &mut usize, line: &mut usize, to: usize) {
+    let to = to.min(text.len());
+    if to < *cursor {
+        *line = line_of(text, to);
+    } else {
+        *line += text[*cursor..to].matches('\n').count();
+    }
+    *cursor = to;
 }
 
 /// Renders an extracted annotation statement.
