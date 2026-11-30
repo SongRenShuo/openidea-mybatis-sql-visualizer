@@ -1,6 +1,6 @@
 # Issue 草稿：派生能力（java.agent）无法带插件自己的用途说明
 
-状态：**已提交上游**（见文末链接）
+状态：**已提交 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（2026-12-01）
 证据基线：OpenIDEA 0.1.56（`v0.1.56`，插件 API 1.19），本仓 `2026.11.30-beta.2`
 相关：`[capabilities.reasons]` 是 API 1.19 的新面（#6830），本仓已按它给 8 个能力写了说明
 截图：`assets/java-agent-permissions.png`（Permissions 页里 `java.agent` 只有宿主说明，没有「插件说明：」）
