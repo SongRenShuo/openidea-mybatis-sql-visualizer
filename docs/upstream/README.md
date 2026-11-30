@@ -10,6 +10,12 @@
 | T8-2 | [`T8-2-symbols-detail.md`](T8-2-symbols-detail.md) | 把宿主索引里已有的语法级 detail（字段类型、形参、返回类型、bases）暴露出来 | 无新能力（`project.read`） | 低 |
 | T8-3 | [`T8-3-lsp-readonly-whitelist.md`](T8-3-lsp-readonly-whitelist.md) | 只放行 LSP 只读方法白名单，不碰同步、生命周期与任何编辑 | `lsp.read:<server>` | medium，optional |
 
+## 缺陷报告（非 API 提案）
+
+| 文件 | 问题 | 上游落点 | 状态 |
+| --- | --- | --- | --- |
+| [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已提交 [openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)**（2026-11-30，基线 `dfea6d2c1` / v0.1.55） |
+
 ## 已提交并被上游采纳
 
 | 编号 | 提案 | 上游状态 | 落地版本 |

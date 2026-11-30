@@ -85,7 +85,7 @@ ours = {
     "format": 1,
     "publishers": [{"id": "songrenshuo", "name": "SongRenShuo",
                     "keys": [{"key": "ourkey", "revoked": False}]}],
-    "plugins": [plugin("songrenshuo.mybatis-plus-sql-visualizer", "songrenshuo",
+    "plugins": [plugin("songrenshuo.mybatis-sql-visualizer", "songrenshuo",
                        "https://gitee.com/songrenshuo/repo/releases/download/1/plugin.oiplugin")],
     "revoked": [],
 }
@@ -101,7 +101,7 @@ json.dump(tiny, open(f"{work}/official-tiny.json", "w", encoding="utf-8"),
 
 # 官方索引把我们这条也收进去了（PR 合流后）：应当通过并给一句提示。
 withus = json.loads(json.dumps(official_plugins))
-withus.append(plugin("songrenshuo.mybatis-plus-sql-visualizer", "songrenshuo",
+withus.append(plugin("songrenshuo.mybatis-sql-visualizer", "songrenshuo",
                      "https://github.com/SongRenShuo/official.oiplugin"))
 json.dump({"format": 1, "publishers": official_pubs + [ours["publishers"][0]],
            "plugins": withus, "revoked": []},
