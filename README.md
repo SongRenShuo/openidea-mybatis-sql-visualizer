@@ -113,7 +113,7 @@ openidea-plugin pack           # → songrenshuo.mybatis-sql-visualizer-<version
 openidea-plugin link .         # 之后 Settings › Plugins › Reload
 ```
 
-注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.18（`engines.openidea = "^1.18"`，模态预览弹窗与对话框能力依赖该线）。
+注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.19（`engines.openidea = "^1.19"`，即 OpenIDEA 0.1.56 或更新；模态预览弹窗、能力用途说明与「打开设置页」都依赖这条线）。
 
 ## 能力申请，以及每一项为什么需要
 
@@ -131,6 +131,8 @@ openidea-plugin link .         # 之后 Settings › Plugins › Reload
 | `editor.read`（可选） | 中 | `preview-sql` 不带参数时读当前编辑器的选区或全文。拒绝它仍可用路径 + 语句 id 与右键入口。 |
 
 插件不写项目文件、不连数据库、不自己发起对外网络连接。引擎 jar 只有 sha256 对上才会启动。
+
+上面每一行也写进了清单的 `[capabilities.reasons]`（API 1.19），安装授权对话框与「设置 › 插件」详情里会直接显示插件自己的说法，不需要另外翻文档。
 
 ## 文档
 
@@ -155,7 +157,7 @@ OpenIDEA 的插件模型有几件事根本做不到，也有一部分是本版�
 - 平台没有 PSI 与类型解析，且插件能发的 LSP 只允许服务器自有命名空间，`textDocument/*` 一律被宿主拒绝。所以「从调用点反推 MBG/Criteria 查询」「按类型解析分派」这类功能不可行；JPA / HQL / Criteria 与 JdbcTemplate 字符串 SQL 没有预览图标，替代入口是 XML 语句、注解处预览或 Wrapper 面板。
 - Database 面板不向插件暴露表节点，右键挂不上去；请在实体类上执行「生成 CRUD」。
 - 新增方言只在本插件自己的校验里生效，IDE 自带的 SQL 智能不认识它们；方言预览是纯文本、不着色。
-- 导航图一次最多装 20,000 个匹配文件、200,000 个关联，超限整图拒绝更新；标记依赖索引，跨文件的标记得等 Mapper 接口那批索引完才出现（`Index Stats` 命令给读数）。
+- 导航图整图上限 200,000 个关联，超限整图拒绝更新；文件数上限 20,000 在上游 #6940 / PR #6958 后改为「截断到前 20,000 个并警告一次」，但该修复尚未进发行版（`v0.1.56` 及以前仍是整份拒绝）。标记依赖索引，跨文件的标记得等 Mapper 接口那批索引完才出现（`Index Stats` 命令给读数）。
 - MCP 工具入参上限 1 MiB（宿主在调用前就拒绝），大日志请走面板或 `render-log` 命令。
 - 设置改完不重开文件不生效（宿主没有 provider 失效接口），设置页已写明。
 

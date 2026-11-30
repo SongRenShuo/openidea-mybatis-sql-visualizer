@@ -13,8 +13,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 插件 API | `engines.openidea = "^1.15"`；**不得**使用 1.16 特性（`frames`、`markdown_hover`、`customEditors.binary`） |
-| SDK | `openidea-plugin = { git = "...", tag = "v0.1.55" }`（插件 API 仍 1.18）；脚手架用 0.1.51 的 CLI 生成 |
+| 插件 API | `engines.openidea = "^1.19"`（OpenIDEA 0.1.56+）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.19 的特性 |
+| SDK | `openidea-plugin = { git = "...", tag = "v0.1.56" }`（插件 API 1.19）；脚手架用 0.1.51 的 CLI 生成 |
 | Rust | 1.98.1（`rust-toolchain.toml`），target `wasm32-wasip2` |
 | Node | 22.22.3（`.nvmdrc`，NVM Desktop 目录级切换） |
 | 版本号 | `YYYY.M.D` 日期制（与原版仓一致），tag 不带 `v`；规则见 `docs/规范/版本号规范-说明文档.md` |

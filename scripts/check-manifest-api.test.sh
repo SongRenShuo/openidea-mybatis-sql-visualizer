@@ -216,6 +216,42 @@ id = "x"
 TOML
 check "k: commented-out dialogs stays green" 0 "$work/k.toml" 'floor 1.15, 0 key(s) checked'
 
+# l) package Markdown (1.18) and capability reasons (1.19) are gated too: each
+#    is a key the manifest parser rejects below its API, so a floor that lags
+#    must fail here rather than in the host's loader.
+cat > "$work/l.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.17"
+description-file = "description.md"
+TOML
+check "l: description-file at ^1.17 is red" 1 "$work/l.toml" \
+  'error: description-file needs plugin API 1.18'
+
+cat > "$work/m.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.18"
+
+[capabilities.reasons]
+"project.read" = "Why the plugin asks for it."
+TOML
+check "m: capabilities.reasons at ^1.18 is red" 1 "$work/m.toml" \
+  'error: capabilities.reasons needs plugin API 1.19'
+
+cat > "$work/n.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.19"
+description-file = "description.md"
+change-notes-file = "CHANGELOG.md"
+
+[capabilities.reasons]
+"project.read" = "Why the plugin asks for it."
+TOML
+check "n: all three at ^1.19 are green" 0 "$work/n.toml" \
+  'floor 1.19, 3 key(s) checked'
+
 echo
 echo "pass=$pass fail=$fail"
 [[ "$fail" -eq 0 ]] || exit 1

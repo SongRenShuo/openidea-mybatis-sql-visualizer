@@ -385,14 +385,7 @@
       display: flex; flex-direction: column; gap: 8px;
       padding: 10px 12px 14px; overflow: auto; font-size: 12px;
     }
-    .sheet-row { display: flex; align-items: baseline; gap: 12px; }
-    .sheet-row .k { flex: 0 0 46%; color: var(--openidea-fg-muted); }
-    .sheet-row .v { flex: 1 1 auto; min-width: 0; }
     .sheet-line { line-height: 1.55; }
-    .sheet-hint {
-      color: var(--openidea-fg-muted); line-height: 1.55;
-      border-top: 1px dashed var(--openidea-border); padding-top: 8px;
-    }
     .sheet-qr {
       width: 96px; height: 96px; align-self: center;
       display: flex; align-items: center; justify-content: center;
@@ -2373,51 +2366,17 @@
       }
 
       // In-panel sheets (L2) ----------------------------------------------
-      // Settings, community and help render here instead of only writing to the
-      // Output channel. Everything is built with textContent: the state push
-      // carries the current values, and the sheet never turns them into markup.
-      function sheetRow(label, value) {
-        var row = document.createElement('div');
-        row.className = 'sheet-row';
-        row.appendChild(makePart('k', label || ''));
-        row.appendChild(makePart('v', value == null ? '' : String(value)));
-        return row;
-      }
-
+      // Help and community render here instead of only writing to the Output
+      // channel. Settings does not: since plugin API 1.19 the host opens the
+      // plugin's own settings page (`host::open_settings`), so the gear posts
+      // the `settings` op and the real page appears — no read-only copy of it
+      // inside the panel any more. Everything below is built with textContent,
+      // never as markup.
       function sheetLine(text) {
         var line = document.createElement('div');
         line.className = 'sheet-line';
         line.textContent = text || '';
         return line;
-      }
-
-      function displayModeLabel(token) {
-        if (token === 'single') { return L.displayModeSingle || 'single'; }
-        if (token === 'formatted') { return L.displayModeFormatted || 'formatted'; }
-        return L.displayModeKeywordWrap || 'keyword_wrap';
-      }
-
-      function crudStyleLabel(token) {
-        if (token === 'background') { return L.crudStyleBackground || 'background'; }
-        if (token === 'off') { return L.crudStyleOff || 'off'; }
-        return L.crudStyleBar || 'bar';
-      }
-
-      function renderSettingsSheet(body) {
-        var state = current || {};
-        body.appendChild(sheetRow(L.settingsDisplayMode,
-          displayModeLabel(state.displayMode || 'keyword_wrap')));
-        body.appendChild(sheetRow(L.settingsShowDuration,
-          state.showDuration === false ? (L.settingsOff || 'Off') : (L.settingsOn || 'On')));
-        var threshold = state.slow_threshold_ms;
-        body.appendChild(sheetRow(L.settingsSlowThreshold,
-          threshold == null ? '—' : threshold + ' ms'));
-        body.appendChild(sheetRow(L.settingsCrudStyle,
-          crudStyleLabel(state.crudStyle || 'bar')));
-        var hint = document.createElement('div');
-        hint.className = 'sheet-hint';
-        hint.textContent = L.settingsPathHint || '';
-        body.appendChild(hint);
       }
 
       function renderHelpSheet(body) {
@@ -2465,10 +2424,7 @@
         var title = '';
         var body = $('sheetBody');
         while (body.firstChild) { body.removeChild(body.firstChild); }
-        if (kind === 'settings') {
-          title = L.settings || 'Settings';
-          renderSettingsSheet(body);
-        } else if (kind === 'help') {
+        if (kind === 'help') {
           title = L.helpTitle || L.help || 'Help';
           renderHelpSheet(body);
         } else {
@@ -2759,7 +2715,9 @@
       $('sheetBackdrop').addEventListener('click', closeSheet);
       $('settingsBtn').addEventListener('click', function (event) {
         event.stopPropagation();
-        openSheet('settings');
+        // The host opens the plugin's own "SQL Log" settings page for this op
+        // (API 1.19 `host::open_settings`); the panel no longer shows a
+        // read-only copy of those values.
         post({ op: 'settings' });
       });
       $('helpBtn').addEventListener('click', function () {

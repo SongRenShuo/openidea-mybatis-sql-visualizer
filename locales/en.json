@@ -461,5 +461,14 @@
   "引擎启动超时（毫秒）": "Engine startup timeout (ms)",
   "引擎请求超时（毫秒）": "Engine request timeout (ms)",
   "Java 可执行文件": "Java executable",
-  "降级前的引擎重启次数": "Engine restarts before degrading"
+  "降级前的引擎重启次数": "Engine restarts before degrading",
+  "Reads the project's mapper XML and source files to render and check SQL. It never writes.": "Reads the project's mapper XML and source files to render and check SQL. It never writes.",
+  "Wakes the log panel on incoming capture frames and file changes, instead of polling on a timer.": "Wakes the log panel on incoming capture frames and file changes, instead of polling on a timer.",
+  "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree.": "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree.",
+  "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons.": "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons.",
+  "Pastes log text from the clipboard into the log-to-SQL tab. Refusing it leaves the paste-into-the-box path working.": "Pastes log text from the clipboard into the log-to-SQL tab. Refusing it leaves the paste-into-the-box path working.",
+  "Starts the pinned, self-contained engine jar to render MyBatis-Plus Wrapper chains and wrap EXPLAIN statements. Refusing it degrades those to text mode; everything else keeps working.": "Starts the pinned, self-contained engine jar to render MyBatis-Plus Wrapper chains and wrap EXPLAIN statements. Refusing it degrades those to text mode; everything else keeps working.",
+  "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working.": "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working.",
+  "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working.": "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working.",
+  "See the exact SQL the database will receive without starting the app: mapper XML, annotation SQL, iBatis, MyBatis-Plus and MPJ Wrapper chains rendered with parameters filled in, plus jumps, hover preview, log capture and 12 read-only MCP tools.": "See the exact SQL the database will receive without starting the app: mapper XML, annotation SQL, iBatis, MyBatis-Plus and MPJ Wrapper chains rendered with parameters filled in, plus jumps, hover preview, log capture and 12 read-only MCP tools."
 }

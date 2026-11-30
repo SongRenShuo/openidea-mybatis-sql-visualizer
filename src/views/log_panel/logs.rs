@@ -650,17 +650,22 @@ pub(super) fn toggle_group_op(message: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// `settings`: the page opens its own settings card on the click (lane L2), so
-/// this only leaves a pointer in the Output channel for whoever reads the log
-/// later. It used to raise a notification as well, which repeated the same line
-/// and carried a stale page path (`Settings → Plugins`); the host has no API to
-/// open the settings page, so the path in the card is the actionable one.
+/// `settings`: opens the plugin's own "SQL Log" settings page (API 1.19
+/// `host::open_settings`), so the gear reaches the real controls with live
+/// values instead of a read-only copy of them inside the panel.
+///
+/// The host only honours the call inside a window's command or event and only
+/// for a page the plugin declares; if it refuses, the Output channel keeps the
+/// path there as a fallback, so the button never becomes a silent no-op.
 pub(super) fn settings() -> Result<(), Error> {
-    common::emit(&format!(
-        "-- {}\n{}\n",
-        t("view.logs.settings.title"),
-        t("view.logs.settings.path_hint")
-    ))
+    match host::open_settings(Some("sql-log")) {
+        Ok(()) => Ok(()),
+        Err(_) => common::emit(&format!(
+            "-- {}\n{}\n",
+            t("view.logs.settings.title"),
+            t("view.logs.settings.path_hint")
+        )),
+    }
 }
 
 /// `help`: a one-screen shortcut/interaction cheat sheet in the Output channel.
@@ -1267,18 +1272,21 @@ mod tests {
     }
 
     #[test]
-    fn settings_message_points_at_the_settings_page() {
+    fn settings_message_opens_the_sql_log_page() {
         let (host, _guard) = test_host();
         handle_panel_message(&host, "{\"op\":\"settings\"}").unwrap();
-        // The page renders its own settings card on the click (lane L2); a
-        // second notification only repeated the same line, so the op leaves
-        // the Output pointer alone and the path there is the one the card
-        // shows. The hint names the real path (Settings › Plugins › … since
-        // the plugin settings live under the Plugins group), so no stale-path
-        // assertion applies any more.
+        // The gear asks the host to open the plugin's own "SQL Log" page
+        // (API 1.19 `host::open_settings`); the panel no longer draws a
+        // read-only copy of those values, so nothing goes to Output or a
+        // notification while the call succeeds.
+        assert_eq!(host.opened_settings(), [Some("sql-log".to_owned())]);
         assert!(host.notifications().is_empty(), "no duplicate notification");
-        let out = &host.output()[common::CHANNEL];
-        assert!(out.contains(&t("view.logs.settings.path_hint")), "{out}");
+        assert!(
+            host.output()
+                .get(common::CHANNEL)
+                .is_none_or(String::is_empty),
+            "no Output fallback on success"
+        );
     }
 
     #[test]

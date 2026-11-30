@@ -1,12 +1,12 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
 version = "2026.11.30-beta.2"
-# 详情页描述按**纯文本**渲染：宿主 0.1.55 里还没有 #6776（Markdown 渲染 + `description-file`，
-# 提交 10242d2e5，晚于 v0.1.55），`- ` 列表和空行分段会被原样显示成破折号、换行被并成空格。
-# 所以这里只写一整段、不用任何 Markdown 语法——纯文本和将来的 Markdown 渲染下观感一致。
-# 等宿主升到含 #6776 的版本，再把长描述挪进 `description.md` + `description.zh-CN.md`（见
-# docs/LIMITS.md §22），这一行留给列表卡片。
-description = "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。mapper XML、注解 SQL、iBatis sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链都能直接还原成 SQL 并回填参数；Mapper 接口与 XML 语句双向跳转，语句行悬停即预览；运行后在 SQL 日志页签捕获（Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志），带聚类去重、慢查询与 N+1 检测；每条结果先过方言、无界写、性能与回滚检查，判不出来标 unresolved 并给原因，绝不猜。共五个页签、12 个只读 MCP 工具。权限缺失时相应功能降级并在界面说明：增强捕获需要 java.agent 与 127.0.0.1，拒绝时可用「日志转 SQL」粘贴还原。"
+# 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
+# 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
+# 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
+# 这里的一行是列表卡片用的短描述，不参与 Markdown 渲染；分段只能靠空行（软换行会并成空格）。
+description = "See the exact SQL the database will receive without starting the app: mapper XML, annotation SQL, iBatis, MyBatis-Plus and MPJ Wrapper chains rendered with parameters filled in, plus jumps, hover preview, log capture and 12 read-only MCP tools."
+description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
@@ -24,7 +24,7 @@ categories = ["tools"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.18"
+engines.openidea = "^1.19"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -35,17 +35,6 @@ activation = ["on-command:*", "on-event:websocket-ready"]
 #   source files, which is the whole point of the plugin. It cannot write anything.
 # - storage: the SQL history tab persists snapshots in the plugin's own key-value
 #   store (per project, max 10 files / 512 KB each). No project files are touched.
-# API 1.19（平台 #6830，2026-11-29 合并）会往这里加两样东西。**必须等 1.19 的 IDE/CLI 发布后，
-# 与 `engines.openidea` 一起改，不能只改一半**：
-#   - `[capabilities.reasons]`：每个能力一句「插件自己怎么说」，显示在授权对话框与「设置 › 插件」
-#     详情里，位于宿主说明下方。校验是 `needs_api("capabilities.reasons", 19)`——只加 reasons 而不把
-#     floor 抬到 `^1.19`，1.19 宿主会**拒绝加载**本插件；反过来只抬 floor 不加 reasons，就白白让
-#     全体已装用户重新授权一次。键必须出现在下面 required / optional 里（`java.agent` 是由 agent
-#     二进制派生的，不在两个列表里，写它的 reason 会被判 "not under required or optional"）。
-#   - `host::open_settings(Option<&str>)` / `host::open_permissions()`：日志面板齿轮改用它直接跳到
-#     「SQL 日志」子页，替代现在面板内弹的设置摘要。这两个是 1.19 的新 WIT 接口，链进 1.19 SDK 的
-#     wasm 在 1.18 宿主上连实例化都会失败，所以 SDK tag 与 engines 必须同步升。
-# 当前仍钉 `^1.18`：本地与 CI 的 CLI 都是 0.1.55（plugin API 1.18.0），`^1.19` 会被 check 直接拒绝。
 [capabilities]
 required = ["project.read", "events", "storage"]
 # clipboard: the log panel and the workbench copy/export SQL. Refusing it only
@@ -62,6 +51,21 @@ required = ["project.read", "events", "storage"]
 # own medium-risk grant, separate from write-only `clipboard`; refusing it leaves
 # the paste-into-the-box path.
 optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read"]
+
+# 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
+# 对话框与「设置 › 插件」详情里，位于宿主说明下方。键必须是上面 required / optional 里的能力名
+# （`java.agent` 是由 agent 二进制派生的，不在两个列表里，写它会被判 not under required or
+# optional）；英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
+# 校验是 `needs_api("capabilities.reasons", 19)`，所以 `engines.openidea` 同步抬到了 `^1.19`。
+[capabilities.reasons]
+"project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
+events = "Wakes the log panel on incoming capture frames and file changes, instead of polling on a timer."
+storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree."
+"clipboard" = "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons."
+"clipboard.read" = "Pastes log text from the clipboard into the log-to-SQL tab. Refusing it leaves the paste-into-the-box path working."
+"process:java" = "Starts the pinned, self-contained engine jar to render MyBatis-Plus Wrapper chains and wrap EXPLAIN statements. Refusing it degrades those to text mode; everything else keeps working."
+"net:127.0.0.1" = "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working."
+"editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 
 [[contributes.commands]]
 id = "render-xml"
@@ -298,10 +302,9 @@ height = 600
 # IntelliJ edition keeps out of its settings tree. Keys are unchanged; only the
 # page they live on moved.
 #
-# 子页顺序：平台 #6828（提交 04e68f6a1，晚于 v0.1.55）改成**按本文件里 pages 的书写顺序**，
-# 不需要 `order` 字段。宿主 0.1.55 还没有这个改动，数组序暂时不决定显示顺序；下面的数组已按
-# 目标序写好——前七页跟原版 groupWeight 50/45/40/30/20/15/10，Engine 是 OpenIDEA 独有排最后
-# ——宿主一升级就生效。要调顺序就调数组，别指望标题字母序。
+# 子页顺序：平台 #6828（提交 04e68f6a1）随 OpenIDEA 0.1.56 到货，设置树按**本文件里 pages 的
+# 书写顺序**排列，不需要 `order` 字段。下面的数组已按目标序写好——前七页跟原版 groupWeight
+# 50/45/40/30/20/15/10，Engine 是 OpenIDEA 独有排最后。要调顺序就调数组，别指望标题字母序。
 [contributes.settings]
 title = "MyBatis SQL Visualizer"
 

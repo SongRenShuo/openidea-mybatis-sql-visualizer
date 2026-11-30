@@ -459,22 +459,10 @@ fn labels_sheets() -> Value {
         // The reference prints the template count as a phrase (`同结构 N 条`),
         // with `{n}` filled by the page.
         "groupBadge": t("view.logs.badge.group"),
-        // The settings sheet names the four settings this panel consumes and
-        // the page they live on; help reuses the cheat-sheet lines.
+        // Help and community are the two in-panel sheets left; the gear opens
+        // the plugin's own settings page through the host (API 1.19), so no
+        // settings labels travel with the state any more.
         "sheetClose": t("view.logs.sheet.close"),
-        "settingsDisplayMode": t("view.logs.settings.display_mode"),
-        "settingsShowDuration": t("view.logs.settings.show_duration"),
-        "settingsSlowThreshold": t("view.logs.settings.slow_threshold"),
-        "settingsCrudStyle": t("view.logs.settings.crud_style"),
-        "settingsPathHint": t("view.logs.settings.path_hint"),
-        "settingsOn": t("view.logs.settings.on"),
-        "settingsOff": t("view.logs.settings.off"),
-        "displayModeSingle": t("view.logs.display_mode.single"),
-        "displayModeKeywordWrap": t("view.logs.display_mode.keyword_wrap"),
-        "displayModeFormatted": t("view.logs.display_mode.formatted"),
-        "crudStyleBar": t("view.logs.crud.bar"),
-        "crudStyleBackground": t("view.logs.crud.background"),
-        "crudStyleOff": t("view.logs.crud.off"),
         "helpTitle": t("view.logs.help.title"),
         "helpSearch": t("view.logs.help.search"),
         "helpTab": t("view.logs.help.tab"),
@@ -1244,21 +1232,24 @@ mod tests {
         ] {
             assert!(page.contains(op), "missing op {op}");
         }
-        // The gear opens the in-panel settings sheet (L2); the old two-item popup
-        // is gone, so the entry explains itself in place instead of only
-        // writing to the Output channel. The sheet is one overlay reused by the
-        // community and help entries too.
+        // The gear asks the host to open the plugin's own settings page (API
+        // 1.19); the in-panel sheet is one overlay now used only by the
+        // community and help entries.
         assert!(page.contains("id=\"sheet\""), "missing the in-panel sheet");
         assert!(
             !page.contains("id=\"settingsMenu\""),
-            "the gear opens the sheet, not a popup menu"
+            "the gear opens the settings page, not a popup menu"
         );
-        for kind in ["settings", "community", "help"] {
+        for kind in ["community", "help"] {
             assert!(
                 page.contains(&format!("openSheet('{kind}')")),
                 "missing sheet {kind}"
             );
         }
+        assert!(
+            !page.contains("openSheet('settings')"),
+            "the gear should not draw an in-panel settings copy"
+        );
         for id in ["sheetBackdrop", "sheetClose", "sheetTitle", "sheetBody"] {
             assert!(page.contains(&format!("id=\"{id}\"")), "missing {id}");
         }
@@ -1311,22 +1302,9 @@ mod tests {
             "followOff",
             "groupExpand",
             "groupCollapse",
-            // In-panel sheets (L2): settings values, mode/style labels and the
-            // three sheet bodies.
+            // In-panel sheets (L2): the two sheet bodies left after settings
+            // moved to the host's own page (API 1.19).
             "sheetClose",
-            "settingsDisplayMode",
-            "settingsShowDuration",
-            "settingsSlowThreshold",
-            "settingsCrudStyle",
-            "settingsPathHint",
-            "settingsOn",
-            "settingsOff",
-            "displayModeSingle",
-            "displayModeKeywordWrap",
-            "displayModeFormatted",
-            "crudStyleBar",
-            "crudStyleBackground",
-            "crudStyleOff",
             "helpTitle",
             "helpSearch",
             "helpTab",
@@ -1370,24 +1348,18 @@ mod tests {
     }
 
     #[test]
-    fn the_settings_community_and_help_entries_render_in_panel_sheets() {
-        // L2: the three fallback entries now explain themselves inside the
-        // panel. The settings sheet lists the values this panel actually
-        // consumes (mode, duration flag, slow threshold, CRUD style) and names
-        // the settings page; help reuses the cheat-sheet lines; community draws
-        // a QR placeholder (no asset ships with the plugin).
+    fn the_help_and_community_entries_render_in_panel_sheets() {
+        // L2: the two remaining fallback entries explain themselves inside the
+        // panel. Help reuses the cheat-sheet lines; community draws a QR
+        // placeholder (no asset ships with the plugin). Settings left the panel
+        // at plugin API 1.19: the gear posts `settings` and the host opens the
+        // plugin's own page (`host::open_settings`), covered in `logs.rs`.
         let (_host, _guard) = test_host();
         let page = PAGE;
         for needle in [
             "function openSheet(kind)",
-            "renderSettingsSheet(body)",
             "renderHelpSheet(body)",
             "renderCommunitySheet(body)",
-            "displayModeLabel(state.displayMode || 'keyword_wrap')",
-            "state.showDuration === false",
-            "state.slow_threshold_ms",
-            "crudStyleLabel(state.crudStyle || 'bar')",
-            "L.settingsPathHint",
             "L.helpMenu",
             "L.communityAuthor",
             "AUTHOR_QR_SRC",
@@ -1395,6 +1367,19 @@ mod tests {
             "while (body.firstChild) { body.removeChild(body.firstChild); }",
         ] {
             assert!(page.contains(needle), "missing sheet wiring {needle}");
+        }
+        // The read-only copy of the settings values is gone, markup and all.
+        for stale in [
+            "renderSettingsSheet",
+            "sheet-row",
+            "sheet-hint",
+            "displayModeLabel(",
+            "crudStyleLabel(",
+        ] {
+            assert!(
+                !page.contains(stale),
+                "the in-panel settings copy left {stale}"
+            );
         }
         // The popped-up two-item settings menu is gone; nothing references it.
         for stale in ["settingsPageItem", "settingsHelpItem", "openSettingsMenu("] {
@@ -1411,12 +1396,7 @@ mod tests {
             "疑似 N+1"
         );
         let labels = labels_json();
-        for key in [
-            "settingsDisplayMode",
-            "settingsPathHint",
-            "communityAuthor",
-            "communityGroupDesc",
-        ] {
+        for key in ["communityAuthor", "communityGroupDesc"] {
             assert!(
                 labels[key].as_str().is_some_and(|text| !text.is_empty()),
                 "empty sheet label {key}"
@@ -2651,8 +2631,8 @@ mod tests {
                 "the toolbar lost {id}"
             );
         }
-        // 三个入口都开同一个页内弹层（L2），并保留各自的 op 兜底：点了既能看到
-        // 当前值与修改路径，Output 里也仍有可追溯的一行。
+        // 设置入口改成让宿主打开插件自己的设置页（API 1.19）：不再开页内弹层，
+        // 但仍要 post 自己的 op，否则点了什么都不发生。帮助与交流群仍开弹层。
         assert!(
             live_line(
                 page,
@@ -2661,8 +2641,8 @@ mod tests {
             "the settings button lost its click handler"
         );
         assert!(
-            live_line(page, "openSheet('settings');"),
-            "the settings entry no longer opens the sheet"
+            !live_line(page, "openSheet('settings');"),
+            "the settings entry still draws an in-panel copy"
         );
         assert!(
             live_line(page, "post({ op: 'settings' })"),

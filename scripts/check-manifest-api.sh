@@ -19,6 +19,8 @@
 #   1.16  contributes.customEditors *block that contains a `binary` key*
 #   1.18  contributes.dialogs
 #   1.18  contributes.overlays
+#   1.18  description-file / change-notes-file (package Markdown, #6776)
+#   1.19  [capabilities.reasons] (#6830)
 # Anything else present today (commands, keymaps, menus, views, settings,
 # providers, markerIcons, fileIcons, documentIndexers, mcpTools, javaAgents,
 # skills, …) is available at 1.15 and is not judged.
@@ -113,6 +115,7 @@ needed="$(
       if (sec == "contributes.markdown_hover")  emit(16, "contributes.markdown_hover")
       if (sec == "contributes.dialogs")         emit(18, "contributes.dialogs")
       if (sec == "contributes.overlays")        emit(18, "contributes.overlays")
+      if (sec == "capabilities.reasons")        emit(19, "capabilities.reasons")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -129,6 +132,9 @@ needed="$(
     /^[ \t]*contributes\.dialogs[ \t]*=/              { emit(18, "contributes.dialogs") }
     /^[ \t]*contributes\.overlays[ \t]*=/             { emit(18, "contributes.overlays") }
     /^[ \t]*contributes\.customEditors\..*\.binary[ \t]*=/ { emit(16, "contributes.customEditors.binary") }
+    /^[ \t]*description-file[ \t]*=/                  { emit(18, "description-file") }
+    /^[ \t]*change-notes-file[ \t]*=/                 { emit(18, "change-notes-file") }
+    /^[ \t]*capabilities\.reasons[ \t]*=/             { emit(19, "capabilities.reasons") }
   ' "$manifest" | sort -u
 )"
 
