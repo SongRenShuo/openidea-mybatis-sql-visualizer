@@ -15,6 +15,7 @@
 | 文件 | 问题 | 上游落点 | 状态 |
 | --- | --- | --- | --- |
 | [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已修复**：[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)（`closed / completed`），实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于 `ac88059`（2026-11-30）。**尚未进发行版**（`v0.1.56` 早于合入），装上含它的版本后行为见该文件文末「上游处置」 |
+| [`issue-java-agent-reason.md`](issue-java-agent-reason.md) | 派生能力 `java.agent` 无法写 `[capabilities.reasons]`（`manifest.rs:396` 只收 required/optional），Permissions 页这一项只有宿主通用说明，插件补不了 | `ide-extension/src/manifest.rs:396`（归属校验）、`:434`（禁止 java.agent 进列表）、`ide-host/src/plugins/java_agents.rs` 的 `Decl` 无描述字段 | **草稿（未提交）**，等用户确认后按 #6940 的流程提 |
 
 ## 已提交并被上游采纳
 

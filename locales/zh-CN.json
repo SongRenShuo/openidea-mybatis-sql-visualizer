@@ -472,4 +472,5 @@
   "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working.": "作为客户端，连接本机 Java agent 的回环捕获端口；拒绝仍可用日志文件路径。",
   "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working.": "`preview-sql` 不带参数运行时，读取当前编辑器的选区；拒绝仍可带参数使用。",
   "See the exact SQL the database will receive without starting the app: mapper XML, annotation SQL, iBatis, MyBatis-Plus and MPJ Wrapper chains rendered with parameters filled in, plus jumps, hover preview, log capture and 12 read-only MCP tools.": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL：mapper XML、注解 SQL、iBatis、MyBatis-Plus 与 MPJ 的 Wrapper 链都能还原并回填参数，带跳转、悬停预览、日志捕获与 12 个只读 MCP 工具。"
+
 }

@@ -181,6 +181,10 @@
    不存在）退回在 Output 里写路径，按钮不会变成静默无效。权限被拒时可从通知上的
    「打开权限面板」按钮直达「设置 › 插件 › 已安装 › Permissions」（`open-permissions` 命令调
    `host::open_permissions()`；覆盖增强捕获与 `preview-sql` 的 `editor.read` 两条拒绝路径）。
+   **派生能力 `java.agent` 的说明补不了**：`[capabilities.reasons]` 只收 `required`/`optional` 里的
+   能力（`manifest.rs:396` 直接拒），而 `java.agent` 由 `[[contributes.javaAgents]]` 派生、又不许写进
+   那两个列表，所以 Permissions 页这一项只有宿主的通用说明。已起草上游 issue
+   （`docs/upstream/issue-java-agent-reason.md`），等平台放开或给 `javaAgents` 加描述字段。
    原版设置页里的「修改快捷键」录制器仍做不到——快捷键页只列出默认键位并指向 IDE Keymap。
 18. **项目级覆盖由宿主原生提供，无需自建**（2026-11-28 修正，原条目「没有项目级设置页」过时）：
    插件设置页右上角有 `Global / This project` 切换（设置页头注明「插件的设置；项目可以覆盖」），

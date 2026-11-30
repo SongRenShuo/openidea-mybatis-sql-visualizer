@@ -53,9 +53,12 @@ required = ["project.read", "events", "storage"]
 optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
-# 对话框与「设置 › 插件」详情里，位于宿主说明下方。键必须是上面 required / optional 里的能力名
-# （`java.agent` 是由 agent 二进制派生的，不在两个列表里，写它会被判 not under required or
-# optional）；英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
+# 对话框与「设置 › 插件」详情里，位于宿主说明下方。键必须是上面 required / optional 里的能力名：
+# 派生能力（`java.agent` 来自 `[[contributes.javaAgents]]`）写进来会被
+# `crates/ide-extension/src/manifest.rs:396` 直接拒——
+# `capabilities.reasons: "java.agent" is not under required or optional`，
+# 所以 Permissions 页里 `java.agent` 只有宿主说明，插件补不了（已向上游提 issue）。
+# 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
 # 校验是 `needs_api("capabilities.reasons", 19)`，所以 `engines.openidea` 同步抬到了 `^1.19`。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
