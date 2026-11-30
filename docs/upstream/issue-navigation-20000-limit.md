@@ -1,7 +1,10 @@
 # Issue 草稿：插件导航在 20,000 文件时整体失败
 
-状态：**已提交 [openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)**（2026-11-30）
-证据基线：checkout `dfea6d2c1`（main），运行版本 0.1.55（`v0.1.55` 是最新 release）
+状态：**已修复**——[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940) 已关闭为
+`closed / completed`，实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于
+`ac88059`（2026-11-30）。**尚未进发行版**：最新 release `v0.1.56` 发布于合入前半小时
+（09:41 对 10:11），修复在其后 23 个提交里。行为变化见文末「上游处置」
+证据基线：checkout `dfea6d2c1`（main），运行版本 0.1.55（`v0.1.55` 是报告时最新 release）
 模板：`.github/ISSUE_TEMPLATE/bug_report.yml`（Bug report）
 
 截图以 GitHub 原生附件形式挂在 issue 正文顶部（`user-attachments/assets/081f9554-…`）。
@@ -143,3 +146,23 @@ ignored 文件不该进插件导航的候选集。
 - 关于逐词词典那条：`src/platform/locales/text/zh.json` 里像 `"files": "个文件"` 这样的量词条目
   （还有 `"matching"` 没译，所以是 `matching 个文件`）在拼接语境下必然读不通，建议整体审一遍
   这类单字条目的用法。
+
+## 上游处置（2026-11-30）
+
+提交 8 分钟后协作者 `wildcatDownstairs` 认领，5 小时后 PR #6958 合并（`ac88059`），三档建议全部落地，
+issue 关闭为 `completed`。逐条对照：
+
+| 本仓建议 | 上游落地 | 与建议的差异 |
+| --- | --- | --- |
+| 1. 发现阶段截断而不是拒绝 | `index_ops.rs` 去掉 Err 分支，`MAX_NAVIGATION_FILES = 20_000`，先按 `in_scope` 过滤再截断；`NavigationFiles` 新增 `total` / `truncated` 两个字段（`u32` / `bool`，取不到精确值时 `u32::MAX`） | 比建议多做一步：把「工程 scope 过滤」提到截断之前，范围外文件不占名额、也不计数 |
+| 2. 补 `!f.ignored` | `ide-index/src/lib.rs:270`（合并提交 `ac88059`）加 `.filter(|f| !f.ignored)`，注释同步写明「leaves VCS-ignored files out」，并加了一条 `Go to File` 仍列出、插件导航不列的对照测试 | 一致 |
+| 3. 错误正文不走逐词词典 | 截断时改成一条独立 `tx` 整句：`Plugin navigation covers {count} of {total} files in {project}; exclude folders to narrow it`，中英各一条 catalog 条目；正常/报错两条通知都带工程名 | 未审全部单字词条，只修本条。根因也查清了：`txTemplate` **按最长字面量优先**匹配，`"{count} files"` 会先于 `"{name}: {error}"` 命中，且占位符匹配任意文本——所以只翻译出一个 `files`。这条比本仓原文的推断更精确，详见 PR 正文 |
+| 通知带工程名 | 已做（`project.displayName || project.name`） | 一致 |
+
+行为变化（装上含 `ac88059` 的版本之后）：
+
+- 超过 20,000 个匹配文件不再整图拒绝：取**范围内、非 git-ignored 的前 20,000 个**建图，usages 在这部分文件上恢复可用；
+- 实际截断时弹一次警告「插件导航仅覆盖 <工程名> 中 M 个文件里的 N 个；可排除文件夹以缩小范围」，同一轮只弹一次（`reportedTruncated`），重新发现时复位；
+- 逐文件预算未动：`navigation.rs` 的 `MAX_FILES = 20_000`（整图文件数，超了报 `navigation file limit reached`）、
+  `MAX_EDGES = 4096`（单文件边数）照旧逐档校验；整图 **200,000 关联**上限也还是硬闸（`navigation association limit reached`，
+  超了整图不更新）。本次修复只解开了「发现阶段因文件数超限整份拒绝」这一道，关联上限不变。

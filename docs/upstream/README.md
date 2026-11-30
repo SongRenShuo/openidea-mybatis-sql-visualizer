@@ -14,13 +14,14 @@
 
 | 文件 | 问题 | 上游落点 | 状态 |
 | --- | --- | --- | --- |
-| [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已提交 [openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)**（2026-11-30，基线 `dfea6d2c1` / v0.1.55） |
+| [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已修复**：[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)（`closed / completed`），实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于 `ac88059`（2026-11-30）。**尚未进发行版**（`v0.1.56` 早于合入），装上含它的版本后行为见该文件文末「上游处置」 |
 
 ## 已提交并被上游采纳
 
 | 编号 | 提案 | 上游状态 | 落地版本 |
 | --- | --- | --- | --- |
 | #6012 | 插件模态／非模态浮层窗口（本仓 2026-11-26 提交） | issue `closed / completed`；实现 PR #6178（dialogs）、#6046（overlays）均已合并 | **API 1.18，尚未发布**（最新发布 `v0.1.53` 只到 1.17）。到货验证见 [`../调研报告/20261126-2330-OpenIDEA插件弹窗能力到货验证-调研报告.md`](../调研报告/20261126-2330-OpenIDEA插件弹窗能力到货验证-调研报告.md) |
+| #6940 | 插件导航 20,000 文件整份拒绝、计数含 git-ignored、提示中英混排（本仓 2026-11-30 提交的缺陷报告） | issue `closed / completed`；实现 PR #6958 合并于 `ac88059`，三档建议全部采纳 | **未发布**：`v0.1.56` 发布于合入前半小时（09:41 对 10:11），修复在其后 23 个提交里；逐条对照见 [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) 的「上游处置」 |
 
 ## 证据基线
 
