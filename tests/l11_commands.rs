@@ -53,6 +53,10 @@ mod core;
 // dragging the view layer in.
 #[path = "../src/settings.rs"]
 mod settings;
+// `common` translates failure headlines now, and this binary compiles those
+// sources through `#[path]`: it needs the message table as well.
+#[path = "../src/i18n.rs"]
+mod i18n;
 
 use openidea_plugin::mock::MockHost;
 

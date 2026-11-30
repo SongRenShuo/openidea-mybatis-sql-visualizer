@@ -1169,11 +1169,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Go to the Mapper XML statement",
         "跳转到 Mapper XML 语句",
     ),
+    ("nav.goto.failed.title", "Jump failed", "跳转失败"),
     (
         "nav.goto.not_indexed",
         "The counterpart is not indexed yet; try again in a moment",
         "对端文件尚未索引完成，稍后再试",
     ),
+    (
+        "nav.goto.pending.title",
+        "Jump is not ready yet",
+        "跳转暂不可用",
+    ),
+    ("nav.goto.retry", "Retry", "重试"),
     (
         "nav.goto.unresolved",
         "This position names nothing to jump to",
@@ -1349,6 +1356,12 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The argument is empty; give a value",
         "参数是空的，请给出实际内容",
     ),
+    (
+        "cmd.arg.title",
+        "This command needs an argument",
+        "这条命令需要参数",
+    ),
+    ("cmd.failed.title", "Command failed", "命令执行失败"),
     (
         "cmd.file.unreadable",
         "The file could not be read; check that the path is inside the project and is a text file",

@@ -30,6 +30,10 @@ mod commands {
 
 #[path = "../src/core/mod.rs"]
 mod core;
+// `common` translates failure headlines now, and this binary compiles those
+// sources through `#[path]`: it needs the message table as well.
+#[path = "../src/i18n.rs"]
+mod i18n;
 
 use openidea_plugin::mock::MockHost;
 

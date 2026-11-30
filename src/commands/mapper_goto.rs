@@ -19,9 +19,10 @@
 //! Nothing is guessed: an absent target reports that the counterpart is not
 //! indexed yet (or that the position names nothing), never a silent no-op.
 
-use openidea_plugin::{Error, Invocation, Position, host};
+use openidea_plugin::{Error, Invocation, NotificationAction, Position, host};
 
 use crate::commands::common::{self, CliError};
+use crate::i18n::t;
 use crate::indexer;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -39,10 +40,20 @@ pub const KEY_NOT_INDEXED: &str = "nav.goto.not_indexed";
 pub const KEY_UNRESOLVED: &str = "nav.goto.unresolved";
 
 /// Dispatch entry: a hit jumps and says nothing (the editor is the surface); a
-/// miss goes to the Output channel through [`common::fail`].
+/// miss raises the common failure notification, and a counterpart that is only
+/// still indexing also gets a retry button (clicking again is what the user
+/// would do anyway).
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match go_to(ctx, arg) {
         Ok(()) => Ok(None),
+        Err(err) if err.key == KEY_NOT_INDEXED => {
+            let retry = NotificationAction::new(t("nav.goto.retry"), ID);
+            let retry = match arg {
+                Some(arg) => retry.argument(arg),
+                None => retry,
+            };
+            common::report_with_actions(&err.key, &err.detail, std::slice::from_ref(&retry))
+        }
         Err(err) => common::fail(err),
     }
 }
@@ -257,6 +268,7 @@ fn open(path: &str, line: u32, character: u32) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::NotificationLevel;
     use openidea_plugin::mock::MockHost;
 
     const JAVA: &str = "package com.acme;\n\npublic interface UserMapper {\n  User findById(Long id);\n  int ping();\n}\n";
@@ -351,29 +363,96 @@ mod tests {
     #[test]
     fn commands_mapper_goto_reports_an_unindexed_counterpart_instead_of_silence() {
         let _guard = crate::views::test_state_lock();
+        let _notice = common::test_notice_lock();
         let host = MockHost::install();
+        common::reset_notices();
         indexer::clear_indexes();
         host.add_file("/project/mapper/UserMapper.xml", XML);
-        let err = run(
-            &host.invocation(),
-            Some("/project/mapper/UserMapper.xml#com.acme.UserMapper.findById"),
-        )
-        .unwrap_err();
+        let arg = "/project/mapper/UserMapper.xml#com.acme.UserMapper.findById";
+        let err = run(&host.invocation(), Some(arg)).unwrap_err();
         assert!(
             matches!(err, Error::Failed(ref text) if text.contains(KEY_NOT_INDEXED)),
             "{err:?}"
         );
-        assert!(host.output()[common::CHANNEL].contains(KEY_NOT_INDEXED));
+
+        let output = &host.output()[common::CHANNEL];
+        assert!(
+            output.contains(KEY_NOT_INDEXED),
+            "the channel keeps the stable key for whoever reads it later: {output}"
+        );
+        assert!(
+            output.contains("/project/mapper/UserMapper.xml"),
+            "and the path and target that failed: {output}"
+        );
+
+        let boxes = host.notifications_with_actions();
+        assert_eq!(boxes.len(), 1, "one box answers the click");
+        assert_eq!(boxes[0].notification.level, NotificationLevel::Warning);
+        assert_eq!(boxes[0].notification.title, t("nav.goto.pending.title"));
+        assert_eq!(
+            boxes[0].actions.len(),
+            1,
+            "a pending counterpart offers retry"
+        );
+        assert_eq!(boxes[0].actions[0].label, t("nav.goto.retry"));
+        assert_eq!(boxes[0].actions[0].command, ID);
+        assert_eq!(boxes[0].actions[0].argument.as_deref(), Some(arg));
+        assert_eq!(
+            host.notifications().len(),
+            1,
+            "the box is raised once, through the action form"
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_repeats_the_box_only_once_within_the_throttle() {
+        let _guard = crate::views::test_state_lock();
+        let _notice = common::test_notice_lock();
+        let host = MockHost::install();
+        common::reset_notices();
+        indexer::clear_indexes();
+        host.add_file("/project/mapper/UserMapper.xml", XML);
+        let arg = "/project/mapper/UserMapper.xml#com.acme.UserMapper.findById";
+        for _ in 0..3 {
+            run(&host.invocation(), Some(arg)).unwrap_err();
+        }
+        assert_eq!(
+            host.notifications_with_actions().len(),
+            1,
+            "holding the icon does not stack the same box"
+        );
+        assert_eq!(
+            host.notifications().len(),
+            1,
+            "and the box itself is single"
+        );
+        assert!(
+            host.output()[common::CHANNEL].contains("/project/mapper/UserMapper.xml"),
+            "the channel is still written on every attempt"
+        );
         indexer::clear_indexes();
     }
 
     #[test]
     fn commands_mapper_goto_rejects_an_argument_it_cannot_read() {
         let _guard = crate::views::test_state_lock();
+        let _notice = common::test_notice_lock();
         let host = MockHost::install();
+        common::reset_notices();
         let err = run(&host.invocation(), None).unwrap_err();
         assert!(matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MISSING_ARG)));
         let err = run(&host.invocation(), Some("SELECT 1")).unwrap_err();
         assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_UNRESOLVED)));
+        assert_eq!(
+            host.notifications().len(),
+            2,
+            "each miss raises its own box"
+        );
+        assert_eq!(host.notifications()[1].level, NotificationLevel::Error);
+        assert!(
+            host.notifications_with_actions().is_empty(),
+            "an argument that names nothing has nothing to retry"
+        );
     }
 }

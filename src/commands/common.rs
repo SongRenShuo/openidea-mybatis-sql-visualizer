@@ -9,14 +9,17 @@
 //! `crate::core`.
 
 use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use openidea_plugin::{Error, Invocation, host};
+use openidea_plugin::{Error, Invocation, NotificationAction, NotificationLevel, host};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::core::r#gen::{ColumnSpec, GenError, TableSpec};
 use crate::core::log::EntryClass;
 use crate::core::perf::{Finding, FindingSummary, Severity};
+use crate::i18n::{reason_body, t};
 
 /// The Output tab's channel name; 1–128 bytes, no control characters.
 pub const CHANNEL: &str = "MyBatis SQL Visualizer";
@@ -171,14 +174,115 @@ pub fn finding_summary_line(text: &mut String, summary: &FindingSummary) {
     );
 }
 
-/// Emit a readable error block and return it as the command's error.
+/// Emit a readable error block, raise a notification where the user is, and
+/// return the failure as the command's error.
 ///
-/// A failure does bring the Output tab forward: unlike a result, there is no
-/// other surface for it, and a command that fails silently looks broken.
+/// A failure needs a surface the user is already looking at. It used to be the
+/// Output tab alone, brought forward — which moves the user away from the
+/// editor they were reading (a click on a gutter icon is the common case), so
+/// the tab now stays put and the notification carries the answer. The channel
+/// still gets the readable line with the stable key: it is what someone reads
+/// later to work out what happened.
 pub fn report(key: &str, detail: &str) -> Result<Option<String>, Error> {
-    let text = format!("-- error [{key}]: {detail}\n");
-    emit_showing(&text)?;
+    report_with_actions(key, detail, &[])
+}
+
+/// [`report`] with notification buttons; choosing one runs the plugin command
+/// it names (the host closes the notification and dispatches it).
+pub fn report_with_actions(
+    key: &str,
+    detail: &str,
+    actions: &[NotificationAction],
+) -> Result<Option<String>, Error> {
+    let title = failure_title(key);
+    let body = reason_body(key, detail);
+    if first_notice(key, detail) {
+        let level = failure_level(key);
+        if actions.is_empty() {
+            host::notify(level, &title, &body);
+        } else {
+            // A notification the host refuses must not turn this failure into a
+            // different one; the Output line below still carries it.
+            let _ = host::notify_with_actions(level, &title, &body, actions);
+        }
+    }
+    let _ = emit(&format!("-- error [{key}]: {detail}\n"));
     Err(Error::Failed(format!("{key}: {detail}")))
+}
+
+/// How long the same failure stays quiet: a user clicking the same broken entry
+/// twice in a row would otherwise stack identical boxes.
+const NOTICE_THROTTLE: Duration = Duration::from_secs(60);
+
+/// The last notification this process raised: `(key\0detail, when)`. The Output
+/// line is written every time; only the box is throttled.
+static LAST_NOTICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// The notification's headline, in the reader's language.
+///
+/// The keys are the plugin's own: a jump that cannot resolve names the jump, a
+/// missing argument names the argument. Everything else shares one headline and
+/// says what went wrong in the body (the `message_key`'s sentence).
+fn failure_title(key: &str) -> String {
+    t(match key {
+        "nav.goto.not_indexed" => "nav.goto.pending.title",
+        "nav.goto.unresolved" => "nav.goto.failed.title",
+        KEY_MISSING_ARG | KEY_EMPTY_ARG => "cmd.arg.title",
+        _ => "cmd.failed.title",
+    })
+}
+
+/// A missing or empty argument is the user's own command still being typed, not
+/// a broken document; it gets the quieter level. A counterpart that is merely
+/// still indexing is the same story, with a retry button attached.
+fn failure_level(key: &str) -> NotificationLevel {
+    if matches!(
+        key,
+        KEY_MISSING_ARG | KEY_EMPTY_ARG | "nav.goto.not_indexed"
+    ) {
+        NotificationLevel::Warning
+    } else {
+        NotificationLevel::Error
+    }
+}
+
+/// True when this failure has not been shown within [`NOTICE_THROTTLE`].
+fn first_notice(key: &str, detail: &str) -> bool {
+    let signature = format!("{key}\u{0}{detail}");
+    let now = Instant::now();
+    let mut last = LAST_NOTICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((previous, at)) = last.as_ref()
+        && *previous == signature
+        && now.duration_since(*at) < NOTICE_THROTTLE
+    {
+        return false;
+    }
+    *last = Some((signature, now));
+    true
+}
+
+/// Clears the throttle so one test's box does not silence the next one's.
+#[cfg(test)]
+pub(crate) fn reset_notices() {
+    *LAST_NOTICE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Serialises the tests that read [`LAST_NOTICE`].
+///
+/// Not [`crate::views::test_state_lock`]: `tests/l11_commands.rs` compiles this
+/// file into its own binary through `#[path]`, where the view layer does not
+/// exist. A crate-local lock keeps those binaries compiling and still orders
+/// the tests inside each process.
+#[cfg(test)]
+pub(crate) fn test_notice_lock() -> std::sync::MutexGuard<'static, ()> {
+    static NOTICE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    NOTICE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// [`report`] for a [`CliError`] produced by an argument helper.
@@ -368,6 +472,41 @@ pub fn build_table_spec(
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn report_raises_a_notification_and_keeps_the_output_line() {
+        let _guard = test_notice_lock();
+        let host = MockHost::install();
+        reset_notices();
+        let err = report(KEY_FILE_UNREADABLE, "/project/a.sql: gone").unwrap_err();
+        assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_FILE_UNREADABLE)));
+
+        let boxes = host.notifications();
+        assert_eq!(boxes.len(), 1, "a failure raises one box");
+        assert_eq!(boxes[0].level, NotificationLevel::Error);
+        assert_eq!(boxes[0].title, t("cmd.failed.title"));
+        assert!(boxes[0].body.contains("/project/a.sql: gone"), "{boxes:?}");
+
+        let out = &host.output()[CHANNEL];
+        assert!(
+            out.contains(&format!("-- error [{KEY_FILE_UNREADABLE}]")),
+            "the channel keeps the stable key and the detail: {out}"
+        );
+    }
+
+    #[test]
+    fn a_missing_argument_is_a_warning_and_the_same_failure_stays_quiet() {
+        let _guard = test_notice_lock();
+        let host = MockHost::install();
+        reset_notices();
+        let _ = report(KEY_MISSING_ARG, "usage: x");
+        let _ = report(KEY_MISSING_ARG, "usage: x");
+
+        let boxes = host.notifications();
+        assert_eq!(boxes.len(), 1, "the same failure does not stack");
+        assert_eq!(boxes[0].level, NotificationLevel::Warning);
+        assert_eq!(boxes[0].title, t("cmd.arg.title"));
+    }
 
     #[test]
     fn sql_arg_at_path_reads_the_file() {
