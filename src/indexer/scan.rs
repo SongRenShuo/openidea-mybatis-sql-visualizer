@@ -42,10 +42,18 @@ impl<'a> Element<'a> {
 
 /// Advances forward through a text and answers UTF-16 positions; offsets asked
 /// in the same order as they appear cost about one pass in total.
+///
+/// A backward jump used to rescan the whole prefix, which is O(n) each: the Java
+/// indexer visits a method's name before its annotations, so a file with a few
+/// hundred annotated methods paid that scan hundreds of times (a 1756-line
+/// mapper interface measured 135 ms, far past the host's 50 ms gutter budget).
+/// The line-start table is built on the first backward jump and searched by
+/// bisection, so the forward-only callers pay nothing for it.
 pub(crate) struct Positions<'a> {
     text: &'a str,
     at: usize,
     pos: Position,
+    line_starts: std::sync::OnceLock<Vec<usize>>,
 }
 
 impl<'a> Positions<'a> {
@@ -54,13 +62,15 @@ impl<'a> Positions<'a> {
             text,
             at: 0,
             pos: Position::new(0, 0),
+            line_starts: std::sync::OnceLock::new(),
         }
     }
 
     pub fn at(&mut self, offset: usize) -> Position {
         let offset = offset.min(self.text.len());
         if offset < self.at {
-            return openidea_plugin::text::position(self.text, offset);
+            let starts = self.line_starts.get_or_init(|| line_starts(self.text));
+            return position_at(self.text, starts, offset);
         }
         let mut line = self.pos.line;
         let mut character = self.pos.character;
@@ -82,6 +92,29 @@ impl<'a> Positions<'a> {
         let e = self.at(end);
         Range::new(s, e)
     }
+}
+
+/// The byte offset every line starts at (`[0, …]`, one entry per `\n`).
+fn line_starts(text: &str) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(text.len() / 32 + 1);
+    starts.push(0);
+    starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+    starts
+}
+
+/// The position of `offset` via a line-start table: one bisection plus a scan of
+/// the line itself, never of the prefix.
+fn position_at(text: &str, starts: &[usize], offset: usize) -> Position {
+    let line = match starts.binary_search(&offset) {
+        Ok(index) => index,
+        Err(index) => index.saturating_sub(1),
+    };
+    let start = starts.get(line).copied().unwrap_or(0);
+    let character: u32 = text[start..offset]
+        .chars()
+        .map(|c| c.len_utf16() as u32)
+        .sum();
+    Position::new(line as u32, character)
 }
 
 fn is_name_char(c: u8) -> bool {
