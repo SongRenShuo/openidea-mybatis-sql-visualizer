@@ -1362,6 +1362,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "这条命令需要参数",
     ),
     ("cmd.failed.title", "Command failed", "命令执行失败"),
+    ("cmd.permission.title", "Permission needed", "需要一项权限"),
+    ("cmd.permission.action", "Open permissions", "打开权限面板"),
+    (
+        "cmd.open_permissions.unavailable",
+        "Settings could not be opened at the plugin's permissions; open Settings › Plugins › Installed › Permissions instead",
+        "无法在设置里打开本插件的权限面板；请走 设置 › 插件 › 已安装 › Permissions",
+    ),
     (
         "cmd.file.unreadable",
         "The file could not be read; check that the path is inside the project and is a text file",

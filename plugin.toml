@@ -169,6 +169,14 @@ id = "build-info"
 title = "Build number"
 category = "MyBatis SQL Visualizer"
 
+# Opens Settings › Plugins at this plugin's permissions (API 1.19). Declared as a
+# command because a notification button can only invoke one: the "open
+# permissions" button on a refused optional capability points here.
+[[contributes.commands]]
+id = "open-permissions"
+title = "Open permissions"
+category = "MyBatis SQL Visualizer"
+
 # SQL preview (the plugin's main action): `<mapper.xml>#<id>`, a mapper file, a
 # bare path, inline SQL, or — with no argument — the current editor's selection or
 # whole document (`editor.read`, optional). Opens the preview tab on the right.

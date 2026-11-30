@@ -936,10 +936,16 @@ fn caret_offset(document: &Document, selections: &[Range]) -> Option<usize> {
 }
 
 fn editor_error(path: &str, error: &Error) -> CliError {
-    CliError::new(
+    let err = CliError::new(
         KEY_EDITOR_UNREADABLE,
         format!("{path}: {error}; pass the SQL or a mapper path as the argument instead"),
-    )
+    );
+    // A refused `editor.read` is fixed in Settings, not by retyping the command:
+    // mark it so the failure notification offers the permissions page.
+    match error {
+        Error::Denied(capability) => err.denied(capability.clone()),
+        _ => err,
+    }
 }
 
 /// One rendered statement: its id and the confidence word the summary prints.
@@ -1553,9 +1559,18 @@ mod tests {
         with_model_restore(|| {
             let host = MockHost::install().with_capabilities(&["project.read"]);
             host.open_editor("/project/notes.sql", "sql", "SELECT 1", &[]);
+            common::reset_notices();
             let err = run(&host.invocation(), None).unwrap_err();
             assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_EDITOR_UNREADABLE)));
             assert!(host.output()[common::CHANNEL].contains(KEY_EDITOR_UNREADABLE));
+            // Refusing `editor.read` is fixed in Settings, not by retyping the
+            // command: the box carries the button that opens the permissions page.
+            let boxes = host.notifications_with_actions();
+            assert_eq!(boxes.len(), 1, "{boxes:?}");
+            assert_eq!(
+                boxes[0].actions[0].command,
+                common::OPEN_PERMISSIONS_COMMAND
+            );
         });
     }
 

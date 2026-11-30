@@ -66,6 +66,7 @@ impl Plugin for Main {
             commands::mapper_goto::ID => commands::mapper_goto::run(ctx, arg),
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
             commands::build_info::ID => commands::build_info::run(ctx, arg),
+            commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }

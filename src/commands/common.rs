@@ -46,10 +46,15 @@ pub const DIALECT_SETTING_LEGACY: &str = "sql.dialect";
 /// A failure the command turns into a readable Output block plus an `Err`.
 ///
 /// `key` is a stable message key, `detail` the machine-readable context.
+/// `capability` is set when the host refused an optional capability: the
+/// notification then carries the "open permissions" button that fixes the grant
+/// (API 1.19 `host::open_permissions`). It is `None` for every other failure —
+/// a wrong path is not fixed in Settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliError {
     pub key: String,
     pub detail: String,
+    pub capability: Option<String>,
 }
 
 impl CliError {
@@ -57,7 +62,15 @@ impl CliError {
         Self {
             key: key.into(),
             detail: detail.into(),
+            capability: None,
         }
+    }
+
+    /// This failure is a refusal of `capability`; the notification gets the
+    /// button that opens Settings › Plugins at the plugin's permissions.
+    pub fn denied(mut self, capability: impl Into<String>) -> Self {
+        self.capability = Some(capability.into());
+        self
     }
 }
 
@@ -194,16 +207,26 @@ pub fn report_with_actions(
     detail: &str,
     actions: &[NotificationAction],
 ) -> Result<Option<String>, Error> {
-    let title = failure_title(key);
+    report_titled(key, detail, &failure_title(key), actions)
+}
+
+/// [`report_with_actions`] with the headline supplied by the caller: a refused
+/// capability is not "the command failed", it is "a permission is needed".
+fn report_titled(
+    key: &str,
+    detail: &str,
+    title: &str,
+    actions: &[NotificationAction],
+) -> Result<Option<String>, Error> {
     let body = reason_body(key, detail);
     if first_notice(key, detail) {
         let level = failure_level(key);
         if actions.is_empty() {
-            host::notify(level, &title, &body);
+            host::notify(level, title, &body);
         } else {
             // A notification the host refuses must not turn this failure into a
             // different one; the Output line below still carries it.
-            let _ = host::notify_with_actions(level, &title, &body, actions);
+            let _ = host::notify_with_actions(level, title, &body, actions);
         }
     }
     let _ = emit(&format!("-- error [{key}]: {detail}\n"));
@@ -285,9 +308,43 @@ pub(crate) fn test_notice_lock() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// [`report`] for a [`CliError`] produced by an argument helper.
+/// [`report`] for a [`CliError`] produced by an argument helper. A refusal of an
+/// optional capability carries the notification button that opens the permission
+/// list, so the user can fix the grant where they were told about it.
 pub fn fail(err: CliError) -> Result<Option<String>, Error> {
-    report(&err.key, &err.detail)
+    match err.capability {
+        Some(_) => report_titled(
+            &err.key,
+            &err.detail,
+            &t("cmd.permission.title"),
+            &[grant_action()],
+        ),
+        None => report(&err.key, &err.detail),
+    }
+}
+
+/// The `open-permissions` command's id, kept here so this module does not have
+/// to name `commands::open_permissions`: the parity tests compile this file into
+/// their own binary through `#[path]`, where that module is not present.
+pub const OPEN_PERMISSIONS_COMMAND: &str = "open-permissions";
+
+/// The notification button that opens Settings › Plugins at this plugin's
+/// permissions (API 1.19). A notification action can only invoke a declared
+/// command, hence `open-permissions` in `plugin.toml`.
+pub fn grant_action() -> NotificationAction {
+    NotificationAction::new(t("cmd.permission.action"), OPEN_PERMISSIONS_COMMAND)
+}
+
+/// Raise a refused optional capability as a notification carrying the grant
+/// button. The caller already says what still works (`body`); this adds the way
+/// to change the grant, never a second explanation of the same refusal.
+pub fn notify_denied(body: &str) {
+    let _ = host::notify_with_actions(
+        NotificationLevel::Warning,
+        &t("cmd.permission.title"),
+        body,
+        &[grant_action()],
+    );
 }
 
 /// The invoking window's project.
@@ -491,6 +548,52 @@ mod tests {
         assert!(
             out.contains(&format!("-- error [{KEY_FILE_UNREADABLE}]")),
             "the channel keeps the stable key and the detail: {out}"
+        );
+    }
+
+    #[test]
+    fn a_refused_capability_offers_the_permissions_page() {
+        let _guard = test_notice_lock();
+        let host = MockHost::install();
+        reset_notices();
+        let err = fail(
+            CliError::new(KEY_FILE_UNREADABLE, "/project/a.sql: denied").denied("editor.read"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::Failed(_)));
+
+        let boxes = host.notifications_with_actions();
+        assert_eq!(boxes.len(), 1, "one box, with the button: {boxes:?}");
+        assert_eq!(boxes[0].notification.title, t("cmd.permission.title"));
+        assert_eq!(
+            boxes[0].actions,
+            [NotificationAction::new(
+                t("cmd.permission.action"),
+                OPEN_PERMISSIONS_COMMAND
+            )],
+            "the button opens the plugin's permissions page"
+        );
+        // The plain channel line is still there for whoever reads the log later.
+        assert!(host.output()[CHANNEL].contains(KEY_FILE_UNREADABLE));
+
+        // A failure that is not a refusal keeps the button-less box.
+        let plain = MockHost::install();
+        reset_notices();
+        fail(CliError::new(KEY_FILE_UNREADABLE, "/project/b.sql: gone")).unwrap_err();
+        assert!(plain.notifications_with_actions().is_empty());
+        assert_eq!(plain.notifications().len(), 1);
+    }
+
+    #[test]
+    fn notify_denied_is_the_same_button_without_a_channel_line() {
+        let host = MockHost::install();
+        notify_denied("net:127.0.0.1 was refused");
+        let boxes = host.notifications_with_actions();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].actions[0].command, OPEN_PERMISSIONS_COMMAND);
+        assert!(
+            !host.output().contains_key(CHANNEL),
+            "the caller already wrote the line; this only adds the button"
         );
     }
 

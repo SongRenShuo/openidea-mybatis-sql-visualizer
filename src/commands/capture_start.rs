@@ -101,13 +101,18 @@ fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
             // application is not up yet".
             if let Some(capability) = bridge::denied_capability(&error) {
                 bridge::clear_waiting();
+                let text = denied_text(&capability);
                 let _ = writeln!(
                     out,
                     "-- capture-start: {} [{}] ({capability})",
-                    denied_text(&capability),
+                    text,
                     bridge::KEY_DENIED,
                 );
                 let _ = crate::views::log_panel::push_state();
+                // The panel's status line alone is easy to miss: raise the
+                // refusal where the user clicked, with the button that opens
+                // the permission list (API 1.19).
+                common::notify_denied(&text);
                 return Ok(out);
             }
             // The target application is (probably) not running yet. Keep the
