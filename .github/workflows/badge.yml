@@ -1,0 +1,59 @@
+name: badge
+
+# README's gate badge is a repo-local SVG (`assets/badge/gate.svg`), not a
+# shields.io URL. GitHub (through camo) and Gitee both render the remote badge,
+# but the IDE's Markdown preview does not fetch remote images at all — it paints
+# a dashed placeholder, which reads as "broken image". A repo-relative image
+# renders in the preview, on GitHub and on Gitee alike.
+#
+# This workflow is the only writer of that file: after the gate completes it
+# rewrites the badge to the conclusion and commits, so the badge stays honest
+# without a human touching it. It never runs for `ci/**` candidates — only
+# master's status belongs in a badge that visitors read.
+
+on:
+  workflow_run:
+    workflows: [gate]
+    types: [completed]
+
+permissions:
+  contents: write
+
+# Two gate runs finishing together would race on the same push; queue them.
+concurrency:
+  group: gate-badge
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event.workflow_run.head_branch == 'master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A shallow clone cannot be pushed to ("shallow update not allowed").
+          fetch-depth: 0
+
+      - name: Render badge
+        env:
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+        run: python3 scripts/render-badge.py "$CONCLUSION" assets/badge/gate.svg
+
+      - name: Commit only when the badge changed
+        run: |
+          set -euo pipefail
+          if git diff --quiet -- assets/badge/gate.svg; then
+            echo "badge already current: nothing to commit"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add assets/badge/gate.svg
+          # [skip ci]: the badge does not change a single line of code, and a
+          # full gate run for it would cost minutes and prove nothing.
+          git commit -F - <<'MSG'
+          chore(badge): 刷新 gate 徽章
+
+          [skip ci]
+          MSG
+          git push

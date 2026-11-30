@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="86" height="20" role="img" aria-label="gate: passing">
+  <title>gate: passing</title>
+  <clipPath id="r"><rect width="86" height="20" rx="3"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="35" height="20" fill="#555"/>
+    <rect x="35" width="51" height="20" fill="#4b0"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" font-size="11">
+    <text x="17.5" y="14">gate</text>
+    <text x="60.5" y="14">passing</text>
+  </g>
+</svg>
