@@ -53,11 +53,11 @@ required = ["project.read", "events", "storage"]
 optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
-# 对话框与「设置 › 插件」详情里，位于宿主说明下方。键必须是上面 required / optional 里的能力名：
-# 派生能力（`java.agent` 来自 `[[contributes.javaAgents]]`）写进来会被
-# `crates/ide-extension/src/manifest.rs:396` 直接拒——
-# `capabilities.reasons: "java.agent" is not under required or optional`，
-# 所以 Permissions 页里 `java.agent` 只有宿主说明，插件补不了（已向上游提 issue）。
+# 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
+# 也可以是贡献点派生的能力（`java.agent` ← `[[contributes.javaAgents]]`，平台 PR #7101 起允许）。
+# 注意 #7101 晚于 v0.1.56：当前 CLI/宿主仍判 `java.agent` 为 `not under required or optional`，
+# 所以这一条等含该修复的发行版到了再加，文案与步骤备在
+# docs/开发计划/20261129-1925-平台跟进与发版收口-开发计划.md §五。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
 # 校验是 `needs_api("capabilities.reasons", 19)`，所以 `engines.openidea` 同步抬到了 `^1.19`。
 [capabilities.reasons]

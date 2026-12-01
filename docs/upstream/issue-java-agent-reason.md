@@ -1,6 +1,8 @@
 # Issue 草稿：派生能力（java.agent）无法带插件自己的用途说明
 
-状态：**已提交 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（2026-12-01）
+状态：**已修复 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（`closed / completed`，
+2026-11-30）：上游按方案 A 实现（PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101)，合并于 `8ac194c`），
+**尚未进发行版**。本仓补说明的步骤见文末「上游处置」与计划文档 §五。
 证据基线：OpenIDEA 0.1.56（`v0.1.56`，插件 API 1.19），本仓 `2026.11.30-beta.2`
 相关：`[capabilities.reasons]` 是 API 1.19 的新面（#6830），本仓已按它给 8 个能力写了说明
 截图：`assets/java-agent-permissions.png`（Permissions 页里 `java.agent` 只有宿主说明，没有「插件说明：」）
@@ -65,3 +67,22 @@ A 案是纯放宽校验，旧清单照常解析；B 案给 `Decl` 加 `#[serde(d
 1. 任一插件按上面的 `[[contributes.javaAgents]]` 声明 agent；
 2. `plugin.toml` 加 `[capabilities.reasons]` 的 `"java.agent" = "…"`；
 3. `openidea-plugin check .` → 上面的 `InvalidInput`。
+
+## 上游处置（2026-12-01 回读）
+
+- issue `closed / completed`，`closed_at` 2026-11-30T19:26:12Z。维护者回复：已在 #7101 修复，
+  **采用方案 A**，不需要新的 API 版本，`engines.openidea = "^1.19"` 即可，**下个版本生效**。
+- PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101)「fix(plugins): let capabilities.reasons
+  explain capabilities a contribution brings」，merge commit `8ac194cf50b1858ca958dfe89f0990c59b669146`
+  （2026-11-30T19:26:10Z）。只改 `crates/ide-extension/src/manifest.rs`（+27/−2）与中英
+  `docs/*/plugins/capabilities.mdx`。
+- 实现细节：新增 `Manifest::derived_capabilities()`，按贡献点列出派生能力——`javaAgents` → `java.agent`、
+  `documentIndexers` → `project.read`；`reasons` 的归属校验从「在 required/optional 里」放宽为
+  「在 required/optional 里**或**来自贡献点」，错误文案同步加上 `nor comes from a contribution`。
+  没有 `javaAgents` 声明却给 `java.agent` 写说明**仍会被拒**。显示侧不变
+  （`explain_capabilities` 本来就按 `cap.id` 查表），翻译照旧走 `locales/<tag>.json`。
+- **未进 `v0.1.56`**：该 tag 发布于合入前，本机 CLI/宿主 0.1.56 跑 `check` 仍报旧文案
+  `is not under required or optional`，所以本仓暂不加这条 reason。
+- 本仓后续（步骤与现成文案见 `docs/开发计划/20261129-1925-平台跟进与发版收口-开发计划.md` §五）：
+  等含 #7101 的版本发布 → 用 `scripts/upgrade-plugin-api.sh` 抬 CLI/SDK tag（API 仍是 1.19）→
+  在 `[capabilities.reasons]` 补 `"java.agent"`、`locales/*.json` 补译文 → 跑 `check` 与 locales 键集测试。

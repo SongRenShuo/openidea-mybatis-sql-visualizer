@@ -181,11 +181,13 @@
    不存在）退回在 Output 里写路径，按钮不会变成静默无效。权限被拒时可从通知上的
    「打开权限面板」按钮直达「设置 › 插件 › 已安装 › Permissions」（`open-permissions` 命令调
    `host::open_permissions()`；覆盖增强捕获与 `preview-sql` 的 `editor.read` 两条拒绝路径）。
-   **派生能力 `java.agent` 的说明补不了**：`[capabilities.reasons]` 只收 `required`/`optional` 里的
-   能力（`manifest.rs:396` 直接拒），而 `java.agent` 由 `[[contributes.javaAgents]]` 派生、又不许写进
-   那两个列表，所以 Permissions 页这一项只有宿主的通用说明。已提交上游
-   [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)（`docs/upstream/issue-java-agent-reason.md`），
-   等平台放开或给 `javaAgents` 加描述字段。
+   **派生能力 `java.agent` 的说明暂缺**：0.1.56 的 `[capabilities.reasons]` 只收 `required`/`optional`
+   里的能力（`manifest.rs:396` 直接拒），而 `java.agent` 由 `[[contributes.javaAgents]]` 派生、又不许写进
+   那两个列表，所以 Permissions 页这一项只有宿主的通用说明。上游已按
+   [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088) 修复（PR
+   [#7101](https://github.com/l0ng-ai/openidea/pull/7101)，合并于 `8ac194c`，采用「reasons 接受贡献点
+   派生的能力」，不需要新 API 档位），但晚于 `v0.1.56`、**尚未进发行版**；本仓在含该修复的版本
+   发布后补这条说明（步骤与文案备在 `docs/开发计划/20261129-1925-平台跟进与发版收口-开发计划.md` §五）。
    原版设置页里的「修改快捷键」录制器仍做不到——快捷键页只列出默认键位并指向 IDE Keymap。
 18. **项目级覆盖由宿主原生提供，无需自建**（2026-11-28 修正，原条目「没有项目级设置页」过时）：
    插件设置页右上角有 `Global / This project` 切换（设置页头注明「插件的设置；项目可以覆盖」），
