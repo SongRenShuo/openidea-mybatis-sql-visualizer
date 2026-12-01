@@ -5,7 +5,7 @@
       "title": "添加表前缀",
       "group": "Table Mapping",
       "default": "",
-      "description": "加在所有表名前（@TableName 显式表名同样生效）；单值。仅存储，尚未接线：本仓预览只读取 MyBatis Plus 组的预览表前缀。"
+      "description": "加在所有表名前（@TableName 显式表名同样生效）；单值。仅存储，尚未接线：预览暂不应用表前缀，接线后 XML、注解与 Wrapper 预览共用这一项。"
     },
     "table.suffix": {
       "type": "string",

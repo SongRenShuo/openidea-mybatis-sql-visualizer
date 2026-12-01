@@ -391,6 +391,11 @@ fn tokenize(sql: &str) -> Vec<Token> {
     toks
 }
 
+/// Indentation used when no explicit width is passed (`render.indentWidth`'s
+/// default; the setting itself is wired by the settings lane, so this module
+/// only ever receives it as an argument).
+pub const DEFAULT_INDENT_WIDTH: usize = 4;
+
 struct Fmt {
     out: String,
     depth: usize,
@@ -402,6 +407,10 @@ struct Fmt {
     prev_upper: String,
     current_clause: String,
     case: KeywordCase,
+    /// Spaces per nesting level. Every indent decision in this file is a
+    /// multiple of it, so a caller can render 2/4/8-space styles without
+    /// touching the layout rules.
+    indent_width: usize,
 }
 
 impl Fmt {
@@ -431,10 +440,20 @@ impl Fmt {
 
     fn sub_indent(&self) -> usize {
         if self.depth > 0 {
-            self.paren_indents.last().copied().unwrap_or(0) + 4
+            self.paren_indents.last().copied().unwrap_or(0) + self.indent_width
         } else {
             0
         }
+    }
+
+    /// Indent of one level below the current line.
+    fn child_indent(&self) -> usize {
+        self.line_indent + self.indent_width
+    }
+
+    /// Indent of one level below the innermost open parenthesis.
+    fn paren_child_indent(&self) -> usize {
+        self.paren_indents.last().copied().unwrap_or(0) + self.indent_width * 2
     }
 
     fn kw(&self, upper: &str) -> String {
@@ -453,7 +472,23 @@ impl Fmt {
 }
 
 /// Format `sql` for `dialect`. Idempotent: `format(format(x)) == format(x)`.
+///
+/// Indentation is [`DEFAULT_INDENT_WIDTH`] spaces; use
+/// [`format_with_indent`] for another width.
 pub fn format(sql: &str, dialect: &Dialect) -> String {
+    format_with_indent(sql, dialect, DEFAULT_INDENT_WIDTH)
+}
+
+/// [`format`] with an explicit indent width in spaces (the `render.indentWidth`
+/// hook). `0` is treated as the default: a zero-width indent would collapse the
+/// clause layout into one line, which is not "no indentation" but a different
+/// style nobody asked for.
+pub fn format_with_indent(sql: &str, dialect: &Dialect, indent_width: usize) -> String {
+    let indent_width = if indent_width == 0 {
+        DEFAULT_INDENT_WIDTH
+    } else {
+        indent_width
+    };
     let tokens = tokenize(sql);
     if tokens.is_empty() {
         return sql.trim().to_string();
@@ -470,6 +505,7 @@ pub fn format(sql: &str, dialect: &Dialect) -> String {
         prev_upper: String::new(),
         current_clause: String::new(),
         case: dialect.capabilities.keyword_case,
+        indent_width,
     };
 
     for tok in &tokens {
@@ -495,16 +531,17 @@ pub fn format(sql: &str, dialect: &Dialect) -> String {
                     f.current_clause = upper.clone();
                     f.push_keyword(&upper);
                     if upper == "SELECT" || upper == "SET" {
-                        let ind = f.line_indent + 4;
+                        let ind = f.child_indent();
                         f.newline(ind);
                     }
                 } else if upper == "AND" || upper == "OR" {
                     if f.depth == 0 {
                         if !f.at_line_start {
-                            f.newline(4);
+                            let ind = f.indent_width;
+                            f.newline(ind);
                         }
                     } else if f.paren_newlined {
-                        let ind = f.paren_indents.last().copied().unwrap_or(0) + 8;
+                        let ind = f.paren_child_indent();
                         if !f.at_line_start {
                             f.newline(ind);
                         }
@@ -551,7 +588,8 @@ pub fn format(sql: &str, dialect: &Dialect) -> String {
                     let in_column_list =
                         f.depth == 0 && (f.current_clause == "SELECT" || f.current_clause == "SET");
                     if in_column_list && !f.at_line_start {
-                        f.newline(4);
+                        let ind = f.indent_width;
+                        f.newline(ind);
                     } else {
                         f.pending_space = true;
                         f.at_line_start = false;
@@ -745,5 +783,57 @@ mod tests {
     fn empty_input() {
         assert_eq!(format("   ", d("MySQL")), "");
         assert_eq!(format("", d("MySQL")), "");
+    }
+
+    #[test]
+    fn the_default_width_matches_the_legacy_layout() {
+        assert_eq!(DEFAULT_INDENT_WIDTH, 4);
+        let sql = "select id,name from t where a=1 and b=2";
+        assert_eq!(
+            format_with_indent(sql, d("MySQL"), DEFAULT_INDENT_WIDTH),
+            format(sql, d("MySQL"))
+        );
+        // `0` is not "no indentation": it falls back to the default so a
+        // misconfigured width cannot collapse the clause layout.
+        assert_eq!(
+            format_with_indent(sql, d("MySQL"), 0),
+            format(sql, d("MySQL"))
+        );
+    }
+
+    #[test]
+    fn an_explicit_width_moves_every_indent() {
+        let sql = "select id,name from t where a=1 and b=2";
+        let two = format_with_indent(sql, d("MySQL"), 2);
+        assert_eq!(
+            two,
+            "SELECT\n  id,\n  name\nFROM t\nWHERE a = 1\n  AND b = 2"
+        );
+        let eight = format_with_indent(sql, d("MySQL"), 8);
+        assert!(
+            eight.starts_with("SELECT\n        id,\n        name\n"),
+            "got: {eight}"
+        );
+        assert!(eight.contains("\n        AND b = 2"), "got: {eight}");
+        // A nested subquery keeps two levels per default 4-space step.
+        let nested = "select * from t where id in (select id from u where status=1)";
+        assert_eq!(
+            format_with_indent(nested, d("PostgreSQL"), 4),
+            format(nested, d("PostgreSQL"))
+        );
+        assert_eq!(
+            format_with_indent(nested, d("PostgreSQL"), 2),
+            "SELECT\n  *\nFROM t\nWHERE id IN (\n  SELECT\n    id\n  FROM u\n  WHERE status = 1\n)"
+        );
+    }
+
+    #[test]
+    fn an_explicit_width_is_still_idempotent() {
+        let once = format_with_indent(
+            "select a.id,b.name from t1 a left join t2 b on a.id=b.id where a.x>0 and b.y<1",
+            d("MySQL"),
+            2,
+        );
+        assert_eq!(format_with_indent(&once, d("MySQL"), 2), once);
     }
 }

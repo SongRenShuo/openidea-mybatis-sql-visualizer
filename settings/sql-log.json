@@ -26,42 +26,42 @@
       "title": "项目启动时自动开始监听",
       "group": "MyBatis core",
       "default": false,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现自动开捕：捕获由 capture-start / capture-stop 命令显式开关，没有工程启动钩子，改动不生效。"
     },
     "log.autoOpenOnCapture": {
       "type": "boolean",
       "title": "发现 SQL 时自动打开日志窗口",
       "group": "MyBatis core",
       "default": true,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现自动展开工具窗：面板不会因捕获到 SQL 而自己弹出或置前，改动不生效。"
     },
     "log.autoOpenYield": {
       "type": "boolean",
       "title": "自动展开时让位给正在使用的面板",
       "group": "MyBatis core",
       "default": true,
-      "description": "同一侧栏已有其他工具窗口在显示时不展开，避免顶掉用户正在用的面板。本仓日志面板尚未读取该值。"
+      "description": "本版未实现自动展开，因此也没有让位逻辑；改动不生效。"
     },
     "log.stopOnWindowClose": {
       "type": "boolean",
       "title": "关闭工具窗口时停止监听",
       "group": "MyBatis core",
       "default": false,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现：关闭工具窗不会停止捕获，捕获只由 capture-stop 命令结束，改动不生效。"
     },
     "log.timestampEnabled": {
       "type": "boolean",
       "title": "列表显示捕获时间戳",
       "group": "MyBatis core",
       "default": true,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现该开关：列表行首时间恒显示，隐藏需要面板渲染侧改造。"
     },
     "log.timestampFormat": {
       "type": "string",
       "title": "时间戳格式",
       "group": "MyBatis core",
       "default": "yyyy-MM-dd HH:mm:ss",
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版时间格式固定为 yyyy-MM-dd HH:mm:ss（本地时区，可用「时间戳时区偏移」纠正），不读该格式串。"
     },
     "log.timestampSource": {
       "type": "string",
@@ -69,14 +69,7 @@
       "group": "MyBatis core",
       "enum": ["log", "capture"],
       "default": "log",
-      "description": "log = 日志行解析出的原始时间（未解析到时回退捕获时间）；capture = 插件捕获到该语句的时刻。本仓日志面板尚未读取该值。"
-    },
-    "log.formatRestored": {
-      "type": "boolean",
-      "title": "预览时格式化还原 SQL",
-      "group": "MyBatis core",
-      "default": true,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版恒按 log 口径：取日志行解析出的原始时间，解析不到时回退捕获时刻；capture 档没有实现。"
     },
     "log.filterKeywords": {
       "type": "string",
@@ -90,14 +83,16 @@
       "title": "去重窗口（毫秒）",
       "group": "MyBatis core",
       "default": 60000,
-      "minimum": 0
+      "minimum": 0,
+      "description": "同一语句在该窗口内重复出现算重复；0 表示只用结构指纹判定。"
     },
     "log.maxSqlLength": {
       "type": "integer",
       "title": "最大解析长度",
       "group": "MyBatis core",
       "default": 20000,
-      "minimum": 256
+      "minimum": 256,
+      "description": "超过该长度的 SQL 行不解析，原样保留并标 partial。"
     },
     "logs.pageSize": {
       "type": "integer",
@@ -105,7 +100,8 @@
       "group": "MyBatis core",
       "default": 200,
       "minimum": 1,
-      "maximum": 5000
+      "maximum": 20000,
+      "description": "日志面板缓冲、capture-open-log 输出与 render-log 命令共用的条数上限（同一范围 1–20000，默认 200）。"
     },
     "log.timePrefix": {
       "type": "string",
@@ -119,53 +115,59 @@
       "title": "慢查询阈值（毫秒）",
       "group": "MyBatis core",
       "default": 1000,
-      "minimum": 0
+      "minimum": 0,
+      "description": "超过该耗时的语句标记为慢查询。"
     },
     "log.showDuration": {
       "type": "boolean",
       "title": "显示执行耗时",
       "group": "MyBatis core",
-      "default": true
+      "default": true,
+      "description": "关闭后列表行首不再显示耗时段。"
     },
     "log.showMethodName": {
       "type": "boolean",
       "title": "在来源位置后显示类名与方法名（类名#方法名）",
       "group": "MyBatis core",
       "default": false,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现：来源位置只显示文件名，类名#方法名由 agent 侧的调用点信息提供，当前捕获通道不采集。"
     },
     "log.dataSourceBadgeDetail": {
       "type": "boolean",
       "title": "数据源角标显示完整上下文（库名@主机:端口）",
       "group": "MyBatis core",
       "default": false,
-      "description": "本仓日志面板尚未读取该值。"
+      "description": "本版未实现：日志解析拿不到数据源上下文，角标只显示语句类型。"
     },
     "log.dedupe": {
       "type": "boolean",
       "title": "移除重复的 SQL",
       "group": "MyBatis core",
-      "default": true
+      "default": true,
+      "description": "重复语句折叠为一条并显示重复次数。"
     },
     "log.nPlusOneThreshold": {
       "type": "integer",
       "title": "N+1 阈值",
       "group": "MyBatis core",
       "default": 5,
-      "minimum": 2
+      "minimum": 2,
+      "description": "同一结构指纹重复次数达到该值即标记 N+1。"
     },
     "log.ignoreParamsInDedupe": {
       "type": "boolean",
       "title": "去重时忽略参数值",
       "group": "MyBatis core",
-      "default": false
+      "default": false,
+      "description": "开 = 参数值不同也算同一条语句（按结构指纹去重）；关 = 参数值参与比较。"
     },
     "log.refreshIntervalMs": {
       "type": "integer",
       "title": "刷新间隔（毫秒）",
       "group": "MyBatis core",
       "default": 250,
-      "minimum": 1
+      "minimum": 1,
+      "description": "日志文件与捕获通道的轮询节流窗口。"
     },
     "log.timestampOffsetMinutes": {
       "type": "integer",
@@ -173,13 +175,15 @@
       "group": "MyBatis core",
       "default": 0,
       "minimum": -1440,
-      "maximum": 1440
+      "maximum": 1440,
+      "description": "日志时间按 UTC 解析，界面按本地时区显示；需要纠正时在此填偏移分钟数。"
     },
     "log.showRawLine": {
       "type": "boolean",
       "title": "无法完整解析时显示原始行",
       "group": "MyBatis core",
-      "default": true
+      "default": true,
+      "description": "关闭后，解析失败或只还原出一半的语句不再附带原始日志行，只显示语句本身。"
     },
     "capture.port": {
       "type": "integer",
@@ -187,7 +191,8 @@
       "group": "MyBatis core",
       "default": 17890,
       "minimum": 1,
-      "maximum": 65535
+      "maximum": 65535,
+      "description": "插件连接 Java agent 的环回端口。agent 侧端口写在 plugin.toml 的 contributes.javaAgents args 里（port=17890），两处必须一致：改这里需同步改那里并重启目标 JVM，否则捕获连不上、面板一直为空（scripts/check-agent-port.sh 会比对这两处）。"
     },
     "logs.displayMode": {
       "type": "string",
@@ -203,87 +208,91 @@
       "group": "CRUD colors",
       "enum": ["bar", "background", "off"],
       "default": "bar",
-      "description": "bar = 左侧色条；background = 整行淡背景；off = 关闭。本仓日志面板尚未读取该值；原版页内的「恢复默认颜色」按钮没有对应控件类型，默认色值见各颜色项。"
+      "description": "bar = 左侧色条；background = 整行淡背景；off = 关闭。原版页内的「恢复默认颜色」按钮没有对应控件类型：把下面四个颜色留空即恢复主题色。"
     },
     "logs.crud.select": {
       "type": "string",
       "title": "SELECT 颜色",
       "group": "CRUD colors",
-      "default": "#4A86E8",
-      "description": "颜色值使用 #RRGGBB。本仓日志面板尚未读取该值。"
+      "default": "",
+      "description": "留空跟随 IDE 主题（默认）；填 #RRGGBB 固定颜色，非该形态的值会被忽略并回退主题色。"
     },
     "logs.crud.insert": {
       "type": "string",
       "title": "INSERT 颜色",
       "group": "CRUD colors",
-      "default": "#4CAF50",
-      "description": "颜色值使用 #RRGGBB。本仓日志面板尚未读取该值。"
+      "default": "",
+      "description": "留空跟随 IDE 主题（默认）；填 #RRGGBB 固定颜色，非该形态的值会被忽略并回退主题色。"
     },
     "logs.crud.update": {
       "type": "string",
       "title": "UPDATE 颜色",
       "group": "CRUD colors",
-      "default": "#E67E22",
-      "description": "颜色值使用 #RRGGBB。本仓日志面板尚未读取该值。"
+      "default": "",
+      "description": "留空跟随 IDE 主题（默认）；填 #RRGGBB 固定颜色，非该形态的值会被忽略并回退主题色。"
     },
     "logs.crud.delete": {
       "type": "string",
       "title": "DELETE 颜色",
       "group": "CRUD colors",
-      "default": "#D32F2F",
-      "description": "颜色值使用 #RRGGBB。本仓日志面板尚未读取该值。"
+      "default": "",
+      "description": "留空跟随 IDE 主题（默认）；填 #RRGGBB 固定颜色，非该形态的值会被忽略并回退主题色。"
     },
     "log.hibernateEnabled": {
       "type": "boolean",
       "title": "启用 Hibernate/JPA 日志捕获",
       "group": "ORM capture",
-      "default": true
+      "default": true,
+      "description": "识别 Hibernate 的 SQL 行与 binding parameter 参数行。"
     },
     "log.hibernateSqlPrefix": {
       "type": "string",
       "title": "Hibernate SQL 前缀",
       "group": "ORM capture",
-      "default": "Hibernate:"
+      "default": "Hibernate:",
+      "description": "Hibernate 日志里 SQL 行的前缀。"
     },
     "log.hibernateParamPrefix": {
       "type": "string",
       "title": "Hibernate 参数前缀",
       "group": "ORM capture",
-      "default": "binding parameter"
+      "default": "binding parameter",
+      "description": "Hibernate 日志里参数行的前缀。"
     },
     "log.jdbcEnabled": {
       "type": "boolean",
       "title": "启用 Spring JdbcTemplate 日志捕获",
       "group": "ORM capture",
-      "default": true
+      "default": true,
+      "description": "识别 Executing prepared SQL statement [...] 一族日志。"
     },
     "log.shardingSphereEnabled": {
       "type": "boolean",
       "title": "启用 ShardingSphere 日志捕获",
       "group": "ORM capture",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现 ShardingSphere 双段日志解析。"
+      "description": "本版未实现 ShardingSphere 双段日志解析：开启也不会解析该格式的日志。"
     },
     "log.autoSaveEnabled": {
       "type": "boolean",
       "title": "自动保存历史 SQL",
       "group": "Auto save",
       "default": false,
-      "description": "仅存储，尚未接线：本仓尚未实现日志自动保存。"
+      "description": "本版未实现日志自动落盘：历史快照由 SQL 历史页签存进插件自己的 storage，不写工程目录，改动不生效。"
     },
     "log.autoSavePath": {
       "type": "string",
       "title": "保存目录",
       "group": "Auto save",
       "default": "",
-      "description": "留空 = 默认目录 .idea/sql-visualizer/sql-history/。仅存储，尚未接线。"
+      "description": "本版未实现日志自动落盘，该目录没有被写入方；改动不生效。"
     },
     "log.autoSaveFileNamePattern": {
       "type": "string",
       "title": "文件名模板",
       "group": "Auto save",
       "default": "sql-history-$yyyy-MM-dd$.sql",
-      "description": "支持 $yyyy$ $MM$ $dd$ $HH$ $mm$ $ss$ 占位符。仅存储，尚未接线。"
+      "description": "本版未实现日志自动落盘，该模板没有被使用；改动不生效。"
     },
     "log.autoSaveMaxFiles": {
       "type": "integer",
@@ -291,35 +300,35 @@
       "group": "Auto save",
       "default": 30,
       "minimum": 0,
-      "description": "超过该数量自动清理最旧文件，0 = 全量保留。仅存储，尚未接线。"
+      "description": "本版未实现日志自动落盘，没有文件可清理；改动不生效。"
     },
     "log.autoInjectInterceptor": {
       "type": "boolean",
       "title": "自动注入源码捕获拦截器（推荐使用增强捕获）",
       "group": "Source capture",
       "default": false,
-      "description": "仅存储，尚未接线：本仓不改写工程源码，没有拦截器注入链；来源位置由导航索引与日志解析提供。"
+      "description": "本版不改写工程源码（原版亦已删掉该功能并留了防回归测试）：没有拦截器注入链，来源位置由导航索引与日志解析提供。"
     },
     "log.enhancedCapture": {
       "type": "boolean",
       "title": "增强捕获（agent 字节码通道，失败自动回落）",
       "group": "Source capture",
       "default": false,
-      "description": "仅存储，尚未接线：本仓捕获通道由 capture-start 命令直接控制（Java agent WebSocket 与控制台日志文件双通道），未读取该开关。"
+      "description": "由 capture-start 命令控制：增强捕获（Java agent 通道）与日志文件回落由命令直接开关，此项暂不单独生效。"
     },
     "log.desensitize": {
       "type": "boolean",
       "title": "采集时脱敏（对疑似敏感形态打码）",
       "group": "Source capture",
       "default": false,
-      "description": "仅存储，尚未接线：本仓尚未实现参数脱敏。"
+      "description": "开启后插件输出里的手机号（11 位及以上数字）、身份证号、邮箱一律打码为 ***；与「展示与导出脱敏」「MCP 输出脱敏」共用一个开关口径。"
     },
     "log.displayMask": {
       "type": "boolean",
       "title": "展示与导出脱敏（敏感字面量打码）",
       "group": "Source capture",
       "default": false,
-      "description": "仅存储，尚未接线：本仓日志面板尚未实现展示/导出链脱敏。"
+      "description": "开启后面板行与 render-log 输出里的手机号、身份证号、邮箱一律打码为 ***；与「采集时脱敏」「MCP 输出脱敏」共用一个开关口径。"
     },
     "log.stackMaxFrames": {
       "type": "integer",
@@ -328,21 +337,21 @@
       "default": 24,
       "minimum": 12,
       "maximum": 64,
-      "description": "仅存储，尚未接线：本仓捕获通道不做调用栈采集。"
+      "description": "本版捕获通道不采集调用栈：帧数由 agent 的 stackFrames 参数（plugin.toml contributes.javaAgents）决定，插件侧不读该项。"
     },
     "log.sourceFrameSkipPrefixes": {
       "type": "string",
       "title": "源码捕获帧过滤前缀（一行一个）",
       "group": "Source capture",
       "default": "",
-      "description": "一行一个包名前缀，如 com.corp.engine.。仅存储，尚未接线。"
+      "description": "本版捕获通道不采集调用栈，没有帧可过滤；改动不生效。"
     },
     "log.sourceFrameBizJarPrefixes": {
       "type": "string",
       "title": "JAR 业务帧包名前缀（一行一个）",
       "group": "Source capture",
       "default": "",
-      "description": "一行一个包名前缀；登记后依赖 JAR 里的业务帧按业务帧对待。仅存储，尚未接线。"
+      "description": "本版捕获通道不采集调用栈，没有帧可分类；改动不生效。"
     }
   }
 }

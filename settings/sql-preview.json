@@ -6,7 +6,7 @@
       "group": "Dialect",
       "enum": ["auto", "manual"],
       "default": "auto",
-      "description": "auto = 智能推断（跟随数据源）；manual = 固定使用下方「数据库方言」。原版此页是一个「数据库方言」下拉（含智能推断哨兵项），本仓拆为模式与默认方言两键。"
+      "description": "auto = 交给推断，manual = 固定用下方「数据库方言」。本版没有数据源可推断（无 JDBC URL、无库连接），auto 与 manual 结果相同，恒用「数据库方言」。"
     },
     "dialect.default": {
       "type": "string",
@@ -29,40 +29,23 @@
         "Vastbase",
         "GoldenDB"
       ],
-      "default": "MySQL"
-    },
-    "dialect.detectFromUrl": {
-      "type": "boolean",
-      "title": "从 JDBC URL 推断方言",
-      "group": "Dialect",
-      "default": true
-    },
-    "dialect.autoDetectFromMappers": {
-      "type": "boolean",
-      "title": "从 mapper 语句推断方言",
-      "group": "Dialect",
-      "default": true
+      "default": "MySQL",
+      "description": "预览、检查、导航与诊断共用的唯一方言来源（原版的「智能推断」哨兵项本版没有对应实现）。"
     },
     "dialect.quoteIdentifiers": {
       "type": "string",
       "title": "标识符加引号",
       "group": "Dialect",
       "enum": ["auto", "always", "never"],
-      "default": "auto"
-    },
-    "dialect.keywordCase": {
-      "type": "string",
-      "title": "关键字大小写",
-      "group": "Dialect",
-      "enum": ["auto", "upper", "lower"],
-      "default": "auto"
+      "default": "auto",
+      "description": "本版未实现：标识符引号由渲染器按所选方言固定策略决定（不读该项），改动不会去掉或加上引号。"
     },
     "preview.replaceParams": {
       "type": "boolean",
       "title": "将 ? 占位符替换为实际参数值（可静态求值的变量）",
       "group": "Preview",
       "default": true,
-      "description": "关闭后变量也渲染为 ?。本仓预览面板尚未读取该值。"
+      "description": "本版未实现该档位：预览始终按「能静态求值就替换」输出，关闭本项不会把参数还原回 ?。"
     },
     "preview.emptyParamFill": {
       "type": "string",
@@ -70,28 +53,21 @@
       "group": "Preview",
       "enum": ["placeholder", "null", "empty_string"],
       "default": "placeholder",
-      "description": "参数值为空时的档位：placeholder = 保留 ? 待填提示（默认）；null = 按 NULL 渲染；empty_string = 按 '' 渲染。本仓预览面板尚未读取该值。"
-    },
-    "render.formatSql": {
-      "type": "boolean",
-      "title": "SQL 格式化输出（多行缩进；关闭则压缩）",
-      "group": "Preview",
-      "default": true,
-      "description": "开 = 多行缩进，关 = 单行。本仓预览面板尚未读取该值。"
+      "description": "本版未实现该档位：参数缺失时恒按占位符（?）处理，不会改写成 NULL 或 ''。"
     },
     "preview.verticalPairAnnotation": {
       "type": "boolean",
       "title": "竖向排列时值行尾显示列名标注（-- 列名 配对注释）",
       "group": "Preview",
       "default": true,
-      "description": "本仓预览面板尚未读取该值。"
+      "description": "本版未实现配对注释：预览的参数区不追加「-- 列名」标注，改动不生效。"
     },
     "preview.autoFoldEnabled": {
       "type": "boolean",
       "title": "SQL 预览字段较多时自动折叠",
       "group": "Preview",
       "default": false,
-      "description": "SELECT/INSERT 列清单、VALUES 组、UPDATE SET 的元素数达到阈值且跨多行时收起为「… N 列」占位符。本仓预览面板尚未读取该值。"
+      "description": "本版未实现长列清单折叠：预览按格式化器的换行输出，不把列清单收成「… N 列」。"
     },
     "preview.autoFoldThreshold": {
       "type": "integer",
@@ -100,14 +76,14 @@
       "default": 10,
       "minimum": 1,
       "maximum": 1000,
-      "description": "字段列表元素数达到该值且跨多行才折叠（默认 10）。本仓预览面板尚未读取该值。"
+      "description": "本版未实现长列清单折叠，因此该阈值也没有读取点；改动不生效。"
     },
     "preview.literalParamRecovery": {
       "type": "boolean",
       "title": "日志 SQL 无 ? 占位符时，把字符串字面量识别为可编辑参数",
       "group": "Preview",
       "default": true,
-      "description": "本仓预览面板尚未读取该值。"
+      "description": "本版未实现字面量参数化：日志还原出的 SQL 里字面量保持原样，不能拆成可编辑参数。"
     },
     "preview.presentation": {
       "type": "string",
@@ -122,7 +98,7 @@
       "title": "逻辑删除实体查询/删除自动追加 `AND deleted = 0`",
       "group": "MyBatis Plus",
       "default": false,
-      "description": "开启后查询 / 删除追加 AND 逻辑删除列 = 值。默认关闭：预览期没有实体注解可判断工程是否启用该拦截器。"
+      "description": "mapper XML 路径的注入开关：开启后 SELECT/DELETE 追加 AND 逻辑删除列 = 值。默认关闭，因为 XML 预览拿不到实体注解、无法判断工程是否真的启用该拦截器。"
     },
     "preview.logicDeleteValue": {
       "type": "string",
@@ -135,14 +111,15 @@
       "type": "boolean",
       "title": "实体逻辑删除自动追加（Wrapper 预览）",
       "group": "MyBatis Plus",
-      "default": true,
-      "description": "Wrapper 预览读到实体 @TableLogic 时，查询 / 删除追加 AND 逻辑删除列 = 值。默认开启：能读到注解才注入，与原版一致；值取「逻辑删除值」。"
+      "default": false,
+      "description": "Wrapper 预览的注入开关：开启后，只有实体真的带 @TableLogic 才追加 AND 逻辑删除列 = 值。与上一项是两个键而非一个：XML 路径看不到实体，Wrapper 路径能看到，合并会让 XML 预览对没用逻辑删除的工程注入错条件。默认关闭与 XML 路径统一（原版默认开启）。"
     },
     "preview.injectTenantLine": {
       "type": "boolean",
       "title": "多租户实体查询/更新/删除自动追加 `AND tenant_id = ?`",
       "group": "MyBatis Plus",
-      "default": false
+      "default": false,
+      "description": "开启后 SELECT/UPDATE/DELETE 追加租户列条件；列名与值取下面两项。"
     },
     "preview.tenantColumnName": {
       "type": "string",
@@ -156,49 +133,49 @@
       "title": "租户列默认值",
       "group": "MyBatis Plus",
       "default": "1",
-      "description": "UPDATE SET / INSERT 追加租户列时的字面量默认值（默认 1；对齐 MP 多租户运行时语义）。"
+      "description": "UPDATE SET 追加租户列时的字面量默认值（默认 1；对齐 MP 多租户运行时语义）。"
     },
     "preview.injectTenantOnInsert": {
       "type": "boolean",
       "title": "INSERT 时追加租户列（需同时开启租户注入）",
       "group": "MyBatis Plus",
       "default": true,
-      "description": "子开关：开启后 INSERT 列清单追加租户列；仅 INSERT 生效，需同时开启租户注入主开关，UPDATE/DELETE 的注入不受影响。本仓预览尚未读取该值。"
+      "description": "本版未实现 INSERT 追加租户列：租户注入只作用于 SELECT/UPDATE/DELETE，INSERT 路径没有接入，改动不生效。"
     },
     "preview.dataPermissionHint": {
       "type": "boolean",
       "title": "显示 DataPermissionInterceptor 运行时差异提示",
       "group": "MyBatis Plus",
       "default": false,
-      "description": "开启后 SELECT/UPDATE/DELETE 预览时警告区显示 DataPermissionInterceptor 会动态追加条件的提示。本仓预览尚未读取该值。"
+      "description": "本版未实现数据权限提示：预览的告警区不会出现「运行时会动态追加条件」的提示。"
     },
     "preview.dataPermissionCondition": {
       "type": "string",
       "title": "数据权限模拟条件",
       "group": "MyBatis Plus",
       "default": "",
-      "description": "手动填写的 WHERE 片段（如 dept_id IN (1,2,3)），追加到 SELECT/UPDATE/DELETE 语句末尾。本仓预览尚未读取该值。"
+      "description": "本版未实现数据权限模拟：填写的 WHERE 片段不会追加到预览 SQL 末尾。"
     },
     "preview.paginationSim": {
       "type": "boolean",
       "title": "模拟分页拦截器（COUNT 查询预览）",
       "group": "MyBatis Plus",
       "default": false,
-      "description": "语句带 Page/IPage 参数时，预览附产出分页 COUNT 查询，对齐 MyBatis-Plus PaginationInnerInterceptor 运行时行为（Page searchCount=false 时跳过）。"
+      "description": "开启后，带 Page/IPage 参数的语句在预览里追加分页尾巴（LIMIT ?, ?）。分页 COUNT 查询本版还没产出，见下一项；默认关闭。"
     },
     "preview.paginationCount": {
       "type": "boolean",
       "title": "附分页 COUNT 查询预览",
       "group": "MyBatis Plus",
       "default": true,
-      "description": "分页模拟的子开关：关闭后分页模拟只追加 LIMIT，不再生成 COUNT 语句；分页模拟总开关关闭时本项不生效（父开关优先）。本仓预览尚未读取该值。"
+      "description": "本版未实现分页 COUNT：分页模拟只追加 LIMIT，不生成 COUNT 语句，改动不生效。"
     },
     "preview.logicDeleteColumn": {
       "type": "string",
       "title": "逻辑删除列名",
       "group": "MyBatis Plus",
       "default": "deleted",
-      "description": "本仓特有：原版从实体 @TableLogic 注解推导该列，本仓预览期没有实体，改为设置项。"
+      "description": "本仓特有：原版从实体 @TableLogic 注解推导该列，本仓 XML 预览期没有实体，改为设置项。"
     },
     "preview.paginationCurrent": {
       "type": "integer",
@@ -216,33 +193,26 @@
       "minimum": 1,
       "description": "本仓特有：预览期没有 Page 对象可读，页码与每页条数为设置项。"
     },
-    "preview.tablePrefix": {
-      "type": "string",
-      "title": "预览时的表名前缀",
-      "group": "MyBatis Plus",
-      "default": "",
-      "description": "本仓特有：本仓预览链读取此键；通用的表名映射在「表名映射」页。"
-    },
     "preview.jdbcPreview": {
       "type": "boolean",
       "title": "启用 JdbcTemplate SQL 字符串预览",
       "group": "Advanced",
       "default": true,
-      "description": "为 queryForList/update 等方法的字符串 SQL 实参显示预览图标。仅存储，尚未接线：本仓尚未实现 JdbcTemplate 字符串 SQL 预览。"
+      "description": "本版未实现 JdbcTemplate 字符串 SQL 预览：SQL 以字符串实参写出时没有预览图标，改动不生效。"
     },
     "preview.explainStructured": {
       "type": "boolean",
       "title": "预览面板内结构化渲染 EXPLAIN（默认关闭：走原生控制台）",
       "group": "Advanced",
       "default": false,
-      "description": "默认关闭——执行计划直接交原生数据库控制台执行与呈现。开启后 MySQL 家族（表格行）与 PostgreSQL 家族（FORMAT JSON 树）在预览面板内结构化渲染，其余方言与失败路径自动回退。仅存储，尚未接线：本仓 EXPLAIN 走引擎侧执行链。"
+      "description": "本版未实现面板内 EXPLAIN 渲染：执行计划在原生数据库控制台里看，预览面板不出计划树。"
     },
     "preview.explainRetention": {
       "type": "boolean",
       "title": "跨会话保留原始 EXPLAIN 计划（默认关闭）",
       "group": "Advanced",
       "default": false,
-      "description": "原始计划未经脱敏，保存到插件存储后跨会话可见；计划谓词可能包含业务值或凭据。清除预览历史可删除已保留的计划；关闭仅停止新增保存，不删除已有计划。仅存储，尚未接线。"
+      "description": "本版未实现 EXPLAIN 计划保留：预览不采集也不保存计划，改动不生效。"
     },
     "preview.executionTimeoutSeconds": {
       "type": "integer",
@@ -251,7 +221,7 @@
       "default": 30,
       "minimum": 0,
       "maximum": 3600,
-      "description": "用于 MCP 直连与面板结构化 EXPLAIN 的每语句驱动级建议超时（0=不限，驱动可能忽略），识别到超时后尽力请求取消。仅存储，尚未接线：本仓执行链尚未读取该值。"
+      "description": "本版未实现语句执行：插件不执行 SQL（执行计划走宿主的数据库控制台），没有超时可用在驱动层。"
     },
     "codegen.reverseWrapperFormat": {
       "type": "string",
@@ -259,77 +229,83 @@
       "group": "Code generation",
       "enum": ["auto", "query", "lambda", "wrappers", "mpj_lambda"],
       "default": "auto",
-      "description": "auto = 有实体 → Lambda，无实体 → 字符串列名。仅存储，尚未接线：本仓没有 SQL → Java 转换命令。"
+      "description": "本版只输出 Lambda 链：日志面板的 SQL→Java 页签恒生成 LambdaQueryWrapper，其余形态没有生成器，改动不生效。"
     },
     "codegen.manualEntitySelection": {
       "type": "boolean",
       "title": "自动推断失败时允许手动选择实体类",
       "group": "Code generation",
       "default": true,
-      "description": "实体自动推断无结果或 SQL 含多表 JOIN 时，弹出实体选择框手动指定。仅存储，尚未接线：本仓没有 SQL → Java 转换命令。"
+      "description": "本版没有实体推断：SQL→Java 页签要求手填实体类名，没有可失败的自动推断，改动不生效。"
     },
     "codegen.libraryEntitySweep": {
       "type": "boolean",
       "title": "后台扫描依赖库以反查实体",
       "group": "Code generation",
       "default": true,
-      "description": "按表名找实体时后台扫描依赖 JAR（每项目版本只跑一次，结果缓存复用）。仅存储，尚未接线：本仓没有 SQL → Java 转换命令。"
+      "description": "本版未实现依赖库扫描：没有按表名反查实体的后台任务，改动不生效。"
     },
     "render.paramsSeparator": {
       "type": "string",
       "title": "参数分隔符",
       "group": "Rendering",
       "default": ", ",
-      "description": "本仓特有组：以下渲染项原版没有对应条目。"
+      "description": "日志列表里多个参数值之间的分隔符；留空回退为「, 」。本仓特有（原版没有这一项）。"
     },
     "render.sqlCase": {
       "type": "string",
       "title": "渲染 SQL 大小写",
       "group": "Rendering",
-      "enum": ["preserve", "upper", "lower"],
-      "default": "preserve"
+      "enum": ["upper", "lower"],
+      "default": "upper",
+      "description": "格式化输出时 SQL 关键字的大小写。只有大写与小写两档：渲染器会规范化关键字，无法保留原文大小写；标识符与字面量不受影响。"
     },
     "render.dateFormat": {
       "type": "string",
       "title": "日期格式",
       "group": "Rendering",
-      "default": "yyyy-MM-dd HH:mm:ss"
+      "default": "yyyy-MM-dd HH:mm:ss",
+      "description": "本版未实现该格式串：参数里的日期时间按日志/驱动给出的原样输出，改动不生效。"
     },
     "render.showConfidence": {
       "type": "boolean",
       "title": "显示置信度",
       "group": "Rendering",
       "default": true,
-      "description": "本仓置信度模型（exact/partial/unresolved）的显示开关，原版没有对应条目。"
+      "description": "关闭后预览与日志面板都不再显示 exact/partial/unresolved 置信度标记。本仓置信度模型，原版没有对应条目。"
     },
     "render.formatOnPreview": {
       "type": "boolean",
       "title": "预览时格式化还原 SQL",
       "group": "Rendering",
       "default": true,
-      "description": "与 SQL 日志页的同名项语义相同（原版只有日志页一处）；本仓两处键并存，日志页键尚未接线。"
+      "description": "格式化开关的唯一来源：预览、日志列表与 SQL 历史都读这一项（本版已删掉日志页里重复的同名键）。"
     },
     "render.indentWidth": {
       "type": "integer",
       "title": "缩进宽度",
       "group": "Rendering",
-      "default": 2,
+      "default": 4,
       "minimum": 1,
-      "maximum": 8
+      "maximum": 8,
+      "description": "格式化输出的每级缩进空格数（默认 4，与本版格式化器的排版一致）。"
     },
     "render.truncateSql": {
       "type": "integer",
       "title": "预览截断（字符）",
       "group": "Rendering",
       "default": 180,
-      "minimum": 20
+      "minimum": 10,
+      "maximum": 100000,
+      "description": "列表里一条语句最多显示多少字符（默认 180，超出以「…」收尾）。完整语句仍保留在存储里，复制与导出不受影响。"
     },
     "render.exportFormat": {
       "type": "string",
       "title": "导出格式",
       "group": "Rendering",
       "enum": ["sql", "json"],
-      "default": "sql"
+      "default": "sql",
+      "description": "本版导出恒为 SQL 文本：JSON 导出没有实现，选 json 也不会改变导出内容。"
     }
   }
 }
