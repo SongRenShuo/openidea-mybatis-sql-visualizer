@@ -967,6 +967,16 @@
     <button type="button" data-act="export"></button>
   </div>
 
+  <!-- B-13: the four shapes the export entry offers. A real popup (not a
+       disabled item): each entry asks the host for that format and the host
+       hands the file to the platform's save dialog. -->
+  <div id="exportMenu" class="ctxmenu" hidden aria-label="">
+    <button type="button" data-exp="sql"></button>
+    <button type="button" data-exp="csv"></button>
+    <button type="button" data-exp="md"></button>
+    <button type="button" data-exp="json"></button>
+  </div>
+
   <!-- Both pages in `web/` load the workbench from the same two files: this
        page mounts it on the fifth tab, `preview.html` is the standalone shell
        (the API 1.18 dialog). The stylesheet is the same file for both. -->
@@ -1358,6 +1368,12 @@
         setText($('ctxMenu').querySelector('[data-act="copy-sql"]'), L.menuCopySql);
         setText($('ctxMenu').querySelector('[data-act="copy-time"]'), L.menuCopyTime);
         setText($('ctxMenu').querySelector('[data-act="export"]'), L.menuExport);
+        var expItems = $('exportMenu').querySelectorAll('[data-exp]');
+        var expLabels = { sql: L.exportSql, csv: L.exportCsv, md: L.exportMd, json: L.exportJson };
+        for (var ei = 0; ei < expItems.length; ei++) {
+          setText(expItems[ei], expLabels[expItems[ei].getAttribute('data-exp')] || '');
+        }
+        $('exportMenu').setAttribute('aria-label', L.exportTitle || '');
         setText($('ctxMenu').querySelector('[data-act="jump-java"]'), L.menuJumpJava);
         setText($('ctxMenu').querySelector('[data-act="jump-xml"]'), L.menuJumpXml);
         setText($('ctxMenu').querySelector('[data-act="focus-method"]'), L.menuFocusMethod);
@@ -1376,6 +1392,64 @@
       // Empty state (lane A): the reference's `log.panel.empty` is two lines of
       // guidance in the platform's muted `StatusText` ink — the short line, then
       // the longer hint. Both come from the host; nothing is hard-coded here.
+      // Export (B-13) -------------------------------------------------------
+      // The host builds the file's text (only it holds the untruncated
+      // statements) and this page hands it to the platform's save dialog: the
+      // page names no path, so no write grant is involved. A host without
+      // `window.openidea.saveFile` gets `export-output`, the Output-channel
+      // form this entry had before, so the action never dead-ends.
+      var EXPORT_FILTERS = {
+        sql: [{ name: 'SQL', extensions: ['sql'] }],
+        csv: [{ name: 'CSV', extensions: ['csv'] }],
+        md: [{ name: 'Markdown', extensions: ['md'] }],
+        json: [{ name: 'JSON', extensions: ['json'] }]
+      };
+
+      function canSaveFile() {
+        return !!(window.openidea && typeof window.openidea.saveFile === 'function');
+      }
+
+      function openExportMenu() {
+        var menu = $('exportMenu');
+        var ctx = $('ctxMenu');
+        var rect = ctx ? ctx.getBoundingClientRect() : { left: 8, top: 8 };
+        // The row's own menu is done: the format popup takes its place, at the
+        // same anchor, so the two never overlap.
+        closeCtx();
+        menu.hidden = false;
+        var width = menu.offsetWidth || 160;
+        var height = menu.offsetHeight || 120;
+        menu.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - width - 8)) + 'px';
+        menu.style.top = Math.max(4, Math.min(rect.top, window.innerHeight - height - 8)) + 'px';
+      }
+
+      function closeExportMenu() { $('exportMenu').hidden = true; }
+
+      // The one-shot file the host parked in the state push.
+      function applyExportFile(file) {
+        if (!file) { return; }
+        if (!canSaveFile()) { post({ op: 'export-output' }); return; }
+        var filters = EXPORT_FILTERS[file.format] || EXPORT_FILTERS.sql;
+        var saving;
+        try {
+          saving = window.openidea.saveFile({
+            name: file.name || 'sqlv-logs.sql',
+            data: file.text || '',
+            filters: filters
+          });
+        } catch (error) {
+          post({ op: 'export-output' });
+          return;
+        }
+        Promise.resolve(saving).then(function (path) {
+          // `null` is the user closing the dialog: reported too, so the host
+          // can tell "saved" from "not asked" (only a save is announced).
+          post({ op: 'export-done', path: path || '', rows: file.rows || 0, format: file.format || 'sql' });
+        }).catch(function () {
+          post({ op: 'export-done', path: '' });
+        });
+      }
+
       function renderEmpty() {
         var host = $('empty');
         if (!host) { return; }
@@ -2321,6 +2395,9 @@
         }
         updateCounts(state);
         updateStatus(state);
+        // A pending export (B-13) arrives once and opens the platform's save
+        // dialog; `null` on every other push.
+        applyExportFile(state.exportFile);
         var tabs = state.tabs || {};
         // The preview tab is a module now (lane L42): it renders its own slice
         // of the same state push.
@@ -2762,6 +2839,20 @@
 
       $('dedupe').addEventListener('change', function () { ui.dedupe = this.checked; postFilter(); });
 
+      $('exportMenu').addEventListener('click', function (event) {
+        event.stopPropagation();
+        var item = event.target && event.target.closest ? event.target.closest('[data-exp]') : null;
+        if (!item) { return; }
+        var format = item.getAttribute('data-exp');
+        closeExportMenu();
+        if (canSaveFile()) {
+          post({ op: 'export', format: format });
+        } else {
+          // No dialog on this host: the Output-channel form still exports.
+          post({ op: 'export-output' });
+        }
+      });
+
       $('ctxMenu').addEventListener('click', function (event) {
         var target = event.target && event.target.closest ? event.target.closest('[data-act]') : null;
         var act = target && target.getAttribute('data-act');
@@ -2770,7 +2861,7 @@
         var row = ctxRow;
         if (act === 'copy-sql') { post({ op: 'copy-line', line: ctxLine }); }
         else if (act === 'copy-time') { post({ op: 'copy-time', line: ctxLine }); }
-        else if (act === 'export') { post({ op: 'export' }); }
+        else if (act === 'export') { openExportMenu(); return; }
         else if (act === 'jump-java') { post({ op: 'jump-java', line: ctxLine }); }
         else if (act === 'jump-xml') { post({ op: 'jump-xml', line: ctxLine }); }
         else if (act === 'focus-method' && row) { setFocus('method', row.focus_key); }
@@ -2784,7 +2875,9 @@
         closeCtx();
       });
 
-      document.addEventListener('click', function () { openTypeMenu(false); openSortMenu(false); closeCtx(); });
+      document.addEventListener('click', function () {
+        openTypeMenu(false); openSortMenu(false); closeCtx(); closeExportMenu();
+      });
       document.addEventListener('keydown', function (event) {
         // Ctrl+Tab / Ctrl+Shift+Tab cycle the four tabs. The IDE may consume
         // this chord before the page sees it; the mouse always works.
@@ -2805,6 +2898,7 @@
         }
         if (event.key === 'Escape') {
           if (!$('sheet').hidden) { closeSheet(); return; }
+          if (!$('exportMenu').hidden) { closeExportMenu(); return; }
           if (!$('ctxMenu').hidden) { closeCtx(); return; }
           if (!$('sortMenu').hidden) { openSortMenu(false); return; }
           if (!$('typeMenu').hidden) { openTypeMenu(false); return; }

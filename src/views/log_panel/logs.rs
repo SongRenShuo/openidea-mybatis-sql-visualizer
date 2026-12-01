@@ -22,7 +22,7 @@ use super::rows::{
     n_plus_one_key_token,
 };
 use super::state::{
-    Filter, Focus, FocusKind, SortMode, TypeFilter, buffer_cap, clear, dedupe_active,
+    ExportFile, Filter, Focus, FocusKind, SortMode, TypeFilter, buffer_cap, clear, dedupe_active,
     ensure_parsed, set_filter, slow_threshold, snapshot, store, toggle_pause,
 };
 use super::suppress;
@@ -280,6 +280,19 @@ pub(super) fn all_sql() -> String {
 /// `ExportVisibleAction` exports the visible entries, so the export follows the
 /// active sort mode instead of capture order.
 pub fn visible_sql() -> String {
+    export_rows()
+        .iter()
+        .map(|row| format!("{};", row.sql))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The visible rows themselves: filtered, capped, sorted, suppression applied,
+/// statement present — exactly what the list shows (B-13).
+///
+/// The four export formats all read this one list, so `.sql`, `.csv`, `.md` and
+/// `.json` can never disagree about which rows are in the file.
+fn export_rows() -> Vec<PanelRow> {
     let mut state = store();
     ensure_parsed(&mut state);
     let slow_threshold_ms = slow_threshold();
@@ -311,11 +324,200 @@ pub fn visible_sql() -> String {
     let mut shown: Vec<&PanelRow> = filtered[start..].iter().collect();
     apply_sort(&mut shown, sort);
     shown
-        .iter()
+        .into_iter()
         .filter(|row| !row.sql.is_empty())
-        .map(|row| format!("{};", row.sql))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .cloned()
+        .collect()
+}
+
+/// One export format of the visible rows (B-13).
+///
+/// `format` is the page's token; an unknown one falls back to `sql` instead of
+/// inventing a fifth shape. Every format carries the same rows in the list's
+/// order, and the statements are the **full** ones from the store — the list
+/// truncates for display, an export never does.
+pub(super) fn export_body(format: &str, rows: &[PanelRow]) -> String {
+    match format {
+        "csv" => export_csv(rows),
+        "md" => export_md(rows),
+        "json" => export_json(rows),
+        _ => export_sql_text(rows),
+    }
+}
+
+fn export_sql_text(rows: &[PanelRow]) -> String {
+    let mut out = format!("-- mybatis-sql log export: {} row(s)\n", rows.len());
+    for row in rows {
+        out.push_str(&row.sql);
+        out.push_str(";\n");
+    }
+    out
+}
+
+/// RFC 4180 quoting: a field with a quote, a comma or a line break is wrapped
+/// and its quotes doubled.
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn export_csv(rows: &[PanelRow]) -> String {
+    let mut out = String::from("time,duration_ms,type,db,rows_affected,class,method,thread,sql\n");
+    for row in rows {
+        let cells: Vec<String> = vec![
+            row.time_text(),
+            row.duration_ms
+                .map(|ms| format!("{ms}"))
+                .unwrap_or_default(),
+            row.sql_type.token().to_string(),
+            String::new(),
+            row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
+            row.class_name().to_string(),
+            row.method().to_string(),
+            row.thread().to_string(),
+            row.sql.clone(),
+        ];
+        out.push_str(
+            &cells
+                .iter()
+                .map(|cell| csv_field(cell))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+fn export_md(rows: &[PanelRow]) -> String {
+    let mut out = String::from(
+        "| # | time | duration | type | method | thread | sql |\n| --- | --- | --- | --- | --- | --- | --- |\n",
+    );
+    for (index, row) in rows.iter().enumerate() {
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            index + 1,
+            md_cell(&row.time_text()),
+            row.duration_ms
+                .map(|ms| format!("{ms}ms"))
+                .unwrap_or_default(),
+            row.sql_type.token(),
+            md_cell(&row.method()),
+            md_cell(&row.thread()),
+            md_cell(&row.sql),
+        ));
+    }
+    out
+}
+
+/// A Markdown table cell: a pipe would split the row and a newline would end
+/// it, so both become escapes the renderer keeps as text.
+fn md_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn export_json(rows: &[PanelRow]) -> String {
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "time": row.time_text(),
+                "durationMs": row.duration_ms,
+                "type": row.sql_type.token(),
+                "rowsAffected": row.affected_rows,
+                "class": row.class_name(),
+                "method": row.method(),
+                "thread": row.thread(),
+                "line": row.line_no,
+                "sql": row.sql,
+            })
+        })
+        .collect();
+    let text = serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string());
+    format!("{text}\n")
+}
+
+/// `logs.export`-style default name: the format's extension plus a local
+/// timestamp, so two exports of one session never collide in the dialog.
+fn export_file_name(format: &'static str) -> String {
+    let stamp = super::format_epoch_ms(super::now_ms() as i64)
+        .replace([' ', ':'], "")
+        .replace('-', "");
+    format!("sqlv-logs-{stamp}.{format}")
+}
+
+/// `export` (B-13): hands the page a file to save through the platform's save
+/// dialog (`window.openidea.saveFile`).
+///
+/// The host never names a path — the page cannot either, so the dialog is the
+/// only writer. The payload rides the next state push as a one-shot
+/// `exportFile`; the page reports back with `export-done`, which is what turns
+/// into the single notice.
+pub(super) fn export(message: &Value) -> Result<(), Error> {
+    let format = match message.get("format").and_then(Value::as_str) {
+        Some("csv") => "csv",
+        Some("md") => "md",
+        Some("json") => "json",
+        _ => "sql",
+    };
+    let rows = export_rows();
+    if rows.is_empty() {
+        return common::emit(&format!("-- {}\n", t("view.logs.status.export_empty")));
+    }
+    let file = ExportFile {
+        format,
+        name: export_file_name(format),
+        text: export_body(format, &rows),
+        rows: rows.len(),
+    };
+    let file_for_notice = file.clone();
+    {
+        let mut state = store();
+        state.export_file = Some(file);
+        state.last_export = Some(file_for_notice);
+    }
+    push_state()?;
+    Ok(())
+}
+
+/// `export-output`: the fallback for a host whose page has no `saveFile`.
+///
+/// The visible rows go to the Output channel exactly as before, so the export
+/// button is never a dead end on an older host.
+pub(super) fn export_output() -> Result<(), Error> {
+    common::emit(&visible_sql())?;
+    Ok(())
+}
+
+/// `export-done`: the page saved (or cancelled) the file it was handed.
+///
+/// Only a save is reported: a cancelled dialog is the user's decision, not an
+/// event worth a balloon.
+pub(super) fn export_done(message: &Value) -> Result<(), Error> {
+    let saved = message
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if saved.is_empty() {
+        return Ok(());
+    }
+    let last = store().last_export.clone();
+    let body = match &last {
+        Some(file) => format!(
+            "{} → {} ({} row(s))",
+            t("view.logs.status.export_saved"),
+            saved,
+            file.rows
+        ),
+        None => format!("{} → {}", t("view.logs.status.export_saved"), saved),
+    };
+    host::notify(NotificationLevel::Info, &t("view.logs.export.title"), &body);
+    common::emit(&format!("-- {body}\n"))?;
+    Ok(())
 }
 
 pub(super) fn sql_of_line(line_no: usize) -> Option<String> {
@@ -389,12 +591,6 @@ pub(super) fn copy_time(message: &Value) -> Result<(), Error> {
     {
         host::copy_to_clipboard(&time)?;
     }
-    Ok(())
-}
-
-/// `export`: the visible rows to the Output channel.
-pub(super) fn export() -> Result<(), Error> {
-    common::emit(&visible_sql())?;
     Ok(())
 }
 
