@@ -25,7 +25,23 @@ use super::token::{ParameterToken, parse_tokens};
 pub const KEY_EW_MISSING: &str = "xml.ew.missing_segment";
 pub const KEY_FOREACH_NULL: &str = "xml.foreach.null_collection";
 pub const KEY_FOREACH_NOT_ITERABLE: &str = "xml.foreach.not_iterable";
+pub const KEY_FOREACH_EMPTY: &str = "xml.foreach.empty";
 pub const KEY_BIND_FAILED: &str = "xml.bind.failed";
+pub const KEY_SELECT_KEY_SKIPPED: &str = "xml.select_key.skipped";
+pub const KEY_TOO_DEEP: &str = "xml.too_deep";
+pub const KEY_OGNL_TEST_FAILED: &str = "ognl.test.unresolved";
+
+/// How deeply one element may nest inside another (`<if>` in `<if>` in …)
+/// before the render refuses to go on.
+///
+/// The walk in [`render_node`] is recursive, so hand-written or machine-
+/// generated XML can exhaust the stack; a native stack overflow is not a panic
+/// and cannot be caught (`panic = "abort"` in release), which is why the guard
+/// has to stop *before* recursing instead of recovering afterwards (E-03).
+/// 64 is far above anything a mapper writes — MyBatis' own templates stay in
+/// single digits — and independent of [`super::include::MAX_DEPTH`], which
+/// guards a different axis (the `<include>` expansion chain).
+pub const MAX_NEST_DEPTH: usize = 64;
 
 pub struct RenderCtx {
     pub bindings: BTreeMap<String, Value>,
@@ -221,8 +237,48 @@ fn rewrite_name(content: &str, name: &str, replacement: &str) -> Option<String> 
 /// Applies the tree and returns the un-tokenised SQL.
 pub fn render_tree(node: &SqlNode, ctx: &mut RenderCtx) -> String {
     let mut root = RootSink { buf: String::new() };
-    render_node(node, ctx, &mut root, "");
+    render_node(node, ctx, &mut root, "", 0);
     strip_blank_lines(root.buf.trim())
+}
+
+/// How deep the elements of `node` nest, measured with an explicit stack so
+/// the measurement itself cannot overflow.
+///
+/// [`collect_conditions`] and [`render_tree`] both recurse over the same tree,
+/// and they run before [`render_node`]'s own guard could fire, so the caller
+/// checks the tree once with this instead of relying on a single recursive
+/// site (E-03). Element nesting — the body of an `<if>`/`<trim>`/`<foreach>`/
+/// `<choose>` branch — is what counts; siblings are all at their parent's
+/// depth.
+pub fn nest_depth(node: &SqlNode) -> usize {
+    let mut deepest = 0usize;
+    let mut stack: Vec<(&SqlNode, usize)> = vec![(node, 0)];
+    while let Some((current, depth)) = stack.pop() {
+        deepest = deepest.max(depth);
+        match current {
+            SqlNode::Mixed(children) => {
+                for child in children {
+                    stack.push((child, depth));
+                }
+            }
+            SqlNode::If { contents, .. } => stack.push((contents, depth + 1)),
+            SqlNode::Trim(trim) => stack.push((&trim.contents, depth + 1)),
+            SqlNode::Foreach(foreach) => stack.push((&foreach.contents, depth + 1)),
+            SqlNode::Choose { whens, otherwise } => {
+                for (_, contents) in whens {
+                    stack.push((contents, depth + 1));
+                }
+                if let Some(default) = otherwise {
+                    stack.push((default, depth + 1));
+                }
+            }
+            SqlNode::StaticText(_)
+            | SqlNode::Text(_)
+            | SqlNode::Bind { .. }
+            | SqlNode::SelectKey => {}
+        }
+    }
+    deepest
 }
 
 /// Where the line scanner is when it reaches a newline.
@@ -354,30 +410,46 @@ fn child_path(path: &str, segment: &str) -> String {
     }
 }
 
-fn render_node(node: &SqlNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &str) {
+fn render_node(node: &SqlNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &str, depth: usize) {
+    // Refuse *before* recursing: a native stack overflow cannot be caught
+    // (`panic = "abort"` in release), so running out of depth has to be a
+    // rendered reason, not a crashed process (E-03).
+    if depth > MAX_NEST_DEPTH {
+        ctx.fail(
+            KEY_TOO_DEEP,
+            format!("element nesting deeper than {MAX_NEST_DEPTH}"),
+        );
+        return;
+    }
     match node {
         SqlNode::Mixed(children) => {
             for (index, child) in children.iter().enumerate() {
-                render_node(child, ctx, sink, &child_path(path, &index.to_string()));
+                render_node(
+                    child,
+                    ctx,
+                    sink,
+                    &child_path(path, &index.to_string()),
+                    depth,
+                );
             }
         }
         SqlNode::StaticText(text) => sink.append(text),
         SqlNode::Text(text) => render_text(text, ctx, sink),
-        SqlNode::If { test, contents } => match condition_truth(path, test, ctx) {
-            Some(true) => render_node(contents, ctx, sink, &child_path(path, "c")),
-            Some(false) => {}
-            None => {}
-        },
+        SqlNode::If { test, contents } => {
+            if condition_truth(path, test, ctx) {
+                render_node(contents, ctx, sink, &child_path(path, "c"), depth + 1);
+            }
+        }
         SqlNode::Choose { whens, otherwise } => {
             for (index, (test, contents)) in whens.iter().enumerate() {
                 let branch = child_path(path, &format!("w{index}"));
-                if condition_truth(&branch, test, ctx) == Some(true) {
-                    render_node(contents, ctx, sink, &child_path(&branch, "c"));
+                if condition_truth(&branch, test, ctx) {
+                    render_node(contents, ctx, sink, &child_path(&branch, "c"), depth + 1);
                     return;
                 }
             }
             if let Some(default) = otherwise {
-                render_node(default, ctx, sink, &child_path(path, "o"));
+                render_node(default, ctx, sink, &child_path(path, "o"), depth + 1);
             }
         }
         SqlNode::Bind { name, value } => match ognl::evaluate(value, &ctx.bindings) {
@@ -389,35 +461,60 @@ fn render_node(node: &SqlNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &
                 ctx.fail(e.message_key, e.detail);
             }
         },
+        SqlNode::SelectKey => {
+            // MyBatis 3.5.19 drops `<selectKey>` while building the statement
+            // (`XMLStatementBuilder.removeSelectKeyNodes`): it is a second
+            // statement, so it never reaches the database as part of this one.
+            // Skipping it silently would hide the loss, hence the note.
+            ctx.partial = true;
+            ctx.note(KEY_SELECT_KEY_SKIPPED, path.to_string());
+        }
         SqlNode::Trim(trim) => {
             let mut buffer = TrimSink {
                 buf: String::new(),
                 delegate: &mut *sink,
             };
-            render_node(&trim.contents, ctx, &mut buffer, &child_path(path, "c"));
+            render_node(
+                &trim.contents,
+                ctx,
+                &mut buffer,
+                &child_path(path, "c"),
+                depth + 1,
+            );
             let result = apply_trim(&buffer.buf, trim);
             buffer.delegate.append(&result);
         }
-        SqlNode::Foreach(foreach) => render_foreach(foreach, ctx, sink, &child_path(path, "c")),
+        SqlNode::Foreach(foreach) => {
+            render_foreach(foreach, ctx, sink, &child_path(path, "c"), depth + 1)
+        }
     }
 }
 
 /// The truth of one condition node: the page's switch when it set one, the
-/// expression otherwise. `None` is the fail-closed answer (unsupported OGNL).
-fn condition_truth(id: &str, test: &str, ctx: &mut RenderCtx) -> Option<bool> {
+/// expression otherwise.
+fn condition_truth(id: &str, test: &str, ctx: &mut RenderCtx) -> bool {
     if let Some(switched) = ctx.conditions.get(id) {
-        return Some(*switched);
+        return *switched;
     }
     evaluate_test(test, ctx)
 }
 
-fn evaluate_test(test: &str, ctx: &mut RenderCtx) -> Option<bool> {
+/// A `test` expression, **fail-open** (decision 1, 2026-12-01).
+///
+/// An expression the subset cannot evaluate expands as `true` and marks the
+/// render `partial` with a note. `test` only decides whether a clause is
+/// spliced in: guessing wrong adds one condition that the note names. Failing
+/// the whole statement instead (`unresolved`, no SQL) would hide the SQL the
+/// user asked for. `${…}` and `<bind>` stay fail-closed — see
+/// [`render_dollar`] — because they rewrite the SQL text itself, where a guess
+/// produces SQL that was never written.
+fn evaluate_test(test: &str, ctx: &mut RenderCtx) -> bool {
     match ognl::evaluate(test, &ctx.bindings) {
-        Ok(value) => Some(ognl::is_true(&value)),
+        Ok(value) => ognl::is_true(&value),
         Err(e) => {
-            // Fail-closed: an unsupported expression is never treated as true.
-            ctx.fail(e.message_key, format!("{test}: {}", e.detail));
-            None
+            ctx.partial = true;
+            ctx.note(KEY_OGNL_TEST_FAILED, format!("{test}: {}", e.detail));
+            true
         }
     }
 }
@@ -475,7 +572,13 @@ pub fn value_to_sql(value: &Value) -> String {
     }
 }
 
-fn render_foreach(foreach: &ForeachNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &str) {
+fn render_foreach(
+    foreach: &ForeachNode,
+    ctx: &mut RenderCtx,
+    sink: &mut dyn Sink,
+    path: &str,
+    depth: usize,
+) {
     let collection = match ctx.bindings.get(&foreach.collection_expression).cloned() {
         Some(v) => v,
         None => match ognl::evaluate(&foreach.collection_expression, &ctx.bindings) {
@@ -518,6 +621,13 @@ fn render_foreach(foreach: &ForeachNode, ctx: &mut RenderCtx, sink: &mut dyn Sin
         }
     };
     if items.is_empty() {
+        // An empty (non-null) collection contributes nothing — no `open`, no
+        // `close`, no separator — exactly like MyBatis, so `IN` is left with
+        // no values and the statement is not runnable. That is the reference
+        // behaviour; reporting it as `exact` is not (M-2). The note names the
+        // collection that came back empty.
+        ctx.partial = true;
+        ctx.note(KEY_FOREACH_EMPTY, foreach.collection_expression.clone());
         return;
     }
     if let Some(open) = &foreach.open {
@@ -554,7 +664,7 @@ fn render_foreach(foreach: &ForeachNode, ctx: &mut RenderCtx, sink: &mut dyn Sin
                 index: foreach.index.clone(),
                 unique,
             };
-            render_node(&foreach.contents, ctx, &mut filtered, path);
+            render_node(&foreach.contents, ctx, &mut filtered, path, depth);
         }
         if first {
             first = !prefixed.applied;
@@ -784,7 +894,10 @@ impl Collector {
             }
             SqlNode::Trim(trim) => self.walk(&trim.contents, &child_path(path, "c")),
             SqlNode::Foreach(foreach) => self.walk(&foreach.contents, &child_path(path, "c")),
-            SqlNode::StaticText(_) | SqlNode::Text(_) | SqlNode::Bind { .. } => {}
+            SqlNode::StaticText(_)
+            | SqlNode::Text(_)
+            | SqlNode::Bind { .. }
+            | SqlNode::SelectKey => {}
         }
     }
 
@@ -853,7 +966,7 @@ fn count_parameters(node: &SqlNode) -> usize {
                 .sum::<usize>()
                 + otherwise.as_deref().map(count_parameters).unwrap_or(0)
         }
-        SqlNode::Bind { .. } => 0,
+        SqlNode::Bind { .. } | SqlNode::SelectKey => 0,
     }
 }
 
@@ -1035,18 +1148,24 @@ mod tests {
 
     #[test]
     fn foreach_empty_or_null_collection_emits_nothing() {
+        // M-2: an empty collection still contributes no `open`/`close`, but the
+        // render is no longer reported as `exact` — the statement lost its `IN`
+        // list and the note names the collection.
         let (sql, _, ctx) = render(
             "<foreach collection=\"list\" open=\"(\" close=\")\">#{x}</foreach>",
             json!({"list": []}),
         );
         assert_eq!(sql, "");
-        assert!(!ctx.partial);
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_FOREACH_EMPTY);
+        assert_eq!(ctx.notes[0].detail, "list");
         let (sql, _, ctx) = render(
             "<foreach collection=\"list\" open=\"(\" close=\")\" item=\"x\">#{x}</foreach>",
             json!({}),
         );
         assert_eq!(sql, "");
         assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_FOREACH_NULL);
     }
 
     #[test]
@@ -1113,20 +1232,131 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_test_expression_is_unresolved_not_true() {
-        let (_, _, ctx) = render(
-            "<if test=\"@java.lang.Math@max(1,2) &gt; 0\">A</if>",
+    fn an_unevaluable_test_expands_as_true_and_marks_partial() {
+        // Decision 1: `test` is fail-open. The statement still renders, the
+        // render is `partial`, and the note carries the expression.
+        let (sql, _, ctx) = render(
+            "<if test=\"@java.lang.Math@max(1,2) &gt; 0\">WHERE 1 = 1</if>",
             json!({}),
         );
-        let (key, _) = ctx.unresolved.expect("must be unresolved");
-        assert_eq!(key, ognl::KEY_UNSUPPORTED);
+        assert_eq!(sql, "WHERE 1 = 1");
+        assert!(ctx.unresolved.is_none(), "test must not fail the statement");
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_OGNL_TEST_FAILED);
+        assert!(
+            ctx.notes[0].detail.contains("@java.lang.Math@max"),
+            "{}",
+            ctx.notes[0].detail
+        );
     }
 
     #[test]
-    fn unsupported_dollar_expression_is_unresolved() {
-        let (_, _, ctx) = render("SELECT ${list.contains(1)}", json!({"list": [1]}));
+    fn an_unevaluable_test_inside_choose_expands_the_branch() {
+        let (sql, _, ctx) = render(
+            "<choose><when test=\"@c.X@V == 1\">A</when><otherwise>B</otherwise></choose>",
+            json!({}),
+        );
+        assert_eq!(sql, "A");
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_OGNL_TEST_FAILED);
+    }
+
+    #[test]
+    fn an_unevaluable_dollar_expression_stays_fail_closed() {
+        // `${}` rewrites the SQL text itself, so a guess would produce SQL
+        // nobody wrote: still `unresolved`, still no SQL.
+        let (sql, _, ctx) = render("SELECT ${name.trim()} FROM t", json!({"name": "Ada"}));
+        assert_eq!(
+            sql, "SELECT  FROM t",
+            "the token is emptied, the rest is not"
+        );
         let (key, _) = ctx.unresolved.expect("must be unresolved");
         assert_eq!(key, ognl::KEY_UNSUPPORTED);
+        assert!(
+            !ctx.partial,
+            "the fail-closed path does not degrade to partial"
+        );
+    }
+
+    #[test]
+    fn an_unevaluable_bind_stays_fail_closed() {
+        let (_, _, ctx) = render(
+            "<bind name=\"p\" value=\"@c.X@V\"/><if test=\"p != null\">A</if>",
+            json!({}),
+        );
+        let (key, _) = ctx.unresolved.expect("bind keeps fail-closed");
+        assert_eq!(key, ognl::KEY_UNSUPPORTED);
+    }
+
+    // E-03: nesting guard --------------------------------------------------
+
+    /// `count` `<if>`s, one inside the next, around `SELECT 1`.
+    fn nested_ifs(count: usize) -> String {
+        let mut body = String::new();
+        for _ in 0..count {
+            body.push_str("<if test=\"a != null\">");
+        }
+        body.push_str("SELECT 1");
+        for _ in 0..count {
+            body.push_str("</if>");
+        }
+        body
+    }
+
+    #[test]
+    fn nesting_at_the_limit_still_renders() {
+        let body = nested_ifs(MAX_NEST_DEPTH);
+        let node = tree(&body);
+        assert_eq!(nest_depth(&node), MAX_NEST_DEPTH);
+        let mut ctx = RenderCtx::new(&json!({"a": 1}));
+        let sql = render_tree(&node, &mut ctx);
+        assert_eq!(sql, "SELECT 1");
+        assert!(ctx.unresolved.is_none());
+        assert!(!ctx.partial);
+    }
+
+    #[test]
+    fn nesting_one_past_the_limit_is_unresolved_without_recursing() {
+        let body = nested_ifs(MAX_NEST_DEPTH + 1);
+        let node = tree(&body);
+        assert_eq!(nest_depth(&node), MAX_NEST_DEPTH + 1);
+        let mut ctx = RenderCtx::new(&json!({"a": 1}));
+        let sql = render_tree(&node, &mut ctx);
+        assert_eq!(sql, "");
+        let (key, detail) = ctx.unresolved.expect("must be unresolved");
+        assert_eq!(key, KEY_TOO_DEEP);
+        assert!(detail.contains(&MAX_NEST_DEPTH.to_string()), "{detail}");
+    }
+
+    #[test]
+    fn the_whole_render_refuses_a_tree_past_the_limit() {
+        // The entry point a caller with arbitrary XML reaches (MCP
+        // `sqlv_render_sql`, the paste box): the guard has to fire before the
+        // condition collection pass recurses.
+        let xml = format!(
+            "<mapper namespace=\"n\"><select id=\"s\">{}</select></mapper>",
+            nested_ifs(MAX_NEST_DEPTH + 1)
+        );
+        let out = crate::core::xml::render_statement(&xml, "s", &json!({"a": 1}));
+        assert_eq!(out.confidence, crate::core::xml::Confidence::Unresolved);
+        assert_eq!(out.sql, "");
+        assert!(out.message_keys.iter().any(|k| k == KEY_TOO_DEEP));
+    }
+
+    // C-08: `<selectKey>` ---------------------------------------------------
+
+    #[test]
+    fn select_key_is_skipped_with_a_note() {
+        let (sql, values, ctx) = render(
+            "<selectKey order=\"BEFORE\" keyProperty=\"id\" resultType=\"long\">SELECT seq.nextval FROM dual</selectKey>\
+             INSERT INTO t (name) VALUES (#{name})",
+            json!({"name": "Ada"}),
+        );
+        assert_eq!(sql, "INSERT INTO t (name) VALUES (?)");
+        assert_eq!(values, vec![json!("Ada")]);
+        assert!(ctx.unresolved.is_none(), "must stay renderable");
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_SELECT_KEY_SKIPPED);
     }
 
     #[test]
@@ -1276,9 +1506,10 @@ mod tests {
         let body = "\n    SELECT * FROM t WHERE 1 = 1\n    <if test=\"ids != null\">\n      AND id IN\n      <foreach collection=\"ids\" item=\"id\" open=\"(\" separator=\",\" close=\")\">\n        #{id}\n      </foreach>\n    </if>\n    order by id\n  ";
         let (sql, _, ctx) = render(body, json!({"ids": []}));
         assert!(
-            !ctx.partial,
-            "an empty (not null) collection is not partial"
+            ctx.partial,
+            "an empty collection drops the IN list, so the render is partial (M-2)"
         );
+        assert_eq!(ctx.notes[0].message_key, KEY_FOREACH_EMPTY);
         let lines: Vec<&str> = sql.lines().collect();
         assert_eq!(lines.len(), 3, "no blank line survives: {sql:?}");
         assert_eq!(lines[1].trim(), "AND id IN");

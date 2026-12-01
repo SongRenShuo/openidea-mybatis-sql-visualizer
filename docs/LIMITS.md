@@ -263,3 +263,14 @@
    `log.shardingSphereEnabled` 这个开关仍然在。开了它不会有任何变化——那段日志会被当成未识别行，
    面板显示为 `unparsed`。替代做法：先把 `Logic SQL:` / `Actual SQL:` 任一段单独粘进
    「日志转 SQL」页签（单段形态能当普通 SQL 还原），或直接 `sqlv_render_sql` 渲染语句文本。
+30. **`<selectKey>` 不出现在预览 SQL 里——这是有意偏离原版**（2026-12-01，计划 §七 决策 6）。
+   MyBatis 3.5.19 在构建语句时就把 `<selectKey>` 摘掉：它是一次**独立**的往返（insert 前取序列，
+   或 insert 后取自增主键），数据库收到的这条语句里没有它。本版按 MyBatis 行为剔除，insert 照常
+   渲染出 SQL，另给一条 `xml.select_key.skipped` 说明「这里少了一次额外查询」并降 `partial`；
+   IntelliJ 版会把它当未知标签直接报错（不出 SQL）。预览的承诺是「数据库会收到什么」，所以这里
+   选择比原版更贴 MyBatis——**这是有意偏离，不是遗漏**。
+31. **OGNL 静态引用 `@类@字段` / `@类@方法` 不支持**：`test="@com.x.Const@ENABLED"` 这类写法在
+   `test` 里按「求值失败」展开为成立（`partial` + `ognl.test.unresolved`），在 `${…}` / `<bind>` 里
+   直接 `unresolved`（`ognl.unsupported`）。原因是平台没有「这个常量类里那个字段等于什么」的来源：
+   没有 PSI/类型解析，也没有编译期常量表，猜一个值等于在 SQL 里写一个不存在的常量。替代做法：把
+   要比的值作为参数传进预览（`params` 里给该键），或在 `test` 里直接写条件。

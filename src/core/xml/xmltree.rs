@@ -60,10 +60,28 @@ impl Element {
     }
 }
 
+/// Deepest element nesting the parser will build.
+///
+/// The parser recurses once per element, and so does everything downstream of
+/// it (the script builder, `include` expansion, `Clone`, `Drop`, the render
+/// walk), so a document that nests this deep exhausts the native stack — which
+/// is not a panic and cannot be caught (`panic = "abort"` in release). Refusing
+/// here bounds every consumer at once; a mapper or sqlMap nests in single
+/// digits.
+///
+/// Deliberately looser than [`super::render::MAX_NEST_DEPTH`], which counts
+/// *statement* element nesting: a mapper that merely goes too deep is reported
+/// by the render (as `xml.too_deep`, with the limit the author can act on),
+/// while this guard only catches input no render could walk anyway.
+pub const MAX_ELEMENT_DEPTH: usize = 128;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XmlError {
     pub message: String,
     pub offset: usize,
+    /// The document was refused for nesting depth, not for malformed syntax.
+    /// Callers use it to report `xml.too_deep` instead of a parse failure.
+    pub too_deep: bool,
 }
 
 impl XmlError {
@@ -71,6 +89,15 @@ impl XmlError {
         Self {
             message: message.into(),
             offset,
+            too_deep: false,
+        }
+    }
+
+    fn nested_too_deep(limit: usize, offset: usize) -> Self {
+        Self {
+            message: format!("element nesting deeper than {limit}"),
+            offset,
+            too_deep: true,
         }
     }
 }
@@ -79,7 +106,7 @@ impl XmlError {
 pub fn parse_document(text: &str) -> Result<Element, XmlError> {
     let mut parser = Parser { text, pos: 0 };
     parser.skip_prologue()?;
-    let root = parser.parse_element()?;
+    let root = parser.parse_element(1)?;
     parser.skip_misc()?;
     Ok(root)
 }
@@ -172,7 +199,10 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_element(&mut self) -> Result<Element, XmlError> {
+    fn parse_element(&mut self, depth: usize) -> Result<Element, XmlError> {
+        if depth > MAX_ELEMENT_DEPTH {
+            return Err(XmlError::nested_too_deep(MAX_ELEMENT_DEPTH, self.pos));
+        }
         if self.eof() || self.bytes()[self.pos] != b'<' {
             return Err(XmlError::new("expected element", self.pos));
         }
@@ -292,7 +322,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if self.bytes()[self.pos] == b'<' {
-                let child = self.parse_element()?;
+                let child = self.parse_element(depth + 1)?;
                 children.push(XmlNode::Element(child));
                 continue;
             }

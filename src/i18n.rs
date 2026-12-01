@@ -2436,6 +2436,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The statement names a resultMap that no mapper document defines, so its columns cannot be mapped.",
         "语句引用的 resultMap 在所有 mapper 文档里都找不到，结果列映射不出来。检查 id，或补上这个 resultMap。",
     ),
+    // Lane L2 (W2): the `test` fail-open policy, `<selectKey>`, the nesting
+    // guard and the empty `<foreach>`.
+    (
+        "ognl.test.unresolved",
+        "This condition's expression could not be evaluated, so the branch was expanded as if it were true. The statement below may carry one more condition than the running application would add; switch the condition off in the preview to see the other shape.",
+        "这个条件的表达式没能求值，已按「成立」展开。下面的 SQL 可能比运行时多一个条件；在预览里把这个条件关掉即可看到另一种形态。",
+    ),
+    (
+        "xml.select_key.skipped",
+        "<selectKey> is not part of this statement: MyBatis sends it as a separate query before or after the insert, so it is left out of the previewed SQL.",
+        "`<selectKey>` 不属于这条语句的 SQL：MyBatis 会在 insert 前后单独发一次，所以预览结果里不含它。",
+    ),
+    (
+        "xml.too_deep",
+        "The statement nests deeper than this renderer walks, so no SQL was produced. Flatten the nested <if> / <trim> / <foreach> blocks (the limit is far above anything a mapper needs).",
+        "这条语句的嵌套层数超过了渲染器能安全展开的深度，所以没有产出 SQL。请把嵌套的 <if> / <trim> / <foreach> 拍平（上限远高于正常 mapper 的写法）。",
+    ),
+    (
+        "xml.foreach.empty",
+        "The collection this <foreach> iterates is empty, so it contributed nothing — the SQL is missing that IN list and is not runnable.",
+        "这个 `<foreach>` 的集合是空集合，因此什么也没产出——SQL 缺了这段 IN 列表，不能直接执行。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
