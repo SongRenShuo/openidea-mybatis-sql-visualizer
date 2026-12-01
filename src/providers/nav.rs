@@ -567,11 +567,9 @@ fn name_token_target(
         }
         // A statement's `id` names the interface method that runs it. Any other
         // element's `id` (`<sql>`, `<resultMap>`) has no cross-file counterpart.
-        "id" => {
-            if crate::indexer::StatementKind::from_tag(element.name).is_some() {
-                for target in method_targets(facts.namespace.as_ref(), value) {
-                    push_target(out, target);
-                }
+        "id" if crate::indexer::StatementKind::from_tag(element.name).is_some() => {
+            for target in method_targets(facts.namespace.as_ref(), value) {
+                push_target(out, target);
             }
         }
         _ => {}

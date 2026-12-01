@@ -19,6 +19,10 @@ pub const ID: &str = "render-log";
 /// What the command accepts as `arg`.
 pub const USAGE: &str = "<log path> | @<log path>";
 
+/// The setting the size assertions below pin; the lib build reads it through
+/// `settings::page_size()`, so this stays test-only to keep it from reading as
+/// dead code.
+#[cfg(test)]
 pub const PAGE_SIZE_SETTING: &str = "logs.pageSize";
 
 pub const KEY_NO_ENTRIES: &str = "render_log.no_entries";

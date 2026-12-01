@@ -77,6 +77,10 @@ pub const DEFAULT_REFRESH_MS: u64 = 250;
 /// schema declares for `render.truncateSql` (the full statement is kept in the
 /// store and copied/exported in full). The value actually in force is
 /// [`sql_display_chars`]; this constant only spells out the fallback.
+/// Only the test below reads it: production takes the value from the schema
+/// through [`sql_display_chars`], so a `const` with no reader would be dead code
+/// in the lib build (and clippy says so).
+#[cfg(test)]
 pub(super) const SQL_DISPLAY_CHARS: usize = 180;
 
 /// `render.truncateSql`: characters of one statement shown in a list.
