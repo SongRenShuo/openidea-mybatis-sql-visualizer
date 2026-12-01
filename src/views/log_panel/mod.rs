@@ -88,6 +88,10 @@ pub(super) const SQL_DISPLAY_CHARS: usize = 180;
 fn agent_health_json() -> Value {
     match crate::capture::bridge::agent_health() {
         Some(health) => json!({
+            // B-14: `weavable` is what makes "no hooks woven" readable — the
+            // agent found classes it could rewrite but rewrote none, which is a
+            // different failure from finding none at all.
+            "weavable": health.weavable,
             "woven": health.woven,
             "matched": health.matched,
             "failed": health.failed,
@@ -430,6 +434,10 @@ fn labels_base() -> Value {
         "statusAgentGate": t("view.logs.status.agent_gate"),
         "statusAgentNoHooks": t("view.logs.status.agent_no_hooks"),
         "statusAgentIdle": t("view.logs.status.agent_idle"),
+        // B-14: the diagnosis segment's counter template. `{weavable}`,
+        // `{woven}`, `{failed}`, `{matched}`, `{unmodifiable}`, `{gate}` and
+        // `{dropped}` are filled by the page from `status.agent_health`.
+        "statusHealthWhy": t("view.logs.status.health_why"),
         "totalPrefix": t("view.logs.status.total_prefix"),
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
@@ -2840,5 +2848,67 @@ mod tests {
             plugin.render("no-such-view", None, &host.invocation()),
             Err(Error::NotFound(_))
         ));
+    }
+
+    // Lane W10 / B-14: the diagnosis segment. An empty list with a live socket
+    // used to be a mystery; the segment answers it from the agent's own
+    // heartbeat counters, all seven of which have to reach the page.
+    #[test]
+    fn the_diagnosis_segment_names_every_heartbeat_counter() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        // No heartbeat in a test host: the field is null, never a zeroed body
+        // that would read as "the agent reported nothing".
+        assert_eq!(state["status"]["agent_health"], Value::Null);
+        // The wording is the host's; the page only fills the numbers in.
+        let why = state["labels"]["statusHealthWhy"]
+            .as_str()
+            .expect("the health template is pushed");
+        for placeholder in [
+            "{weavable}",
+            "{woven}",
+            "{failed}",
+            "{matched}",
+            "{unmodifiable}",
+            "{gate}",
+            "{dropped}",
+        ] {
+            assert!(why.contains(placeholder), "{placeholder} missing in {why}");
+        }
+        // The page draws the segment and reads every counter from the push.
+        assert!(PAGE.contains("id=\"statusWhy\""), "the segment exists");
+        assert!(
+            PAGE.contains("function renderHealthSegment(s)"),
+            "the segment is rendered from the heartbeat"
+        );
+        for field in [
+            "weavable",
+            "woven",
+            "failed",
+            "matched",
+            "unmodifiable",
+            "gate",
+            "dropped",
+        ] {
+            assert!(
+                PAGE.contains(&format!(".replace('{{{field}}}', String(h.{field} || 0))")),
+                "the page fills {field}"
+            );
+        }
+        // An idle channel draws no diagnosis: a list with rows needs none, and
+        // an off channel is already stated by the right-hand segment.
+        assert!(PAGE.contains("if (!h || !s.agent_connected || s.agent_events > 0) {"));
+        // `weavable` — the counter this lane added to the push — keeps its own
+        // name in the heartbeat body, so the page's template can name it.
+        let health = crate::capture::ws::AgentHealth {
+            weavable: 7,
+            woven: 3,
+            ..Default::default()
+        };
+        let raw = serde_json::to_value(health).unwrap();
+        assert_eq!(raw["weavable"], 7);
+        assert_eq!(raw["woven"], 3);
     }
 }

@@ -2658,6 +2658,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The plugin was refused the project.read capability this call needs. Grant it in Settings › Plugins, or run the call on text you paste in instead.",
         "这次调用需要的 project.read 权限被拒绝。可在「设置 › 插件」里授权，或改为把文本贴进参数里再调用。",
     ),
+    // B-14 (lane W10): the status bar's diagnosis segment. One template, filled
+    // by the page from the agent's heartbeat counters (`AgentHealth`), so an
+    // empty list with a live socket says *why* instead of staying a mystery.
+    // `{weavable}` classes the agent could rewrite, `{woven}` classes it did
+    // rewrite, `{failed}` rewrites that failed, `{matched}` hook targets hit,
+    // `{unmodifiable}` targets the class refused, `{gate}` 1 = the CONFIG
+    // watchdog stopped capture, `{dropped}` events the agent's ledger dropped.
+    (
+        "view.logs.status.health_why",
+        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · watchdog {gate} · dropped {dropped}",
+        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 看门狗 {gate} · 丢弃 {dropped}",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
