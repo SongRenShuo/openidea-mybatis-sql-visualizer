@@ -17,7 +17,7 @@ use crate::indexer;
 use super::logs::reveal;
 use super::state::{ensure_parsed, parse_options, store};
 use super::{
-    SQL_DISPLAY_CHARS, civil_from_days, format_epoch_ms, message_line, now_ms, push_state,
+    civil_from_days, format_epoch_ms, message_line, now_ms, push_state, sql_display_chars,
     truncate_chars,
 };
 
@@ -361,6 +361,8 @@ fn build_history_entries(
     keyword: &str,
 ) -> (Vec<HistoryEntry>, usize, bool) {
     let keyword = keyword.trim().to_lowercase();
+    // `render.truncateSql`: read once for the whole list, not per entry.
+    let budget = sql_display_chars();
     let mut out = Vec::new();
     let mut total = 0usize;
     for entry in &analysis.entries {
@@ -397,7 +399,7 @@ fn build_history_entries(
             source,
             location,
             sql: entry.sql.clone(),
-            summary: truncate_chars(&entry.sql, SQL_DISPLAY_CHARS),
+            summary: truncate_chars(&entry.sql, budget),
             has_sql: entry.has_sql(),
         });
     }

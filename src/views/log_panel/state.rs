@@ -17,10 +17,6 @@ use super::rows::{PanelRow, SqlType};
 use super::suppress;
 use super::tabs::{LogToSqlTab, SendToTab, SqlToJavaTab};
 
-/// `logs.pageSize` default and clamp when used as the panel buffer cap.
-const DEFAULT_BUFFER_CAP: i64 = 50;
-const MAX_BUFFER_CAP: i64 = 100_000;
-
 /// `logs.displayMode` (lane L34): how the list shows a statement.
 /// `keyword_wrap` is the default and the reference's three-line cell.
 pub(super) const DISPLAY_MODE_SETTING: &str = "logs.displayMode";
@@ -483,8 +479,12 @@ pub(super) fn slow_threshold() -> f64 {
     settings::get_i64("log.slowThresholdMs", 1000).max(0) as f64
 }
 
+/// `logs.pageSize` as the panel's buffer cap, through the accessor the capture
+/// bridge and `render-log` read too ([`settings::page_size`], clamped to
+/// 1..=20000). The panel used to clamp the same key to 1..=100 000 while the
+/// other two stopped at 5 000, so one stored value meant three answers.
 pub(super) fn buffer_cap() -> usize {
-    settings::get_i64("logs.pageSize", DEFAULT_BUFFER_CAP).clamp(1, MAX_BUFFER_CAP) as usize
+    settings::page_size()
 }
 
 /// The dedupe choice the display uses: the page's filter wins once it sent

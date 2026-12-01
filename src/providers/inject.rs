@@ -1,7 +1,8 @@
 //! SQL injections inside mapper XML (T3-3).
 //!
 //! Each SQL text node of a `<select|insert|update|delete>` or `<sql>` element
-//! becomes a `language = "sql"` range. Attribute values (`test="…"`,
+//! becomes an injection whose language is `injections.language` (default
+//! `"sql"`). Attribute values (`test="…"`,
 //! `resultMap="…"`) are never injected, and the range is trimmed to the SQL so
 //! the host colours text, not indentation.
 //!
@@ -11,6 +12,24 @@
 use openidea_plugin::language_features::{Document, Injection, Injections};
 
 pub const SETTING: &str = "injections.enabled";
+
+/// `injections.language`: the language id an injected range declares.
+pub const LANGUAGE_SETTING: &str = "injections.language";
+
+/// The documented language id, used when the key is unset, blank or not a
+/// string (a blank id would leave the range with no grammar at all).
+const DEFAULT_LANGUAGE: &str = "sql";
+
+/// The language id the injected ranges carry, read once per document.
+fn language() -> String {
+    let stored = crate::settings::get_string(LANGUAGE_SETTING, DEFAULT_LANGUAGE);
+    let trimmed = stored.trim();
+    if trimmed.is_empty() {
+        DEFAULT_LANGUAGE.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 impl Injections for crate::Main {
     fn injections(&mut self, doc: &Document) -> Vec<Injection> {
@@ -24,6 +43,8 @@ impl Injections for crate::Main {
 /// Every SQL text node of a mapper XML document, in document order.
 pub fn sql_injections(text: &str) -> Vec<Injection> {
     let mut positions = crate::indexer::scan::Positions::new(text);
+    // Read once per document: the id is the same for every range in it.
+    let language = language();
     let mut out = Vec::new();
     for region in super::sqltext::regions(text) {
         // Fragments and statements alike: both are SQL text.
@@ -31,7 +52,7 @@ pub fn sql_injections(text: &str) -> Vec<Injection> {
             let range = positions.range(start, end);
             out.push(Injection {
                 range,
-                language: "sql".to_owned(),
+                language: language.clone(),
             });
         }
     }
@@ -81,6 +102,8 @@ mod tests {
 
     #[test]
     fn every_sql_text_node_is_injected_and_nothing_else() {
+        // The language id is a setting, so these calls need a host.
+        let _host = MockHost::install();
         let injections = sql_injections(XML);
         assert!(injections.iter().all(|i| i.language == "sql"));
         let found = texts(XML, &injections);
@@ -101,6 +124,7 @@ mod tests {
 
     #[test]
     fn cdata_is_sql_text() {
+        let _host = MockHost::install();
         let xml = "<mapper namespace=\"n\"><select id=\"a\"><![CDATA[select 1 from dual]]></select></mapper>";
         let found = texts(xml, &sql_injections(xml));
         assert_eq!(found, vec!["select 1 from dual"]);
@@ -108,6 +132,7 @@ mod tests {
 
     #[test]
     fn ranges_are_utf16() {
+        let _host = MockHost::install();
         let xml = "<mapper namespace=\"n\"><select id=\"a\">select '😀'</select></mapper>";
         let injections = sql_injections(xml);
         assert_eq!(injections.len(), 1);
@@ -144,7 +169,29 @@ mod tests {
     }
 
     #[test]
+    fn injections_language_comes_from_the_setting() {
+        // Untouched: the schema default, `sql`.
+        let _host = MockHost::install();
+        assert!(sql_injections(XML).iter().all(|i| i.language == "sql"));
+
+        // A chosen grammar id reaches every range.
+        let host = MockHost::install();
+        host.set_setting(LANGUAGE_SETTING, "\"mysql\"");
+        let injections = sql_injections(XML);
+        assert!(!injections.is_empty());
+        assert!(
+            injections.iter().all(|i| i.language == "mysql"),
+            "every range carries the configured id: {injections:?}"
+        );
+
+        // A blank id is no grammar at all, so the documented default stands.
+        host.set_setting(LANGUAGE_SETTING, "\"   \"");
+        assert!(sql_injections(XML).iter().all(|i| i.language == "sql"));
+    }
+
+    #[test]
     fn a_non_mapper_xml_injects_nothing() {
+        let _host = MockHost::install();
         assert!(sql_injections("<beans><select id=\"x\">select 1</select></beans>").is_empty());
     }
 }

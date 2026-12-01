@@ -73,9 +73,20 @@ pub const VIEW_ID: &str = "sqlv-logs";
 
 /// Default refresh interval for pushed rows (also the parse throttle window).
 pub const DEFAULT_REFRESH_MS: u64 = 250;
-/// SQL displayed before truncation (the full statement is kept in the store and
-/// copied/exported in full).
+/// The default SQL characters shown before truncation — the value the settings
+/// schema declares for `render.truncateSql` (the full statement is kept in the
+/// store and copied/exported in full). The value actually in force is
+/// [`sql_display_chars`]; this constant only spells out the fallback.
 pub(super) const SQL_DISPLAY_CHARS: usize = 180;
+
+/// `render.truncateSql`: characters of one statement shown in a list.
+///
+/// Read once per push (and once per history build) rather than per row, so a
+/// long buffer does not make one host call per statement. The clamp and the
+/// default live in `settings::truncate_chars`.
+pub(super) fn sql_display_chars() -> usize {
+    settings::truncate_chars()
+}
 
 // ---------------------------------------------------------------------------
 // State push
@@ -167,6 +178,11 @@ fn build_state() -> Value {
         shown.iter().map(|row| xml_target(row, &xml)).collect()
     };
 
+    // `render.truncateSql`: one character budget for the whole list, read once
+    // per push. It is applied after the display mode has prepared the text, so
+    // the cap is the same in every mode.
+    let display_budget = sql_display_chars();
+
     let rows_json: Vec<Value> = shown
         .iter()
         .enumerate()
@@ -178,6 +194,7 @@ fn build_state() -> Value {
             // statement stays in the store — copy, export and the row actions
             // never read this field.
             let (sql_text, sql_tail) = cached_list_display_sql(&row.sql, display, &list_dialect);
+            let sql_text = truncate_chars(&sql_text, display_budget);
             json!({
                 "line": row.line_no,
                 "seq": start + index + 1,
@@ -1450,6 +1467,40 @@ mod tests {
         assert_eq!(state["rows"].as_array().unwrap().len(), 2, "capped to 2");
         assert_eq!(state["counts"]["total"], 10);
         assert_eq!(state["counts"]["truncated"], true);
+    }
+
+    /// The buffer cap is `settings::page_size` — the same read `render-log` and
+    /// the capture bridge use, so the schema's 20000 maximum survives intact.
+    #[test]
+    fn the_buffer_cap_is_the_shared_page_size() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "20000");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["cap"], 20000);
+    }
+
+    #[test]
+    fn truncate_sql_setting_caps_the_list() {
+        let (host, _guard) = test_host();
+        // With the key untouched the panel shows the schema's default, which is
+        // the constant kept beside `sql_display_chars`.
+        assert_eq!(sql_display_chars(), SQL_DISPLAY_CHARS);
+        host.set_setting("render.truncateSql", "40");
+        let long = format!("SELECT {} FROM users", "c, ".repeat(80));
+        set_log_text(&format!(
+            "==>  Preparing: {long}\n==> Parameters: 1(Long)\n"
+        ));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let sql = state["rows"][0]["sql"].as_str().expect("a row's sql");
+        assert_eq!(
+            sql.chars().count(),
+            40,
+            "the list is clipped to render.truncateSql: {sql}"
+        );
+        assert!(sql.ends_with('…'), "the clipped text says so: {sql}");
     }
 
     #[test]
