@@ -464,11 +464,11 @@
   "Java 可执行文件": "Java 可执行文件",
   "降级前的引擎重启次数": "降级前的引擎重启次数",
   "Reads the project's mapper XML and source files to render and check SQL. It never writes.": "读取工程内的 mapper XML 与源码来渲染和检查 SQL，从不写入工程文件。",
-  "Wakes the log panel on incoming capture frames and file changes, instead of polling on a timer.": "在捕获帧到达与文件变化时唤醒日志面板，而不是靠定时轮询。",
+  "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused.": "在捕获帧到达与文件变化时唤醒日志面板，而不是靠定时轮询。",
   "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree.": "把 SQL 历史页签的快照存在插件自己的存储里：每个工程最多 10 个文件、每个 512 KB，不写入你的源码树。",
   "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons.": "点复制或导出时，把渲染好的 SQL 与日志列表写进剪贴板；拒绝只会让这两个按钮不可用。",
   "Pastes log text from the clipboard into the log-to-SQL tab. Refusing it leaves the paste-into-the-box path working.": "从剪贴板读取日志文本，填进「日志转 SQL」页签；拒绝仍可手动粘贴到输入框。",
-  "Starts the pinned, self-contained engine jar to render MyBatis-Plus Wrapper chains and wrap EXPLAIN statements. Refusing it degrades those to text mode; everything else keeps working.": "启动钉死版本、自包含的引擎 jar，用来渲染 MyBatis-Plus Wrapper 链和包装 EXPLAIN 语句；拒绝则这两项降级为纯文本，其余功能照常。",
+  "Starts the pinned, self-contained engine jar to run a read-only EXPLAIN for a statement you choose. Refusing it turns EXPLAIN into a structured 'unavailable' note; rendering, checking and generation keep working without the engine.": "启动钉死版本、自包含的引擎 jar，对你选中的语句跑一次只读 EXPLAIN；拒绝则 EXPLAIN 降级为结构化的「不可用」说明，渲染、检查与生成不依赖引擎照常工作。",
   "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working.": "作为客户端，连接本机 Java agent 的回环捕获端口；拒绝仍可用日志文件路径。",
   "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working.": "`preview-sql` 不带参数运行时，读取当前编辑器的选区；拒绝仍可带参数使用。",
   "See the exact SQL the database will receive without starting the app: mapper XML, annotation SQL, iBatis, MyBatis-Plus and MPJ Wrapper chains rendered with parameters filled in, plus jumps, hover preview, log capture and 12 read-only MCP tools.": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL：mapper XML、注解 SQL、iBatis、MyBatis-Plus 与 MPJ 的 Wrapper 链都能还原并回填参数，带跳转、悬停预览、日志捕获与 12 个只读 MCP 工具。"

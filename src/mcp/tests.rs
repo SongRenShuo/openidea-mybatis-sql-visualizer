@@ -168,6 +168,84 @@ fn dispatch_routes_every_declared_tool() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The gate degrades instead of panicking when Settings cannot be read
+// ---------------------------------------------------------------------------
+
+/// Every test above calls [`call_tool`] with no `MockHost` installed, so the
+/// gate, the masker and the audit trail all run against a host that is not
+/// there. They must fall back to the settings schema's defaults — enabled, no
+/// disabled names, no masking — instead of failing the call: a tool that only
+/// works when the IDE is present cannot be tested, and installing a mock in
+/// every case would hide the question rather than answer it.
+#[test]
+fn settings_readers_degrade_to_enabled_when_no_host_is_installed() {
+    assert!(super::mcp_enabled(), "unreadable mcp.enabled means enabled");
+    assert!(
+        super::disabled_tools().is_empty(),
+        "unreadable mcp.disabledTools means nothing is disabled"
+    );
+    assert!(
+        !super::mask_enabled(),
+        "unreadable mask switches mean no masking"
+    );
+    // …and the whole pipeline (gate → handler → audit) still answers.
+    let response = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["data"]["class"], "QUERY");
+}
+
+#[test]
+fn the_switch_refuses_a_call_and_still_lists_the_tool() {
+    // The one case that *is* about Settings installs the mock on purpose.
+    let host = openidea_plugin::mock::MockHost::install();
+    host.set_setting("mcp.enabled", "false");
+    let response = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
+    assert_eq!(response["ok"], false, "{response}");
+    assert_eq!(response["error"]["code"], "mcp_disabled");
+    assert_eq!(response["error"]["message_key"], "mcp.error.disabled");
+    assert_eq!(response["confidence"], "unresolved");
+    // This build cannot hide the tool (docs/upstream/T8-4): the host still
+    // lists the declared twelve, and the refusal is the enforcement. So the
+    // manifest stays at twelve while "what will answer" is empty.
+    assert_eq!(TOOLS.len(), 12);
+    assert!(super::exposed_tools().is_empty());
+}
+
+#[test]
+fn a_named_tool_is_refused_and_the_others_still_answer() {
+    let host = openidea_plugin::mock::MockHost::install();
+    host.set_setting("mcp.disabledTools", "\"sqlv_check_sql, sqlv_explain\"");
+    let refused = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
+    assert_eq!(refused["error"]["code"], "tool_disabled", "{refused}");
+    assert_eq!(refused["error"]["message_key"], "mcp.error.tool_disabled");
+    assert!(
+        refused["error"]["detail"]["tool"] == "sqlv_check_sql",
+        "{refused}"
+    );
+    let allowed = call("sqlv_crud_sql", minimal_args("sqlv_crud_sql"));
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    let exposed: Vec<&str> = super::exposed_tools()
+        .iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(
+        !exposed.contains(&"sqlv_check_sql"),
+        "the disabled name is not exposed: {exposed:?}"
+    );
+}
+
+#[test]
+fn a_refused_call_is_still_audited() {
+    let host = openidea_plugin::mock::MockHost::install();
+    host.set_setting("mcp.enabled", "false");
+    let _ = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
+    let records = super::audit::recent(5);
+    assert_eq!(records.len(), 1, "a refusal is a record too");
+    assert_eq!(records[0].tool, "sqlv_check_sql");
+    assert!(records[0].unresolved, "a refusal is unresolved");
+}
+
 #[test]
 fn unknown_tool_is_a_structured_error() {
     let response = call("sqlv_nope", json!({}));

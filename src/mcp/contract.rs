@@ -29,6 +29,31 @@ pub(crate) const CODE_GENERATION_FAILED: &str = "generation_failed";
 pub(crate) const KEY_INVALID_ARGUMENTS: &str = "mcp.error.invalid_arguments";
 pub(crate) const KEY_UNKNOWN_TOOL: &str = "mcp.error.unknown_tool";
 
+// ---- gate and project access (裁决 3 / D-13) ------------------------------
+
+/// `mcp.enabled` is off: the whole surface is refused.
+pub(crate) const CODE_DISABLED: &str = "mcp_disabled";
+pub(crate) const KEY_DISABLED: &str = "mcp.error.disabled";
+
+/// The tool is named in `mcp.disabledTools`.
+pub(crate) const CODE_TOOL_DISABLED: &str = "tool_disabled";
+pub(crate) const KEY_TOOL_DISABLED: &str = "mcp.error.tool_disabled";
+
+/// The call needs the invoking window's project and there is none.
+pub(crate) const CODE_NO_PROJECT: &str = "no_project";
+pub(crate) const KEY_NO_PROJECT: &str = "mcp.error.no_project";
+
+/// A `file_path` argument could not be read through the project.
+pub(crate) const CODE_FILE_UNREADABLE: &str = "file_unreadable";
+pub(crate) const KEY_FILE_UNREADABLE: &str = "mcp.error.file_unreadable";
+
+/// A `file_path` argument left the project (`..` or an outside absolute path).
+pub(crate) const CODE_PATH_REJECTED: &str = "path_rejected";
+pub(crate) const KEY_PATH_REJECTED: &str = "mcp.error.path_rejected";
+
+/// The project read refused a capability (`project.read`).
+pub(crate) const KEY_DENIED: &str = "mcp.error.denied";
+
 /// One declared tool. `schema_path` is package-relative and is what
 /// `plugin.toml` lists as `inputSchema`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

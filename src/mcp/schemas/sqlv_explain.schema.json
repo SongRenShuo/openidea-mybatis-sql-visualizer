@@ -1,17 +1,94 @@
 {
   "title": "sqlv_explain",
   "type": "object",
-  "description": "Format an EXPLAIN result supplied by the caller as a tree or table. This tool does not execute SQL; without a result it returns unresolved.",
+  "description": "Format an EXPLAIN result as a tree or table, or produce one. With execute=true the statement is sent to the connection in `connection` and a read-only EXPLAIN is run through the bundled engine: only one SELECT / WITH / VALUES / TABLE statement is accepted, and anything else is refused before a process starts. Without `result` and without execute the tool returns unresolved.",
   "additionalProperties": false,
   "properties": {
     "result": {
       "type": ["object", "array", "null"],
-      "description": "EXPLAIN output already obtained by the caller (MySQL tabular rows or a nested plan object)."
+      "description": "EXPLAIN output the caller already obtained (MySQL tabular rows or a nested plan object), formatted instead of executed. Mutually exclusive with execute."
     },
     "format": {
       "type": "string",
-      "description": "Output layout.",
+      "description": "Output layout for a supplied result, and the label reported with an executed plan.",
       "enum": ["table", "tree"]
+    },
+    "execute": {
+      "type": "boolean",
+      "description": "Run a read-only EXPLAIN through the bundled engine instead of formatting a supplied result. Needs sql and connection. Without a usable engine the result is unresolved (engine.explain.unavailable), never a fabricated plan."
+    },
+    "sql": {
+      "type": "string",
+      "description": "The statement to explain (execute=true only). Exactly one statement, starting with SELECT, WITH, VALUES or TABLE; an EXPLAIN prefix is accepted and stripped, and a write, DDL or second statement is refused.",
+      "minLength": 1
+    },
+    "dialect": {
+      "type": "string",
+      "description": "Dialect label for the plan (MySQL when absent): MySQL, PostgreSQL, MariaDB, Oracle, SQL Server. It also picks the JDBC URL shape when the connection is given as host + database."
+    },
+    "connection": {
+      "type": "object",
+      "description": "Where to run the plan (execute=true only). Give either url, or host + database (and optionally port); a half-filled host/port set is refused instead of guessed. Credentials never echo back in the result.",
+      "additionalProperties": false,
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Full JDBC URL (jdbc:mysql://db:3306/app). Required for dialects whose URL shape cannot be built from host and database (Oracle, SQL Server)."
+        },
+        "host": {
+          "type": "string",
+          "description": "Database host, used to build the JDBC URL when url is absent."
+        },
+        "port": {
+          "type": "integer",
+          "description": "Database port; the dialect's default when absent.",
+          "minimum": 1,
+          "maximum": 65535
+        },
+        "database": {
+          "type": "string",
+          "description": "Database (schema) name, used to build the JDBC URL when url is absent."
+        },
+        "user": {
+          "type": "string",
+          "description": "Database user the EXPLAIN connects as."
+        },
+        "password": {
+          "type": "string",
+          "description": "Password for that user. It is redacted from every diagnostic, the audit trail and the result."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "description": "Budget for the whole EXPLAIN, in milliseconds (default 5000, clamped to 500..600000).",
+          "minimum": 500,
+          "maximum": 600000
+        }
+      }
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "execute": { "const": true } },
+        "required": ["execute"]
+      },
+      "then": {
+        "required": ["sql", "connection"],
+        "not": { "required": ["result"] }
+      }
+    },
+    {
+      "if": {
+        "not": {
+          "properties": { "execute": { "const": true } },
+          "required": ["execute"]
+        }
+      },
+      "then": {
+        "not": {
+          "anyOf": [{ "required": ["sql"] }, { "required": ["connection"] }]
+        }
+      }
+    }
+  ]
 }
