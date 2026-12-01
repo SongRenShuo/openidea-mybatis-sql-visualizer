@@ -1579,7 +1579,7 @@ pub fn render_dialog() -> View {
 /// The close arrives as an `Other` event of kind `closed` (the SDK's
 /// [`ViewEvent::closed`] is the predicate), because it is newer than the SDK's
 /// enum variants.
-pub fn handle_dialog_event(event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
+pub fn handle_dialog_event(event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
     if let ViewEvent::Message(text) = &event {
         let message: Value =
             serde_json::from_str(text).map_err(|error| Error::Invalid(error.to_string()))?;
@@ -1588,7 +1588,7 @@ pub fn handle_dialog_event(event: ViewEvent, _ctx: &Invocation) -> Result<(), Er
             .and_then(Value::as_str)
             .unwrap_or_default();
         if op.starts_with("preview") {
-            handle_preview_message(&message)?;
+            handle_preview_message_with(&message, Some(ctx))?;
         }
         return push_dialog();
     }
@@ -1635,7 +1635,14 @@ fn labels(confidence: &str, show_confidence: bool) -> Value {
         // SQL / Format / Display mode / Explain / Refresh, with Export and
         // Rollback folded into "More".
         "explain": t("view.workbench.action.explain"),
-        "explainNote": t("view.workbench.execute.note"),
+        "explainNote": t("view.workbench.explain.note"),
+        // B-01: the "more" fold's AI-context pair and its blast-radius entry.
+        "aiContext": t("view.workbench.action.ai_context"),
+        "aiContextNote": t("view.workbench.ai_context.note"),
+        "aiContextIds": t("view.workbench.action.ai_context_ids"),
+        "aiContextIdsNote": t("view.workbench.ai_context.note_idents"),
+        "dmlImpact": t("view.workbench.action.dml_impact"),
+        "dmlImpactNote": t("view.workbench.dml_impact.note"),
         "refresh": t("view.workbench.action.refresh"),
         "more": t("view.workbench.action.more"),
         "moreNote": t("view.workbench.more.note"),
@@ -1727,7 +1734,18 @@ fn labels(confidence: &str, show_confidence: bool) -> Value {
 ///
 /// The log panel pushes its state right after, so this only updates the store:
 /// the model, the status line and the input-replacement flag.
+///
+/// The one op that reaches a command (`explain`) needs the invocation the view
+/// event carried; the panel's path passes it through
+/// [`handle_preview_message_with`], and this entry is that path with none (the
+/// page a caller mounts outside a view event, and the tests that drive one op
+/// at a time).
 pub fn handle_preview_message(message: &Value) -> Result<(), Error> {
+    handle_preview_message_with(message, None)
+}
+
+/// [`handle_preview_message`] with the view event's invocation.
+pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) -> Result<(), Error> {
     let op = message.get("op").and_then(Value::as_str).unwrap_or("");
     // The page prefixes every op (`preview-render` …) so the log panel can
     // route it without colliding with its own `clear` / `export` / `copy`.
@@ -1842,6 +1860,18 @@ pub fn handle_preview_message(message: &Value) -> Result<(), Error> {
         // Lane L44: "分享" degrades to a local copy — this plugin never sends
         // anything over the network, and the clipboard is the whole share path.
         "share" => share_sql()?,
+        // B-02: "执行计划" — the same report the `explain` command gives,
+        // produced by that command (read-only gate → engine probe → what a
+        // plan still needs) and written to Output; the status line restates
+        // which of the three happened, and never invents a plan.
+        "explain" => explain_state(ctx)?,
+        // B-01: "AI 上下文" / "AI 上下文（含 ID）" — a structured block of what
+        // the page already knows, on the clipboard.
+        "ai-context" => copy_ai_context(message)?,
+        // B-01: "预估影响面" — the statement's class and its write-safety
+        // findings from `core::perf`, never a row count (that needs a query,
+        // and this plugin runs none).
+        "dml-impact" => dml_impact_state()?,
         // Parameter rebinding (lane L27): the page sends the edited values; the
         // host renders each as a SQL literal and substitutes them into the
         // model's SQL through the core log placeholder scanner.
@@ -2239,6 +2269,226 @@ fn share_sql() -> Result<(), Error> {
     host::copy_to_clipboard(&current.copy_text())?;
     set_status(t("view.workbench.status.shared"), false);
     Ok(())
+}
+
+/// `explain` (B-02): the preview toolbar's 执行计划 entry.
+///
+/// The report is `commands::explain::run`'s and not a second implementation:
+/// the same read-only gate, the same engine probe (which re-verifies the pinned
+/// jar without spawning a JVM) and the same connection note Find Action gets,
+/// written to the plugin's Output channel.
+///
+/// That channel is write-only for a plugin (`host::output_*` has no read), so
+/// the status line cannot quote the report back. It therefore restates which of
+/// the three outcomes the command reached — refused / engine unavailable /
+/// report written — from the same building blocks the command uses
+/// ([`crate::execute::explain::validate_live_sql`],
+/// [`crate::sidecar::resolve_engine_path`]), so the two readings cannot
+/// disagree. No plan text is ever synthesised here: this build has no
+/// connection setting, so the command never fetches one either.
+fn explain_state(ctx: Option<&Invocation>) -> Result<(), Error> {
+    let current = model();
+    let sql = if current.has_sql() {
+        current.sql.clone()
+    } else {
+        current.raw.clone()
+    };
+    if sql.trim().is_empty() {
+        set_status(t("view.workbench.status.explain_empty"), false);
+        return Ok(());
+    }
+    let Some(ctx) = ctx else {
+        set_status(t("view.workbench.status.explain_no_window"), false);
+        return Ok(());
+    };
+    // The command is authoritative: it writes the full report (and its usage
+    // error, if the statement could not be handed over) to Output.
+    crate::commands::explain::run(ctx, Some(&sql))?;
+    set_status(explain_status(&sql), false);
+    Ok(())
+}
+
+/// What [`explain_state`] shows: the command's three outcomes in one line, each
+/// with the key a reader can act on.
+fn explain_status(sql: &str) -> String {
+    // 1. The gate. A refused statement never starts an engine.
+    if let Err(refusal) = crate::execute::explain::validate_live_sql(sql) {
+        return format!(
+            "{}: [{}] {}",
+            t("view.workbench.status.explain_refused"),
+            refusal.message_key,
+            t(refusal.message_key)
+        );
+    }
+    // 2. Can the engine run at all? Resolving verifies the pinned digest and
+    //    spawns nothing — the same probe the report describes.
+    match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
+        Ok(_) => format!(
+            "{} {}",
+            t("view.workbench.status.explain_written"),
+            t("view.workbench.status.explain_no_connection")
+        ),
+        Err(reason) => format!(
+            "[{}] {} · [{}] {} · {}",
+            crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE,
+            t(crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE),
+            reason.message_key(),
+            t(reason.message_key()),
+            t("view.workbench.status.explain_written")
+        ),
+    }
+}
+
+/// `ai-context` (B-01): "复制为 AI 上下文" / "（含表列名）".
+///
+/// Nothing leaves the machine: the packaged page has no network and this build
+/// declares no network capability, so the clipboard is the whole channel.
+fn copy_ai_context(message: &Value) -> Result<(), Error> {
+    let idents = message
+        .get("idents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.ai_context_empty"), false);
+        return Ok(());
+    }
+    host::copy_to_clipboard(&ai_context_text(&current, idents))?;
+    set_status(
+        t(if idents {
+            "view.workbench.status.ai_context_copied_idents"
+        } else {
+            "view.workbench.status.ai_context_copied"
+        }),
+        false,
+    );
+    Ok(())
+}
+
+/// The structured block "AI 上下文" puts on the clipboard.
+///
+/// The statement, its dialect, kind, confidence and bound parameters are always
+/// there — that is what makes the text usable. `idents` adds the identifier
+/// metadata (table, statement id, source, the column list and the `<if>` /
+/// `<when>` expressions); without it those lines are left out, so the block can
+/// be pasted where they should not be seen.
+fn ai_context_text(current: &WorkbenchModel, idents: bool) -> String {
+    let mut lines = vec![
+        "-- mybatis-sql preview context".to_string(),
+        format!("dialect: {}", current.dialect),
+        format!(
+            "kind: {}",
+            if current.kind.is_empty() {
+                "unknown"
+            } else {
+                current.kind.as_str()
+            }
+        ),
+        format!(
+            "confidence: {}",
+            if current.confidence.is_empty() {
+                "unknown"
+            } else {
+                current.confidence.as_str()
+            }
+        ),
+    ];
+    if idents {
+        if !current.table.is_empty() {
+            lines.push(format!("table: {}", current.table));
+        }
+        if !current.statement.is_empty() {
+            lines.push(format!("statement: {}", current.statement));
+        }
+        if !current.source.is_empty() {
+            lines.push(format!("source: {}", current.source));
+        }
+        if !current.columns.is_empty() {
+            lines.push(format!("columns: {}", current.columns.join(", ")));
+        }
+        if !current.conditions.is_empty() {
+            let switches: Vec<String> = current
+                .conditions
+                .iter()
+                .map(|condition| {
+                    format!(
+                        "{}={}",
+                        condition.label,
+                        if condition.enabled { "on" } else { "off" }
+                    )
+                })
+                .collect();
+            lines.push(format!("conditions: {}", switches.join("; ")));
+        }
+    }
+    if !current.params.is_empty() {
+        lines.push(format!("params: {}", current.params_text()));
+    }
+    let reason = current.reason.trim();
+    if !reason.is_empty() {
+        lines.push("notes:".to_string());
+        lines.extend(reason.lines().map(|line| format!("  {line}")));
+    }
+    lines.push("sql:".to_string());
+    lines.push(current.sql.clone());
+    lines.join("\n")
+}
+
+/// `dml-impact` (B-01): "预估影响面".
+///
+/// The reference estimates affected rows by asking the database. This plugin
+/// runs no SQL, so the entry reports what the text alone decides — the leading
+/// keyword, whether a write is unbounded (no `WHERE`) or destructive, and the
+/// write-safety rules `core::perf` fires — and says in the same line that the
+/// row count needs a query. It never names a row count it does not have.
+fn dml_impact_state() -> Result<(), Error> {
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.dml_empty"), false);
+        return Ok(());
+    }
+    let (dialect_name, _) = configured_dialect();
+    let report = perf::check(&current.sql, &dialect_name);
+    set_status(dml_impact_text(&report), false);
+    Ok(())
+}
+
+fn dml_impact_text(report: &perf::SqlCheck) -> String {
+    let mut parts = vec![format!(
+        "{} {}",
+        t("view.workbench.status.dml_class"),
+        if report.keyword.is_empty() {
+            "?"
+        } else {
+            report.keyword.as_str()
+        }
+    )];
+    if report.unbounded_write {
+        parts.push(t("view.workbench.status.dml_unbounded"));
+    }
+    if report.destructive {
+        parts.push(t("view.workbench.status.dml_destructive"));
+    }
+    if report.findings.is_empty() {
+        parts.push(t("view.workbench.status.dml_no_findings"));
+    } else {
+        let rules: Vec<String> = report
+            .findings
+            .iter()
+            .map(|finding| format!("{}×{}", finding.rule_id, finding.count))
+            .collect();
+        parts.push(format!(
+            "{} {}",
+            t("view.workbench.status.dml_findings"),
+            rules.join(", ")
+        ));
+    }
+    parts.push(t("view.workbench.status.dml_needs_query"));
+    format!(
+        "{}: {}",
+        t("view.workbench.status.dml_impact"),
+        parts.join(" · ")
+    )
 }
 
 /// The `values` array of a `preview-params` message, as strings.
@@ -2922,31 +3172,42 @@ mod tests {
             module.contains("setMode(preview.mode === 'formatted' ? 'normal' : 'formatted');"),
             "result Format switches the display mode"
         );
-        // Explain is disabled and explains itself; the fold holds Export and
-        // the (disabled) Rollback.
+        // B-02: Explain is live — it posts the op the host answers with the
+        // command's report — and its tooltip says what the click does.
         assert!(
-            module.contains("id=\"pvExplain\" class=\"btn\" type=\"button\" disabled"),
-            "Explain stays disabled"
+            module.contains("id=\"pvExplain\" class=\"btn\" type=\"button\""),
+            "Explain is a plain toolbar button"
+        );
+        assert!(
+            module.contains("on('pvExplain', function () { post({ op: 'preview-explain' }); });"),
+            "the entry asks the host for the report"
         );
         assert!(
             module.contains("explainButton.title = labels.explainNote"),
             "the reason"
         );
         // The "More" fold holds the reference's ten low-frequency entries in
-        // order; Qualify is this build's extra disabled entry, out of sight.
+        // order. B-01 removed every entry this build cannot honour (rollback
+        // needs primary-key metadata the panel never sees, switch-data-source
+        // and replay have no backend, Qualify lives in the renderer): a menu
+        // without dead buttons, not a menu with greyed ones.
         for id in [
-            "id=\"pvRollback\"",
-            "id=\"pvSwitchDataSource\"",
             "id=\"pvImportParams\"",
             "id=\"pvDiff\"",
             "id=\"pvShare\"",
             "id=\"pvExport\"",
-            "id=\"pvReplayExport\"",
             "id=\"pvAiContext\"",
             "id=\"pvAiContextIds\"",
             "id=\"pvDmlImpact\"",
         ] {
             assert!(module.contains(id), "{id} lives in More");
+        }
+        for gone in [
+            "id=\"pvRollback\"",
+            "id=\"pvSwitchDataSource\"",
+            "id=\"pvReplayExport\"",
+        ] {
+            assert!(!module.contains(gone), "{gone} must be gone, not disabled");
         }
         assert!(module.contains("role=\"menu\""), "the fold is a menu");
         // What the fold can honour is wired; what it cannot is disabled with
@@ -2959,28 +3220,16 @@ mod tests {
             // the `preview-export` op when the host has no such API.
             "on('pvExport', function () { closeMore(); exportSql(); });",
             "on('pvCopyError', function () { closeMore(); post({ op: 'preview-copy-error' }); });",
+            "on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });",
+            "on('pvAiContextIds', function () { closeMore(); post({ op: 'ai-context', idents: true }); });",
+            "on('pvDmlImpact', function () { closeMore(); post({ op: 'dml-impact' }); });",
         ] {
             assert!(module.contains(op), "missing wiring: {op}");
         }
-        for reason in [
-            "L('rollbackNote')",
-            "L('switchDataSourceNote')",
-            "L('replayExportNote')",
-            "L('aiContextNote')",
-            "L('dmlImpactNote')",
-        ] {
-            assert!(module.contains(reason), "missing disabled reason: {reason}");
+        // Every remaining entry states what it does in its tooltip.
+        for reason in ["L('aiContextNote')", "L('dmlImpactNote')"] {
+            assert!(module.contains(reason), "missing note: {reason}");
         }
-        // Lane L44: the fold gained Diff and Share (both live) and Qualify (the
-        // one entry the renderer would have to provide, so it is disabled with
-        // the reason in its tooltip).
-        for id in ["id=\"pvDiff\"", "id=\"pvShare\"", "id=\"pvQualify\""] {
-            assert!(module.contains(id), "{id} lives in More");
-        }
-        assert!(
-            module.contains("id=\"pvQualify\" class=\"pv-more-item\" type=\"button\" role=\"menuitem\"\n                disabled"),
-            "Qualify is disabled in the markup too"
-        );
 
         // Two columns: parameters at 30%, result tabs beside them, in the
         // reference tab order SQL / Original / Columns.
@@ -3442,6 +3691,84 @@ mod tests {
             .expect("the error row");
         handle_preview_message(&json!({ "op": "preview-send", "line": error_line })).unwrap();
         assert_eq!(model().sql, sample().sql, "a row without SQL never blanks");
+    }
+
+    #[test]
+    fn explain_reports_the_degrade_reason_and_never_invents_a_plan() {
+        // B-02: the toolbar's 执行计划 entry runs the `explain` command on the
+        // rendered statement. A bare mock has no engine jar, so the honest
+        // outcome is the degrade — the generic key plus the lifecycle's own —
+        // both in the report the command wrote to Output and on the status line
+        // the page shows. No plan text is ever assembled here: this build holds
+        // no connection setting, so the command never fetches one either.
+        let (host, _guard) = test_host();
+        set_model(sample());
+        handle_preview_message_with(
+            &json!({ "op": "preview-explain" }),
+            Some(&host.invocation()),
+        )
+        .expect("the op is answered");
+        let status = tab()["status"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            status.contains("[engine.explain.unavailable]"),
+            "the generic key is named: {status}"
+        );
+        assert!(
+            status.contains("[engine.download.disabled]"),
+            "the lifecycle's own reason rides along: {status}"
+        );
+        assert!(
+            status.contains(&t("view.workbench.status.explain_written")),
+            "the status says where the report went: {status}"
+        );
+        for invented in ["plan:", "Seq Scan", "rows=", "-- plan"] {
+            assert!(
+                !status.contains(invented),
+                "the status line carries no fabricated plan ({invented}): {status}"
+            );
+        }
+        // The command's own report went to Output, read-only gate first.
+        let output = host.output()[common::CHANNEL].clone();
+        assert!(output.starts_with("-- explain"), "{output}");
+        assert!(output.contains("verdict: read-only"), "{output}");
+        assert!(output.contains("[engine.explain.unavailable]"), "{output}");
+        assert!(output.contains("connection: none configured"), "{output}");
+    }
+
+    #[test]
+    fn explain_refuses_a_write_before_any_engine_starts() {
+        // The gate is the command's, not this panel's: a `DELETE` is refused
+        // with its own key, in the report and on the status line, and the
+        // engine is never contacted (so no plan can exist).
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "DELETE FROM \"user\"",
+            Vec::new(),
+            "MySQL",
+        ));
+        handle_preview_message_with(
+            &json!({ "op": "preview-explain" }),
+            Some(&host.invocation()),
+        )
+        .expect("the op is answered");
+        let status = tab()["status"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            status.contains(&t("view.workbench.status.explain_refused")),
+            "{status}"
+        );
+        assert!(
+            status.contains("[explain.reject.writeStatement]"),
+            "{status}"
+        );
+        let output = host.output()[common::CHANNEL].clone();
+        assert!(output.contains("verdict: refused"), "{output}");
+        assert!(output.contains("engine: not started"), "{output}");
     }
 
     #[test]

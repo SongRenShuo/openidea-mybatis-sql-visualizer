@@ -4,7 +4,7 @@
 //! of the "Log → SQL" and "SQL → Java" panes, the "send to tab" hand-off, and
 //! the routing of the fifth tab's `preview-*` messages to `views::workbench`.
 
-use openidea_plugin::{Error, host};
+use openidea_plugin::{Error, Invocation, host};
 use serde_json::{Value, json};
 
 use crate::core::log::{LogEntry, parse};
@@ -597,9 +597,10 @@ pub(super) fn copy_text(message: &Value) -> Result<(), Error> {
 ///
 /// The page prefixes its ops so they cannot collide with this panel's own
 /// `clear` / `export` / `copy`; the model and the op handling stay in
-/// `views::workbench`, the push is this panel's state.
-pub(super) fn preview_message(message: &Value) -> Result<(), Error> {
-    crate::views::workbench::handle_preview_message(message)?;
+/// `views::workbench`, the push is this panel's state. The invocation rides
+/// along because one op reaches a command (`explain`, B-02).
+pub(super) fn preview_message(message: &Value, ctx: &Invocation) -> Result<(), Error> {
+    crate::views::workbench::handle_preview_message_with(message, Some(ctx))?;
     let _ = push_state();
     Ok(())
 }

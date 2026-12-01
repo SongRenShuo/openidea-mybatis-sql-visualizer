@@ -83,36 +83,33 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       <button id="pvFormatPreview" class="btn pv-btn-text" type="button"><span data-btnlabel></span></button>
       <button id="pvKeywordWrap" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
       <button id="pvVertical" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
-      <!-- Explain: the reference runs EXPLAIN through the data source; this
-           build has no sidecar execution path here, so the button stays
-           disabled and explains itself. -->
-      <button id="pvExplain" class="btn" type="button" disabled><span data-btnlabel></span></button>
+      <!-- Explain (B-02): the explain command's report — read-only gate,
+           engine probe, what a plan still needs — written to the Output
+           channel, with the outcome restated in the status line. It enables
+           only for a render that has a statement. -->
+      <button id="pvExplain" class="btn" type="button"><span data-btnlabel></span></button>
       <button id="pvRefresh" class="btn" type="button"><span data-btnlabel></span></button>
       <span class="pv-more-wrap">
         <button id="pvMore" class="btn" type="button" aria-haspopup="true"
                 aria-expanded="false"><span data-btnlabel></span></button>
         <div class="pv-more-menu" id="pvMoreMenu" role="menu" hidden>
-          <!-- Ten low-frequency actions in the reference's order. Entries this
-               build cannot honour stay disabled with the reason in their
-               tooltip/accessible name; none of them pretends to succeed. -->
-          <button id="pvRollback" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
-          <button id="pvSwitchDataSource" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
+          <!-- B-01: seven low-frequency actions, every one of them wired. The
+               four the old fold kept disabled are gone rather than dead:
+               rollback needs table/primary-key metadata the panel never has
+               (see the rollback_refuses_without_primary_key_metadata case), a data-source
+               switch needs a data-source backend this build has none of, a
+               replay script needs an execution channel (this plugin runs no
+               SQL), and column qualifying would have to be resolved by the
+               renderer. What replaced them works locally: the AI-context pair
+               composes a text block on the clipboard and the blast-radius entry
+               reports what the statement text alone decides. -->
           <button id="pvImportParams" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvDiff" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvShare" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvExport" class="pv-more-item" type="button" role="menuitem"></button>
-          <button id="pvReplayExport" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
-          <button id="pvAiContext" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
-          <button id="pvAiContextIds" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
-          <button id="pvDmlImpact" class="pv-more-item" type="button" role="menuitem"
-                  disabled></button>
-          <button id="pvQualify" class="pv-more-item" type="button" role="menuitem"
-                disabled hidden></button>
+          <button id="pvAiContext" class="pv-more-item" type="button" role="menuitem"></button>
+          <button id="pvAiContextIds" class="pv-more-item" type="button" role="menuitem"></button>
+          <button id="pvDmlImpact" class="pv-more-item" type="button" role="menuitem"></button>
         </div>
       </span>
     </div>
@@ -243,7 +240,7 @@ const PV_TEXT = {
     replayExportNote: '本构建没有执行通道，无法导出回放脚本',
     aiContextNote: '本构建没有脱敏与 AI 上下文通道',
     dmlImpactNote: '预估影响行数需要执行 COUNT 查询；本插件从不执行 SQL',
-    explainNote: '本插件从不执行用户 SQL，执行计划不可用',
+    explainNote: '把执行计划报告（只读校验、引擎探测、计划还缺什么）写入 Output；本构建未配置连接，因此不会取回计划',
     executeNote: '本插件从不执行用户 SQL；请复制到数据库控制台执行',
     preset: '预设:',
     presetDefault: '默认预设',
@@ -306,7 +303,7 @@ const PV_TEXT = {
     replayExportNote: 'This build has no execution channel, so no replay script can be produced',
     aiContextNote: 'This build has no redaction or AI-context channel',
     dmlImpactNote: 'Estimating rows needs a COUNT query; this plugin never executes SQL',
-    explainNote: 'This plugin never executes user SQL, so EXPLAIN is unavailable',
+    explainNote: 'Runs the explain report (read-only gate, engine probe, what a plan still needs) into the Output channel; this build configures no connection, so no plan is fetched',
     executeNote: 'This plugin never executes user SQL; copy the statement into a database console',
     preset: 'Preset:',
     presetDefault: 'Default preset',
@@ -989,7 +986,8 @@ export function mountPreview(root, deps) {
     setText(node('pvRefresh'), labels.refresh || L('refresh'));
     const explainButton = node('pvExplain');
     if (explainButton) {
-      explainButton.disabled = true;
+      // B-02: the entry is live; only an empty render disables it (see
+      // `applyModel`), and its tooltip states what the click actually does.
       explainButton.title = labels.explainNote || L('explainNote');
     }
     const moreButton = node('pvMore');
@@ -1024,18 +1022,17 @@ export function mountPreview(root, deps) {
     // Parameter section.
     setText(node('pvParamsTitle'), labels.params || L('paramsSection'));
     setText(node('pvParamsHint'), labels.paramsHint || '');
-    // The "more" fold's ten entries.
+    // The "more" fold's seven entries (B-01): no dead items, so none of them
+    // carries a "why it cannot work" tooltip any more — each label states what
+    // the click does.
     const moreItems = [
-      ['pvRollback', labels.rollback || L('moreRollback'), labels.rollbackNote || L('rollbackNote')],
-      ['pvSwitchDataSource', L('moreSwitchDataSource'), L('switchDataSourceNote')],
-      ['pvImportParams', L('moreImportParams'), ''],
+      ['pvImportParams', labels.importClipboard || L('moreImportParams'), ''],
       ['pvDiff', labels.diff || L('moreDiff'), labels.diffNote || ''],
       ['pvShare', labels.share || L('moreShare'), labels.shareNote || ''],
       ['pvExport', L('morePortableExport'), L('portableExportNote')],
-      ['pvReplayExport', L('moreReplayExport'), L('replayExportNote')],
-      ['pvAiContext', L('moreAiContext'), L('aiContextNote')],
-      ['pvAiContextIds', L('moreAiContextIds'), L('aiContextNote')],
-      ['pvDmlImpact', L('moreDmlImpact'), L('dmlImpactNote')],
+      ['pvAiContext', labels.aiContext || L('moreAiContext'), labels.aiContextNote || L('aiContextNote')],
+      ['pvAiContextIds', labels.aiContextIds || L('moreAiContextIds'), labels.aiContextIdsNote || L('aiContextIdsNote')],
+      ['pvDmlImpact', labels.dmlImpact || L('moreDmlImpact'), labels.dmlImpactNote || L('dmlImpactNote')],
     ];
     for (let i = 0; i < moreItems.length; i++) {
       const button = node(moreItems[i][0]);
@@ -1043,17 +1040,6 @@ export function mountPreview(root, deps) {
       button.textContent = moreItems[i][1];
       button.title = moreItems[i][2];
       button.setAttribute('aria-label', moreItems[i][2] || moreItems[i][1]);
-    }
-    const rollbackBtn = node('pvRollback');
-    if (rollbackBtn) {
-      rollbackBtn.disabled = true;
-      rollbackBtn.title = labels.rollbackNote || L('rollbackNote');
-    }
-    const qualifyBtn = node('pvQualify');
-    if (qualifyBtn) {
-      qualifyBtn.textContent = labels.qualify || '';
-      qualifyBtn.disabled = true;
-      qualifyBtn.title = labels.qualifyNote || '';
     }
     // The dialog's fixed action row.
     setText(node('pvExecute'), labels.execute || L('execute'));
@@ -1479,6 +1465,10 @@ export function mountPreview(root, deps) {
     if (tabCopy) { tabCopy.disabled = !m.sql; }
     const shareButton = node('pvShare');
     if (shareButton) { shareButton.disabled = !m.sql; }
+    // Explain needs a statement to explain; with an empty render it stays
+    // disabled instead of reporting a refusal it cannot produce.
+    const explainButton = node('pvExplain');
+    if (explainButton) { explainButton.disabled = !m.sql; }
 
     const badge = node('pvConfidence');
     if (badge) {
@@ -1716,6 +1706,11 @@ export function mountPreview(root, deps) {
   // over the diff tab the host opens.
   on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });
   on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });
+  // AI context / DML impact (B-01): both are built on the host from what the
+  // render already knows; `idents` adds the table/column names to the snippet.
+  on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });
+  on('pvAiContextIds', function () { closeMore(); post({ op: 'ai-context', idents: true }); });
+  on('pvDmlImpact', function () { closeMore(); post({ op: 'dml-impact' }); });
   // Format in the result toolbar selects the reference's display mode; it never
   // rewrites the source text on the input half.
   on('pvFormatPreview', function () {
@@ -1727,6 +1722,10 @@ export function mountPreview(root, deps) {
   on('pvRefresh', function () {
     post({ op: 'preview-refresh', text: inputText(), kind: '' });
   });
+  // Explain (B-02): the host runs the `explain` command on the rendered
+  // statement and pushes the outcome back on the status line; the report itself
+  // lands in the Output channel.
+  on('pvExplain', function () { post({ op: 'preview-explain' }); });
   on('pvMore', function (event) {
     if (event) { event.stopPropagation(); }
     const menu = node('pvMoreMenu');
@@ -1854,7 +1853,9 @@ export function mountPreview(root, deps) {
       updateFooter();
     });
   }
-  on('pvRollback', function () { post({ op: 'preview-rollback' }); });
+  // B-01: no rollback entry - the panel holds no table/primary-key metadata, so
+  // the preview-rollback op could only ever refuse (the workbench test
+  // rollback_refuses_without_primary_key_metadata pins that refusal).
 
   // Statement picker (lane L45): the host re-renders the chosen id out of the
   // mapper document it kept, and the push that follows carries the new SQL.
