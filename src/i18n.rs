@@ -2625,6 +2625,39 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "A selectFilter predicate could not be read statically; the entity's whole column list is selected",
         "selectFilter 的谓词静态读不出来，已按该实体全列选择",
     ),
+    // MCP gate and project access (裁决 3 / D-13). The wording matches what
+    // this build can actually do: the tool stays in the agent's list and the
+    // call is refused (see `mcp::mod` and docs/upstream/T8-4).
+    (
+        "mcp.error.disabled",
+        "MCP tools are turned off in this plugin's settings (mcp.enabled), so the call was refused. The tool still appears in the tool list; turning the switch back on is what makes it answer again.",
+        "插件设置里关掉了 MCP 工具（mcp.enabled），因此这次调用被拒绝。工具仍会出现在工具列表里，重新打开开关后才会恢复应答。",
+    ),
+    (
+        "mcp.error.tool_disabled",
+        "This tool is named in mcp.disabledTools, so the call was refused. Remove it from that list to let the agent use it again.",
+        "这个工具在 mcp.disabledTools 清单里，因此调用被拒绝。把它从清单里去掉即可恢复。",
+    ),
+    (
+        "mcp.error.no_project",
+        "The call needs the invoking window's project (a file path or the saved SQL history) and this window has none. Open the project folder first.",
+        "这次调用需要当前窗口打开的项目（读取文件路径或已保存的 SQL 历史），而这个窗口没有项目。请先打开项目目录。",
+    ),
+    (
+        "mcp.error.file_unreadable",
+        "The project file the call named could not be read. Check the path, or whether the file still exists in the project.",
+        "调用指定的项目文件读不到。请检查路径，或确认这个文件还在项目里。",
+    ),
+    (
+        "mcp.error.path_rejected",
+        "The file path was refused: a `..` segment or a file outside the project root is never read. Use a path inside the project.",
+        "文件路径被拒绝：带 `..` 或指向项目外的路径一律不读。请改用项目内的路径。",
+    ),
+    (
+        "mcp.error.denied",
+        "The plugin was refused the project.read capability this call needs. Grant it in Settings › Plugins, or run the call on text you paste in instead.",
+        "这次调用需要的 project.read 权限被拒绝。可在「设置 › 插件」里授权，或改为把文本贴进参数里再调用。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

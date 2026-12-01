@@ -440,6 +440,20 @@ impl EngineHandle {
     ///
     /// Returns the raw reply text; protocol decoding lives in [`crate::sidecar::proto`].
     pub fn request_line(&self, line: &str) -> Result<String, DegradeReason> {
+        self.request_line_with_timeout(line, DEFAULT_TIMEOUTS.request_ms)
+    }
+
+    /// [`EngineHandle::request_line`] with an explicit reply budget.
+    ///
+    /// The production EXPLAIN caller passes the connection's own timeout
+    /// (`ConnSpec::timeout_ms`) so the JVM's statement budget and the budget
+    /// this side waits for cannot drift: a plan that takes longer than the
+    /// caller is willing to wait is a timeout, not a hung command.
+    pub fn request_line_with_timeout(
+        &self,
+        line: &str,
+        timeout_ms: u32,
+    ) -> Result<String, DegradeReason> {
         let child = self
             .child
             .as_ref()
@@ -448,7 +462,7 @@ impl EngineHandle {
             .write(&format!("{}\n", line.trim_end()))
             .map_err(|e| DegradeReason::HandshakeFailed(e.to_string()))?;
         let chunk = child
-            .wait(DEFAULT_TIMEOUTS.request_ms)
+            .wait(timeout_ms)
             .map_err(|e| DegradeReason::HandshakeFailed(e.to_string()))?;
         if chunk.stdout.trim().is_empty()
             && let Some(code) = chunk.status

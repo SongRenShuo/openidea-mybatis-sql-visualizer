@@ -1,7 +1,7 @@
 {
   "title": "sqlv_render_sql",
   "type": "object",
-  "description": "Render one statement to SQL with ? placeholders and bound parameters. kind selects the source: mapper XML (default), statement annotations, an iBatis 2 sqlMap, or a MyBatis-Plus wrapper chain.",
+  "description": "Render one statement to SQL with ? placeholders and bound parameters. kind selects the source: mapper XML (default), statement annotations, an iBatis 2 sqlMap, or a MyBatis-Plus wrapper chain. file_path + line reads the statement from a project file instead of pasting its text; that form is mutually exclusive with kind, xml, documents, text, statement_id and method.",
   "additionalProperties": false,
   "properties": {
     "kind": {
@@ -75,11 +75,22 @@
     "dialect": {
       "type": "string",
       "description": "kind=wrapper: dialect deciding pagination and identifier quoting; mysql when absent."
+    },
+    "file_path": {
+      "type": "string",
+      "description": "A project file to read the statement from (a mapper XML, an iBatis <sqlMap>, or a Java/Kotlin source); use with line and instead of kind/xml/documents/text. `..` and paths outside the project root are refused.",
+      "minLength": 1
+    },
+    "line": {
+      "type": "integer",
+      "description": "The 1-based line of the statement inside file_path. A line outside every statement is an error listing the ids the file does have, never the closest one.",
+      "minimum": 1
     }
   },
   "allOf": [
     {
       "if": {
+        "not": { "required": ["file_path"] },
         "anyOf": [
           { "not": { "required": ["kind"] } },
           {
@@ -122,6 +133,22 @@
         "required": ["kind"]
       },
       "then": { "required": ["text"] }
+    },
+    {
+      "if": { "required": ["file_path"] },
+      "then": {
+        "required": ["line"],
+        "not": {
+          "anyOf": [
+            { "required": ["kind"] },
+            { "required": ["xml"] },
+            { "required": ["documents"] },
+            { "required": ["text"] },
+            { "required": ["statement_id"] },
+            { "required": ["method"] }
+          ]
+        }
+      }
     }
   ]
 }

@@ -15,7 +15,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::sidecar::lifecycle::EngineHandle;
+use crate::sidecar::lifecycle::{DegradeReason, EngineHandle};
 use crate::sidecar::proto::{
     ConnSpec, ErrorValue, ExplainExecuteRequest, ExplainExecuteResponse, Request,
 };
@@ -312,11 +312,230 @@ fn error_from_response(response: &ExplainExecuteResponse) -> ExplainError {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Production entry point (裁决 4): one call that really runs the plan
+// ---------------------------------------------------------------------------
+
+/// The key every "no plan, and not because the database said no" outcome
+/// reports: the engine is missing, refused, or did not answer.
+pub const KEY_EXPLAIN_UNAVAILABLE: &str = "engine.explain.unavailable";
+
+/// Below this the reply budget cannot be honoured by the process wait; above
+/// it a wedged JVM would block the calling command for too long.
+const MIN_REQUEST_MS: u64 = 500;
+const MAX_REQUEST_MS: u64 = 600_000;
+
+/// Why no plan could be produced: the engine itself is unusable here.
+///
+/// `engine_key` is the lifecycle's own degrade key (`engine.spawn.failed`,
+/// `engine.download.disabled`, …) so the reader gets the actionable sentence as
+/// well as the generic [`KEY_EXPLAIN_UNAVAILABLE`] one. It never carries a
+/// credential: [`DegradeReason`] holds none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplainUnavailable {
+    pub engine_key: &'static str,
+    pub detail: String,
+}
+
+/// The outcome of one production EXPLAIN.
+///
+/// There is no `partial`: either a plan came back (`exact`) or it did not
+/// (`unresolved`, with the reason). The distinction the enum keeps is *why* —
+/// refused before the wire, the engine is unusable, or the database said no —
+/// because each one has a different reader action.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ExplainResult {
+    /// The engine connected and returned a plan.
+    Plan(ExplainPlan),
+    /// The engine jar / process is unusable in this install or session.
+    Unavailable(ExplainUnavailable),
+    /// Refused before the wire: a write, DDL or several statements.
+    Rejected(ExplainError),
+    /// The engine ran and reported a classified failure.
+    Failed(ExplainError),
+}
+
+impl ExplainResult {
+    /// `exact` / `unresolved` — the two values the MCP contract admits here.
+    pub fn confidence(&self) -> &'static str {
+        match self {
+            ExplainResult::Plan(_) => "exact",
+            _ => "unresolved",
+        }
+    }
+
+    pub fn plan(&self) -> Option<&ExplainPlan> {
+        match self {
+            ExplainResult::Plan(plan) => Some(plan),
+            _ => None,
+        }
+    }
+
+    /// Every stable key this outcome reports, most specific first. Empty when a
+    /// plan came back.
+    pub fn message_keys(&self) -> Vec<&'static str> {
+        match self {
+            ExplainResult::Plan(_) => Vec::new(),
+            ExplainResult::Unavailable(unavailable) => {
+                let mut keys = vec![KEY_EXPLAIN_UNAVAILABLE];
+                if unavailable.engine_key != KEY_EXPLAIN_UNAVAILABLE {
+                    keys.push(unavailable.engine_key);
+                }
+                keys
+            }
+            ExplainResult::Rejected(error) | ExplainResult::Failed(error) => {
+                vec![error.message_key]
+            }
+        }
+    }
+
+    /// A readable one-liner for the Output panel and the MCP `detail`.
+    pub fn detail(&self) -> String {
+        match self {
+            ExplainResult::Plan(_) => String::new(),
+            ExplainResult::Unavailable(unavailable) => unavailable.detail.clone(),
+            ExplainResult::Rejected(error) | ExplainResult::Failed(error) => error.detail.clone(),
+        }
+    }
+}
+
+/// The engine surface [`run_explain`] needs.
+///
+/// A trait rather than a direct [`EngineHandle`] call so the reply handling (a
+/// plan, a classified failure, a dead process) is testable without a JVM: the
+/// production implementation is one line.
+pub trait ExplainTransport {
+    fn request(&self, line: &str, timeout_ms: u32) -> Result<String, DegradeReason>;
+}
+
+impl ExplainTransport for EngineHandle {
+    fn request(&self, line: &str, timeout_ms: u32) -> Result<String, DegradeReason> {
+        self.request_line_with_timeout(line, timeout_ms)
+    }
+}
+
+/// The reply budget for one `explain.execute`, clamped to
+/// [`MIN_REQUEST_MS`]..=[`MAX_REQUEST_MS`].
+///
+/// Taken from the connection so the JVM's own statement budget (sent on the
+/// wire as `timeoutMs`) and the budget this side waits for cannot drift apart.
+pub fn request_timeout_ms(conn: &ConnSpec) -> u32 {
+    conn.timeout_ms.clamp(MIN_REQUEST_MS, MAX_REQUEST_MS) as u32
+}
+
+/// Run one read-only EXPLAIN through the engine sidecar (裁决 4).
+///
+/// The steps, in the order they must happen:
+///
+/// 1. [`validate_live_sql`] — a write, a DDL or a second statement is refused
+///    **before** any process is spawned, so it costs no JVM and can never reach
+///    a database ([`ExplainResult::Rejected`]).
+/// 2. [`crate::sidecar::start`] — resolve + verify + handshake the pinned jar.
+///    Any failure degrades with [`KEY_EXPLAIN_UNAVAILABLE`] plus the engine's
+///    own key ([`ExplainResult::Unavailable`]); nothing is guessed.
+/// 3. one `explain.execute` round trip bounded by the connection's timeout.
+/// 4. the engine is stopped again, whatever the outcome.
+///
+/// `dialect` is a label, not a request field: the engine derives the dialect
+/// from the JDBC URL it is given, which is the only value that cannot disagree
+/// with the connection actually opened. It is carried into the returned plan so
+/// the caller can show what it asked for.
+pub fn run_explain(sql: &str, dialect: &str, conn: &ConnSpec) -> ExplainResult {
+    if let Err(error) = validate_live_sql(sql) {
+        return ExplainResult::Rejected(error);
+    }
+    let mut handle = match crate::sidecar::start(crate::sidecar::pinned_version()) {
+        Ok(handle) => handle,
+        Err(reason) => return ExplainResult::Unavailable(degrade(&reason)),
+    };
+    let result = exchange(&handle, conn, sql, dialect);
+    let _ = handle.stop();
+    result
+}
+
+/// The wire half of [`run_explain`], over any [`ExplainTransport`].
+///
+/// Public because it is the seam the tests drive; production reaches it through
+/// [`run_explain`], which owns the gate and the process lifecycle.
+pub fn exchange<T: ExplainTransport>(
+    transport: &T,
+    conn: &ConnSpec,
+    sql: &str,
+    dialect: &str,
+) -> ExplainResult {
+    // Defence in depth: no caller of `exchange` can skip the gate.
+    if let Err(error) = validate_live_sql(sql) {
+        return ExplainResult::Rejected(error);
+    }
+    let request: Request = ExplainExecuteRequest {
+        sql: sql.to_string(),
+        conn: conn.clone(),
+    }
+    .into();
+    let line = match serde_json::to_string(&request) {
+        Ok(line) => line,
+        Err(error) => {
+            return ExplainResult::Failed(ExplainError::new(
+                ExplainErrorKind::Other,
+                format!("encode explain.execute request: {error}"),
+            ));
+        }
+    };
+    // `request` never appears in a detail string: `ConnSpec`'s Debug redacts the
+    // password and the degrade reason is a stable key.
+    let reply = match transport.request(&line, request_timeout_ms(conn)) {
+        Ok(reply) => reply,
+        Err(reason) => return ExplainResult::Unavailable(degrade(&reason)),
+    };
+    match parse_live_response(&reply) {
+        Ok(mut plan) => {
+            plan.dialect = dialect.to_string();
+            ExplainResult::Plan(plan)
+        }
+        Err(error) => ExplainResult::Failed(error),
+    }
+}
+
+/// A lifecycle failure as the structured degrade the callers report.
+fn degrade(reason: &DegradeReason) -> ExplainUnavailable {
+    ExplainUnavailable {
+        engine_key: reason.message_key(),
+        detail: degrade_detail(reason),
+    }
+}
+
+/// One readable line per lifecycle failure. No variant carries a credential.
+fn degrade_detail(reason: &DegradeReason) -> String {
+    match reason {
+        DegradeReason::BinaryMissing => "the engine jar is not in the plugin directory".to_string(),
+        DegradeReason::DownloadDisabled => {
+            "the engine jar is missing and engine.downloadUrl is empty".to_string()
+        }
+        DegradeReason::DownloadFailed(detail) => format!("engine download failed: {detail}"),
+        DegradeReason::Sha256Malformed(detail) => {
+            format!("the engine sha256 pin is malformed: {detail}")
+        }
+        DegradeReason::Sha256Mismatch { expected, actual } => {
+            format!("engine sha256 mismatch: expected {expected}, got {actual}")
+        }
+        DegradeReason::SpawnFailed(detail) => format!("engine spawn failed: {detail}"),
+        DegradeReason::HandshakeFailed(detail) => format!("engine handshake failed: {detail}"),
+        DegradeReason::VersionMismatch { expected, got } => {
+            format!("engine version mismatch: expected {expected}, got {got}")
+        }
+        DegradeReason::Crashed => "the engine process crashed".to_string(),
+    }
+}
+
 /// The pure half of the live gate: exactly one read-only query statement.
 ///
 /// The clause list mirrors the engine's `ExplainGate` (SELECT / WITH / VALUES /
 /// TABLE). An `EXPLAIN` prefix is stripped first (including PG's option list
 /// and `ANALYZE`, which would actually execute the query).
+///
+/// This is the one gate every entry point shares: [`run_explain`] calls it
+/// before it spawns anything, [`exchange`] repeats it defensively, and the
+/// engine repeats it once more on its own side.
 pub fn validate_live_sql(sql: &str) -> Result<(), ExplainError> {
     if sql.trim().is_empty() {
         return Err(ExplainError::with_key(
@@ -892,6 +1111,151 @@ mod tests {
         );
         assert!(text.contains("<redacted>"), "{text}");
         assert!(!text.contains("test-secret"), "{text}");
+    }
+
+    // ---- production entry point (裁决 4) ----
+
+    /// A transport that answers with a canned line, so the reply handling is
+    /// exercised without a JVM.
+    struct FakeTransport {
+        reply: Result<String, DegradeReason>,
+    }
+
+    impl FakeTransport {
+        fn answering(line: &str) -> Self {
+            FakeTransport {
+                reply: Ok(line.to_string()),
+            }
+        }
+        fn failing(reason: DegradeReason) -> Self {
+            FakeTransport { reply: Err(reason) }
+        }
+    }
+
+    impl ExplainTransport for FakeTransport {
+        fn request(&self, _line: &str, _timeout_ms: u32) -> Result<String, DegradeReason> {
+            self.reply.clone()
+        }
+    }
+
+    fn pg_conn() -> ConnSpec {
+        ConnSpec::new("jdbc:postgresql://db:5432/app", "u", "test-secret")
+    }
+
+    #[test]
+    fn a_write_is_rejected_before_any_process_is_spawned() {
+        // No `MockHost::install()` on purpose: reaching `host::` at all would
+        // make this test panic, which is exactly the guarantee being asserted.
+        for sql in [
+            "DELETE FROM t",
+            "EXPLAIN DROP TABLE t",
+            "SELECT 1; DELETE FROM t",
+        ] {
+            let rejected = run_explain(sql, "MySQL", &pg_conn());
+            assert!(
+                matches!(rejected, ExplainResult::Rejected(_)),
+                "{sql} -> {rejected:?}"
+            );
+            assert_eq!(rejected.confidence(), "unresolved");
+            assert!(rejected.plan().is_none(), "a rejection carries no plan");
+            assert!(
+                rejected
+                    .message_keys()
+                    .iter()
+                    .any(|key| *key == REJECT_WRITE_KEY || *key == REJECT_MULTI_KEY),
+                "{sql} -> {:?}",
+                rejected.message_keys()
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_engine_degrades_to_the_structured_unavailable_result() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let result = run_explain("SELECT 1", "MySQL", &pg_conn());
+        let ExplainResult::Unavailable(unavailable) = &result else {
+            panic!("a bare mock has no engine jar; run_explain must degrade: {result:?}");
+        };
+        assert_eq!(result.confidence(), "unresolved");
+        assert_eq!(
+            result.message_keys().first().copied(),
+            Some(KEY_EXPLAIN_UNAVAILABLE),
+            "the generic key comes first"
+        );
+        assert!(
+            matches!(
+                unavailable.engine_key,
+                "engine.download.disabled" | "engine.spawn.failed" | "engine.handshake.failed"
+            ),
+            "the engine's own key rides along: {}",
+            unavailable.engine_key
+        );
+        assert!(!unavailable.detail.is_empty());
+        assert!(
+            !unavailable.detail.contains("test-secret"),
+            "the degrade line must not carry the password: {}",
+            unavailable.detail
+        );
+    }
+
+    #[test]
+    fn a_successful_reply_becomes_a_plan_labelled_with_the_caller_dialect() {
+        let transport = FakeTransport::answering(r#"{"ok":true,"format":"json","plan":"[{}]"}"#);
+        let result = exchange(&transport, &pg_conn(), "SELECT 1", "PostgreSQL");
+        let ExplainResult::Plan(plan) = &result else {
+            panic!("an ok reply must become a plan: {result:?}");
+        };
+        assert_eq!(result.confidence(), "exact");
+        assert!(result.message_keys().is_empty());
+        assert_eq!(plan.format, ExplainFormat::Json);
+        assert_eq!(plan.plan, "[{}]");
+        assert_eq!(plan.dialect, "PostgreSQL", "the caller's label is kept");
+    }
+
+    #[test]
+    fn an_engine_error_reply_is_classified_not_degraded() {
+        let transport = FakeTransport::answering(
+            r#"{"ok":false,"kind":"permission","messageKey":"explain.error.permission","detail":"42501"}"#,
+        );
+        let result = exchange(&transport, &pg_conn(), "SELECT 1", "PostgreSQL");
+        let ExplainResult::Failed(error) = &result else {
+            panic!("a classified engine error is a failure, not a degrade: {result:?}");
+        };
+        assert_eq!(error.kind, ExplainErrorKind::Permission);
+        assert_eq!(result.message_keys(), vec!["explain.error.permission"]);
+        assert_eq!(result.confidence(), "unresolved");
+    }
+
+    #[test]
+    fn a_dead_transport_degrades_rather_than_reporting_an_empty_plan() {
+        let transport = FakeTransport::failing(DegradeReason::HandshakeFailed("no reply".into()));
+        let result = exchange(&transport, &pg_conn(), "SELECT 1", "PostgreSQL");
+        let ExplainResult::Unavailable(unavailable) = &result else {
+            panic!("a dead engine degrades: {result:?}");
+        };
+        assert_eq!(unavailable.engine_key, "engine.handshake.failed");
+        assert_eq!(
+            result.message_keys(),
+            vec![KEY_EXPLAIN_UNAVAILABLE, "engine.handshake.failed"]
+        );
+        assert!(result.detail().contains("no reply"));
+    }
+
+    #[test]
+    fn exchange_repeats_the_gate_so_no_caller_can_skip_it() {
+        let transport = FakeTransport::answering(r#"{"ok":true,"format":"text","plan":"x"}"#);
+        let result = exchange(&transport, &pg_conn(), "UPDATE t SET a = 1", "MySQL");
+        assert!(matches!(result, ExplainResult::Rejected(_)), "{result:?}");
+        assert_eq!(result.message_keys(), vec![REJECT_WRITE_KEY]);
+    }
+
+    #[test]
+    fn the_reply_budget_comes_from_the_connection_and_is_clamped() {
+        assert_eq!(request_timeout_ms(&pg_conn()), 5_000);
+        let short = pg_conn().with_timeout_ms(1);
+        assert_eq!(request_timeout_ms(&short), MIN_REQUEST_MS as u32);
+        let long = pg_conn().with_timeout_ms(u64::MAX);
+        assert_eq!(request_timeout_ms(&long), MAX_REQUEST_MS as u32);
     }
 
     // ---- live end-to-end (ignored: needs a database and the pinned jar) ----

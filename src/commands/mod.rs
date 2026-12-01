@@ -17,6 +17,7 @@ pub mod capture_status;
 pub mod capture_stop;
 pub mod check_sql;
 pub mod common;
+pub mod explain;
 pub mod generate_crud;
 pub mod index_stats;
 pub mod mapper_goto;

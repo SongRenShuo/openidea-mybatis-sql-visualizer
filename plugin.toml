@@ -62,11 +62,11 @@ optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "edi
 # 校验是 `needs_api("capabilities.reasons", 19)`，所以 `engines.openidea` 同步抬到了 `^1.19`。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
-events = "Wakes the log panel on incoming capture frames and file changes, instead of polling on a timer."
+events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
 storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree."
 "clipboard" = "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons."
 "clipboard.read" = "Pastes log text from the clipboard into the log-to-SQL tab. Refusing it leaves the paste-into-the-box path working."
-"process:java" = "Starts the pinned, self-contained engine jar to render MyBatis-Plus Wrapper chains and wrap EXPLAIN statements. Refusing it degrades those to text mode; everything else keeps working."
+"process:java" = "Starts the pinned, self-contained engine jar to run a read-only EXPLAIN for a statement you choose. Refusing it turns EXPLAIN into a structured 'unavailable' note; rendering, checking and generation keep working without the engine."
 "net:127.0.0.1" = "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working."
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 
@@ -83,6 +83,11 @@ category = "MyBatis SQL Visualizer"
 [[contributes.commands]]
 id = "perf-advice"
 title = "Performance Advice"
+category = "MyBatis SQL Visualizer"
+
+[[contributes.commands]]
+id = "explain"
+title = "Explain SQL (read-only)"
 category = "MyBatis SQL Visualizer"
 
 [[contributes.commands]]
@@ -459,7 +464,7 @@ languages = ["xml", "java"]
 # none is destructive. Generated SQL is returned as text only.
 [[contributes.mcpTools]]
 name = "sqlv_render_sql"
-description = "Render one statement to SQL with ? placeholders and bound parameters; kind selects mapper XML (default), a statement annotation, an iBatis 2 sqlMap or a wrapper chain."
+description = "Render one statement to SQL with ? placeholders and bound parameters; kind selects mapper XML (default), a statement annotation, an iBatis 2 sqlMap or a wrapper chain. file_path+line reads the statement from a project file instead and cannot be combined with kind, xml or documents."
 inputSchema = "src/mcp/schemas/sqlv_render_sql.schema.json"
 readOnly = true
 destructive = false
@@ -473,14 +478,14 @@ destructive = false
 
 [[contributes.mcpTools]]
 name = "sqlv_check_sql"
-description = "Classify a SQL statement, flag unbounded UPDATE/DELETE and destructive DDL, and list performance findings."
+description = "Classify each SQL statement in the text, flag unbounded UPDATE/DELETE and destructive DDL across all of them, and list performance findings."
 inputSchema = "src/mcp/schemas/sqlv_check_sql.schema.json"
 readOnly = true
 destructive = false
 
 [[contributes.mcpTools]]
 name = "sqlv_perf_advice"
-description = "Run performance rules, a 0-100 complexity score and index advice on one SQL statement."
+description = "Run performance rules, a 0-100 complexity score and index advice on each SQL statement of the text."
 inputSchema = "src/mcp/schemas/sqlv_perf_advice.schema.json"
 readOnly = true
 destructive = false
@@ -515,7 +520,7 @@ destructive = false
 
 [[contributes.mcpTools]]
 name = "sqlv_history_search"
-description = "Search the log text supplied in this call for lines containing a query; there is no IDE history access."
+description = "Search SQL history for a query: source=text (default) searches the log text supplied in this call and needs text, source=storage searches this plugin's saved history snapshots for the invoking project and needs a window with an open project instead."
 inputSchema = "src/mcp/schemas/sqlv_history_search.schema.json"
 readOnly = true
 destructive = false
@@ -529,7 +534,7 @@ destructive = false
 
 [[contributes.mcpTools]]
 name = "sqlv_explain"
-description = "Format an EXPLAIN result supplied by the caller as a tree or table; this tool never executes SQL."
+description = "Format an EXPLAIN result supplied by the caller as a tree or table, or produce one: execute=true sends the statement to the connection named in connection and runs a read-only EXPLAIN through the bundled engine (SELECT/WITH/VALUES/TABLE only; no process is started for anything else). Without result and without execute it returns unresolved."
 inputSchema = "src/mcp/schemas/sqlv_explain.schema.json"
 readOnly = true
 destructive = false

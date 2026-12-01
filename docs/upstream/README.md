@@ -9,6 +9,7 @@
 | T8-1 | [`T8-1-database-execute.md`](T8-1-database-execute.md) | 给插件一条只读、逐次确认的 SQL 执行 / EXPLAIN 通道，而不是逼它自带 JDBC sidecar | `database.execute` | high，optional |
 | T8-2 | [`T8-2-symbols-detail.md`](T8-2-symbols-detail.md) | 把宿主索引里已有的语法级 detail（字段类型、形参、返回类型、bases）暴露出来 | 无新能力（`project.read`） | 低 |
 | T8-3 | [`T8-3-lsp-readonly-whitelist.md`](T8-3-lsp-readonly-whitelist.md) | 只放行 LSP 只读方法白名单，不碰同步、生命周期与任何编辑 | `lsp.read:<server>` | medium，optional |
+| T8-4 | [`T8-4-mcp-tool-visibility.md`](T8-4-mcp-tool-visibility.md) | 让插件在运行时决定哪些 MCP 工具出现在 `tools/list`，而不是只能拒调 | 无新能力（扩 `mcp-provider`） | 低，optional 实现 |
 
 ## 缺陷报告（非 API 提案）
 
