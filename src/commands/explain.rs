@@ -208,15 +208,18 @@ mod tests {
     #[test]
     fn without_an_argument_the_editor_selection_is_explained() {
         let host = MockHost::install();
+        // The command explains what the editor selected, verbatim: it does not
+        // dig a SQL literal out of surrounding Java, so the fixture selects the
+        // statement itself (same convention as `preview-sql`'s selection test).
         host.open_editor(
-            "/project/Notes.java",
-            "java",
-            "class A {\n    String sql = \"SELECT 1\";\n}",
-            &[(1, 4, 1, 32)],
+            "/project/notes.txt",
+            "text",
+            "hello\nSELECT 1\nworld",
+            &[(1, 0, 1, 8)],
         );
         run(&host.invocation(), None).unwrap();
         let text = output(&host);
-        assert!(text.contains("source: /project/Notes.java"), "{text}");
+        assert!(text.contains("source: /project/notes.txt"), "{text}");
         assert!(text.contains("verdict: read-only"), "{text}");
     }
 

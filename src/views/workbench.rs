@@ -2875,7 +2875,9 @@ mod tests {
             "on('pvImportParams', function () { closeMore(); importFromClipboard(); });",
             "on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });",
             "on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });",
-            "on('pvExport', function () { closeMore(); post({ op: 'preview-export' }); });",
+            // Export goes through `openidea.saveFile` now and only falls back to
+            // the `preview-export` op when the host has no such API.
+            "on('pvExport', function () { closeMore(); exportSql(); });",
             "on('pvCopyError', function () { closeMore(); post({ op: 'preview-copy-error' }); });",
         ] {
             assert!(module.contains(op), "missing wiring: {op}");

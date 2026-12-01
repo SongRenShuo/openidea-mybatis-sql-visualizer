@@ -79,22 +79,17 @@ pub struct CrudStatement {
 /// (`@TableLogic(delval)`, `@Version` on a differently named field) passes
 /// [`ColumnPick::Named`], and one that wants the original five statements back
 /// passes [`ColumnPick::Off`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnPick {
     /// Use the convention-named column when the table has it.
+    #[default]
     Auto,
     /// Never emit the family.
     Off,
     /// Use exactly this column; a table without it is an explicit error rather
     /// than a silent omission.
     Named(String),
-}
-
-impl Default for ColumnPick {
-    fn default() -> Self {
-        ColumnPick::Auto
-    }
 }
 
 /// Column name the reference logic-delete variant assumes (MyBatis-Plus

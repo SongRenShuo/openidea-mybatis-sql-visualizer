@@ -420,15 +420,12 @@ fn attr_value(line: &str, name: &str) -> Option<String> {
             previous,
             None | Some(' ') | Some('\t') | Some('<') | Some('\n')
         );
-        if boundary {
-            let rest = line[start + name.len()..].trim_start();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let rest = rest.trim_start();
-                if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') {
-                    if let Some(end) = rest[1..].find(quote) {
-                        return Some(rest[1..1 + end].to_string());
-                    }
-                }
+        if boundary && let Some(rest) = line[start + name.len()..].trim_start().strip_prefix('=') {
+            let rest = rest.trim_start();
+            if let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'')
+                && let Some(end) = rest[1..].find(quote)
+            {
+                return Some(rest[1..1 + end].to_string());
             }
         }
         from = start + name.len();

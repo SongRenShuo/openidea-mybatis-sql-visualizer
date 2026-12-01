@@ -405,8 +405,8 @@ fn export_md(rows: &[PanelRow]) -> String {
                 .map(|ms| format!("{ms}ms"))
                 .unwrap_or_default(),
             row.sql_type.token(),
-            md_cell(&row.method()),
-            md_cell(&row.thread()),
+            md_cell(row.method()),
+            md_cell(row.thread()),
             md_cell(&row.sql),
         ));
     }
@@ -966,7 +966,10 @@ mod tests {
     fn export_message_writes_the_visible_rows_to_output() {
         let (host, _guard) = test_host();
         set_log_text(MIXED_LOG);
-        handle_panel_message(&host, "{\"op\":\"export\"}").unwrap();
+        // `export` now hands the page a payload for `openidea.saveFile`;
+        // `export-output` is the fallback for hosts without it and is what
+        // actually writes the Output channel.
+        handle_panel_message(&host, "{\"op\":\"export-output\"}").unwrap();
         let out = &host.output()[common::CHANNEL];
         assert!(out.contains("SELECT") || out.contains("DELETE"), "{out}");
     }
