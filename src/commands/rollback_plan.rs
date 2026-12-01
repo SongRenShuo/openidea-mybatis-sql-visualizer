@@ -102,6 +102,7 @@ fn format_success(plan: &RollbackPlan, dialect: &str) -> String {
 
 fn kind_label(kind: RollbackKind) -> &'static str {
     match kind {
+        RollbackKind::Insert => "insert",
         RollbackKind::Update => "update",
         RollbackKind::Delete => "delete",
     }

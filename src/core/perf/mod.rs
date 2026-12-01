@@ -16,7 +16,7 @@ mod scoring;
 pub(crate) mod sql;
 
 pub use advice::{IndexAdvice, IndexDef, index_advice};
-pub use rules::{CANONICAL_RULE_IDS, EXTENSION_RULE_IDS, Finding, Severity};
+pub use rules::{CANONICAL_RULE_IDS, EXTENSION_RULE_IDS, Finding, Severity, WRITE_SAFETY_RULE_IDS};
 pub use scoring::{Complexity, ComplexityLevel, ScorePart, score};
 
 /// Analyze `sql` against `dialect`, returning findings in rule order.
@@ -123,10 +123,14 @@ pub fn check(sql: &str, dialect: &str) -> SqlCheck {
         let class = classify_sql(text);
         let keyword = leading_keyword(text);
         let hits = analyze(text, dialect);
-        // `missing_where` only fires for UPDATE/DELETE, so deriving the verdict
-        // from the finding itself keeps `unbounded-write` and the findings from
-        // ever disagreeing (also for `WITH … DELETE`, whose class is SELECT).
-        if hits.iter().any(|hit| hit.rule_id == "missing_where") {
+        // The write-safety rules only fire for UPDATE/DELETE, so deriving the
+        // verdict from the findings themselves keeps `unbounded-write` and the
+        // report from ever disagreeing (also for `WITH … DELETE`, whose class is
+        // SELECT). `missing_where` and the seven C-25 classes all count.
+        if hits
+            .iter()
+            .any(|hit| rules::is_unbounded_write_rule(&hit.rule_id))
+        {
             unbounded_statements.push(index);
         }
         if matches!(keyword.as_str(), "DROP" | "TRUNCATE") {
@@ -977,8 +981,48 @@ mod tests {
     fn rule_id_sets_are_mutually_exclusive_and_complete() {
         assert_eq!(CANONICAL_RULE_IDS.len(), 21);
         assert_eq!(EXTENSION_RULE_IDS.len(), 5);
+        assert_eq!(WRITE_SAFETY_RULE_IDS.len(), 7);
         for id in CANONICAL_RULE_IDS {
             assert!(!EXTENSION_RULE_IDS.contains(&id));
+            assert!(!WRITE_SAFETY_RULE_IDS.contains(&id));
         }
+        for id in EXTENSION_RULE_IDS {
+            assert!(!WRITE_SAFETY_RULE_IDS.contains(&id));
+        }
+    }
+
+    #[test]
+    fn the_unbounded_verdict_counts_every_write_safety_class() {
+        // C-25: a `WHERE` that does not select rows is an unbounded write, so
+        // the verdict cannot come from `missing_where` alone any more.
+        let tautology = check("DELETE FROM user WHERE 1 = 1", "mysql");
+        assert!(tautology.unbounded_write);
+        assert_eq!(tautology.unbounded_statements, vec![1]);
+        assert!(
+            tautology
+                .findings
+                .iter()
+                .any(|summary| summary.rule_id == "unbounded_always_true")
+        );
+
+        let parse_failure = check("DELETE FROM user WHERE (id = 1", "mysql");
+        assert!(parse_failure.unbounded_write);
+        assert!(
+            parse_failure
+                .findings
+                .iter()
+                .any(|summary| summary.rule_id == "unbounded_parse_failure")
+        );
+
+        // Bounded writes and pure reads keep the old verdict.
+        assert!(!check("DELETE FROM user WHERE id = 1", "mysql").unbounded_write);
+        assert!(!check("SELECT id FROM user WHERE 1 = 1", "mysql").unbounded_write);
+        // Only the unbounded statement of a text is named.
+        let mixed = check(
+            "SELECT id FROM user; DELETE FROM user WHERE id = id",
+            "mysql",
+        );
+        assert!(mixed.unbounded_write);
+        assert_eq!(mixed.unbounded_statements, vec![2]);
     }
 }

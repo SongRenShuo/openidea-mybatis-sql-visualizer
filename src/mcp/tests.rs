@@ -639,8 +639,10 @@ fn crud_generates_the_five_statements() {
     );
     assert_eq!(response["confidence"], "exact");
     let statements = response["data"].as_array().unwrap();
-    assert_eq!(statements.len(), 5);
-    assert_eq!(statements[0]["kind"], "select_by_id");
+    // Six since C-22 added the full-table SELECT (it leads the list).
+    assert_eq!(statements.len(), 6);
+    assert_eq!(statements[0]["kind"], "select_all");
+    assert_eq!(statements[1]["kind"], "select_by_id");
     assert!(
         statements[0]["sql"]
             .as_str()

@@ -105,7 +105,26 @@ pub struct Capabilities {
     pub identifier_quotes: &'static [char],
     pub identifier_folding: IdentifierFolding,
     /// `DELETE … LIMIT n` tail is supported.
+    ///
+    /// Reference: `Dialect.kt` `supportsDeleteLimit` (base `false`, overridden
+    /// per dialect). The tail is only rendered where this bit is `true`; a
+    /// dialect that cannot express it silently drops the limit, never renders
+    /// SQL the server would reject.
     pub supports_delete_limit: bool,
+    /// `UPDATE … LIMIT n` tail is supported.
+    ///
+    /// Reference `Dialect.kt:273` derives this from `supportsDeleteLimit` and
+    /// `Dialect.kt:245-270` records the probe readings behind the override:
+    /// MySQL 8.4.6 / MariaDB 10.11.11 / DM8 / OceanBase CE 4.3.5 accept the
+    /// tail, openGauss 5.0.0 and GaussDB Kernel 503.1.0 accept it *and* change
+    /// exactly one row, while HighGo 6.0.1 and KingBase V8 reject it
+    /// (`syntax error at or near "LIMIT"`). GoldenDB has no instance to probe,
+    /// so it follows its MySQL-compatible family, as the reference does.
+    ///
+    /// Boundary (the renderer's job, see [`append_row_limit`]): single-table
+    /// MySQL accepts `UPDATE … LIMIT row_count` only — not `LIMIT offset,
+    /// count` — and a multi-table `UPDATE … JOIN … LIMIT` is illegal there.
+    pub supports_update_limit: bool,
     pub upsert: UpsertStyle,
     pub identity_wrap: IdentityWrap,
     /// The dialect has `TRUE`/`FALSE` literals (Oracle / DM do not).
@@ -137,6 +156,11 @@ macro_rules! cap {
             identifier_quotes: $iq,
             identifier_folding: IdentifierFolding::$fold,
             supports_delete_limit: $del,
+            // The reference derives the UPDATE bit from the DELETE bit
+            // (`Dialect.kt:273`). A dialect that ever needs the two to differ
+            // must stop using this macro and spell its `Capabilities` out, so
+            // the divergence stays visible in the table below.
+            supports_update_limit: $del,
             upsert: UpsertStyle::$ups,
             identity_wrap: IdentityWrap::$idw,
             supports_boolean_literal: $bool,
@@ -284,6 +308,10 @@ static ALL: [Dialect; 15] = [
         ),
         reserved_words: keywords::MYSQL_RESERVED,
     },
+    // openGauss is *not* "PostgreSQL derived, therefore no row limit on DML":
+    // reference `Dialect.kt:930-1050` records temporary-table probes on
+    // openGauss 5.0.0 where `DELETE … LIMIT 1` deletes one row and
+    // `UPDATE … LIMIT 1` changes one row. Both bits are `true`.
     Dialect {
         name: "openGauss",
         capabilities: cap!(
@@ -292,7 +320,7 @@ static ALL: [Dialect; 15] = [
             '"',
             DOUBLE_SET,
             Lower,
-            false,
+            true,
             false,
             OnDuplicateKey,
             None,
@@ -301,6 +329,9 @@ static ALL: [Dialect; 15] = [
         ),
         reserved_words: keywords::OPENGAUSS_RESERVED,
     },
+    // Same probe family on GaussDB Kernel 503.1.0 (reference
+    // `Dialect.kt:1027-1050`): both DELETE LIMIT and UPDATE LIMIT accepted and
+    // verified at the row-count level.
     Dialect {
         name: "GaussDB",
         capabilities: cap!(
@@ -309,7 +340,7 @@ static ALL: [Dialect; 15] = [
             '"',
             DOUBLE_SET,
             Lower,
-            false,
+            true,
             false,
             OnDuplicateKey,
             None,
@@ -416,6 +447,10 @@ impl Dialect {
     }
 
     /// Render the pagination clause for `limit` rows starting at `offset`.
+    ///
+    /// Literal-only: see [`Dialect::render_limit_params`] when the count is a
+    /// runtime value (the reference `Dialect.kt:406` `renderLimitValue` renders
+    /// a placeholder as `?`).
     pub fn render_limit(&self, limit: u64, offset: Option<u64>) -> String {
         match self.capabilities.pagination {
             PaginationStyle::MySql => match offset {
@@ -435,6 +470,56 @@ impl Dialect {
                 format!("OFFSET {o} ROWS FETCH NEXT {limit} ROWS ONLY")
             }
         }
+    }
+
+    /// Render the pagination clause with runtime (`?`) counts — C-20.
+    ///
+    /// A [`LimitValue::Placeholder`] renders as `?` and is counted in
+    /// [`RenderedLimit::params`], so a caller building a statement knows how
+    /// many bind parameters the clause contributes. Literal rendering is
+    /// byte-identical to [`Dialect::render_limit`].
+    pub fn render_limit_params(
+        &self,
+        limit: LimitValue,
+        offset: Option<LimitValue>,
+    ) -> RenderedLimit {
+        let mut params = 0;
+        let render = |value: LimitValue, params: &mut usize| match value {
+            LimitValue::Rows(n) => n.to_string(),
+            LimitValue::Placeholder => {
+                *params += 1;
+                "?".to_string()
+            }
+        };
+        let limit_text = render(limit, &mut params);
+        let sql = match self.capabilities.pagination {
+            PaginationStyle::MySql => match offset {
+                Some(o) => {
+                    let offset_text = render(o, &mut params);
+                    format!("LIMIT {offset_text}, {limit_text}")
+                }
+                None => format!("LIMIT {limit_text}"),
+            },
+            PaginationStyle::Pg => match offset {
+                Some(o) => {
+                    let offset_text = render(o, &mut params);
+                    format!("LIMIT {limit_text} OFFSET {offset_text}")
+                }
+                None => format!("LIMIT {limit_text}"),
+            },
+            PaginationStyle::OracleFetch => match offset {
+                Some(o) => {
+                    let offset_text = render(o, &mut params);
+                    format!("OFFSET {offset_text} ROWS FETCH NEXT {limit_text} ROWS ONLY")
+                }
+                None => format!("FETCH FIRST {limit_text} ROWS ONLY"),
+            },
+            PaginationStyle::SqlServerOffsetFetch => {
+                let offset_text = render(offset.unwrap_or(LimitValue::Rows(0)), &mut params);
+                format!("OFFSET {offset_text} ROWS FETCH NEXT {limit_text} ROWS ONLY")
+            }
+        };
+        RenderedLimit { sql, params }
     }
 
     /// Render the upsert conflict suffix (entity case source). `None` when the
@@ -541,6 +626,307 @@ impl Dialect {
             IdentityWrap::None => None,
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Row limits on UPDATE / DELETE (C-19, C-20)
+// ---------------------------------------------------------------------------
+
+/// A row-count value inside a rendered limit clause.
+///
+/// `Literal` is the generated-SQL case (`LIMIT 1000`); `Placeholder` is the
+/// runtime case (`LIMIT ?` — MyBatis-Plus `page`/`last("LIMIT ?")` style), which
+/// carries one bind parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitValue {
+    Rows(u64),
+    Placeholder,
+}
+
+/// A rendered pagination clause plus the number of `?` it introduced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedLimit {
+    pub sql: String,
+    pub params: usize,
+}
+
+/// Where the offset position of a dialect's pagination clause sits relative to
+/// the count.
+///
+/// [`AppendedLimit`] only ever appends the count, so its `params` is `0` or `1`
+/// and the count is the last parameter it contributes. The order still matters
+/// the moment a caller adds its own `OFFSET ?` (pagination) or renders both
+/// placeholders: MySQL and Oracle read the offset first, PostgreSQL reads the
+/// count first. It is derived from the dialect's pagination style, never from
+/// the caller's argument order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitParamOrder {
+    /// No offset position in this clause: the count is the only parameter, and
+    /// a literal count binds nothing at all.
+    CountOnly,
+    /// Bind the offset first, then the count — MySQL `LIMIT ?, ?`, Oracle and
+    /// SQL Server `OFFSET ? ROWS FETCH NEXT ? ROWS ONLY`.
+    OffsetThenCount,
+    /// Bind the count first, then the offset — PostgreSQL `LIMIT ? OFFSET ?`.
+    CountThenOffset,
+}
+
+/// A statement with a row-limit tail appended, plus the `?` count of the tail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendedLimit {
+    pub sql: String,
+    pub params: usize,
+    /// How the caller must order the tail's bind parameters.
+    pub param_order: LimitParamOrder,
+}
+
+/// Resolve a dialect by name, alias or display name (case-insensitive).
+///
+/// `by_name` needs the exact display name (`"MySQL"`, `"DM（达梦）"`); callers
+/// upstream pass whatever the user or the settings page produced (`mysql`,
+/// `PostgreSQL`, `sqlserver`, …). Unknown names return `None` so a capability
+/// question never silently answers "yes".
+pub fn resolve(name: &str) -> Option<&'static Dialect> {
+    if let Some(dialect) = by_name(name) {
+        return Some(dialect);
+    }
+    let key = normalize_name(name);
+    if key.is_empty() {
+        return None;
+    }
+    if let Some(dialect) = ALL
+        .iter()
+        .find(|dialect| normalize_name(dialect.name) == key)
+    {
+        return Some(dialect);
+    }
+    // Short aliases used by the MCP tools and the settings dropdown.
+    let canonical = match key.as_str() {
+        "postgres" | "pg" => "postgresql",
+        "mssql" | "sql" => "sqlserver",
+        "sqlite3" => "sqlite",
+        "dameng" => "dm",
+        "kingbasees" => "kingbase",
+        _ => return None,
+    };
+    ALL.iter()
+        .find(|dialect| normalize_name(dialect.name) == canonical)
+}
+
+/// Lower-case, ASCII-alphanumeric-only form of a dialect name: `"DM（达梦）"`
+/// normalises to `"dm"`, `"SQL Server"` to `"sqlserver"`.
+fn normalize_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Does `dialect` (name or alias) accept a `DELETE … LIMIT n` tail?
+///
+/// `false` for unknown dialects: an unknown name must never be read as
+/// "supported".
+pub fn supports_delete_limit(dialect: &str) -> bool {
+    resolve(dialect).is_some_and(|d| d.capabilities.supports_delete_limit)
+}
+
+/// Does `dialect` (name or alias) accept an `UPDATE … LIMIT n` tail?
+pub fn supports_update_limit(dialect: &str) -> bool {
+    resolve(dialect).is_some_and(|d| d.capabilities.supports_update_limit)
+}
+
+/// Render a `LIMIT` clause for a named dialect, literal or `?` (C-20).
+///
+/// `None` for an unknown dialect. Equivalent to
+/// [`Dialect::render_limit_params`] on the resolved entry.
+pub fn render_limit_sql(
+    dialect: &str,
+    limit: LimitValue,
+    offset: Option<LimitValue>,
+) -> Option<RenderedLimit> {
+    resolve(dialect).map(|d| d.render_limit_params(limit, offset))
+}
+
+/// Append a row-limit tail to an `UPDATE` / `DELETE` statement when the dialect
+/// supports it (C-19). This is the consumer-facing entry point: L3's wrapper
+/// skeleton calls it and renders nothing extra when it returns `None`.
+///
+/// Returns `None` — never a half-applied edit — when:
+/// - the dialect is unknown or lacks the tail for that statement kind
+///   (`UPDATE` needs [`Capabilities::supports_update_limit`], `DELETE` needs
+///   [`Capabilities::supports_delete_limit`]);
+/// - the statement is not an `UPDATE` / `DELETE` (a `SELECT` pagination clause
+///   is [`render_limit_sql`]'s job);
+/// - the statement already carries a top-level `LIMIT` (idempotent: the input
+///   text is returned unchanged).
+///
+/// The tail is inserted before a trailing `;` so
+/// `DELETE FROM t WHERE 1 = 1;` becomes `DELETE FROM t WHERE 1 = 1 LIMIT 10;`.
+pub fn append_row_limit(sql: &str, limit: u64, dialect: &str) -> Option<String> {
+    append_row_limit_params(sql, LimitValue::Rows(limit), dialect).map(|appended| appended.sql)
+}
+
+/// [`append_row_limit`] with a [`LimitValue`]: `LimitValue::Placeholder` renders
+/// `LIMIT ?` and reports one bind parameter in [`AppendedLimit::params`], plus
+/// the [`LimitParamOrder`] the dialect puts its offset and count in.
+pub fn append_row_limit_params(
+    sql: &str,
+    limit: LimitValue,
+    dialect: &str,
+) -> Option<AppendedLimit> {
+    let dialect = resolve(dialect)?;
+    match statement_kind(sql)? {
+        RowLimitTarget::Update if dialect.capabilities.supports_update_limit => {}
+        RowLimitTarget::Delete if dialect.capabilities.supports_delete_limit => {}
+        _ => return None,
+    }
+    let (body, tail) = split_trailing_semicolon(sql);
+    if has_top_level_limit(body) {
+        // Already bounded by the caller: hand the text back untouched.
+        return Some(AppendedLimit {
+            sql: sql.to_string(),
+            params: 0,
+            param_order: LimitParamOrder::CountOnly,
+        });
+    }
+    let (limit_text, params) = match limit {
+        LimitValue::Rows(n) => (n.to_string(), 0),
+        LimitValue::Placeholder => ("?".to_string(), 1),
+    };
+    // Only the count is appended (an UPDATE/DELETE tail has no offset slot), so
+    // a literal count binds nothing and a placeholder is the count itself; the
+    // order still comes from the dialect, because that is what decides where a
+    // caller's own offset parameter would go.
+    let param_order = match limit {
+        LimitValue::Rows(_) => LimitParamOrder::CountOnly,
+        LimitValue::Placeholder => limit_param_order(dialect.capabilities.pagination),
+    };
+    Some(AppendedLimit {
+        sql: format!("{} LIMIT {limit_text}{tail}", body.trim_end()),
+        params,
+        param_order,
+    })
+}
+
+/// Bind order of a dialect's pagination clause.
+fn limit_param_order(style: PaginationStyle) -> LimitParamOrder {
+    match style {
+        // `LIMIT ?, ?` reads offset then count.
+        PaginationStyle::MySql => LimitParamOrder::OffsetThenCount,
+        // `LIMIT ? OFFSET ?` reads count then offset.
+        PaginationStyle::Pg => LimitParamOrder::CountThenOffset,
+        // `OFFSET ? ROWS FETCH NEXT ? ROWS ONLY` reads offset then count.
+        PaginationStyle::OracleFetch | PaginationStyle::SqlServerOffsetFetch => {
+            LimitParamOrder::OffsetThenCount
+        }
+    }
+}
+
+/// Statement kinds that accept a row-limit tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLimitTarget {
+    Update,
+    Delete,
+}
+
+/// The statement's DML keyword, read past comments and any `WITH` preamble
+/// (`WITH x AS (…) DELETE …` is a DELETE).
+fn statement_kind(sql: &str) -> Option<RowLimitTarget> {
+    for word in top_level_words(sql) {
+        match word.as_str() {
+            "UPDATE" => return Some(RowLimitTarget::Update),
+            "DELETE" => return Some(RowLimitTarget::Delete),
+            // The `WITH` list holds CTE names and `AS`, plus the `RECURSIVE`
+            // marker — none of them decide the statement kind.
+            "WITH" | "RECURSIVE" | "AS" => continue,
+            "INSERT" | "SELECT" | "MERGE" | "CREATE" | "TRUNCATE" | "DROP" | "ALTER" => {
+                return None;
+            }
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// Every word at parenthesis depth 0, upper-cased, in order.
+///
+/// Comments, quoted regions (`'…'`, `"…"`, `` `…` ``, `[…]`) and parenthesis
+/// groups are skipped, so a subquery's words never leak out and a
+/// `limit_count` identifier stays one word (it is not the `LIMIT` keyword).
+fn top_level_words(sql: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut chars = sql.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '-' | '/' if matches!(chars.peek(), Some((_, '-')) | Some((_, '*'))) => {
+                // Line comment (`-- …`) or block comment (`/* … */`). The
+                // scanner is byte-wise here, so `--` is followed to the next
+                // newline and `/*` to the matching `*/`.
+                let is_line = ch == '-' && matches!(chars.peek(), Some((_, '-')));
+                chars.next();
+                if is_line {
+                    for (_, inner) in chars.by_ref() {
+                        if inner == '\n' {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut previous = '\0';
+                    for (_, inner) in chars.by_ref() {
+                        if previous == '*' && inner == '/' {
+                            break;
+                        }
+                        previous = inner;
+                    }
+                }
+            }
+            '\'' | '"' | '`' => {
+                for (_, inner) in chars.by_ref() {
+                    if inner == ch {
+                        break;
+                    }
+                }
+            }
+            '[' => {
+                for (_, inner) in chars.by_ref() {
+                    if inner == ']' {
+                        break;
+                    }
+                }
+            }
+            _ if depth == 0 && (ch.is_ascii_alphabetic() || ch == '_') => {
+                let mut word = String::from(ch);
+                while let Some((_, next)) = chars.peek() {
+                    if next.is_ascii_alphanumeric() || *next == '_' {
+                        word.push(*next);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                words.push(word.to_ascii_uppercase());
+            }
+            _ => {}
+        }
+    }
+    words
+}
+
+/// Split `sql` into `(body, tail)`, where `tail` is a trailing `;` (kept).
+fn split_trailing_semicolon(sql: &str) -> (&str, &str) {
+    let trimmed = sql.trim_end();
+    match trimmed.strip_suffix(';') {
+        Some(body) => (body, ";"),
+        None => (trimmed, ""),
+    }
+}
+
+/// Does the statement body already carry a top-level `LIMIT`?
+fn has_top_level_limit(sql: &str) -> bool {
+    top_level_words(sql).iter().any(|word| word == "LIMIT")
 }
 
 #[cfg(test)]

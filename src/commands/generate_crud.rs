@@ -78,10 +78,14 @@ fn append_statement(text: &mut String, statement: &CrudStatement) {
 
 fn kind_label(kind: CrudKind) -> &'static str {
     match kind {
+        CrudKind::SelectAll => "select_all",
         CrudKind::SelectById => "select_by_id",
         CrudKind::Insert => "insert",
         CrudKind::UpdateById => "update_by_id",
+        CrudKind::UpdateByIdVersioned => "update_by_id_versioned",
         CrudKind::DeleteById => "delete_by_id",
+        CrudKind::SelectByIdLogicDelete => "select_by_id_logic_delete",
+        CrudKind::LogicDeleteById => "logic_delete_by_id",
         CrudKind::BatchInsert => "batch_insert",
     }
 }

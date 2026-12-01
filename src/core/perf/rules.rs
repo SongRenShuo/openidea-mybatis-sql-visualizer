@@ -4,15 +4,17 @@
 //! structured `detail` payload. The 21 canonical rules mirror the IntelliJ
 //! edition (`PerfRulesBatch1..4`) one-for-one so a future parity harness can
 //! diff them; five extension rules cover anti-patterns required by the lane
-//! card that the IntelliJ set does not contain. `CANONICAL_RULE_IDS` and
-//! `EXTENSION_RULE_IDS` are public so callers can filter for parity.
+//! card that the IntelliJ set does not contain; seven write-safety rules cover
+//! C-25's unbounded-write classes. `CANONICAL_RULE_IDS`,
+//! `EXTENSION_RULE_IDS` and `WRITE_SAFETY_RULE_IDS` are public so callers can
+//! filter for parity.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::dialect;
 use super::features::{Features, has_row_limit};
-use super::sql::{Analysis, StmtKind, TokenKind};
+use super::sql::{Analysis, StmtKind, SyntaxProblem, TokenKind};
 
 /// The 21 rule ids mirrored from the IntelliJ edition.
 pub const CANONICAL_RULE_IDS: [&str; 21] = [
@@ -47,6 +49,36 @@ pub const EXTENSION_RULE_IDS: [&str; 5] = [
     "aggregate_without_group",
     "temporary_table",
 ];
+
+/// The seven C-25 unbounded-write classes, in detection order.
+///
+/// They answer one question — "does this UPDATE/DELETE really select specific
+/// rows?" — from seven angles the plain `missing_where` check cannot see. A
+/// statement produces at most **one** of them; the first class that matches
+/// wins, so the report never says the same thing twice.
+pub const WRITE_SAFETY_RULE_IDS: [&str; 7] = [
+    "unbounded_always_true",
+    "unbounded_or_true",
+    "unbounded_self_compare",
+    "unbounded_like_wildcard",
+    "unbounded_subquery_only",
+    "unbounded_no_column",
+    "unbounded_parse_failure",
+];
+
+/// The id of the plain "no WHERE at all" rule. Kept apart from
+/// [`WRITE_SAFETY_RULE_IDS`] because its id, severity and payload predate C-25
+/// and callers match on them.
+const MISSING_WHERE_RULE_ID: &str = "missing_where";
+
+/// Does this rule id mean "the write is not bounded to specific rows"?
+///
+/// `check()` builds its `unbounded_write` verdict from this, so a new class
+/// cannot ship without the verdict following it — the two used to be able to
+/// disagree.
+pub(crate) fn is_unbounded_write_rule(rule_id: &str) -> bool {
+    rule_id == MISSING_WHERE_RULE_ID || WRITE_SAFETY_RULE_IDS.contains(&rule_id)
+}
 
 /// Severity levels, serialized lower-case (`error` / `warn` / `info`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +118,7 @@ pub(crate) fn evaluate(sa: &Analysis, dialect: &str) -> Vec<Finding> {
     }
 
     push!(missing_where(sa, &f));
+    push!(unbounded_write(sa));
     push!(leading_wildcard(sa, &f));
     push!(select_star(sa, &f));
     push!(order_by_without_limit(sa, &f));
@@ -156,6 +189,464 @@ fn missing_where(sa: &Analysis, f: &Features) -> Option<Finding> {
         sa.stmt_range(),
         json!({ "statement": statement }),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// C-25: unbounded-write classification
+// ---------------------------------------------------------------------------
+//
+// `missing_where` covers the empty case. The seven classes below cover the
+// cases where a WHERE clause exists but does not actually select rows: a
+// predicate that is true for every row, one that names no column of the table
+// at all, or one whose text cannot be parsed (fail closed — the reference turns
+// a JSqlParser `ParseException` into the same verdict).
+//
+// Only `UPDATE` / `DELETE` are classified: `WHERE 1 = 1` reads nothing, so a
+// SELECT is never reported.
+
+/// One unbounded-write shape, with the evidence the finding carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UnboundedWrite {
+    /// The whole predicate is a constant that is always true (`1 = 1`, `TRUE`).
+    AlwaysTrue { predicate: String },
+    /// One `OR` branch is always true, so the rest of the predicate is moot.
+    OrTrue { branch: String },
+    /// A column compared with itself (`id = id`): true for every non-NULL row.
+    SelfCompare { column: String },
+    /// A bare wildcard `LIKE '%'`: every non-NULL value matches.
+    LikeWildcard,
+    /// The predicate is a subquery that never looks at the written row.
+    SubqueryOnly,
+    /// No column of the written table appears anywhere in the predicate.
+    NoColumn,
+}
+
+impl UnboundedWrite {
+    /// `(rule_id, message_key)`. Both are literals: the i18n guard scans source
+    /// literals, so a key built by `format!` would ship untranslated.
+    fn ids(&self) -> (&'static str, &'static str) {
+        match self {
+            UnboundedWrite::AlwaysTrue { .. } => {
+                ("unbounded_always_true", "perf.unbounded_always_true")
+            }
+            UnboundedWrite::OrTrue { .. } => ("unbounded_or_true", "perf.unbounded_or_true"),
+            UnboundedWrite::SelfCompare { .. } => {
+                ("unbounded_self_compare", "perf.unbounded_self_compare")
+            }
+            UnboundedWrite::LikeWildcard => {
+                ("unbounded_like_wildcard", "perf.unbounded_like_wildcard")
+            }
+            UnboundedWrite::SubqueryOnly => {
+                ("unbounded_subquery_only", "perf.unbounded_subquery_only")
+            }
+            UnboundedWrite::NoColumn => ("unbounded_no_column", "perf.unbounded_no_column"),
+        }
+    }
+
+    fn class(&self) -> &'static str {
+        match self {
+            UnboundedWrite::AlwaysTrue { .. } => "always_true",
+            UnboundedWrite::OrTrue { .. } => "or_true",
+            UnboundedWrite::SelfCompare { .. } => "self_compare",
+            UnboundedWrite::LikeWildcard => "like_wildcard",
+            UnboundedWrite::SubqueryOnly => "subquery_only",
+            UnboundedWrite::NoColumn => "no_column",
+        }
+    }
+}
+
+fn unbounded_write(sa: &Analysis) -> Option<Finding> {
+    let statement = match sa.stmt {
+        StmtKind::Update => "UPDATE",
+        StmtKind::Delete => "DELETE",
+        _ => return None,
+    };
+
+    // Fail closed: with a broken bracket or an unterminated quote the tokens
+    // after the defect were invented by the scanner, so no predicate below can
+    // be trusted to bound anything.
+    if let Some(problem) = sa.syntax_problem() {
+        let defect = match problem {
+            SyntaxProblem::ExtraCloseParen(_) => "extra_close_paren",
+            SyntaxProblem::UnclosedParen(_) => "unclosed_paren",
+            SyntaxProblem::UnterminatedQuote(_) => "unterminated_quote",
+        };
+        return Some(finding(
+            "unbounded_parse_failure",
+            "perf.unbounded_parse_failure",
+            Severity::Error,
+            tok_range(sa, problem.token_index()),
+            json!({
+                "statement": statement,
+                "class": "parse_failure",
+                "defect": defect,
+            }),
+        ));
+    }
+
+    let classified = classify_unbounded_write(sa)?;
+    let range = sa
+        .find_top("WHERE")
+        .map(|i| tok_range(sa, i))
+        .unwrap_or_else(|| sa.stmt_range());
+    let mut detail = json!({
+        "statement": statement,
+        "class": classified.class(),
+    });
+    if let Some(fields) = detail.as_object_mut() {
+        match &classified {
+            UnboundedWrite::AlwaysTrue { predicate } => {
+                fields.insert("predicate".to_string(), json!(predicate));
+            }
+            UnboundedWrite::OrTrue { branch } => {
+                fields.insert("branch".to_string(), json!(branch));
+            }
+            UnboundedWrite::SelfCompare { column } => {
+                fields.insert("column".to_string(), json!(column));
+            }
+            UnboundedWrite::LikeWildcard => {
+                fields.insert("pattern".to_string(), json!("%"));
+            }
+            UnboundedWrite::SubqueryOnly | UnboundedWrite::NoColumn => {}
+        }
+    }
+    let (rule_id, message_key) = classified.ids();
+    Some(finding(
+        rule_id,
+        message_key,
+        Severity::Error,
+        range,
+        detail,
+    ))
+}
+
+/// Which class, if any, the statement's `WHERE` clause falls into.
+fn classify_unbounded_write(sa: &Analysis) -> Option<UnboundedWrite> {
+    let (start, end) = where_payload(sa)?;
+    let whole = strip_outer_parens(sa, start, end);
+
+    // 1. The whole predicate is a constant true.
+    if literal_truth(sa, whole.0, whole.1) == Some(true) {
+        return Some(UnboundedWrite::AlwaysTrue {
+            predicate: span_text(sa, whole.0, whole.1),
+        });
+    }
+
+    // 2. One `OR` branch is a constant true — the others cannot matter.
+    let disjuncts = split_at_top(sa, start, end, "OR");
+    if disjuncts.len() > 1
+        && let Some((branch_start, branch_end)) = disjuncts.iter().find_map(|(from, to)| {
+            let (from, to) = strip_outer_parens(sa, *from, *to);
+            (literal_truth(sa, from, to) == Some(true)).then_some((from, to))
+        })
+    {
+        return Some(UnboundedWrite::OrTrue {
+            branch: span_text(sa, branch_start, branch_end),
+        });
+    }
+
+    // 3. The predicate *is* a subquery that never mentions the written row.
+    if subquery_only(sa, start, end) {
+        return Some(UnboundedWrite::SubqueryOnly);
+    }
+
+    // 4.-5. Every conjunct is vacuous: some compare a column with itself or
+    // match everything with `LIKE '%'`, and none of the others bound anything.
+    let mut self_compare_column: Option<String> = None;
+    let mut wildcard_like = false;
+    let mut all_vacuous = true;
+    for (from, to) in split_at_top(sa, start, end, "AND") {
+        let (from, to) = strip_outer_parens(sa, from, to);
+        if let Some(column) = self_compare(sa, from, to) {
+            self_compare_column.get_or_insert(column);
+        } else if is_wildcard_like(sa, from, to) {
+            wildcard_like = true;
+        } else if literal_truth(sa, from, to) != Some(true) {
+            all_vacuous = false;
+            break;
+        }
+    }
+    if all_vacuous {
+        if let Some(column) = self_compare_column {
+            return Some(UnboundedWrite::SelfCompare { column });
+        }
+        if wildcard_like {
+            return Some(UnboundedWrite::LikeWildcard);
+        }
+    }
+
+    // 6. Nothing in the predicate is a column of the written table.
+    if !(start..end).any(|i| is_column_ref(sa, i)) {
+        return Some(UnboundedWrite::NoColumn);
+    }
+
+    None
+}
+
+/// Token span of the top-level `WHERE` payload.
+fn where_payload(sa: &Analysis) -> Option<(usize, usize)> {
+    let where_index = sa.find_top("WHERE")?;
+    let start = where_index + 1;
+    let end = sa.clause_end(start);
+    (start < end).then_some((start, end))
+}
+
+/// Split `[start, end)` at top-level occurrences of `keyword`.
+fn split_at_top(sa: &Analysis, start: usize, end: usize, keyword: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut item = start;
+    for i in start..end {
+        if sa.is_top(i) && sa.is_word_at(i, keyword) {
+            out.push((item, i));
+            item = i + 1;
+        }
+    }
+    out.push((item, end));
+    out
+}
+
+/// Drop parentheses that wrap the whole span (`( a = 1 )` → `a = 1`).
+fn strip_outer_parens(sa: &Analysis, start: usize, end: usize) -> (usize, usize) {
+    let (mut start, mut end) = (start, end);
+    while end > start + 1
+        && sa.tokens.get(start).is_some_and(|t| t.is_punct('('))
+        && matching_paren(sa, start) == Some(end - 1)
+    {
+        start += 1;
+        end -= 1;
+    }
+    (start, end)
+}
+
+/// Source text of a token span, for the finding's evidence field.
+fn span_text(sa: &Analysis, start: usize, end: usize) -> String {
+    let from = sa.tokens.get(start).map(|t| t.start).unwrap_or(0);
+    let to = sa
+        .tokens
+        .get(end.saturating_sub(1))
+        .map(|t| t.end)
+        .unwrap_or(from);
+    sa.sql.get(from..to).unwrap_or_default().trim().to_string()
+}
+
+/// Evaluate a predicate that does not depend on any row.
+///
+/// `Some(true)` only for what the scanner can prove is always true: `TRUE`, a
+/// non-zero number, or a comparison between two literals. Everything that
+/// depends on data is `None` — the caller never guesses.
+fn literal_truth(sa: &Analysis, start: usize, end: usize) -> Option<bool> {
+    let (start, end) = strip_outer_parens(sa, start, end);
+    match end.checked_sub(start)? {
+        1 => {
+            let token = sa.tokens.get(start)?;
+            match token.kind {
+                TokenKind::Word => match token.upper.as_str() {
+                    "TRUE" => Some(true),
+                    "FALSE" => Some(false),
+                    _ => None,
+                },
+                TokenKind::Number => token
+                    .number_value()
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .map(|value| value != 0.0),
+                _ => None,
+            }
+        }
+        3 => {
+            let lhs = sa.tokens.get(start)?;
+            let op = sa.tokens.get(start + 1)?;
+            let rhs = sa.tokens.get(start + 2)?;
+            match (lhs.kind, rhs.kind) {
+                (TokenKind::Number, TokenKind::Number) => {
+                    let a: f64 = lhs.number_value()?.parse().ok()?;
+                    let b: f64 = rhs.number_value()?.parse().ok()?;
+                    compare_numbers(&op.text, a, b)
+                }
+                (TokenKind::Str, TokenKind::Str) => {
+                    // Text ordering depends on the collation; only equality is
+                    // safe to decide here.
+                    let same = lhs.value == rhs.value;
+                    match op.text.as_str() {
+                        "=" | "==" => Some(same),
+                        "<>" | "!=" => Some(!same),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn compare_numbers(op: &str, a: f64, b: f64) -> Option<bool> {
+    match op {
+        "=" | "==" => Some(a == b),
+        "<>" | "!=" => Some(a != b),
+        "<" => Some(a < b),
+        "<=" => Some(a <= b),
+        ">" => Some(a > b),
+        ">=" => Some(a >= b),
+        _ => None,
+    }
+}
+
+/// `col <op> col` on the same column: `Some(column)` when the span is exactly
+/// that, `None` otherwise.
+fn self_compare(sa: &Analysis, start: usize, end: usize) -> Option<String> {
+    let lhs = sa.read_column_ref(start)?;
+    let op_index = column_ref_end(sa, start);
+    let op = sa.tokens.get(op_index)?;
+    if !matches!(
+        op.text.as_str(),
+        "=" | "==" | "<" | "<=" | ">" | ">=" | "<>" | "!="
+    ) {
+        return None;
+    }
+    let rhs_index = op_index + 1;
+    let rhs = sa.read_column_ref(rhs_index)?;
+    // The span must be the comparison and nothing else.
+    if column_ref_end(sa, rhs_index) != end {
+        return None;
+    }
+    if !lhs.column.eq_ignore_ascii_case(&rhs.column) {
+        return None;
+    }
+    // `a.id = b.id` compares two tables; `id = id` and `t.id = id` do not.
+    if let (Some(left), Some(right)) = (lhs.alias.as_deref(), rhs.alias.as_deref())
+        && !left.eq_ignore_ascii_case(right)
+    {
+        return None;
+    }
+    Some(lhs.column)
+}
+
+/// Index just past a column reference starting at `i` (`col`, `t.col`,
+/// `s.t.col`).
+fn column_ref_end(sa: &Analysis, i: usize) -> usize {
+    let mut end = i + 1;
+    while end + 1 < sa.len()
+        && sa.tokens[end].is_punct('.')
+        && sa.tokens[end + 1].ident_name().is_some()
+    {
+        end += 2;
+    }
+    end
+}
+
+/// Words that stand for a value rather than a column even without parentheses
+/// (`WHERE CURRENT_DATE > …`).
+const VALUE_WORDS: &[&str] = &[
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "SYSDATE",
+    "SYSTIMESTAMP",
+];
+
+/// Is the token at `i` a column of the statement (as opposed to a keyword, a
+/// function name or a value word)?
+fn is_column_ref(sa: &Analysis, i: usize) -> bool {
+    if sa
+        .word_at(i)
+        .is_some_and(|word| VALUE_WORDS.contains(&word))
+    {
+        return false;
+    }
+    sa.read_column_ref(i).is_some()
+}
+
+/// Is the span exactly `<column> LIKE '<only wildcards>'`?
+fn is_wildcard_like(sa: &Analysis, start: usize, end: usize) -> bool {
+    if end != start + 3 || !sa.is_word_at(start + 1, "LIKE") {
+        return false;
+    }
+    if sa.read_column_ref(start).is_none() {
+        return false;
+    }
+    let Some(pattern) = sa.tokens.get(start + 2).and_then(|t| t.string_value()) else {
+        return false;
+    };
+    // `'%'` / `'%%'` match every non-NULL value; `'%a%'` still excludes values
+    // without an `a`, so it is not vacuous.
+    !pattern.is_empty() && pattern.chars().all(|c| c == '%')
+}
+
+/// Is the whole predicate a subquery that never references the written row?
+fn subquery_only(sa: &Analysis, start: usize, end: usize) -> bool {
+    let start = if sa.is_word_at(start, "NOT") {
+        start + 1
+    } else {
+        start
+    };
+    // `EXISTS ( … )` and a bare `( SELECT … )` are the two shapes whose value
+    // does not depend on the row being written.
+    let (open, inner_start) = if sa.is_word_at(start, "EXISTS") {
+        let open = start + 1;
+        if !sa.tokens.get(open).is_some_and(|t| t.is_punct('(')) {
+            return false;
+        }
+        (open, open + 1)
+    } else if sa.tokens.get(start).is_some_and(|t| t.is_punct('(')) {
+        (start, start + 1)
+    } else {
+        return false;
+    };
+    if !sa
+        .tokens
+        .get(inner_start)
+        .is_some_and(|t| t.is_word("SELECT"))
+    {
+        return false;
+    }
+    let Some(close) = matching_paren(sa, open) else {
+        return false;
+    };
+    // Anything after the subquery is another conjunct, which may bound the
+    // write on its own.
+    if close + 1 != end {
+        return false;
+    }
+
+    let inner_sql = sa
+        .sql
+        .get(sa.tokens[inner_start].start..sa.tokens[close].start)
+        .unwrap_or_default();
+    let inner = Analysis::parse(inner_sql);
+    let tables = inner.table_refs();
+    let mut inner_names: Vec<String> = Vec::new();
+    for table in &tables {
+        if let Some(alias) = &table.alias {
+            inner_names.push(alias.clone());
+        }
+        if let Some(last) = table.name.rsplit('.').next() {
+            inner_names.push(last.to_string());
+        }
+    }
+    let table_offsets: Vec<usize> = tables.iter().map(|table| table.pos).collect();
+
+    for i in 0..inner.len() {
+        // A table name in the subquery's own `FROM` list is not a column.
+        if table_offsets.contains(&inner.tokens[i].start) {
+            continue;
+        }
+        let Some(column) = inner.read_column_ref(i) else {
+            continue;
+        };
+        // A qualifier the subquery does not define points at the outer row —
+        // the subquery then runs once per written row and does bound it.
+        if let Some(alias) = column.alias.as_deref()
+            && !inner_names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(alias))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn leading_wildcard(sa: &Analysis, f: &Features) -> Option<Finding> {
@@ -680,4 +1171,417 @@ fn temporary_table(f: &Features) -> Option<Finding> {
         range: None,
         detail: json!({ "kind": "temporary_table" }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn findings(sql: &str) -> Vec<Finding> {
+        evaluate(&Analysis::parse(sql), "mysql")
+    }
+
+    fn find(sql: &str, rule_id: &str) -> Option<Finding> {
+        findings(sql)
+            .into_iter()
+            .find(|finding| finding.rule_id == rule_id)
+    }
+
+    /// Every write-safety rule that fired, so a test can assert "exactly one".
+    fn write_safety(sql: &str) -> Vec<String> {
+        findings(sql)
+            .into_iter()
+            .map(|finding| finding.rule_id)
+            .filter(|rule_id| is_unbounded_write_rule(rule_id))
+            .collect()
+    }
+
+    fn detail_field<'a>(finding: &'a Finding, field: &str) -> &'a str {
+        finding.detail[field].as_str().unwrap_or_default()
+    }
+
+    // -- unbounded_always_true ------------------------------------------------
+
+    #[test]
+    fn a_constant_true_predicate_is_an_unbounded_write() {
+        // The classic: every dynamic condition was skipped, so the wrapper still
+        // emits its `WHERE`.
+        let update = find(
+            "UPDATE user SET name = 'x' WHERE 1 = 1",
+            "unbounded_always_true",
+        )
+        .expect("1 = 1 is always true");
+        assert_eq!(update.message_key, "perf.unbounded_always_true");
+        assert_eq!(update.severity, Severity::Error);
+        assert_eq!(detail_field(&update, "statement"), "UPDATE");
+        assert_eq!(detail_field(&update, "class"), "always_true");
+        assert_eq!(detail_field(&update, "predicate"), "1 = 1");
+
+        // Text and ordering comparisons the scanner can decide for itself.
+        assert!(find("DELETE FROM user WHERE 'a' = 'a'", "unbounded_always_true").is_some());
+        assert!(find("DELETE FROM user WHERE 2 > 1", "unbounded_always_true").is_some());
+        // Parentheses around the whole predicate do not hide it.
+        assert!(find("DELETE FROM user WHERE (1 = 1)", "unbounded_always_true").is_some());
+        // `WHERE TRUE` and `WHERE 1` are the same statement in MySQL.
+        assert!(find("DELETE FROM user WHERE TRUE", "unbounded_always_true").is_some());
+        assert!(find("DELETE FROM user WHERE 1", "unbounded_always_true").is_some());
+    }
+
+    #[test]
+    fn a_constant_that_is_not_true_leaves_the_write_bounded() {
+        // `1 = 2` matches no row at all: loud, but not unbounded.
+        assert!(find("DELETE FROM user WHERE 1 = 2", "unbounded_always_true").is_none());
+        assert!(find("DELETE FROM user WHERE FALSE", "unbounded_always_true").is_none());
+        assert!(find("DELETE FROM user WHERE 'a' = 'b'", "unbounded_always_true").is_none());
+        // A real predicate is never reported.
+        assert!(find("DELETE FROM user WHERE id = 1", "unbounded_always_true").is_none());
+        // And the family is write-only: reading every row is harmless.
+        assert!(write_safety("SELECT id FROM user WHERE 1 = 1").is_empty());
+    }
+
+    // -- unbounded_or_true ----------------------------------------------------
+
+    #[test]
+    fn an_or_branch_that_is_always_true_defeats_the_rest() {
+        let delete = find(
+            "DELETE FROM user WHERE id = 1 OR 1 = 1",
+            "unbounded_or_true",
+        )
+        .expect("the OR branch is always true");
+        assert_eq!(delete.message_key, "perf.unbounded_or_true");
+        assert_eq!(detail_field(&delete, "class"), "or_true");
+        assert_eq!(detail_field(&delete, "branch"), "1 = 1");
+
+        assert!(
+            find(
+                "UPDATE user SET status = 'x' WHERE deleted = 0 OR TRUE",
+                "unbounded_or_true"
+            )
+            .is_some()
+        );
+        // Parentheses around the branch do not save it.
+        assert!(
+            find(
+                "DELETE FROM user WHERE id = 1 OR (2 > 1)",
+                "unbounded_or_true"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn or_branches_that_all_name_rows_are_bounded() {
+        assert!(
+            find(
+                "DELETE FROM user WHERE id = 1 OR id = 2",
+                "unbounded_or_true"
+            )
+            .is_none()
+        );
+        // A single always-true predicate is the first class, not this one.
+        assert_eq!(
+            write_safety("DELETE FROM user WHERE 1 = 1"),
+            vec!["unbounded_always_true"]
+        );
+    }
+
+    // -- unbounded_self_compare ----------------------------------------------
+
+    #[test]
+    fn a_column_compared_with_itself_is_an_unbounded_write() {
+        let delete = find("DELETE FROM user WHERE id = id", "unbounded_self_compare")
+            .expect("id = id holds for every non-NULL row");
+        assert_eq!(delete.message_key, "perf.unbounded_self_compare");
+        assert_eq!(detail_field(&delete, "column"), "id");
+
+        assert!(
+            find(
+                "UPDATE user SET status = 'x' WHERE updated_at = updated_at",
+                "unbounded_self_compare"
+            )
+            .is_some()
+        );
+        // A qualified side and a bare side name the same column.
+        assert!(
+            find(
+                "DELETE FROM user WHERE user.name = name",
+                "unbounded_self_compare"
+            )
+            .is_some()
+        );
+        // An ordering comparison is just as vacuous.
+        assert!(find("DELETE FROM user WHERE id >= id", "unbounded_self_compare").is_some());
+    }
+
+    #[test]
+    fn comparing_two_different_columns_stays_bounded() {
+        assert!(
+            find(
+                "DELETE FROM user WHERE id = other_id",
+                "unbounded_self_compare"
+            )
+            .is_none()
+        );
+        // Two tables compared column-to-column is a join predicate.
+        assert!(
+            find(
+                "DELETE FROM user WHERE a.id = b.id",
+                "unbounded_self_compare"
+            )
+            .is_none()
+        );
+        // A self-comparison plus a real condition is bounded by the latter.
+        assert!(
+            find(
+                "DELETE FROM user WHERE id = id AND status = 'A'",
+                "unbounded_self_compare"
+            )
+            .is_none()
+        );
+    }
+
+    // -- unbounded_like_wildcard ---------------------------------------------
+
+    #[test]
+    fn a_bare_wildcard_like_matches_every_row() {
+        let delete = find(
+            "DELETE FROM user WHERE name LIKE '%'",
+            "unbounded_like_wildcard",
+        )
+        .expect("every non-NULL name matches %");
+        assert_eq!(delete.message_key, "perf.unbounded_like_wildcard");
+        assert_eq!(detail_field(&delete, "pattern"), "%");
+
+        assert!(
+            find(
+                "UPDATE user SET status = 'x' WHERE name LIKE '%%'",
+                "unbounded_like_wildcard"
+            )
+            .is_some()
+        );
+        assert!(
+            find(
+                "DELETE FROM user WHERE `name` LIKE '%'",
+                "unbounded_like_wildcard"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_like_that_still_requires_something_is_bounded() {
+        assert!(
+            find(
+                "DELETE FROM user WHERE name LIKE '%abc%'",
+                "unbounded_like_wildcard"
+            )
+            .is_none()
+        );
+        assert!(
+            find(
+                "DELETE FROM user WHERE name LIKE 'abc%'",
+                "unbounded_like_wildcard"
+            )
+            .is_none()
+        );
+        // The wildcard alone is vacuous, but another conjunct bounds the write.
+        assert!(
+            find(
+                "DELETE FROM user WHERE name LIKE '%' AND id > 10",
+                "unbounded_like_wildcard"
+            )
+            .is_none()
+        );
+    }
+
+    // -- unbounded_subquery_only ---------------------------------------------
+
+    #[test]
+    fn a_subquery_that_ignores_the_written_row_is_an_unbounded_write() {
+        let delete = find(
+            "DELETE FROM user WHERE EXISTS (SELECT 1)",
+            "unbounded_subquery_only",
+        )
+        .expect("SELECT 1 does not look at user");
+        assert_eq!(delete.message_key, "perf.unbounded_subquery_only");
+        assert_eq!(detail_field(&delete, "class"), "subquery_only");
+
+        assert!(
+            find(
+                "UPDATE user SET status = 'x' WHERE EXISTS (SELECT 1 FROM flag WHERE flag.id = 1)",
+                "unbounded_subquery_only"
+            )
+            .is_some()
+        );
+        // A bare parenthesised query is the same predicate.
+        assert!(
+            find(
+                "DELETE FROM user WHERE (SELECT count(*) FROM flag)",
+                "unbounded_subquery_only"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_correlated_subquery_still_bounds_the_write() {
+        // `user.deleted` points at the outer row: the subquery runs per row.
+        assert!(
+            find(
+                "DELETE FROM user WHERE EXISTS (SELECT 1 FROM flag WHERE user.deleted = 0)",
+                "unbounded_subquery_only"
+            )
+            .is_none()
+        );
+        // Another conjunct after the subquery may bound it on its own.
+        assert!(
+            find(
+                "DELETE FROM user WHERE EXISTS (SELECT 1) AND id = 1",
+                "unbounded_subquery_only"
+            )
+            .is_none()
+        );
+        // An IN list of keys is a real filter.
+        assert!(
+            find(
+                "DELETE FROM user WHERE id IN (SELECT id FROM tmp)",
+                "unbounded_subquery_only"
+            )
+            .is_none()
+        );
+    }
+
+    // -- unbounded_no_column -------------------------------------------------
+
+    #[test]
+    fn a_predicate_that_names_no_column_is_an_unbounded_write() {
+        let update = find(
+            "UPDATE user SET name = 'x' WHERE NOW() > '2020-01-01'",
+            "unbounded_no_column",
+        )
+        .expect("NOW() is the same for every row");
+        assert_eq!(update.message_key, "perf.unbounded_no_column");
+        assert_eq!(detail_field(&update, "class"), "no_column");
+
+        assert!(find("DELETE FROM user WHERE ? = ?", "unbounded_no_column").is_some());
+        assert!(
+            find(
+                "DELETE FROM user WHERE CURRENT_DATE > '2020-01-01'",
+                "unbounded_no_column"
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_predicate_that_names_a_column_is_bounded() {
+        assert!(find("DELETE FROM user WHERE id = ?", "unbounded_no_column").is_none());
+        assert!(
+            find(
+                "DELETE FROM user WHERE status IN ('A', 'B')",
+                "unbounded_no_column"
+            )
+            .is_none()
+        );
+        // The column may hide inside a function argument.
+        assert!(
+            find(
+                "DELETE FROM user WHERE DATE(created_at) = '2020-01-01'",
+                "unbounded_no_column"
+            )
+            .is_none()
+        );
+    }
+
+    // -- unbounded_parse_failure ---------------------------------------------
+
+    #[test]
+    fn a_bracket_without_its_partner_fails_closed() {
+        let unclosed = find("DELETE FROM user WHERE (id = 1", "unbounded_parse_failure")
+            .expect("the parenthesis never closes");
+        assert_eq!(unclosed.message_key, "perf.unbounded_parse_failure");
+        assert_eq!(detail_field(&unclosed, "defect"), "unclosed_paren");
+        assert_eq!(detail_field(&unclosed, "statement"), "DELETE");
+
+        let extra = find("DELETE FROM user WHERE id = 1)", "unbounded_parse_failure")
+            .expect("the closing parenthesis has no partner");
+        assert_eq!(detail_field(&extra, "defect"), "extra_close_paren");
+    }
+
+    #[test]
+    fn a_quote_that_never_closes_fails_closed() {
+        let update = find(
+            "UPDATE user SET name = 'x' WHERE status = 'abc",
+            "unbounded_parse_failure",
+        )
+        .expect("the literal runs to end of input");
+        assert_eq!(detail_field(&update, "defect"), "unterminated_quote");
+        // A quoted identifier is just as fatal.
+        assert!(
+            find(
+                "DELETE FROM user WHERE `name = 'x'",
+                "unbounded_parse_failure"
+            )
+            .is_some()
+        );
+        // A closed literal of the same shape is fine, doubled quote included.
+        assert!(
+            find(
+                "DELETE FROM user WHERE name = 'it''s'",
+                "unbounded_parse_failure"
+            )
+            .is_none()
+        );
+    }
+
+    // -- family-level guarantees ---------------------------------------------
+
+    #[test]
+    fn missing_where_keeps_its_id_and_stays_the_only_finding() {
+        let hits = findings("DELETE FROM user");
+        let ids: Vec<&str> = hits.iter().map(|hit| hit.rule_id.as_str()).collect();
+        assert_eq!(ids, vec!["missing_where"]);
+        assert_eq!(hits[0].message_key, "perf.missing_where");
+        assert_eq!(hits[0].severity, Severity::Error);
+        assert_eq!(hits[0].detail["statement"], "DELETE");
+
+        let update = findings("UPDATE user SET name = 'x'");
+        assert_eq!(update.len(), 1);
+        assert_eq!(update[0].rule_id, "missing_where");
+    }
+
+    #[test]
+    fn one_statement_produces_at_most_one_write_safety_class() {
+        // `1 = 1` is also "no column"; the first class wins and reports once.
+        assert_eq!(
+            write_safety("UPDATE user SET name = 'x' WHERE 1 = 1"),
+            vec!["unbounded_always_true"]
+        );
+        assert_eq!(
+            write_safety("DELETE FROM user WHERE id = id"),
+            vec!["unbounded_self_compare"]
+        );
+        // A bounded write produces nothing from the family.
+        assert!(write_safety("DELETE FROM user WHERE id = 1 AND status = 'A'").is_empty());
+    }
+
+    #[test]
+    fn the_verdict_helper_covers_missing_where_and_every_class() {
+        assert!(is_unbounded_write_rule("missing_where"));
+        for rule_id in WRITE_SAFETY_RULE_IDS {
+            assert!(is_unbounded_write_rule(rule_id), "{rule_id}");
+            assert!(!CANONICAL_RULE_IDS.contains(&rule_id), "{rule_id}");
+            assert!(!EXTENSION_RULE_IDS.contains(&rule_id), "{rule_id}");
+            assert_eq!(
+                WRITE_SAFETY_RULE_IDS
+                    .iter()
+                    .filter(|other| **other == rule_id)
+                    .count(),
+                1,
+                "{rule_id} is listed twice"
+            );
+        }
+        assert!(!is_unbounded_write_rule("select_star"));
+        assert!(!is_unbounded_write_rule("leading_wildcard_like"));
+    }
 }

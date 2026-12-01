@@ -10,7 +10,11 @@ mod crud;
 mod java;
 mod rollback;
 
-pub use crud::{CrudKind, CrudStatement, crud, crud_batch};
+pub use crud::{
+    ColumnPick, CrudKind, CrudOptions, CrudStatement, DEFAULT_ALIVE_VALUE, DEFAULT_DELETED_VALUE,
+    DEFAULT_LOGIC_DELETE_COLUMN, DEFAULT_VERSION_COLUMN, crud, crud_batch, crud_batch_with,
+    crud_with,
+};
 pub use java::{JavaCode, to_mybatis_plus_java};
 pub use rollback::{RollbackKind, RollbackPlan, rollback_plan};
 

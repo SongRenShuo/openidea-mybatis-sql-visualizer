@@ -654,6 +654,47 @@ fn table_spec(value: &Value) -> Result<r#gen::TableSpec, String> {
     Ok(spec)
 }
 
+/// [`r#gen::CrudOptions`] from an optional `input.options` object.
+///
+/// `logic_delete` / `version_column` take `"auto"` (the default), `"off"`, or a
+/// column name, so a case can pin the C-22 families without spelling out the
+/// serde shape: `{"logic_delete": "is_removed", "deleted_value": "'Y'"}`.
+fn crud_options(value: Option<&Value>) -> Result<r#gen::CrudOptions, String> {
+    let mut options = r#gen::CrudOptions::default();
+    let Some(value) = value else {
+        return Ok(options);
+    };
+    if value.is_null() {
+        return Ok(options);
+    }
+    if !value.is_object() {
+        return Err("input.options must be an object".to_string());
+    }
+    for (field, pick) in [
+        ("logic_delete", &mut options.logic_delete),
+        ("version_column", &mut options.version_column),
+    ] {
+        let Some(raw) = value.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        *pick = match raw.to_ascii_lowercase().as_str() {
+            "auto" => r#gen::ColumnPick::Auto,
+            "off" | "none" => r#gen::ColumnPick::Off,
+            _ => r#gen::ColumnPick::Named(raw.to_string()),
+        };
+    }
+    if let Some(raw) = value.get("deleted_value").and_then(Value::as_str) {
+        options.deleted_value = raw.to_string();
+    }
+    if let Some(raw) = value.get("alive_value").and_then(Value::as_str) {
+        options.alive_value = raw.to_string();
+    }
+    if let Some(raw) = value.get("select_all").and_then(Value::as_bool) {
+        options.select_all = raw;
+    }
+    Ok(options)
+}
+
 fn gen_failure(error: &r#gen::GenError) -> Value {
     match error {
         r#gen::GenError::NoPrimaryKey => json!("gen.error.no_primary_key"),
@@ -734,16 +775,13 @@ fn gen_case(case: &Case) -> Result<Vec<String>, String> {
                 .get("dialect")
                 .and_then(Value::as_str)
                 .ok_or_else(|| missing("dialect", &case.id))?;
-            let result = if operation == "crud_batch" {
-                let rows = case
-                    .input
-                    .get("batch_rows")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(2) as usize;
-                r#gen::crud_batch(&spec, dialect_name, rows)
-            } else {
-                r#gen::crud(&spec, dialect_name)
-            };
+            let options = crud_options(case.input.get("options"))?;
+            let rows = case
+                .input
+                .get("batch_rows")
+                .and_then(Value::as_u64)
+                .unwrap_or(2) as usize;
+            let result = r#gen::crud_batch_with(&spec, dialect_name, rows, &options);
             match result {
                 Ok(statements) => {
                     if let Some(expected) = case.expect.get("statements") {
