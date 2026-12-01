@@ -1917,6 +1917,21 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "已模拟表名前缀：{0}",
     ),
     (
+        "preview.intercept.tableSuffix",
+        "Simulated table suffix: {0}",
+        "已模拟表名后缀：{0}",
+    ),
+    (
+        "preview.intercept.removeTablePrefix",
+        "Removed table name prefix: {0}",
+        "已移除表名前缀：{0}",
+    ),
+    (
+        "preview.intercept.removeTableSuffix",
+        "Removed table name suffix: {0}",
+        "已移除表名后缀：{0}",
+    ),
+    (
         "preview.intercept.skipExisting",
         "Not injected, the statement already mentions {0}",
         "未注入：语句里已经有 {0}",

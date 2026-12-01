@@ -33,6 +33,9 @@ pub const KEY_LOGIC_DELETE: &str = "preview.intercept.logicDelete";
 pub const KEY_TENANT: &str = "preview.intercept.tenant";
 pub const KEY_PAGINATION: &str = "preview.intercept.pagination";
 pub const KEY_TABLE_PREFIX: &str = "preview.intercept.tablePrefix";
+pub const KEY_TABLE_SUFFIX: &str = "preview.intercept.tableSuffix";
+pub const KEY_REMOVE_TABLE_PREFIX: &str = "preview.intercept.removeTablePrefix";
+pub const KEY_REMOVE_TABLE_SUFFIX: &str = "preview.intercept.removeTableSuffix";
 pub const KEY_SKIP_EXISTING: &str = "preview.intercept.skipExisting";
 pub const KEY_TABLE_NOT_PREFIXED: &str = "preview.intercept.tableNotPrefixed";
 pub const KEY_PAGINATION_ORDER_BY: &str = "preview.intercept.paginationOrderBy";
@@ -65,6 +68,12 @@ pub struct InterceptConfig {
     pub pagination: Option<Page>,
     /// Non-empty means "prepend this to every table name".
     pub table_prefix: Option<String>,
+    /// Non-empty means "append this to every table name".
+    pub table_suffix: Option<String>,
+    /// `;`-separated: the first entry a table name starts with is removed.
+    pub remove_prefix: Option<String>,
+    /// `;`-separated: the first entry a table name ends with is removed.
+    pub remove_suffix: Option<String>,
 }
 
 impl InterceptConfig {
@@ -73,10 +82,88 @@ impl InterceptConfig {
         self.logic_delete.is_none()
             && self.tenant.is_none()
             && self.pagination.is_none()
-            && self
-                .table_prefix
-                .as_ref()
-                .is_none_or(|prefix| prefix.trim().is_empty())
+            && self.table_rules().is_none()
+    }
+
+    /// The four `table.*` rows as one bundle, `None` when all of them are blank.
+    fn table_rules(&self) -> Option<TableRules> {
+        let rules = TableRules::from_config(self);
+        (!rules.is_empty()).then_some(rules)
+    }
+}
+
+/// The table-name mapping the `table.*` rows ask for, applied in one pass.
+///
+/// Symmetric to the prefix: a table is renamed by stripping the configured
+/// prefix/suffix first and adding the configured ones after, so
+/// `table.removePrefix = "t_"` plus `table.prefix = "sys_"` turns `t_user` into
+/// `sys_user`. The removal lists are `;`-separated and only the first entry that
+/// matches is removed, which is what the settings page promises.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TableRules {
+    prefix: String,
+    suffix: String,
+    remove_prefix: Vec<String>,
+    remove_suffix: Vec<String>,
+}
+
+impl TableRules {
+    fn from_config(config: &InterceptConfig) -> Self {
+        let single = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_string()
+        };
+        let list = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|value| {
+                    value
+                        .split(';')
+                        .map(str::trim)
+                        .filter(|rule| !rule.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            prefix: single(&config.table_prefix),
+            suffix: single(&config.table_suffix),
+            remove_prefix: list(&config.remove_prefix),
+            remove_suffix: list(&config.remove_suffix),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.prefix.is_empty()
+            && self.suffix.is_empty()
+            && self.remove_prefix.is_empty()
+            && self.remove_suffix.is_empty()
+    }
+
+    /// The table's name after the mapping, or `None` when the rules leave it
+    /// alone (so the caller can leave the statement's text untouched).
+    fn rename(&self, name: &str) -> Option<String> {
+        let mut body = name;
+        if let Some(rule) = self
+            .remove_prefix
+            .iter()
+            .find(|rule| body.starts_with(rule.as_str()))
+        {
+            body = &body[rule.len()..];
+        }
+        if let Some(rule) = self
+            .remove_suffix
+            .iter()
+            .find(|rule| body.ends_with(rule.as_str()))
+        {
+            body = &body[..body.len() - rule.len()];
+        }
+        let renamed = format!("{}{}{}", self.prefix, body, self.suffix);
+        (renamed != name).then_some(renamed)
     }
 }
 
@@ -133,19 +220,27 @@ pub fn apply(sql: &str, dialect: Option<&Dialect>, config: &InterceptConfig) -> 
     let mut out = InterceptOutcome::unchanged(sql);
     let mut text = body.to_string();
 
-    if let Some(prefix) = config
-        .table_prefix
-        .as_ref()
-        .map(|prefix| prefix.trim())
-        .filter(|prefix| !prefix.is_empty())
-    {
-        let (rewritten, skipped) = rewrite_tables(&text, prefix);
+    if let Some(rules) = config.table_rules() {
+        let (rewritten, skipped) = rewrite_tables(&text, &rules);
         if rewritten != text {
             out.partial = true;
-            out.notes.push(InterceptNote {
-                message_key: KEY_TABLE_PREFIX,
-                detail: prefix.to_string(),
-            });
+            // One note per configured rule, in the settings page's order, so
+            // the reader sees every rule that shaped the name.
+            let remove_prefix = rules.remove_prefix.join(";");
+            let remove_suffix = rules.remove_suffix.join(";");
+            for (key, rule) in [
+                (KEY_TABLE_PREFIX, rules.prefix.as_str()),
+                (KEY_TABLE_SUFFIX, rules.suffix.as_str()),
+                (KEY_REMOVE_TABLE_PREFIX, remove_prefix.as_str()),
+                (KEY_REMOVE_TABLE_SUFFIX, remove_suffix.as_str()),
+            ] {
+                if !rule.is_empty() {
+                    out.notes.push(InterceptNote {
+                        message_key: key,
+                        detail: rule.to_string(),
+                    });
+                }
+            }
             text = rewritten;
         }
         for name in skipped {
@@ -432,13 +527,13 @@ fn has_top_level(sql: &str, keywords: &[&str]) -> bool {
         .any(|word| word.depth == 0 && keywords.contains(&word.upper.as_str()))
 }
 
-/// Prepends `prefix` to every table name in a `FROM` / `JOIN` / `INTO` /
+/// Applies [`TableRules`] to every table name in a `FROM` / `JOIN` / `INTO` /
 /// `UPDATE` position.
 ///
 /// Returns the rewritten text and the names it deliberately left alone (a
 /// schema-qualified name, a comma-separated table list, a table function), so
-/// the page can say why a statement does not look fully prefixed.
-fn rewrite_tables(sql: &str, prefix: &str) -> (String, Vec<String>) {
+/// the page can say why a statement does not look fully mapped.
+fn rewrite_tables(sql: &str, rules: &TableRules) -> (String, Vec<String>) {
     // Keywords that may follow FROM / JOIN / INTO / UPDATE without naming a
     // table (a subquery, a value list, another clause, a lock hint).
     const NOT_A_TABLE: [&str; 30] = [
@@ -486,13 +581,19 @@ fn rewrite_tables(sql: &str, prefix: &str) -> (String, Vec<String>) {
         };
         match skipped_name {
             Some(name) => skipped.push(name),
-            None => edits.push((next.start, next.end, format!("{prefix}{name}"))),
+            // A name the rules leave alone is not an edit at all: the rules
+            // combine (strip, then add), so only the final name matters.
+            None => {
+                if let Some(renamed) = rules.rename(name) {
+                    edits.push((next.start, next.end, renamed));
+                }
+            }
         }
     }
     if edits.is_empty() {
         return (sql.to_string(), skipped);
     }
-    let mut out = String::with_capacity(sql.len() + edits.len() * prefix.len());
+    let mut out = String::with_capacity(sql.len() + 16 * edits.len());
     let mut cursor = 0;
     for (start, end, replacement) in edits {
         out.push_str(&sql[cursor..start]);
@@ -798,6 +899,127 @@ mod tests {
         assert_eq!(out.sql, "INSERT INTO sys_user (name) VALUES (?)");
         let out = apply("DELETE FROM user WHERE id = ?", Some(mysql()), &cfg);
         assert_eq!(out.sql, "DELETE FROM sys_user WHERE id = ?");
+    }
+
+    /// The four `table.*` rows in every combination: each direction alone, the
+    /// pairs, then all four at once (strip first, add after).
+    #[test]
+    fn the_table_suffix_and_the_removal_rules_are_symmetric_to_the_prefix() {
+        #[derive(Debug, Default)]
+        struct Case {
+            prefix: &'static str,
+            suffix: &'static str,
+            remove_prefix: &'static str,
+            remove_suffix: &'static str,
+        }
+        let cases = [
+            // An added suffix alone.
+            (
+                Case {
+                    suffix: "_bak",
+                    ..Case::default()
+                },
+                "user",
+                "user_bak",
+            ),
+            // A removed prefix alone.
+            (
+                Case {
+                    remove_prefix: "t_",
+                    ..Case::default()
+                },
+                "t_user",
+                "user",
+            ),
+            // A removed suffix alone.
+            (
+                Case {
+                    remove_suffix: "_t",
+                    ..Case::default()
+                },
+                "user_t",
+                "user",
+            ),
+            // Added prefix and suffix together.
+            (
+                Case {
+                    prefix: "sys_",
+                    suffix: "_bak",
+                    ..Case::default()
+                },
+                "user",
+                "sys_user_bak",
+            ),
+            // Stripped prefix, added prefix.
+            (
+                Case {
+                    prefix: "sys_",
+                    remove_prefix: "t_",
+                    ..Case::default()
+                },
+                "t_user",
+                "sys_user",
+            ),
+            // Stripped suffix, added prefix.
+            (
+                Case {
+                    prefix: "sys_",
+                    remove_suffix: "_t",
+                    ..Case::default()
+                },
+                "user_t",
+                "sys_user",
+            ),
+            // All four at once.
+            (
+                Case {
+                    prefix: "sys_",
+                    suffix: "_bak",
+                    remove_prefix: "t_",
+                    remove_suffix: "_t",
+                },
+                "t_user_t",
+                "sys_user_bak",
+            ),
+            // A rule that does not match leaves the name alone.
+            (
+                Case {
+                    remove_prefix: "x_",
+                    ..Case::default()
+                },
+                "user",
+                "user",
+            ),
+        ];
+        for (case, table, expected) in cases {
+            let mut cfg = config();
+            let set =
+                |value: &'static str| Some(value.to_string()).filter(|value| !value.is_empty());
+            cfg.table_prefix = set(case.prefix);
+            cfg.table_suffix = set(case.suffix);
+            cfg.remove_prefix = set(case.remove_prefix);
+            cfg.remove_suffix = set(case.remove_suffix);
+            let out = apply(&format!("SELECT id FROM {table}"), Some(mysql()), &cfg);
+            assert_eq!(
+                out.sql,
+                format!("SELECT id FROM {expected}"),
+                "case {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_removal_list_takes_the_first_matching_entry() {
+        let mut cfg = config();
+        cfg.remove_prefix = Some("t_; tmp_".to_string());
+        let out = apply("SELECT id FROM tmp_order", Some(mysql()), &cfg);
+        assert_eq!(out.sql, "SELECT id FROM order");
+        assert_eq!(out.output_notes(), vec![KEY_REMOVE_TABLE_PREFIX]);
+        // The note carries the configured list, so the page can show the rule.
+        assert_eq!(out.notes[0].detail, "t_;tmp_");
+        let out = apply("SELECT id FROM order", Some(mysql()), &cfg);
+        assert_eq!(out.sql, "SELECT id FROM order");
+        assert!(out.notes.is_empty(), "no rule matched, nothing to report");
     }
 
     #[test]

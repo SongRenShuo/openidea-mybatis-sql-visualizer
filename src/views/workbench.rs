@@ -902,7 +902,20 @@ fn intercept_config() -> InterceptConfig {
         // `preview.tablePrefix` duplicate was removed in P13); the helper
         // already maps an empty prefix to "off".
         table_prefix: settings::table_prefix(),
+        // The other three rows of the Table Mapping page. A blank value is
+        // "off"; `removePrefix` / `removeSuffix` are `;`-separated lists the
+        // interceptor reads, so they are passed through as stored (trimmed).
+        table_suffix: table_rule("table.suffix"),
+        remove_prefix: table_rule("table.removePrefix"),
+        remove_suffix: table_rule("table.removeSuffix"),
     }
+}
+
+/// One `table.*` mapping row: the stored text, or `None` when it is blank.
+fn table_rule(key: &str) -> Option<String> {
+    Some(settings::string_setting(key))
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 /// Applies the switched-on interceptors to an already-rendered mapper
@@ -4436,6 +4449,37 @@ mod tests {
         // The reason keeps its `[key]` shape, so the page's banner still shows
         // machine-readable keys.
         assert!(current.reason.lines().all(|line| line.starts_with('[')));
+    }
+
+    #[test]
+    fn the_other_three_table_rows_reach_the_interceptor() {
+        // `table.suffix` / `table.removePrefix` / `table.removeSuffix` are the
+        // Table Mapping page's remaining rows: the render strips first, then
+        // adds, exactly like `table.prefix`.
+        let (host, _guard) = test_host();
+        host.set_setting("table.prefix", "\"sys_\"");
+        host.set_setting("table.suffix", "\"_bak\"");
+        host.set_setting("table.removePrefix", "\"t_\"");
+        host.set_setting("table.removeSuffix", "\"_t\"");
+        send(json!({
+            "op": "preview-render",
+            "text": "<mapper namespace=\"a\"><select id=\"s\">SELECT id FROM t_user_t</select></mapper>",
+        }));
+        let current = model();
+        assert_eq!(current.confidence, "partial");
+        assert_eq!(current.sql.trim(), "SELECT id FROM sys_user_bak");
+        for key in [
+            "preview.intercept.tablePrefix",
+            "preview.intercept.tableSuffix",
+            "preview.intercept.removeTablePrefix",
+            "preview.intercept.removeTableSuffix",
+        ] {
+            assert!(
+                current.reason.contains(key),
+                "missing {key}: {}",
+                current.reason
+            );
+        }
     }
 
     #[test]
