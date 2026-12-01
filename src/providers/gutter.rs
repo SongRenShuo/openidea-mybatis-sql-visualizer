@@ -12,13 +12,22 @@
 //! order. No file is opened, no index is built, so the call stays inside the
 //! editor-provider budget even on a large file.
 //!
-//! Two languages, two anchor rules — the reference keeps them in two providers
-//! as well:
+//! Two languages, three anchor rules — the reference keeps them in three
+//! providers as well:
 //!
 //! | document | anchor | argument |
 //! | --- | --- | --- |
 //! | mapper XML | every statement's start tag | `<path>#<id>` |
 //! | Java | `@Select` family annotation, and every wrapper chain root | `<path>@<offset>` |
+//! | Java | a mapper interface's method row (A-01) | `<path>@<offset>`, `mapper-preview` |
+//!
+//! The method row carries **two** buttons: the preview (`mapper-preview`, which
+//! renders the XML statement the method runs, else its annotation, else its
+//! Wrapper chain) and the jump (`mapper-goto`). One gutter action can only run
+//! one command, so the pair is two markers on one line — which the host already
+//! draws for a mapper XML statement row (`iconArea.ts` sizes the column for the
+//! most icons on a line). Preview comes first: the reference keeps "preview left,
+//! jump right", and same-line actions are drawn in the order returned here.
 //!
 //! The Java argument carries a **byte offset**, not a line: the command resolves
 //! the statement whose span contains it, which is the same rule the caret path
@@ -36,6 +45,14 @@ use openidea_plugin::language_features::{Document, GutterAction, LanguageFeature
 
 /// The command a button runs (matches `[[contributes.commands]] id`).
 pub const COMMAND: &str = "preview-sql";
+
+/// The command a mapper interface method row's preview button runs (A-01).
+///
+/// It is a second command rather than an argument of [`COMMAND`] because the SQL
+/// of a method is not a piece of text the generic preview can find: it is the
+/// `<select>` the method's id names in the project's mapper XML, or its
+/// annotation, or its Wrapper chain — a resolution that needs the project index.
+pub const METHOD_COMMAND: &str = crate::commands::mapper_preview::ID;
 
 /// The package icon the button draws. It is declared under
 /// `[[contributes.markerIcons]]` so the host validates and ships it; gutter
@@ -100,16 +117,27 @@ impl crate::Main {
     /// The uncached scan (the memo's value side).
     fn scan(&self, doc: &Document) -> Vec<GutterAction> {
         if doc.language == "java" || super::is_java(&doc.path) {
-            // Whole-document prefilter before any other work: neither Java
-            // source can fire without an `@` or the wrapper class suffix, so a
-            // plain class must not even pay the tooltip lookups (T-D305 §3).
-            // The navigation icons are the one source that needs neither.
+            // Whole-document prefilter before any other work: an annotation, a
+            // wrapper chain and a mapper interface declaration are the only
+            // three Java sources, so a plain class must not even pay the tooltip
+            // lookups or the parse (T-D305 §3).
             let nav = crate::providers::nav::local_markers();
-            if !nav && !doc.text.contains('@') && !doc.text.contains("Wrapper") {
+            let annotations = super::setting_on(ANNOTATION_SETTING);
+            let wrappers = super::setting_on(WRAPPER_SETTING);
+            // The method row's preview button belongs to the mapper gutter
+            // family (`ui.gutter.mapperXml`); its own switch would need a
+            // settings-schema entry this lane does not own.
+            let method_preview = super::setting_on(MAPPER_XML_SETTING);
+            let interface_icons = nav || method_preview;
+            if !interface_icons && !doc.text.contains('@') && !doc.text.contains("Wrapper") {
                 return Vec::new();
             }
-            if !nav && !super::setting_on(ANNOTATION_SETTING) && !super::setting_on(WRAPPER_SETTING)
-            {
+            if !interface_icons && !annotations && !wrappers {
+                return Vec::new();
+            }
+            // A mapper interface is a declaration; typing the keyword once is
+            // cheaper than the parse that would only answer "not an interface".
+            if interface_icons && !annotations && !wrappers && !doc.text.contains("interface") {
                 return Vec::new();
             }
             return java_actions(&doc.path, &doc.text, &super::gutter_tooltips());
@@ -201,16 +229,21 @@ pub struct Tooltips {
 
 /// Every preview button for a Java document, in document order.
 ///
-/// Two sources feed it: annotated statements (`@Select` family) and wrapper
-/// chain roots. A chain inside an annotated method would otherwise draw two
-/// icons on adjacent lines for one statement; the reference suppresses the
-/// chain icon there (its `WrapperAnchorDetector` yields to the annotation), and
-/// so does this function.
+/// Three sources feed it: annotated statements (`@Select` family), wrapper chain
+/// roots, and — beside the jump icons — a mapper interface's method rows (A-01).
+/// A chain inside an annotated method would otherwise draw two icons on adjacent
+/// lines for one statement; the reference suppresses the chain icon there (its
+/// `WrapperAnchorDetector` yields to the annotation), and so does this function.
 pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
     let annotations_on = super::setting_on(ANNOTATION_SETTING);
     let wrappers_on = super::setting_on(WRAPPER_SETTING);
     let nav_on = crate::providers::nav::local_markers();
-    if !annotations_on && !wrappers_on && !nav_on {
+    // The mapper interface's method-row preview (A-01) belongs to the mapper
+    // gutter family (`ui.gutter.mapperXml`): it previews a mapper statement, and
+    // a switch of its own would need a settings-schema entry this lane does not
+    // own. The comment in `scan` says the same thing on the prefilter side.
+    let method_preview_on = super::setting_on(MAPPER_XML_SETTING);
+    if !annotations_on && !wrappers_on && !nav_on && !method_preview_on {
         return Vec::new();
     }
 
@@ -296,29 +329,47 @@ pub(crate) fn java_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<G
             ));
         }
     }
-    if nav_on {
+    if nav_on || method_preview_on {
         // Beside, not instead of, the preview icons: the host's icon area is as
         // wide as the most icons on a line (`iconArea.ts`), so one line can hold
         // both a preview button and a jump button.
-        out.extend(java_nav_actions(path, text, tooltips));
+        out.extend(java_mapper_actions(
+            path,
+            text,
+            tooltips,
+            nav_on,
+            method_preview_on,
+        ));
     }
     out.sort_by_key(|(offset, _)| *offset);
     out.into_iter().map(|(_, action)| action).collect()
 }
 
-/// The navigation icons of a mapper interface, as `(offset, action)` pairs.
+/// The icons of a mapper interface, as `(offset, action)` pairs: a preview button
+/// on every method row (A-01) and the navigation pair beside it (T-D308 §1.C).
 ///
 /// `nav.localMarkers` is on by default and the host then publishes no
-/// `Edges.markers` (T-D308 §1.C): the class row jumps to the mapper XML, every
-/// method row to the statement that implements it. `index_java` already reads
-/// the file for the graph, and the gutter memo keeps the scan for one document
-/// version, so this costs one text pass — not the host's project-wide indexing
-/// pass, which on a large project takes tens of seconds.
-fn java_nav_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<(usize, GutterAction)> {
+/// `Edges.markers`: the class row jumps to the mapper XML, every method row to
+/// the statement that implements it and, in front of that jump, previews it. The
+/// class row has no preview: the counterpart of a type is a file, not a
+/// statement.
+///
+/// `index_java` already reads the file for the graph, and the gutter memo keeps
+/// the scan for one document version, so this costs one text pass — not the
+/// host's project-wide indexing pass, which on a large project takes tens of
+/// seconds.
+fn java_mapper_actions(
+    path: &str,
+    text: &str,
+    tooltips: &Tooltips,
+    nav_on: bool,
+    preview_on: bool,
+) -> Vec<(usize, GutterAction)> {
     let facts = crate::indexer::index_java(path, text);
     if !(facts.is_mapper && facts.type_kind == Some(crate::indexer::TypeKind::Interface)) {
-        // Only a mapper interface has a counterpart to jump to; a service class
-        // would draw an icon that answers "not indexed yet" for ever.
+        // Only a mapper interface has a counterpart to jump to (and statements to
+        // preview); a service class would draw an icon that answers "not indexed
+        // yet" for ever.
         return Vec::new();
     }
     let Some(type_name) = &facts.type_name else {
@@ -326,11 +377,8 @@ fn java_nav_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<(usize, 
     };
     let offsets = LineOffsets::new(text);
     let mut out = Vec::new();
-    let mut push = |name: &crate::indexer::Named, line: u32| {
-        let Some(offset) = offsets.byte_offset(name.range.start) else {
-            return;
-        };
-        out.push((
+    let jump = |offset: usize, line: u32| {
+        (
             offset,
             GutterAction {
                 line,
@@ -339,11 +387,35 @@ fn java_nav_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<(usize, 
                 command: crate::commands::mapper_goto::ID.to_string(),
                 argument: Some(format!("{path}@{offset}")),
             },
-        ));
+        )
     };
-    push(type_name, type_name.range.start.line);
+    if nav_on && let Some(offset) = offsets.byte_offset(type_name.range.start) {
+        out.push(jump(offset, type_name.range.start.line));
+    }
     for method in &facts.methods {
-        push(&method.name, method.line);
+        let Some(offset) = offsets.byte_offset(method.name.range.start) else {
+            continue;
+        };
+        // An annotated method's SQL already has a preview button on the
+        // annotation line; a second one on the method row would be two buttons
+        // for one statement, the same rule the wrapper chains follow above. With
+        // the annotation group switched off the method row stays jump-only, which
+        // is exactly what that switch asks for.
+        if preview_on && method.sql.is_empty() {
+            out.push((
+                offset,
+                GutterAction {
+                    line: method.line,
+                    icon: Some(ICON.to_string()),
+                    tooltip: tooltips.mapper.clone(),
+                    command: METHOD_COMMAND.to_string(),
+                    argument: Some(format!("{path}@{offset}")),
+                },
+            ));
+        }
+        if nav_on {
+            out.push(jump(offset, method.line));
+        }
     }
     out
 }
@@ -876,6 +948,97 @@ interface M {
                 .iter()
                 .all(|action| action.command != crate::commands::mapper_goto::ID),
             "{actions:?}"
+        );
+    }
+
+    // A mapper method row: preview beside jump (A-01) -------------------
+
+    /// A mapper interface whose methods carry no annotation: the shape A-01 is
+    /// about. `extends BaseMapper<User>` is what makes it a mapper.
+    const INTERFACE: &str = "package com.acme;\n\npublic interface UserMapper extends BaseMapper<User> {\n    User findById(Long id);\n    int touch(Long id);\n}\n";
+
+    #[test]
+    fn providers_gutter_method_row_has_two_markers_preview_then_jump() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        let actions = java_actions("/project/UserMapper.java", INTERFACE, &tips());
+        // `findById` is on line 3: the preview button and, to its right, the
+        // jump. One gutter action can only run one command, so it is two
+        // markers — the same shape a mapper XML statement row already has.
+        let row: Vec<&GutterAction> = actions.iter().filter(|action| action.line == 3).collect();
+        assert_eq!(row.len(), 2, "{row:?}");
+        // Preview first: the reference keeps "preview left, jump right".
+        assert_eq!(row[0].command, METHOD_COMMAND);
+        assert_eq!(row[0].icon.as_deref(), Some(ICON));
+        assert_eq!(row[0].tooltip, "Preview SQL");
+        assert_eq!(row[1].command, crate::commands::mapper_goto::ID);
+        assert_eq!(row[1].icon.as_deref(), Some(NAV_JAVA_ICON));
+        // Both name the method's own offset: the two commands resolve the same
+        // method, one to render it and one to jump to its source.
+        let offset = INTERFACE.find("findById").expect("findById is in the text");
+        assert_eq!(
+            row[0].argument.as_deref(),
+            Some(format!("/project/UserMapper.java@{offset}").as_str())
+        );
+        assert_eq!(row[1].argument, row[0].argument);
+        // The second method row is the same pair, and the class row is jump-only:
+        // a type's counterpart is a file, not a statement.
+        let touch: Vec<&GutterAction> = actions.iter().filter(|action| action.line == 4).collect();
+        assert_eq!(touch.len(), 2, "{touch:?}");
+        assert_eq!(touch[0].command, METHOD_COMMAND);
+        let class_row: Vec<&GutterAction> =
+            actions.iter().filter(|action| action.line == 2).collect();
+        assert_eq!(class_row.len(), 1, "{class_row:?}");
+        assert_eq!(class_row[0].command, crate::commands::mapper_goto::ID);
+    }
+
+    #[test]
+    fn providers_gutter_leaves_an_annotated_method_row_to_its_annotation_icon() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        // `UserMapper.findById` is annotated: the `@Select` line already carries
+        // the preview button, so the method row keeps only the jump. Two preview
+        // buttons for one statement is what the wrapper chains already avoid.
+        let actions = java_actions("/project/UserService.java", SERVICE, &tips());
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.command != METHOD_COMMAND),
+            "{actions:?}"
+        );
+        let jumps = actions
+            .iter()
+            .filter(|action| action.command == crate::commands::mapper_goto::ID)
+            .count();
+        assert_eq!(jumps, 2, "the class row and the method row still jump");
+    }
+
+    #[test]
+    fn providers_gutter_mapper_xml_switch_removes_the_method_preview_but_not_the_jump() {
+        let host = openidea_plugin::mock::MockHost::install();
+        let mut main = crate::Main;
+        let doc = || Document {
+            path: "/project/UserMapper.java".to_string(),
+            language: "java".to_string(),
+            version: 1,
+            text: INTERFACE.to_string(),
+        };
+        let before = main.gutter_actions(&doc());
+        assert!(
+            before.iter().any(|action| action.command == METHOD_COMMAND),
+            "{before:?}"
+        );
+        // The preview belongs to the mapper gutter family; the jump icons answer
+        // to `nav.localMarkers` and stay.
+        host.set_setting(MAPPER_XML_SETTING, "false");
+        let after = main.gutter_actions(&doc());
+        assert!(
+            after.iter().all(|action| action.command != METHOD_COMMAND),
+            "{after:?}"
+        );
+        assert!(
+            after
+                .iter()
+                .any(|action| action.command == crate::commands::mapper_goto::ID),
+            "{after:?}"
         );
     }
 }
