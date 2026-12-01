@@ -322,6 +322,10 @@ fn build_state() -> Value {
     // declares the key; an absent key resolves to the default, so this lane
     // never waits on it.
     let crud = crud_style(&settings::get_string(CRUD_STYLE_SETTING, "bar"));
+    // Lane W9: the four `logs.crud.*` colours (`settings::crud_colors`). The
+    // page keeps a colour per type in a table of its own, so the host pushes the
+    // configured ones and lets the rest fall back to the theme variables.
+    let type_colors = type_colors_json();
 
     // The fifth tab (lane L23) is the preview workbench: the model and the
     // ops live in `views::workbench`, the state, the page and the push channel
@@ -443,6 +447,10 @@ fn build_state() -> Value {
         "showDuration": show_duration,
         // Lane L2: `logs.crud.style` (bar / background / off).
         "crudStyle": crud,
+        // Lane W9: `logs.crud.select/insert/update/delete` as the row's type
+        // colours. `create` / `drop` / `error` / `other` have no row on the
+        // settings page, so the page keeps its own colours for those.
+        "typeColors": type_colors,
         "labels": labels_json(),
     })
 }
@@ -458,6 +466,32 @@ pub fn push_state() -> Result<(), Error> {
     let state = build_state();
     host::post_view_message(VIEW_ID, &state.to_string())
 }
+
+/// `logs.crud.*` as the page's per-type colours (`state.typeColors`).
+///
+/// The panel pushes only the four types the settings page owns; `create`,
+/// `drop`, `error` and `other` keep the colours the page already has. A blank
+/// value travels as `null`, which is the page's own signal to keep the theme
+/// variable for that type.
+fn type_colors_json() -> Value {
+    let colors = settings::crud_colors();
+    json!({
+        "select": type_color(&colors.select),
+        "insert": type_color(&colors.insert),
+        "update": type_color(&colors.update),
+        "delete": type_color(&colors.delete),
+    })
+}
+
+/// One configured colour as the page's value: `null` for a blank row.
+fn type_color(value: &str) -> Value {
+    if value.is_empty() {
+        Value::Null
+    } else {
+        json!(value)
+    }
+}
+
 /// The label map the page binds (see [`labels_base`] and [`labels_actions`]).
 ///
 /// The two halves are separate `json!` objects because one object literal of
@@ -1256,6 +1290,38 @@ mod tests {
             page.contains("repeating-linear-gradient("),
             "DDL uses a dashed bar"
         );
+    }
+
+    #[test]
+    fn the_state_carries_the_four_crud_colours() {
+        // Lane W9: `logs.crud.*` was stored and never read. The four colours now
+        // ride every push; a blank row still states the theme variable the page
+        // falls back to, and a blank passed by hand is the page's `null`.
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let defaults = &state_of(&host)["typeColors"];
+        assert_eq!(defaults["select"], "var(--openidea-link)");
+        assert_eq!(defaults["insert"], "var(--openidea-success)");
+        assert_eq!(defaults["update"], "var(--openidea-warning)");
+        assert_eq!(defaults["delete"], "var(--openidea-danger)");
+
+        for (key, colour) in [
+            ("select", "#FF0000"),
+            ("insert", "#00FF00"),
+            ("update", "#0000FF"),
+            ("delete", "#123456"),
+        ] {
+            host.set_setting(&format!("logs.crud.{key}"), &format!("\"{colour}\""));
+        }
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let colors = &state_of(&host)["typeColors"];
+        assert_eq!(colors["select"], "#FF0000");
+        assert_eq!(colors["insert"], "#00FF00");
+        assert_eq!(colors["update"], "#0000FF");
+        assert_eq!(colors["delete"], "#123456");
+        assert_eq!(type_color(""), Value::Null, "a blank colour is null");
+        assert_eq!(type_color("#abc"), "#abc");
     }
 
     #[test]

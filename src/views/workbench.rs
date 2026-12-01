@@ -247,8 +247,12 @@ impl WorkbenchModel {
         }
     }
 
+    /// The parameter row's text: the values joined by
+    /// `render.paramsSeparator` (the accessor falls back to `", "` for an empty
+    /// row, so the row never glues two values together).
     pub fn params_text(&self) -> String {
-        self.params.join(", ")
+        let separator = settings::params_separator();
+        self.params.join(separator.as_str())
     }
 
     /// What the Copy button puts on the clipboard: the executable SQL with SQL
@@ -262,7 +266,7 @@ impl WorkbenchModel {
     /// (a no-op for unknown dialects).
     pub fn export_text(&self) -> String {
         match dialect::by_name(&self.dialect) {
-            Some(found) => format::format(&self.sql, found),
+            Some(found) => format_with_settings(&self.sql, found),
             None => self.sql.clone(),
         }
     }
@@ -274,7 +278,7 @@ impl WorkbenchModel {
             return String::new();
         }
         match dialect::by_name(dialect_name) {
-            Some(found) => format::format(&self.sql, found),
+            Some(found) => format_with_settings(&self.sql, found),
             None => self.sql.clone(),
         }
     }
@@ -339,6 +343,20 @@ impl WorkbenchModel {
         }
         fields
     }
+}
+
+/// Formats `sql` for `dialect` the way the Rendering page asks:
+/// `render.sqlCase` for the keyword case and `render.indentWidth` for the
+/// indent step, both fed to [`format::format_with_indent`].
+///
+/// The dialect still decides everything language-specific (quoting, pagination,
+/// clause layout); only those two rows override what it declares, because they
+/// are the rows the settings page owns and `render.sqlCase` declares `upper`
+/// for every dialect.
+fn format_with_settings(sql: &str, dialect: &dialect::Dialect) -> String {
+    let mut found = *dialect;
+    found.capabilities.keyword_case = settings::keyword_case();
+    format::format_with_indent(sql, &found, settings::indent_width())
 }
 
 /// Placeholder written over comment characters while scanning, so a line can
@@ -1314,7 +1332,7 @@ pub fn format_handoff_sql() -> bool {
     if store.model.sql.trim().is_empty() {
         return false;
     }
-    let formatted = format::format(&store.model.sql, found);
+    let formatted = format_with_settings(&store.model.sql, found);
     if formatted == store.model.sql {
         return false;
     }
@@ -1360,13 +1378,23 @@ pub fn preview_tab() -> Value {
     } else {
         &current.raw
     };
+    // `render.showConfidence`: with the row off the page draws no badge, so the
+    // confidence field and its label travel empty. Only the push is blanked —
+    // the model keeps the render's real confidence, and the degradation strip
+    // (`degraded`) stays a separate statement about the render.
+    let show_confidence = settings::show_confidence();
+    let confidence = if show_confidence {
+        current.confidence.clone()
+    } else {
+        String::new()
+    };
     json!({
         "replaceInput": replace_input,
         "model": {
             "sql": &current.sql,
             "params": &current.params,
             "dialect": &dialect_name,
-            "confidence": &current.confidence,
+            "confidence": &confidence,
             "source": &current.source,
             "kind": &current.kind,
             // The table a wrapper render knows it touches; every other source
@@ -1400,7 +1428,7 @@ pub fn preview_tab() -> Value {
             "isDefault": is_default,
             "capabilities": capabilities_text(&dialect_name),
         },
-        "labels": labels(&current.confidence),
+        "labels": labels(&confidence, show_confidence),
         "status": { "text": status },
         // Lane L45: the display state rides every push, so a remount or the
         // standalone page restores it without a settings key. The two legacy
@@ -1583,7 +1611,10 @@ pub fn dialog_closed() {
     store.handoff = false;
 }
 
-fn labels(confidence: &str) -> Value {
+/// The label map the page binds. `show_confidence` is `render.showConfidence`:
+/// with the row off `confidenceLabel` is empty, which is exactly what makes the
+/// page hide the badge (`badge.hidden = !labels.confidenceLabel`).
+fn labels(confidence: &str, show_confidence: bool) -> Value {
     json!({
         "title": t("view.workbench.title"),
         "hintInput": t("view.workbench.hint.input"),
@@ -1626,7 +1657,11 @@ fn labels(confidence: &str) -> Value {
         "dialectDefault": t("view.workbench.dialect.default_suffix"),
         "dialectHint": t("view.workbench.dialect.hint"),
         "confidence": t("view.workbench.confidence"),
-        "confidenceLabel": confidence_label(confidence),
+        "confidenceLabel": if show_confidence {
+            confidence_label(confidence)
+        } else {
+            String::new()
+        },
         // Lane L27: editable parameters, clipboard import and the rollback
         // entry.
         "rebind": t("view.workbench.action.rebind"),
@@ -2088,7 +2123,7 @@ fn format_input_state(input: &str) {
         set_model(next);
         return set_status(t("view.workbench.status.format_unknown_dialect"), true);
     };
-    let formatted = format::format(input, found);
+    let formatted = format_with_settings(input, found);
     let unchanged = formatted == input;
     let mut next = render_input(&formatted, KIND_SQL, &dialect_name);
     next.dialect = dialect_name;
@@ -2583,9 +2618,41 @@ mod tests {
 
     #[test]
     fn export_text_is_the_statement_formatted_for_the_dialect() {
+        // Formatting now reads `render.sqlCase` / `render.indentWidth`, so the
+        // host has to exist even though this test only formats one statement.
+        let (_host, _guard) = test_host();
         let model = sample();
         let found = dialect::by_name("MySQL").expect("MySQL");
         assert_eq!(model.export_text(), format::format(&model.sql, found));
+    }
+
+    #[test]
+    fn formatting_follows_the_sql_case_and_indent_width_settings() {
+        let (host, _guard) = test_host();
+        let sample_model = WorkbenchModel::new(
+            "select id,name from t where a=1 and b=2",
+            Vec::new(),
+            "MySQL",
+        );
+        // The two rows start at the values the formatter's own layout declares:
+        // upper-case keywords and a four-space step.
+        assert_eq!(
+            sample_model.export_text(),
+            "SELECT\n    id,\n    name\nFROM t\nWHERE a = 1\n    AND b = 2"
+        );
+        host.set_setting("render.sqlCase", "\"lower\"");
+        host.set_setting("render.indentWidth", "2");
+        let expected = "select\n  id,\n  name\nfrom t\nwhere a = 1\n  and b = 2";
+        assert_eq!(sample_model.export_text(), expected);
+        // The preview's formatted tab and the page's Format button are the same
+        // two settings: one formatter, one answer.
+        set_model(sample_model);
+        assert_eq!(tab()["model"]["tabs"]["formatted"], expected);
+        send(json!({
+            "op": "preview-format",
+            "text": "select id,name from t where a=1 and b=2",
+        }));
+        assert_eq!(model().sql, expected);
     }
 
     #[test]
@@ -3580,6 +3647,50 @@ mod tests {
         assert_eq!(fields[0].1, sample().sql);
         assert_eq!(fields[2].0, t("view.workbench.dialect"));
         assert_eq!(fields[3].1, t("view.workbench.confidence.exact"));
+    }
+
+    #[test]
+    fn params_separator_replaces_the_parameter_row_separator() {
+        let (host, _guard) = test_host();
+        let mut model = sample();
+        model.params = vec!["1".to_string(), "'x'".to_string()];
+        assert_eq!(model.params_text(), "1, 'x'", "the schema's default");
+        host.set_setting("render.paramsSeparator", "\" | \"");
+        assert_eq!(model.params_text(), "1 | 'x'");
+        // The declarative form's parameter row shows the same text, so the
+        // setting cannot mean one thing in the form and another in the page.
+        let row = model
+            .display_fields()
+            .into_iter()
+            .find(|(label, _)| label == &t("view.workbench.params"))
+            .expect("the parameter row");
+        assert_eq!(row.1, "1 | 'x'");
+        // An emptied separator falls back instead of gluing the two values.
+        host.set_setting("render.paramsSeparator", "\"\"");
+        assert_eq!(model.params_text(), "1, 'x'");
+    }
+
+    #[test]
+    fn show_confidence_off_blanks_the_badge_in_the_state() {
+        let (host, _guard) = test_host();
+        set_model(sample());
+        assert_eq!(tab()["model"]["confidence"], "exact");
+        assert_eq!(
+            tab()["labels"]["confidenceLabel"],
+            t("view.workbench.confidence.exact"),
+            "the reference default shows the badge"
+        );
+        host.set_setting("render.showConfidence", "false");
+        let pushed = tab();
+        // The page hides the badge when the label is empty, and reads the level
+        // off the confidence field: both have to travel blank.
+        assert_eq!(pushed["model"]["confidence"], "");
+        assert_eq!(pushed["labels"]["confidenceLabel"], "");
+        // The model keeps the render's real confidence: turning the row back on
+        // must not need a re-render.
+        assert_eq!(model().confidence, "exact");
+        host.set_setting("render.showConfidence", "true");
+        assert_eq!(tab()["model"]["confidence"], "exact");
     }
 
     #[test]

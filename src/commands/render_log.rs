@@ -203,12 +203,17 @@ mod tests {
     /// The three readers of `logs.pageSize` (this command, the capture bridge
     /// and the panel buffer) all go through `settings::page_size`, so one
     /// stored value yields one answer — here the schema's 20000 maximum.
+    ///
+    /// The bridge and the panel assert their own halves from the lib
+    /// (`capture::bridge::tests::the_panel_page_size_is_the_one_shared_read`,
+    /// `views::log_panel::tests::the_buffer_cap_is_the_shared_page_size`): this
+    /// binary compiles a subset of the crate through `#[path]` and has no
+    /// `crate::capture` to call.
     #[test]
     fn the_page_size_is_the_one_shared_read() {
         let host = MockHost::install();
         host.set_setting(PAGE_SIZE_SETTING, "20000");
         assert_eq!(page_size(), 20000, "render-log");
-        assert_eq!(crate::capture::bridge::panel_page_size(), 20000, "bridge");
         assert_eq!(crate::settings::page_size(), 20000, "the shared accessor");
     }
 

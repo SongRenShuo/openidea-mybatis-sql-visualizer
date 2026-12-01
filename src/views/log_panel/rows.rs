@@ -13,6 +13,7 @@ use crate::core::log::{
 };
 use crate::core::{dialect, format};
 use crate::indexer;
+use crate::settings;
 
 use super::state::{Filter, SortMode};
 use super::suppress;
@@ -200,12 +201,16 @@ impl PanelRow {
     }
 
     /// The original line shown under an error row (empty for non-error rows).
+    ///
+    /// `log.showRawLine` off empties it for every row: the row then shows the
+    /// statement it could restore and nothing else. The raw line stays in the
+    /// store — the keyword filter still searches it, and turning the row back on
+    /// needs only the next push.
     pub fn error_text(&self) -> String {
-        if self.category == RowCategory::Error {
-            self.raw_line.clone().unwrap_or_default()
-        } else {
-            String::new()
+        if self.category != RowCategory::Error || !settings::show_raw_line() {
+            return String::new();
         }
+        self.raw_line.clone().unwrap_or_default()
     }
 
     /// Full text searched by the keyword/regex filter.
@@ -942,6 +947,49 @@ mod tests {
         assert!(kinds.contains(&"delete"), "{kinds:?}");
         assert!(kinds.contains(&"update"), "{kinds:?}");
         assert!(kinds.contains(&"error"), "{kinds:?}");
+    }
+
+    /// The fixture's last line is an unparsed statement: the panel keeps the
+    /// original line and the row shows it under the statement.
+    #[test]
+    fn an_error_row_shows_its_original_line_by_default() {
+        let (_host, _guard) = test_host();
+        let rows = rows_of(MIXED_LOG);
+        let error = rows
+            .iter()
+            .find(|row| row.category == RowCategory::Error)
+            .expect("the fixture has an error row");
+        assert_eq!(
+            error.error_text(),
+            "java.sql.SQLException: Table 'demo.user' doesn't exist"
+        );
+        // Only an error row ever carries the text; the parsed rows say nothing.
+        for row in rows.iter().filter(|row| row.category != RowCategory::Error) {
+            assert_eq!(row.error_text(), "", "a parsed row shows no raw line");
+        }
+    }
+
+    /// `log.showRawLine` off: the row shows the statement it could restore and
+    /// no original line. The captured line stays in the store, so a keyword
+    /// search still finds it and turning the row back on needs no re-parse.
+    #[test]
+    fn show_raw_line_off_empties_the_original_line() {
+        let (host, _guard) = test_host();
+        host.set_setting("log.showRawLine", "false");
+        let rows = rows_of(MIXED_LOG);
+        let error = rows
+            .iter()
+            .find(|row| row.category == RowCategory::Error)
+            .expect("the fixture has an error row");
+        assert!(
+            error.raw_line.is_some(),
+            "the original line is still captured"
+        );
+        assert!(
+            error.searchable().contains("SQLException"),
+            "still searched"
+        );
+        assert_eq!(error.error_text(), "", "the row shows no original line");
     }
 
     #[test]
