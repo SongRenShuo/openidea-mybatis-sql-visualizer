@@ -83,10 +83,11 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       <button id="pvFormatPreview" class="btn pv-btn-text" type="button"><span data-btnlabel></span></button>
       <button id="pvKeywordWrap" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
       <button id="pvVertical" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
-      <!-- Explain: the reference runs EXPLAIN through the data source; this
-           build has no sidecar execution path here, so the button stays
-           disabled and explains itself. -->
-      <button id="pvExplain" class="btn" type="button" disabled><span data-btnlabel></span></button>
+      <!-- Explain (B-02): the explain command's report — read-only gate,
+           engine probe, what a plan still needs — written to the Output
+           channel, with the outcome restated in the status line. It enables
+           only for a render that has a statement. -->
+      <button id="pvExplain" class="btn" type="button"><span data-btnlabel></span></button>
       <button id="pvRefresh" class="btn" type="button"><span data-btnlabel></span></button>
       <span class="pv-more-wrap">
         <button id="pvMore" class="btn" type="button" aria-haspopup="true"
@@ -243,7 +244,7 @@ const PV_TEXT = {
     replayExportNote: '本构建没有执行通道，无法导出回放脚本',
     aiContextNote: '本构建没有脱敏与 AI 上下文通道',
     dmlImpactNote: '预估影响行数需要执行 COUNT 查询；本插件从不执行 SQL',
-    explainNote: '本插件从不执行用户 SQL，执行计划不可用',
+    explainNote: '把执行计划报告（只读校验、引擎探测、计划还缺什么）写入 Output；本构建未配置连接，因此不会取回计划',
     executeNote: '本插件从不执行用户 SQL；请复制到数据库控制台执行',
     preset: '预设:',
     presetDefault: '默认预设',
@@ -306,7 +307,7 @@ const PV_TEXT = {
     replayExportNote: 'This build has no execution channel, so no replay script can be produced',
     aiContextNote: 'This build has no redaction or AI-context channel',
     dmlImpactNote: 'Estimating rows needs a COUNT query; this plugin never executes SQL',
-    explainNote: 'This plugin never executes user SQL, so EXPLAIN is unavailable',
+    explainNote: 'Runs the explain report (read-only gate, engine probe, what a plan still needs) into the Output channel; this build configures no connection, so no plan is fetched',
     executeNote: 'This plugin never executes user SQL; copy the statement into a database console',
     preset: 'Preset:',
     presetDefault: 'Default preset',
@@ -989,7 +990,8 @@ export function mountPreview(root, deps) {
     setText(node('pvRefresh'), labels.refresh || L('refresh'));
     const explainButton = node('pvExplain');
     if (explainButton) {
-      explainButton.disabled = true;
+      // B-02: the entry is live; only an empty render disables it (see
+      // `applyModel`), and its tooltip states what the click actually does.
       explainButton.title = labels.explainNote || L('explainNote');
     }
     const moreButton = node('pvMore');
@@ -1479,6 +1481,10 @@ export function mountPreview(root, deps) {
     if (tabCopy) { tabCopy.disabled = !m.sql; }
     const shareButton = node('pvShare');
     if (shareButton) { shareButton.disabled = !m.sql; }
+    // Explain needs a statement to explain; with an empty render it stays
+    // disabled instead of reporting a refusal it cannot produce.
+    const explainButton = node('pvExplain');
+    if (explainButton) { explainButton.disabled = !m.sql; }
 
     const badge = node('pvConfidence');
     if (badge) {
@@ -1727,6 +1733,10 @@ export function mountPreview(root, deps) {
   on('pvRefresh', function () {
     post({ op: 'preview-refresh', text: inputText(), kind: '' });
   });
+  // Explain (B-02): the host runs the `explain` command on the rendered
+  // statement and pushes the outcome back on the status line; the report itself
+  // lands in the Output channel.
+  on('pvExplain', function () { post({ op: 'preview-explain' }); });
   on('pvMore', function (event) {
     if (event) { event.stopPropagation(); }
     const menu = node('pvMoreMenu');

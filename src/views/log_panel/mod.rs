@@ -919,7 +919,7 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // collide with this panel's own `clear` / `export` / `copy`; the model
         // and the op handling stay in `views::workbench`, the push is this
         // panel's state.
-        _ if op.starts_with("preview") => tabs::preview_message(&message)?,
+        _ if op.starts_with("preview") => tabs::preview_message(&message, ctx)?,
         _ => {}
     }
     Ok(())
@@ -2361,7 +2361,16 @@ mod tests {
             module.contains("pvSig"),
             "the tab body is signature guarded"
         );
-        assert!(module.contains("id=\"pvExplain\" class=\"btn\" type=\"button\" disabled"));
+        // B-02: Explain is a live entry that posts its op; it is disabled only
+        // for a render with no statement (`applyModel`).
+        assert!(
+            module.contains("on('pvExplain', function () { post({ op: 'preview-explain' }); });"),
+            "the entry asks the host for the explain report"
+        );
+        assert!(
+            module.contains("explainButton.disabled = !m.sql;"),
+            "an empty render is the only reason it is disabled"
+        );
         assert!(
             module.contains("id=\"pvBanner\" role=\"status\" hidden"),
             "the degradation strip starts hidden"

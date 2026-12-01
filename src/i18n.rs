@@ -2725,6 +2725,116 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
         "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
     ),
+    // B-02 (lane W12): the preview toolbar's "执行计划". The report itself is
+    // the `explain` command's and goes to Output; these are the status line's
+    // three outcomes plus the two cases that stop it earlier.
+    (
+        "view.workbench.explain.note",
+        "Runs the explain report (read-only gate, engine probe, what a plan still needs) into the Output channel; this build configures no connection, so no plan is fetched.",
+        "把执行计划报告（只读校验、引擎探测、计划还缺什么）写入 Output；本构建未配置连接，因此不会取回计划。",
+    ),
+    (
+        "view.workbench.status.explain_empty",
+        "Nothing to explain: render a statement first.",
+        "没有可分析执行计划的语句：请先解析预览。",
+    ),
+    (
+        "view.workbench.status.explain_no_window",
+        "Explain needs the window the panel runs in, and this page was mounted without one.",
+        "执行计划需要面板所在窗口的上下文，当前页面没有。",
+    ),
+    (
+        "view.workbench.status.explain_refused",
+        "The statement is refused before any engine starts",
+        "语句在启动引擎前就被拒绝",
+    ),
+    (
+        "view.workbench.status.explain_written",
+        "The explain report is in the Output channel.",
+        "执行计划报告已写入 Output。",
+    ),
+    (
+        "view.workbench.status.explain_no_connection",
+        "This build holds no connection setting, so no plan was fetched; give sqlv_explain one to get it.",
+        "本构建不保存连接，未取回计划；需要计划请把连接传给 sqlv_explain。",
+    ),
+    // B-01 (lane W12): the "more" fold's AI-context pair and its blast-radius
+    // entry. The AI block is local text on the clipboard — there is no AI
+    // channel and nothing leaves the machine; the blast radius is what the text
+    // alone decides, never a row count.
+    (
+        "view.workbench.action.ai_context",
+        "Copy as AI context",
+        "复制为 AI 上下文",
+    ),
+    (
+        "view.workbench.action.ai_context_ids",
+        "Copy as AI context (with table and column names)",
+        "复制为 AI 上下文（含表列名）",
+    ),
+    (
+        "view.workbench.action.dml_impact",
+        "Estimate blast radius",
+        "预估影响面",
+    ),
+    (
+        "view.workbench.ai_context.note",
+        "A structured text block for the clipboard: dialect, type, confidence, parameters and the statement.",
+        "复制到剪贴板的结构化文本：方言、类型、置信度、参数与语句。",
+    ),
+    (
+        "view.workbench.ai_context.note_idents",
+        "The same block plus the table, statement id, source, column list and dynamic branches.",
+        "同上，并附上表名、语句 id、来源、列名与动态分支。",
+    ),
+    (
+        "view.workbench.dml_impact.note",
+        "The statement's class and write-safety findings; the row count would need a query, which this plugin never runs.",
+        "按语句类别与写安全规则给出影响面；行数需要执行查询，本插件从不执行 SQL。",
+    ),
+    (
+        "view.workbench.status.ai_context_empty",
+        "Nothing to copy: render a statement first.",
+        "没有可复制的内容：请先解析预览。",
+    ),
+    (
+        "view.workbench.status.ai_context_copied",
+        "Copied the AI context block (statement, dialect, parameters).",
+        "已复制 AI 上下文文本（语句、方言、参数）。",
+    ),
+    (
+        "view.workbench.status.ai_context_copied_idents",
+        "Copied the AI context block, with table and column names.",
+        "已复制 AI 上下文文本，含表名与列名。",
+    ),
+    (
+        "view.workbench.status.dml_empty",
+        "Nothing to estimate: render a statement first.",
+        "没有可估算的语句：请先解析预览。",
+    ),
+    ("view.workbench.status.dml_impact", "Blast radius", "影响面"),
+    ("view.workbench.status.dml_class", "class", "类别"),
+    (
+        "view.workbench.status.dml_unbounded",
+        "writes without WHERE (every row)",
+        "无 WHERE 的写（全表）",
+    ),
+    (
+        "view.workbench.status.dml_destructive",
+        "destructive statement",
+        "破坏性语句",
+    ),
+    (
+        "view.workbench.status.dml_no_findings",
+        "no write-safety finding",
+        "无写安全提示",
+    ),
+    ("view.workbench.status.dml_findings", "findings", "提示"),
+    (
+        "view.workbench.status.dml_needs_query",
+        "the row count needs a query, which this plugin never runs",
+        "行数需要执行查询，本插件从不执行 SQL",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
