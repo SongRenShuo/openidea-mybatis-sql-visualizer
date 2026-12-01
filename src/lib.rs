@@ -49,6 +49,7 @@ impl Plugin for Main {
         match id {
             commands::render_xml::ID => commands::render_xml::run_with_arg(ctx, arg),
             commands::check_sql::ID => commands::check_sql::run(ctx, arg),
+            commands::explain::ID => commands::explain::run(ctx, arg),
             commands::perf_advice::ID => commands::perf_advice::run(ctx, arg),
             commands::generate_crud::ID => commands::generate_crud::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
