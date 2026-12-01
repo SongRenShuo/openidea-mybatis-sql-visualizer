@@ -158,6 +158,19 @@ id = "mapper-goto"
 title = "Go to Mapper / XML"
 category = "MyBatis SQL Visualizer"
 
+# The preview icon on a mapper interface's method row (A-01). The host gives one
+# gutter action one command, so the method row carries two markers: this one and
+# `mapper-goto` above, preview first. Clicking runs it with
+# `<Mapper.java>@<byteOffset>`; the command resolves the method's mapper XML
+# statement (else its `@Select` family annotation, else a Wrapper chain) and
+# renders it through `preview-sql`, so the preview surface is the same one every
+# other entry point opens. A method with no counterpart and no annotation reports
+# that the XML is still indexing instead of rendering nothing.
+[[contributes.commands]]
+id = "mapper-preview"
+title = "Preview Mapper Method SQL"
+category = "MyBatis SQL Visualizer"
+
 # About-page actions (the reference's About page closes with two buttons).
 # `cache-clear` empties the runtime indexes — the process-wide Java/XML method
 # and statement indexes and their cost counters — plus the pending

@@ -89,7 +89,16 @@ fn named<'a>(positions: &mut Positions<'_>, attr: Option<&Attr<'a>>) -> Option<N
     })
 }
 
-/// Reads one mapper XML document. Non-mapper roots yield empty facts.
+/// Reads one mapper XML document. Neither a `<mapper>` nor an iBatis `<sqlMap>`
+/// root yields empty facts.
+///
+/// `<sqlMap>` is iBatis 2's spelling of the same document shape: a namespace, the
+/// same `<select|insert|update|delete>` rows and the same `<sql>`/`<include>`
+/// fragment pair. Reading it here is what lets the editor providers jump inside
+/// such a file at all — `providers::nav` resolves `include refid` against these
+/// facts. The document's own renderer is `core::ibatis`, which owns everything
+/// this index does not model (iBatis `<statement>`/`<procedure>`, the
+/// `isXxx` conditionals, `#param#` placeholders).
 pub fn index_xml(path: &str, text: &str) -> XmlFacts {
     let mut facts = XmlFacts {
         path: path.to_owned(),
@@ -99,7 +108,7 @@ pub fn index_xml(path: &str, text: &str) -> XmlFacts {
     let Some(root) = elements.iter().position(|e| e.parent.is_none()) else {
         return facts;
     };
-    if elements[root].name != "mapper" {
+    if !matches!(elements[root].name, "mapper" | "sqlMap") {
         return facts;
     }
     let mut positions = Positions::new(text);

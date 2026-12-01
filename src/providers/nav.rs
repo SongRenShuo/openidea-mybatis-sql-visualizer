@@ -181,6 +181,124 @@ fn name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
 }
 
+/// What the caret sits on inside a start tag: the tag's own name, or the name of
+/// one of its attributes (A-02).
+///
+/// The reference's handler answers on three positions of the same line — the tag
+/// name (`select` in `<select …>`), the `id=` attribute name, and the value — and
+/// so does this module now. Values are found by [`quoted_value`]; the two name
+/// positions are found here.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagToken<'a> {
+    /// The `select` of `<select id="…">` (also of `</select>`).
+    Name(&'a str),
+    /// The `id` of `id="…"`.
+    Attr(&'a str),
+}
+
+/// The name token under `offset`, when the caret is on one.
+///
+/// One forward pass over the start tag that encloses the caret: `<`, the name, then
+/// `name [=] value` pairs. A caret inside a value, on `=`, or in text content is
+/// `None` — the value branch of [`xml_definition`] owns those.
+fn tag_token(text: &str, offset: usize) -> Option<TagToken<'_>> {
+    let bytes = text.as_bytes();
+    if offset == 0 || offset > bytes.len() {
+        return None;
+    }
+    // The `<` that opens the tag the caret is in; a `>` on the way back means the
+    // caret is in text content or past the tag.
+    let mut lt = offset;
+    while lt > 0 {
+        match bytes[lt - 1] {
+            b'<' => {
+                lt -= 1;
+                break;
+            }
+            b'>' => return None,
+            _ => lt -= 1,
+        }
+    }
+    if bytes.get(lt) != Some(&b'<') {
+        return None;
+    }
+    let mut i = lt + 1;
+    if bytes.get(i) == Some(&b'/') {
+        // A closing tag holds only the name.
+        i += 1;
+    }
+    let name_start = i;
+    while i < bytes.len() && name_byte(bytes[i]) {
+        i += 1;
+    }
+    if name_start == i {
+        // `<!DOCTYPE` / `<!--` / `<?xml`: no name token to answer on.
+        return None;
+    }
+    if offset < i {
+        return Some(TagToken::Name(&text[name_start..i]));
+    }
+    loop {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' {
+            return None;
+        }
+        let attr_start = i;
+        while i < bytes.len() && name_byte(bytes[i]) {
+            i += 1;
+        }
+        if attr_start == i {
+            // A stray quote: nothing addressable left in this tag.
+            return None;
+        }
+        if offset < i {
+            return Some(TagToken::Attr(&text[attr_start..i]));
+        }
+        // Past a whole value, so the loop can look for the next attribute.
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b'=') {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            match bytes.get(i) {
+                Some(&quote) if quote == b'"' || quote == b'\'' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                _ => {
+                    // An unquoted value runs to whitespace or `>`.
+                    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        if offset < i {
+            // Inside a value (or on its `=`): the value branch's business.
+            return None;
+        }
+    }
+}
+
+/// True when the token under the caret names a target [`xml_definition`] answers.
+///
+/// A statement's tag name speaks for its `id`, and a target attribute's name for
+/// its value: the reference offers Ctrl+B on all three positions of the line.
+fn token_matters(token: TagToken<'_>) -> bool {
+    match token {
+        TagToken::Name(name) => crate::indexer::StatementKind::from_tag(name).is_some(),
+        TagToken::Attr(name) => XML_TARGET_ATTRS.contains(&name),
+    }
+}
+
 /// The attribute name written before `=` at `eq`, when it is one of
 /// [`XML_TARGET_ATTRS`].
 fn target_name_before_eq(bytes: &[u8], eq: usize) -> bool {
@@ -241,6 +359,11 @@ fn xml_position_matters(text: &str, offset: usize) -> bool {
     let bytes = text.as_bytes();
     if offset == 0 || offset > bytes.len() {
         return false;
+    }
+    // The tag's own name and a target attribute's name answer too (A-02), so the
+    // parse is worth it there as well.
+    if tag_token(text, offset).is_some_and(token_matters) {
+        return true;
     }
     let mut i = offset;
     while i > 0 {
@@ -331,6 +454,19 @@ fn xml_definition(doc: &Document, offset: usize, facts: &XmlFacts) -> Vec<Locati
     let text = &doc.text;
     let elements = scan::elements(text);
     let mut out = Vec::new();
+    // The tag name and the attribute *names* of a statement line answer as well
+    // (A-02): the reference's handler resolves all three positions to the same
+    // target, so a caret on `select` or on `id=` jumps exactly where a caret
+    // inside `id="…"` does. The value branches below own everything else, and the
+    // two sets of positions never overlap.
+    if let Some(token) = tag_token(text, offset)
+        && token_matters(token)
+        && let Some(element) = elements
+            .iter()
+            .find(|element| element.start <= offset && offset < element.content_start)
+    {
+        name_token_target(doc, facts, element, token, &mut out);
+    }
     for element in &elements {
         // The root `<mapper namespace="…">` names the interface: the jump the
         // reference's root marker offers, and the only one a method-less
@@ -389,6 +525,59 @@ fn xml_definition(doc: &Document, offset: usize, facts: &XmlFacts) -> Vec<Locati
     out
 }
 
+/// What the tag name / attribute name under the caret names (A-02).
+///
+/// A statement's tag name stands for its own `id`; an attribute name stands for
+/// that attribute's value. Both resolve through the same rules the value branch
+/// uses, so the caret position never changes *where* the jump goes — only which
+/// character the reader had to hit.
+fn name_token_target(
+    doc: &Document,
+    facts: &XmlFacts,
+    element: &scan::Element<'_>,
+    token: TagToken<'_>,
+    out: &mut Vec<Location>,
+) {
+    let (attr_name, value) = match token {
+        // The tag name speaks for the statement's id (`<select id="findById">`).
+        TagToken::Name(_) => ("id", element.attr("id").map(|attr| attr.value)),
+        // The attribute name speaks for its own value.
+        TagToken::Attr(name) => (name, element.attr(name).map(|attr| attr.value)),
+    };
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    match attr_name {
+        // The root `<mapper namespace>` names the interface.
+        "namespace" => {
+            for target in class_targets(value) {
+                push_target(out, target);
+            }
+        }
+        // `include refid` names a fragment of this document.
+        "refid" => {
+            if let Some(fragment) = facts.local_fragment(value) {
+                out.push(location(doc, fragment.range));
+            }
+        }
+        "resultMap" | "extends" => {
+            if let Some(result_map) = facts.local_result_map(value) {
+                out.push(location(doc, result_map.range));
+            }
+        }
+        // A statement's `id` names the interface method that runs it. Any other
+        // element's `id` (`<sql>`, `<resultMap>`) has no cross-file counterpart.
+        "id" => {
+            if crate::indexer::StatementKind::from_tag(element.name).is_some() {
+                for target in method_targets(facts.namespace.as_ref(), value) {
+                    push_target(out, target);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The value of attribute `name` when the caret sits in it.
 fn value_at<'a>(element: &scan::Element<'a>, name: &str, offset: usize) -> Option<&'a str> {
     let attr = element.attr(name)?;
@@ -397,6 +586,19 @@ fn value_at<'a>(element: &scan::Element<'a>, name: &str, offset: usize) -> Optio
 
 fn java_definition(doc: &Document, at: Position, facts: &JavaFacts) -> Vec<Location> {
     let mut out = Vec::new();
+    // The interface's own name is the mapper XML's namespace (A-02): the class
+    // row jumps to the root `<mapper>` of the file that declares it, which is the
+    // one target a mapper with no statement still has.
+    if let Some(type_name) = &facts.type_name
+        && contains(&type_name.range, at)
+        && let Some(fqn) = facts.fqn.as_deref()
+    {
+        let xml = crate::indexer::xml_statements();
+        for file in xml.files_for_namespace(fqn) {
+            push_target(&mut out, other_file(file, 0, 0));
+        }
+        drop(xml);
+    }
     for method in &facts.methods {
         for reference in &method.result_maps {
             if contains(&reference.range, at) {
@@ -525,9 +727,101 @@ public interface UserMapper {
         assert_eq!(root.len(), 1);
         assert_eq!(root[0].path, "/p/mapper/UserMapper.java");
 
-        // A word that is neither a reference nor resolvable answers nothing.
-        let nowhere = Providers::definition(&mut plugin, &document, at(XML, "resultMap"));
+        // A position that names neither a reference nor a target answers nothing.
+        // (The `resultMap` attribute's *name* now answers too — A-02 — so the
+        // negative probe has to be text content.)
+        let nowhere = Providers::definition(&mut plugin, &document, at(XML, "from t_user"));
         assert!(nowhere.is_empty());
+    }
+
+    #[test]
+    fn a_sqlmap_fragment_reference_resolves_inside_the_document() {
+        // A-05: an iBatis 2 `<sqlMap>` is the same document shape, so `include
+        // refid` keeps its local jump. (The iBatis goto handlers and the XML
+        // reference contributions are deliberately out of this lane.)
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        host.set_setting(SETTING, "true");
+        let mut plugin = crate::Main;
+        let text = "<sqlMap namespace=\"User\">\n  <sql id=\"cols\">id, name</sql>\n  <select id=\"one\">select <include refid=\"cols\"/> from t_user</select>\n</sqlMap>";
+        let document = Document {
+            path: "/p/sqlmap/User.xml".into(),
+            language: "xml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let found = Providers::definition(&mut plugin, &document, at(text, "cols\"/>"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start.line, 1, "the `<sql id=\"cols\">` row");
+    }
+
+    #[test]
+    fn definition_answers_on_a_statement_tag_name_and_on_an_id_attribute_name() {
+        // A-02: the reference offers Ctrl+B on three positions of one statement
+        // line — the tag name, the `id=` name and the `id` value. All three jump
+        // to the interface method the statement's id names.
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        host.set_setting(SETTING, "true");
+        index_java();
+        let mut plugin = crate::Main;
+        let document = doc(XML);
+        let method_line = 2;
+
+        for (needle, what) in [
+            ("<select", "the tag name"),
+            ("id=\"findById\"", "the id attribute name"),
+            ("findById\"", "the id value"),
+        ] {
+            let found = Providers::definition(&mut plugin, &document, at(XML, needle));
+            assert_eq!(found.len(), 1, "{what}: {found:?}");
+            assert_eq!(found[0].path, "/p/mapper/UserMapper.java", "{what}");
+            assert_eq!(found[0].range.start.line, method_line, "{what}");
+        }
+
+        // A tag that is not a statement has no cross-file counterpart, so its name
+        // answers nothing (its `namespace` attribute does, but that is the value
+        // branch's rule, not this one).
+        assert!(
+            Providers::definition(&mut plugin, &document, at(XML, "<sql")).is_empty(),
+            "a `<sql>` tag name names no interface method"
+        );
+    }
+
+    #[test]
+    fn definition_answers_on_the_interface_name_and_opens_the_xml_root() {
+        // A-02: the class row jumps to the root `<mapper>` of the file whose
+        // namespace is the interface's fully qualified name — the counterpart of
+        // the XML root's jump into the interface.
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        host.set_setting(SETTING, "true");
+        crate::indexer::clear_indexes();
+        crate::indexer::index_source("/p/mapper/UserMapper.java", JAVA);
+        crate::indexer::index_source("/p/mapper/UserMapper.xml", XML);
+        let mut plugin = crate::Main;
+        let document = Document {
+            path: "/p/mapper/UserMapper.java".into(),
+            language: "java".into(),
+            version: 1,
+            text: JAVA.into(),
+        };
+
+        let found = Providers::definition(&mut plugin, &document, at(JAVA, "UserMapper {"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].path, "/p/mapper/UserMapper.xml");
+        assert_eq!(
+            found[0].range.start,
+            Position::new(0, 0),
+            "the root `<mapper>`, not a statement"
+        );
+
+        // A method name still resolves to its statement, not to the file.
+        let method = Providers::definition(&mut plugin, &document, at(JAVA, "findById"));
+        assert_eq!(method.len(), 1, "{method:?}");
+        assert_eq!(method[0].path, "/p/mapper/UserMapper.xml");
+        assert_eq!(method[0].range.start.line, 2, "the `<select>` row");
+        crate::indexer::clear_indexes();
     }
 
     #[test]
@@ -593,9 +887,13 @@ public interface UserMapper {
         assert!(inside("com.acme.UserMapper", 1), "namespace value");
         assert!(inside("cols\"/>", 1), "include refid value");
         assert!(inside("BaseMap\"", 1), "resultMap value");
-        // Attribute names, text content, and the space between attributes are
-        // not values.
-        assert!(!inside("resultMap", 0), "the attribute name itself");
+        // The names answer too (A-02): a statement's tag name and a target
+        // attribute's name reach the same target as the value between the quotes.
+        assert!(inside("<select", 1), "the tag name");
+        assert!(inside("id=\"findById\"", 0), "the id attribute name");
+        assert!(inside("resultMap", 0), "the attribute name itself");
+        assert!(!inside("<mapper namespace", 1), "only a statement tag name");
+        // Text content, and the space between attributes, are not names.
         assert!(!inside("select <include", 2), "text content");
         assert!(!inside("\"/>", 0), "the closing quote");
         assert!(!xml_position_matters(text, 0));
