@@ -452,6 +452,97 @@ fn utf8_len(first: u8) -> usize {
     }
 }
 
+/// Split `s` at byte index `n`, or `None` when `n` is past the end or falls
+/// inside a multi-byte character.
+///
+/// Every fixed byte offset into caller-supplied text goes through here: a log
+/// value such as `中文中文中文中文(Timestamp)` has its tenth byte *inside* `文`,
+/// so a bare `&v[..10]` panics — and with `panic = "abort"` in a wasm plugin a
+/// single bad parameter kills the whole instance. Returning `None` lets the
+/// caller treat "not the shape I was looking for" as ordinary input.
+pub(crate) fn split_at_char_boundary(s: &str, n: usize) -> Option<(&str, &str)> {
+    if n > s.len() || !s.is_char_boundary(n) {
+        return None;
+    }
+    Some((&s[..n], &s[n..]))
+}
+
+/// `yyyy-MM-dd` — exactly ten ASCII bytes.
+///
+/// Shared by the log parameter renderer (`super::params`) and the JDBC binding
+/// renderer (`crate::core::params`); the two used to carry copies of this.
+pub(crate) fn is_date_shape(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+/// `yyyy-MM-dd HH:mm` / `yyyy-MM-ddTHH:mm`, optionally with `:ss` and up to
+/// nine fractional digits.
+///
+/// Non-ASCII input is simply "not a timestamp": the ten-byte date split is
+/// boundary-checked instead of assumed (see [`split_at_char_boundary`]).
+pub(crate) fn is_timestamp_shape(v: &str) -> bool {
+    let b = v.as_bytes();
+    if b.len() < 16 {
+        return false;
+    }
+    let Some((date, _)) = split_at_char_boundary(v, 10) else {
+        return false;
+    };
+    if !is_date_shape(date) || (b[10] != b' ' && b[10] != b'T') {
+        return false;
+    }
+    if !(b[11..13].iter().all(u8::is_ascii_digit)
+        && b[13] == b':'
+        && b[14..16].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let mut i = 16;
+    if i < b.len() && b[i] == b':' {
+        if i + 2 >= b.len() || !b[i + 1..i + 3].iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+        i += 3;
+    }
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i - start > 9 {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+/// Normalise a timestamp literal: `T` → space, and `yyyy-MM-dd HH:mm` gets
+/// `:00` seconds because ANSI `TIMESTAMP` requires them.
+///
+/// Only valid timestamps are rewritten; anything else is returned untouched, so
+/// a non-ASCII value can never be sliced at a bad offset.
+pub(crate) fn normalize_timestamp(v: &str) -> String {
+    let mut out = match split_at_char_boundary(v, 10) {
+        // `byte 10 == 'T'` already proves index 10 is a boundary, so the split
+        // cannot be `None` on this path; the guard just keeps the code total.
+        Some((date, rest)) if rest.starts_with('T') => {
+            format!("{} {}", date, &rest[1..])
+        }
+        _ => v.to_string(),
+    };
+    if out.len() == 16 && is_timestamp_shape(&out) {
+        out.push_str(":00");
+    }
+    out
+}
+
 /// Truncate at a UTF-8 char boundary, returning `(text, truncated)`.
 pub(crate) fn truncate_chars(s: &str, max: usize) -> (String, bool) {
     if s.chars().count() <= max {
@@ -532,5 +623,64 @@ pub(crate) fn unparsed_line(line_no: usize, text: &str, key: &str) -> super::mod
         line_no,
         text,
         message_key: key.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_at_char_boundary_refuses_a_split_inside_a_character() {
+        assert_eq!(split_at_char_boundary("abcdef", 3), Some(("abc", "def")));
+        assert_eq!(split_at_char_boundary("abc", 3), Some(("abc", "")));
+        assert_eq!(
+            split_at_char_boundary("abc", 4),
+            None,
+            "past the end is not a split"
+        );
+        // `文` occupies bytes 0..3, so 1 and 2 are inside the character.
+        assert_eq!(split_at_char_boundary("中文", 1), None);
+        assert_eq!(split_at_char_boundary("中文", 2), None);
+        assert_eq!(split_at_char_boundary("中文", 3), Some(("中", "文")));
+        // The E-01/E-02 input: byte 10 is the middle byte of the fourth `文`.
+        let cjk = "中文中文中文中文";
+        assert_eq!(cjk.len(), 24);
+        assert_eq!(split_at_char_boundary(cjk, 10), None);
+    }
+
+    #[test]
+    fn non_ascii_values_are_not_timestamp_shaped() {
+        // `中文中文中文中文` is 24 bytes; `&v[..10]` used to panic here.
+        assert!(!is_timestamp_shape("中文中文中文中文"));
+        assert!(!is_timestamp_shape("中文中文中文中文(Timestamp)"));
+        assert!(!is_date_shape("中文中文中文中文"));
+        // Ten ASCII bytes of date plus a multi-byte tail is not a timestamp.
+        assert!(!is_timestamp_shape("2026-11-07中文中文"));
+        assert!(!is_timestamp_shape("2026-11-07 13:2"));
+        assert!(!is_date_shape("2026-11-32x"));
+    }
+
+    #[test]
+    fn timestamp_shapes_accept_the_reference_forms() {
+        assert!(is_date_shape("2026-11-07"));
+        assert!(is_timestamp_shape("2026-11-07 13:20"));
+        assert!(is_timestamp_shape("2026-11-07T13:20"));
+        assert!(is_timestamp_shape("2026-11-07 13:20:14"));
+        assert!(is_timestamp_shape("2026-11-07T13:20:14.417"));
+        assert!(is_timestamp_shape("2026-11-07 13:20:14.417123"));
+        assert!(!is_timestamp_shape("2026-11-07 13:20:14."));
+        assert!(!is_timestamp_shape("2026-11-07 13:20:14.1234567890"));
+        assert_eq!(
+            normalize_timestamp("2026-11-07T13:20:14.417"),
+            "2026-11-07 13:20:14.417"
+        );
+        assert_eq!(
+            normalize_timestamp("2026-11-07 13:20"),
+            "2026-11-07 13:20:00"
+        );
+        // Anything that is not a timestamp is handed back untouched.
+        assert_eq!(normalize_timestamp("中文中文中文中文"), "中文中文中文中文");
+        assert_eq!(normalize_timestamp("2026-11-07"), "2026-11-07");
     }
 }

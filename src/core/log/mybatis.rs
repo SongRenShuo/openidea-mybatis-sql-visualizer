@@ -8,7 +8,7 @@
 //! - multi-line SQL: bare rows after `Preparing:` are appended
 
 use super::model::{Confidence, Family, message_keys};
-use super::params::{Param, parse_mybatis, render_param};
+use super::params::{Param, parse_mybatis, render_params};
 use super::parser::{CloseRow, Emitter, PendingEntry, cap_sql, is_continuation_candidate};
 use super::restore::restore;
 use super::text::{after_ci, after_prefix, classify, find_ci, is_log_framework_line};
@@ -254,7 +254,11 @@ impl MyBatisState {
             message_keys.push(key.to_string());
         }
 
-        let rendered = params.iter().map(render_param).collect();
+        let (rendered, param_note) = render_params(&params);
+        if let Some(key) = param_note {
+            confidence = Confidence::Partial;
+            message_keys.push(key.to_string());
+        }
         emitter.emit(PendingEntry {
             family: Family::MyBatis,
             line_no: self.pending_line_no,

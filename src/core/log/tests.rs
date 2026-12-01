@@ -1150,6 +1150,83 @@ fn disabling_the_jdbc_family_leaves_its_rows_unparsed() {
     assert!(off.entries.is_empty());
 }
 
+// ---------------------------------------------------------------------------
+// Robustness: non-ASCII parameter values (E-01)
+// ---------------------------------------------------------------------------
+
+/// E-01: a `Parameters:` value whose tenth byte falls inside a multi-byte
+/// character used to abort the whole wasm instance
+/// (`end byte index 10 is not a char boundary; it is inside '文'`). The value is
+/// declared `Timestamp` but is not timestamp-shaped, so it is rendered as a
+/// quoted string literal and the statement stays restorable — degraded to
+/// `partial` with `params.unknown_date`, exactly like the binding path.
+#[test]
+fn non_ascii_parameter_values_do_not_abort_the_parser() {
+    let analysis = parse_lines(&[
+        "==>  Preparing: select * from t where name = ?",
+        "==> Parameters: 中文中文中文中文(Timestamp)",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    let entry = &analysis.entries[0];
+    assert_eq!(entry.family, Family::MyBatis);
+    assert_eq!(entry.class, EntryClass::Select);
+    assert_eq!(entry.raw_sql, "select * from t where name = ?");
+    assert_eq!(entry.sql, "select * from t where name = '中文中文中文中文'");
+    assert_eq!(entry.params, vec!["'中文中文中文中文'"]);
+    // Nothing is left as a placeholder and nothing was cut, but the declared
+    // type was not honoured — information is missing, so `partial`.
+    assert_eq!(entry.confidence, Confidence::Partial);
+    assert!(
+        entry
+            .message_keys
+            .iter()
+            .any(|k| k == "params.unknown_date"),
+        "keys: {:?}",
+        entry.message_keys
+    );
+
+    // Same value declared as `Date` / `String`: still no panic, still quoted,
+    // still the same degradation key.
+    for ty in ["Date", "LocalDateTime", "java.sql.Timestamp"] {
+        let line = format!("==> Parameters: 中文中文中文中文({ty})");
+        let analysis = parse_lines(&[
+            "==>  Preparing: select * from t where name = ?",
+            line.as_str(),
+        ]);
+        assert_eq!(analysis.entries.len(), 1, "{ty}");
+        assert_eq!(
+            analysis.entries[0].sql, "select * from t where name = '中文中文中文中文'",
+            "{ty}"
+        );
+        assert_eq!(analysis.entries[0].confidence, Confidence::Partial, "{ty}");
+        assert!(
+            analysis.entries[0]
+                .message_keys
+                .iter()
+                .any(|k| k == "params.unknown_date"),
+            "{ty}"
+        );
+    }
+}
+
+/// A date-shaped value declared `Timestamp` (or vice versa) is still an exact
+/// match: the ANSI literal is produced, so nothing is degraded.
+#[test]
+fn well_shaped_temporal_params_stay_exact() {
+    let analysis = parse_lines(&[
+        "==>  Preparing: select * from t where d = ? and ts = ?",
+        "==> Parameters: 2026-11-07(Date), 2026-11-07 13:20:14(Timestamp)",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    let entry = &analysis.entries[0];
+    assert_eq!(
+        entry.sql,
+        "select * from t where d = DATE '2026-11-07' and ts = TIMESTAMP '2026-11-07 13:20:14'"
+    );
+    assert_eq!(entry.confidence, Confidence::Exact);
+    assert!(entry.message_keys.is_empty(), "{:?}", entry.message_keys);
+}
+
 #[test]
 fn a_custom_duration_label_is_parsed() {
     assert_eq!(

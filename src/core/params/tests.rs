@@ -376,3 +376,30 @@ fn bind_with_helper_smoke() {
     let r = bind_with("SELECT * FROM t WHERE id = ?", &json!([42]), "PostgreSQL");
     assert_eq!(r.sql, "SELECT * FROM t WHERE id = 42");
 }
+
+/// E-02: a `timestamp`-typed value that is not timestamp-shaped used to panic
+/// (`&s[..10]` inside `is_ts_shape`). It must degrade to a quoted string with
+/// `params.unknown_date` instead.
+#[test]
+fn non_ascii_timestamp_value_degrades_instead_of_panicking() {
+    let r = bind(
+        "select * from t where a = ?",
+        &[json!({"type": "timestamp", "value": "中文中文中文中文"})],
+        d("MySQL"),
+    );
+    assert_eq!(r.sql, "select * from t where a = '中文中文中文中文'");
+    assert_eq!(r.confidence, Confidence::Partial);
+    assert!(
+        r.message_keys.iter().any(|k| k == "params.unknown_date"),
+        "keys: {:?}",
+        r.message_keys
+    );
+
+    let r = bind(
+        "select * from t where a = ?",
+        &[json!({"type": "date", "value": "中文中文中文中文"})],
+        d("Oracle"),
+    );
+    assert_eq!(r.sql, "select * from t where a = '中文中文中文中文'");
+    assert_eq!(r.confidence, Confidence::Partial);
+}

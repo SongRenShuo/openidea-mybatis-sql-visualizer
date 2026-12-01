@@ -4,7 +4,10 @@
 //! binding rows, `JdbcTemplateLogParser` parameter rows, `LogSqlRestorer` and
 //! `SqlDateLiteral`.
 
-use super::text::{find_ci, is_numeric, quote_sql};
+use super::model::message_keys;
+use super::text::{
+    find_ci, is_date_shape, is_numeric, is_timestamp_shape, normalize_timestamp, quote_sql,
+};
 
 /// One log parameter: value text plus an optional type annotation.
 ///
@@ -304,20 +307,49 @@ fn push_named_pair(out: &mut Vec<(String, String)>, chunk: &str) {
 
 /// Render one parameter as a SQL literal (reference `LogSqlRestorer.renderParam`).
 pub(crate) fn render_param(param: &Param) -> String {
+    render_param_with_note(param).0
+}
+
+/// Render one parameter, reporting the diagnostic message key when the value
+/// could not be rendered as its declared type.
+///
+/// The only degradation the log families can see is a value declared `Date` /
+/// `Timestamp` that is not in a date shape: it falls back to a quoted string
+/// (the SQL still runs) but the declared type was lost, which is exactly the
+/// `partial` case of `core::params` — same key, same confidence.
+pub(crate) fn render_param_with_note(param: &Param) -> (String, Option<&'static str>) {
     let Some(value) = param.value.as_deref() else {
-        return "NULL".to_string();
+        return ("NULL".to_string(), None);
     };
     let Some(ty) = param.ty.as_deref() else {
-        return render_untyped(value);
+        return (render_untyped(value), None);
     };
-    if let Some(lit) = render_temporal(value, ty) {
-        return lit;
+    match render_temporal(value, ty) {
+        TemporalRender::Literal(lit) => (lit, None),
+        TemporalRender::Unshaped => (quote_sql(value), Some(message_keys::PARAMS_UNKNOWN_DATE)),
+        TemporalRender::NotDateFamily => (
+            if is_plain_type(ty) {
+                value.to_string()
+            } else {
+                quote_sql(value)
+            },
+            None,
+        ),
     }
-    if is_plain_type(ty) {
-        value.to_string()
-    } else {
-        quote_sql(value)
+}
+
+/// Render every parameter, also reporting the first degradation key (if any).
+pub(crate) fn render_params(params: &[Param]) -> (Vec<String>, Option<&'static str>) {
+    let mut rendered = Vec::with_capacity(params.len());
+    let mut note = None;
+    for param in params {
+        let (lit, key) = render_param_with_note(param);
+        if note.is_none() {
+            note = key;
+        }
+        rendered.push(lit);
     }
+    (rendered, note)
 }
 
 /// Render an untyped value: numbers and booleans stay bare, `null` becomes
@@ -378,92 +410,52 @@ fn is_plain_type(ty: &str) -> bool {
     )
 }
 
+/// Outcome of the date-family branch of [`render_param_with_note`].
+enum TemporalRender {
+    /// The declared type is not in the date family — render by type category.
+    NotDateFamily,
+    /// Rendered as an ANSI typed literal (`DATE '…'` / `TIMESTAMP '…'`).
+    Literal(String),
+    /// Declared `Date` / `Timestamp` but the value has no date shape (empty
+    /// included): no typed literal is possible, so the value degrades to a
+    /// quoted string and the caller records `params.unknown_date`.
+    Unshaped,
+}
+
 /// ANSI typed literal for the date family (reference `SqlDateLiteral.renderFor`).
 ///
 /// `LocalTime` / `Time` / offset-aware values are deliberately not wrapped:
 /// ANSI `TIME` is not portable and ANSI `TIMESTAMP` rejects zone suffixes.
-fn render_temporal(value: &str, ty: &str) -> Option<String> {
+fn render_temporal(value: &str, ty: &str) -> TemporalRender {
     let v = value.trim();
-    if v.is_empty() {
-        return None;
-    }
     match simple_type(ty) {
-        "LocalDate" | "DATE" => is_date_shape(v).then(|| format!("DATE '{v}'")),
-        "Date" => {
-            if is_date_shape(v) {
-                Some(format!("DATE '{v}'"))
+        "LocalDate" | "DATE" => {
+            if !v.is_empty() && is_date_shape(v) {
+                TemporalRender::Literal(format!("DATE '{v}'"))
             } else {
-                is_timestamp_shape(v).then(|| format!("TIMESTAMP '{}'", normalize_timestamp(v)))
+                TemporalRender::Unshaped
+            }
+        }
+        "Date" => {
+            if !v.is_empty() && is_date_shape(v) {
+                TemporalRender::Literal(format!("DATE '{v}'"))
+            } else if !v.is_empty() && is_timestamp_shape(v) {
+                TemporalRender::Literal(format!("TIMESTAMP '{}'", normalize_timestamp(v)))
+            } else {
+                TemporalRender::Unshaped
             }
         }
         "Timestamp" | "LocalDateTime" | "TIMESTAMP" | "DATETIME" => {
-            if is_timestamp_shape(v) {
-                Some(format!("TIMESTAMP '{}'", normalize_timestamp(v)))
-            } else if is_date_shape(v) {
-                Some(format!("DATE '{v}'"))
+            if !v.is_empty() && is_timestamp_shape(v) {
+                TemporalRender::Literal(format!("TIMESTAMP '{}'", normalize_timestamp(v)))
+            } else if !v.is_empty() && is_date_shape(v) {
+                TemporalRender::Literal(format!("DATE '{v}'"))
             } else {
-                None
+                TemporalRender::Unshaped
             }
         }
-        _ => None,
+        _ => TemporalRender::NotDateFamily,
     }
-}
-
-fn is_date_shape(v: &str) -> bool {
-    let b = v.as_bytes();
-    b.len() == 10
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[4] == b'-'
-        && b[5..7].iter().all(u8::is_ascii_digit)
-        && b[7] == b'-'
-        && b[8..10].iter().all(u8::is_ascii_digit)
-}
-
-fn is_timestamp_shape(v: &str) -> bool {
-    let b = v.as_bytes();
-    if b.len() < 16 {
-        return false;
-    }
-    if !is_date_shape(&v[..10]) || (b[10] != b' ' && b[10] != b'T') {
-        return false;
-    }
-    if !(b[11..13].iter().all(u8::is_ascii_digit)
-        && b[13] == b':'
-        && b[14..16].iter().all(u8::is_ascii_digit))
-    {
-        return false;
-    }
-    let mut i = 16;
-    if i < b.len() && b[i] == b':' {
-        if i + 2 >= b.len() || !b[i + 1..i + 3].iter().all(u8::is_ascii_digit) {
-            return false;
-        }
-        i += 3;
-    }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == start || i - start > 9 {
-            return false;
-        }
-    }
-    i == b.len()
-}
-
-fn normalize_timestamp(v: &str) -> String {
-    let mut out = if v.len() > 10 && v.as_bytes()[10] == b'T' {
-        format!("{} {}", &v[..10], &v[11..])
-    } else {
-        v.to_string()
-    };
-    // `yyyy-MM-dd HH:mm` → append `:00` (ANSI literals need seconds).
-    if out.len() == 16 {
-        out.push_str(":00");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -495,6 +487,66 @@ mod tests {
         assert_eq!(params.len(), 2);
         assert_eq!(render_param(&params[0]), "42");
         assert_eq!(render_param(&params[1]), "'bytes'");
+    }
+
+    /// E-01: the temporal shape checks must never slice a multi-byte character
+    /// in half, and an ill-shaped value falls back to a quoted string.
+    #[test]
+    fn non_ascii_temporal_value_is_quoted_instead_of_panicking() {
+        let params = parse_mybatis("中文中文中文中文(Timestamp)");
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].ty.as_deref(), Some("Timestamp"));
+        assert_eq!(render_param(&params[0]), "'中文中文中文中文'");
+
+        // A `T` separator inside a non-ASCII value must not be rewritten either.
+        let params = parse_mybatis("中文中文中文中T(Timestamp)");
+        assert_eq!(render_param(&params[0]), "'中文中文中文中T'");
+    }
+
+    /// The declared type is lost when the value is not date-shaped: same key and
+    /// same `partial` degradation as the `core::params` binding path.
+    #[test]
+    fn unshaped_temporal_value_reports_params_unknown_date() {
+        for value in ["中文中文中文中文", "2026-11-07x", "", "not-a-date"] {
+            for ty in ["Timestamp", "Date", "LocalDateTime", "java.sql.Timestamp"] {
+                let param = Param {
+                    value: Some(value.to_string()),
+                    ty: Some(ty.to_string()),
+                };
+                let (lit, key) = render_param_with_note(&param);
+                assert_eq!(lit, format!("'{value}'"), "{ty} / {value}");
+                assert_eq!(
+                    key,
+                    Some(message_keys::PARAMS_UNKNOWN_DATE),
+                    "{ty} / {value}"
+                );
+            }
+        }
+
+        // A well-shaped temporal value keeps `exact` (no key).
+        let param = Param {
+            value: Some("2026-11-07".to_string()),
+            ty: Some("DATE".to_string()),
+        };
+        assert_eq!(
+            render_param_with_note(&param),
+            ("DATE '2026-11-07'".to_string(), None)
+        );
+        let param = Param {
+            value: Some("2026-11-07T13:20:14".to_string()),
+            ty: Some("Timestamp".to_string()),
+        };
+        assert_eq!(
+            render_param_with_note(&param),
+            ("TIMESTAMP '2026-11-07 13:20:14'".to_string(), None)
+        );
+
+        // Non-temporal declared types never produce the key.
+        let param = Param {
+            value: Some("42".to_string()),
+            ty: Some("Long".to_string()),
+        };
+        assert_eq!(render_param_with_note(&param), ("42".to_string(), None));
     }
 
     #[test]
