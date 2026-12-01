@@ -32,3 +32,6 @@ record/shot.py
 record/verify.py
 __pycache__/
 .alma-snapshots
+
+# Git Bash crash dumps (never commit these)
+*.stackdump
