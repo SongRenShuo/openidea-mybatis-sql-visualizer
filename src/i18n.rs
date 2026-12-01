@@ -2670,6 +2670,32 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · watchdog {gate} · dropped {dropped}",
         "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 看门狗 {gate} · 丢弃 {dropped}",
     ),
+    // B-18 (lane W10): the empty state is an action row, not a dead end. Three
+    // entries, each a real path to data: start the enhanced channel, convert a
+    // pasted console log, or copy a sample log to paste there.
+    (
+        "view.logs.empty.action_capture",
+        "Enable enhanced capture",
+        "启用增强捕获",
+    ),
+    (
+        "view.logs.empty.action_log_to_sql",
+        "Open \"Log → SQL\"",
+        "打开「日志转 SQL」",
+    ),
+    (
+        "view.logs.empty.action_copy_example",
+        "Copy a sample log",
+        "复制示例日志",
+    ),
+    // The text `copy-example` puts on the clipboard: a plain MyBatis console-log
+    // block, which is exactly what the "Log → SQL" tab parses. Same in both
+    // languages on purpose — it is sample *log output*, not prose.
+    (
+        "view.logs.empty.example",
+        "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
+        "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

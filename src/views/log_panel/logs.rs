@@ -594,6 +594,21 @@ pub(super) fn copy_time(message: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// `copy-example` (B-18): the empty state's third entry.
+///
+/// A panel with no rows used to be a dead end — two lines of advice and
+/// nothing to click. This op puts a sample console-log block on the clipboard so
+/// the reader can paste it into the "Log → SQL" tab and watch the round trip
+/// work without waiting for a capture channel. The text comes from the i18n
+/// table (`view.logs.empty.example`), so it is localised once, in the host.
+pub(super) fn copy_example() -> Result<(), Error> {
+    let sample = t("view.logs.empty.example");
+    if !sample.trim().is_empty() {
+        host::copy_to_clipboard(&sample)?;
+    }
+    Ok(())
+}
+
 /// `open-line`: the row's statement in the preview workbench.
 pub(super) fn open_line(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message) {

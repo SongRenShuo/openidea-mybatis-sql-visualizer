@@ -334,6 +334,15 @@
       color: var(--openidea-fg-muted); padding: 16px; text-align: center;
     }
     .empty .hint { font-size: 12px; opacity: 0.9; }
+    /* B-18: the empty state's action row — the panel must never be a dead end. */
+    .empty .emptyactions {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      justify-content: center; margin-top: 6px;
+    }
+    .empty .emptyactions .emptyact {
+      font-size: 12px; padding: 3px 10px;
+      color: var(--openidea-fg); cursor: pointer;
+    }
 
     /* Bottom status: one muted 11px line, segments separated by a middot. */
     .status {
@@ -1460,6 +1469,21 @@
         });
       }
 
+      // Empty state (B-18): two lines of guidance on top and, under them, an
+      // action row with three *real* ways out — start the enhanced channel,
+      // convert a pasted console log, or copy a sample log to paste there.
+      // A panel with no rows must not be a wall of text with nothing to click.
+      function emptyAction(label, title, onClick) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn emptyact';
+        button.textContent = label || '';
+        button.title = title || label || '';
+        button.setAttribute('aria-label', title || label || '');
+        button.addEventListener('click', onClick);
+        return button;
+      }
+
       function renderEmpty() {
         var host = $('empty');
         if (!host) { return; }
@@ -1473,6 +1497,22 @@
           hint.textContent = L.emptyHint;
           host.appendChild(hint);
         }
+        // The three entries. Each one posts/acts immediately: `capture-start`
+        // is the enhanced channel (permission-gated, which is why the second and
+        // third entries exist), the tab switch is local, and the sample copy asks
+        // the host for its localised text.
+        var actions = document.createElement('div');
+        actions.className = 'emptyactions';
+        actions.appendChild(emptyAction(L.emptyActionCapture || '', L.emptyActionCapture || '', function () {
+          post({ op: 'capture-start' });
+        }));
+        actions.appendChild(emptyAction(L.emptyActionLogToSql || '', L.emptyActionLogToSql || '', function () {
+          selectTab('logToSql', true);
+        }));
+        actions.appendChild(emptyAction(L.emptyActionCopyExample || '', L.emptyActionCopyExample || '', function () {
+          post({ op: 'copy-example' });
+        }));
+        host.appendChild(actions);
       }
 
       function updateTabLabels() {

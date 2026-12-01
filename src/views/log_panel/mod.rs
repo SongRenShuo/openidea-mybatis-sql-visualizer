@@ -421,6 +421,11 @@ fn labels_base() -> Value {
         // the platform's muted `StatusText` ink (`log.panel.empty`), not a
         // one-line note.
         "emptyHint": t("view.logs.empty.hint"),
+        // B-18: the empty state's action row. Three entries, three real paths
+        // into data — none of them is a hint dressed as a button.
+        "emptyActionCapture": t("view.logs.empty.action_capture"),
+        "emptyActionLogToSql": t("view.logs.empty.action_log_to_sql"),
+        "emptyActionCopyExample": t("view.logs.empty.action_copy_example"),
         "paused": t("view.logs.paused"),
         "statusConsolePrefix": t("view.logs.status.console_prefix"),
         "statusConsoleSuffix": t("view.logs.status.console_suffix"),
@@ -718,6 +723,9 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "copy-all" => logs::copy_all()?,
         "copy-line" => logs::copy_line(&message)?,
         "copy-time" => logs::copy_time(&message)?,
+        // B-18: the empty state's "copy a sample log" entry — the third path
+        // into data that costs no permission at all.
+        "copy-example" => logs::copy_example()?,
         // B-13: `format` picks one of the four shapes (`sql` / `csv` / `md` /
         // `json`); the host builds the text and the page saves it through the
         // platform's dialog. `export-output` is the fallback a page without
@@ -2910,5 +2918,41 @@ mod tests {
         let raw = serde_json::to_value(health).unwrap();
         assert_eq!(raw["weavable"], 7);
         assert_eq!(raw["woven"], 3);
+    }
+
+    // Lane W10 / B-18: an empty list offers a way out. The three entries are
+    // wired to real ops — no text-only empty state, no dead button.
+    #[test]
+    fn the_empty_state_offers_three_working_entries() {
+        let (host, _guard) = test_host();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        for key in [
+            "emptyActionCapture",
+            "emptyActionLogToSql",
+            "emptyActionCopyExample",
+        ] {
+            let label = state["labels"][key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is pushed"));
+            assert!(!label.is_empty(), "{key} has text");
+        }
+        // The page builds the row and wires each entry.
+        assert!(
+            PAGE.contains("className = 'emptyactions'"),
+            "the row exists"
+        );
+        assert!(PAGE.contains("post({ op: 'capture-start' })"), "capture");
+        assert!(PAGE.contains("selectTab('logToSql', true)"), "tab switch");
+        assert!(PAGE.contains("post({ op: 'copy-example' })"), "sample copy");
+        // The third entry really copies: the host owns the sample text, so the
+        // page never carries a hard-coded log block of its own.
+        handle_panel_message(&host, "{\"op\":\"copy-example\"}").unwrap();
+        let copied = host.clipboard().expect("the sample reached the clipboard");
+        assert!(copied.contains("Preparing: SELECT"), "{copied}");
+        assert!(
+            !PAGE.contains("Preparing: SELECT"),
+            "the sample text lives in the i18n table, not in the page"
+        );
     }
 }
