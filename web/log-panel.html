@@ -334,6 +334,15 @@
       color: var(--openidea-fg-muted); padding: 16px; text-align: center;
     }
     .empty .hint { font-size: 12px; opacity: 0.9; }
+    /* B-18: the empty state's action row — the panel must never be a dead end. */
+    .empty .emptyactions {
+      display: flex; flex-wrap: wrap; gap: 6px;
+      justify-content: center; margin-top: 6px;
+    }
+    .empty .emptyactions .emptyact {
+      font-size: 12px; padding: 3px 10px;
+      color: var(--openidea-fg); cursor: pointer;
+    }
 
     /* Bottom status: one muted 11px line, segments separated by a middot. */
     .status {
@@ -342,14 +351,32 @@
       font-size: 11px; color: var(--openidea-fg-muted);
       background: var(--openidea-bg-elevated);
     }
-    .status #statusMid::before, .status #statusRight::before {
+    .status #statusMid::before, .status #statusWhy::before,
+    .status #statusRight::before {
       content: '\00b7'; margin: 0 8px; opacity: 0.7;
     }
     /* An empty segment draws no separator (L32): the enhanced-channel state is
        only named while that channel is on. */
-    .status #statusMid:empty::before, .status #statusRight:empty::before {
+    .status #statusMid:empty::before, .status #statusWhy:empty::before,
+    .status #statusRight:empty::before {
       content: none; margin: 0;
     }
+    /* B-14: the diagnosis segment wraps onto its own line when the counters
+       push it past the bar, instead of squeezing the two state segments. */
+    .status #statusWhy { min-width: 0; flex: 0 1 auto; }
+
+    /* B-15: the N+1 summary strip above the list. */
+    .n1summary {
+      flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+      margin: 0 8px 4px; padding: 3px 8px;
+      font-size: 11px; color: var(--openidea-fg);
+      border: 1px solid var(--openidea-warning); border-radius: 3px;
+      background: color-mix(in srgb, var(--openidea-warning) 12%, transparent);
+    }
+    .n1summary .n1text { flex: 1 1 auto; min-width: 0; }
+    /* The badge that opened the strip, and the rows it describes. */
+    .badge.n1.on { outline: 1px solid var(--openidea-warning); }
+    .row.n1member { background: color-mix(in srgb, var(--openidea-warning) 8%, transparent); }
 
     /* In-panel sheets (L2): a dimmed backdrop and a centred card inside the log
        panel. The platform has no API to open the settings page or a dialog from
@@ -777,6 +804,15 @@
     <span id="regexErr" class="danger" hidden></span>
   </div>
 
+  <!-- B-15: the N+1 summary strip. Clicking a row's `N+1` capsule opens this
+       line above the list — how many statements the group holds, when the first
+       and the last ran, on which threads — with the entry that closes it. The
+       rows are not filtered by it: the strip describes the group. -->
+  <div id="n1Summary" class="n1summary" hidden>
+    <span id="n1SummaryText" class="n1text"></span>
+    <button id="n1Back" class="linkbtn" type="button"></button>
+  </div>
+
   <div id="list" class="list"></div>
   <div id="empty" class="empty" hidden></div>
 
@@ -795,9 +831,14 @@
     <textarea id="dockedSql" class="dockedsql" spellcheck="false" wrap="off"></textarea>
   </div>
 
+  <!-- B-14: `statusWhy` is the diagnosis segment — "why is the list empty"
+       answered from the agent's own heartbeat counters. It sits between the
+       count and the channel state, and stays empty whenever there is nothing
+       to diagnose (the list has rows, or the channel is off). -->
   <div class="status">
     <span id="statusLeft"></span>
     <span id="statusMid"></span>
+    <span id="statusWhy"></span>
     <span id="statusRight"></span>
   </div>
 
@@ -1357,6 +1398,7 @@
         labelIconButton($('helpBtn'), L.help || 'Help');
         labelIconButton($('searchBtn'), L.search || 'Search');
         setText($('dedupeLabel'), L.dedupe);
+        setText($('n1Back'), L.n1Back || '');
         setText($('slowOnlyLabel'), L.slowOnly);
         setText($('selectAll'), L.selectAll);
         setText($('selectNone'), L.selectNone);
@@ -1450,6 +1492,21 @@
         });
       }
 
+      // Empty state (B-18): two lines of guidance on top and, under them, an
+      // action row with three *real* ways out — start the enhanced channel,
+      // convert a pasted console log, or copy a sample log to paste there.
+      // A panel with no rows must not be a wall of text with nothing to click.
+      function emptyAction(label, title, onClick) {
+        var button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'btn emptyact';
+        button.textContent = label || '';
+        button.title = title || label || '';
+        button.setAttribute('aria-label', title || label || '');
+        button.addEventListener('click', onClick);
+        return button;
+      }
+
       function renderEmpty() {
         var host = $('empty');
         if (!host) { return; }
@@ -1463,6 +1520,22 @@
           hint.textContent = L.emptyHint;
           host.appendChild(hint);
         }
+        // The three entries. Each one posts/acts immediately: `capture-start`
+        // is the enhanced channel (permission-gated, which is why the second and
+        // third entries exist), the tab switch is local, and the sample copy asks
+        // the host for its localised text.
+        var actions = document.createElement('div');
+        actions.className = 'emptyactions';
+        actions.appendChild(emptyAction(L.emptyActionCapture || '', L.emptyActionCapture || '', function () {
+          post({ op: 'capture-start' });
+        }));
+        actions.appendChild(emptyAction(L.emptyActionLogToSql || '', L.emptyActionLogToSql || '', function () {
+          selectTab('logToSql', true);
+        }));
+        actions.appendChild(emptyAction(L.emptyActionCopyExample || '', L.emptyActionCopyExample || '', function () {
+          post({ op: 'copy-example' });
+        }));
+        host.appendChild(actions);
       }
 
       function updateTabLabels() {
@@ -1612,6 +1685,9 @@
         var el = document.createElement('div');
         el.className = 'row';
         el.setAttribute('data-line', String(row.line));
+        // B-15: the strip above the list marks the rows of the group it
+        // describes; the key travels on the row so the marking needs no rebuild.
+        if (row.n_plus_one_key) { el.setAttribute('data-n1key', row.n_plus_one_key); }
         // The CRUD marker colour rides a custom property: the stylesheet picks
         // it up for the bar, the DDL dash pattern and the background tint, so
         // no colour literal is ever written into this page.
@@ -1683,8 +1759,20 @@
           }
         }
         if (row.n_plus_one) {
-          var n1 = makePart('badge n1', L.nPlusOne || 'N+1');
-          meta.appendChild(n1);
+          // B-15: the capsule is a button. It opens the group's summary strip
+          // above the list; without a template key there is nothing to describe,
+          // so the plain capsule stays.
+          if (row.n_plus_one_key) {
+            var n1Button = badgeButton(
+              L.nPlusOne || 'N+1', 'n1', L.n1Expand || '',
+              function () { post({ op: 'n-plus-one-summary', key: row.n_plus_one_key }); }
+            );
+            n1Button.setAttribute('data-n1key', row.n_plus_one_key);
+            meta.appendChild(n1Button);
+          } else {
+            var n1 = makePart('badge n1', L.nPlusOne || 'N+1');
+            meta.appendChild(n1);
+          }
         }
         // Provenance (lane L28), last in the left flow: [file:line] then
         // [Class#method], the reference panel's order. A row that stated no
@@ -1975,12 +2063,71 @@
         updateFilterBar();
       }
 
+      // B-15: the N+1 summary strip. The host computes the line (count, first
+      // and last time, threads) from the rows it is already sending, so this
+      // only writes it down, marks the group's rows and badges, and shows the
+      // entry that closes it. A `null` payload means the strip is closed.
+      function updateN1Summary(state) {
+        var strip = $('n1Summary');
+        if (!strip) { return; }
+        var summary = state.nPlusOne || null;
+        var text = summary && summary.text ? summary.text : '';
+        setText($('n1SummaryText'), text);
+        strip.title = text;
+        strip.hidden = !text;
+        var key = summary && summary.key ? summary.key : '';
+        var rows = $('list').querySelectorAll('.row');
+        for (var i = 0; i < rows.length; i++) {
+          rows[i].classList.toggle('n1member', !!key && rows[i].getAttribute('data-n1key') === key);
+        }
+        var badges = $('list').querySelectorAll('.badge.n1[data-n1key]');
+        for (var j = 0; j < badges.length; j++) {
+          badges[j].classList.toggle('on', !!key && badges[j].getAttribute('data-n1key') === key);
+        }
+      }
+
       // The chips row only takes space while it states something (L32). The slow
       // count is not here: it sits at the right edge of the toolbar.
       function updateFilterBar() {
         var chips = $('focusChips');
         var hasChips = !!(chips && chips.childNodes.length);
         $('filterBar').hidden = !hasChips;
+      }
+
+      // B-14: the diagnosis segment. A healthy socket with an empty list has
+      // three very different causes — the hooks never wove, they wove but never
+      // fired, or the agent stopped itself — and only the agent's own heartbeat
+      // counters can tell them apart. The lead clause names the cause and the
+      // rest of the segment is the counter template the host localises
+      // (`labels.statusHealthWhy`); without a template or a health body the
+      // segment stays empty rather than inventing numbers.
+      function renderHealthSegment(s) {
+        var node = $('statusWhy');
+        if (!node) { return; }
+        var h = s && s.agent_health;
+        // Nothing to diagnose: the channel is off, or rows are arriving.
+        if (!h || !s.agent_connected || s.agent_events > 0) {
+          setText(node, '');
+          node.title = '';
+          return;
+        }
+        var lead = h.gate
+          ? (L.statusAgentGate || 'agent stopped itself (no CONFIG)')
+          : (!h.woven
+            ? (L.statusAgentNoHooks || 'no hooks woven')
+            : (!h.matched ? (L.statusAgentIdle || 'hooks woven, nothing fired') : ''));
+        var counters = L.statusHealthWhy || '';
+        counters = counters
+          .replace('{weavable}', String(h.weavable || 0))
+          .replace('{woven}', String(h.woven || 0))
+          .replace('{failed}', String(h.failed || 0))
+          .replace('{matched}', String(h.matched || 0))
+          .replace('{unmodifiable}', String(h.unmodifiable || 0))
+          .replace('{gate}', String(h.gate || 0))
+          .replace('{dropped}', String(h.dropped || 0));
+        var text = lead && counters ? (lead + ' · ' + counters) : (lead || counters);
+        setText(node, text);
+        node.title = text;
       }
 
       function updateStatus(state) {
@@ -1994,6 +2141,7 @@
           mid = (L.totalPrefix || '') + ' ' + (c.total || 0) + ' ' + (L.totalSuffix || '');
         }
         setText($('statusMid'), mid.replace(/\s+/g, ' ').trim());
+        renderHealthSegment(s);
         // The right segment names the first mode that changes what the user
         // sees: refresh paused, follow paused, then the enhanced channel. That
         // channel keeps its own segment even while it is off — the reference
@@ -2010,19 +2158,6 @@
           right = L.followOff || '';
         } else if (s.agent_connected) {
           right = (L.statusAgentEventsPrefix || '') + ' ' + (s.agent_events || 0);
-          // Nothing captured while the socket is up: the agent's own heartbeat
-          // counters say which of the three causes it is, so the empty list
-          // stops being a mystery.
-          var h = s.agent_health;
-          if (!(s.agent_events > 0) && h) {
-            if (h.gate) {
-              right += ' · ' + (L.statusAgentGate || 'agent stopped itself (no CONFIG)');
-            } else if (!h.woven) {
-              right += ' · ' + (L.statusAgentNoHooks || 'no hooks woven');
-            } else if (!h.matched) {
-              right += ' · ' + (L.statusAgentIdle || 'hooks woven, nothing fired');
-            }
-          }
         } else {
           right = L.statusAgentOff || '';
         }
@@ -2395,6 +2530,7 @@
         }
         updateCounts(state);
         updateStatus(state);
+        updateN1Summary(state);
         // A pending export (B-13) arrives once and opens the platform's save
         // dialog; `null` on every other push.
         applyExportFile(state.exportFile);
@@ -2838,6 +2974,12 @@
       });
 
       $('dedupe').addEventListener('change', function () { ui.dedupe = this.checked; postFilter(); });
+
+      // B-15: "back to all" closes the N+1 summary strip. The rows were never
+      // filtered by it, so nothing else has to be restored.
+      $('n1Back').addEventListener('click', function () {
+        post({ op: 'n-plus-one-summary', clear: true });
+      });
 
       $('exportMenu').addEventListener('click', function (event) {
         event.stopPropagation();

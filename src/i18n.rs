@@ -2673,6 +2673,58 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The plugin was refused the project.read capability this call needs. Grant it in Settings › Plugins, or run the call on text you paste in instead.",
         "这次调用需要的 project.read 权限被拒绝。可在「设置 › 插件」里授权，或改为把文本贴进参数里再调用。",
     ),
+    // B-14 (lane W10): the status bar's diagnosis segment. One template, filled
+    // by the page from the agent's heartbeat counters (`AgentHealth`), so an
+    // empty list with a live socket says *why* instead of staying a mystery.
+    // `{weavable}` classes the agent could rewrite, `{woven}` classes it did
+    // rewrite, `{failed}` rewrites that failed, `{matched}` hook targets hit,
+    // `{unmodifiable}` targets the class refused, `{gate}` 1 = the CONFIG
+    // watchdog stopped capture, `{dropped}` events the agent's ledger dropped.
+    (
+        "view.logs.status.health_why",
+        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · watchdog {gate} · dropped {dropped}",
+        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 看门狗 {gate} · 丢弃 {dropped}",
+    ),
+    // B-18 (lane W10): the empty state is an action row, not a dead end. Three
+    // entries, each a real path to data: start the enhanced channel, convert a
+    // pasted console log, or copy a sample log to paste there.
+    (
+        "view.logs.empty.action_capture",
+        "Enable enhanced capture",
+        "启用增强捕获",
+    ),
+    (
+        "view.logs.empty.action_log_to_sql",
+        "Open \"Log → SQL\"",
+        "打开「日志转 SQL」",
+    ),
+    (
+        "view.logs.empty.action_copy_example",
+        "Copy a sample log",
+        "复制示例日志",
+    ),
+    // B-15 (lane W10): the N+1 summary strip an `⨉N` badge opens. One template
+    // for the whole line — `{count}` statements, the first and the last time,
+    // and the threads they ran on — plus the entry that closes it.
+    (
+        "view.logs.n1.summary",
+        "N+1 group: {count} statements · {first} → {last} · threads: {threads}",
+        "N+1 同组：{count} 条 · {first} → {last} · 线程：{threads}",
+    ),
+    ("view.logs.n1.back", "Back to all", "返回全部"),
+    (
+        "view.logs.n1.expand",
+        "Show this N+1 group's summary",
+        "查看该 N+1 同组摘要",
+    ),
+    // The text `copy-example` puts on the clipboard: a plain MyBatis console-log
+    // block, which is exactly what the "Log → SQL" tab parses. Same in both
+    // languages on purpose — it is sample *log output*, not prose.
+    (
+        "view.logs.empty.example",
+        "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
+        "2026-01-01 10:00:00.123 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==>  Preparing: SELECT id, name FROM user WHERE id = ?\n2026-01-01 10:00:00.124 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n2026-01-01 10:00:00.125 DEBUG [http-nio-8080-exec-1] c.a.mapper.UserMapper.selectById : <==      Total: 1",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

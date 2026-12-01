@@ -92,6 +92,61 @@ pub(super) fn sql_display_chars() -> usize {
 // State push
 // ---------------------------------------------------------------------------
 
+/// B-15: one N+1 group described for the strip above the list — how many
+/// statements it holds, when the first and the last of them ran, and on which
+/// threads. The wording is the host's (`view.logs.n1.summary`), so the page
+/// renders one ready-made line and never assembles a sentence of its own.
+///
+/// `None` when the focused template has no row in the current view: a rule, a
+/// filter or a cleared buffer can all take them away, and an empty strip would
+/// claim a group that is not on screen.
+fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
+    let members: Vec<&&PanelRow> = rows
+        .iter()
+        .filter(|row| row.n_plus_one_key == key)
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    // Rows arrive in capture order (sorting happens after this), so "first" is
+    // the earliest statement of the group and "last" the newest.
+    let first = members
+        .first()
+        .map(|row| row.time_text())
+        .unwrap_or_default();
+    let last = members
+        .last()
+        .map(|row| row.time_text())
+        .unwrap_or_default();
+    let mut threads: Vec<String> = Vec::new();
+    for row in &members {
+        let thread = row.thread();
+        if !thread.is_empty() && !threads.iter().any(|known| known == thread) {
+            threads.push(thread.to_string());
+        }
+    }
+    // A row is a *folded* duplicate group: `dedupe_count` is how many statements
+    // it stands for. The user asked "how many queries did this group run", so
+    // the summary counts statements, not visible rows — with dedupe on, one row
+    // can stand for six.
+    let statements: usize = members.iter().map(|row| row.dedupe_count.max(1)).sum();
+    let thread_text = threads.join(", ");
+    let text = t("view.logs.n1.summary")
+        .replace("{count}", &statements.to_string())
+        .replace("{first}", &first)
+        .replace("{last}", &last)
+        .replace("{threads}", &thread_text);
+    Some(json!({
+        "key": key,
+        "count": statements,
+        "rows": members.len(),
+        "first": first,
+        "last": last,
+        "threads": threads,
+        "text": text,
+    }))
+}
+
 /// The agent's newest heartbeat counters, as the page reads them.
 ///
 /// `null` before the first heartbeat: the socket being up while the agent has
@@ -99,6 +154,10 @@ pub(super) fn sql_display_chars() -> usize {
 fn agent_health_json() -> Value {
     match crate::capture::bridge::agent_health() {
         Some(health) => json!({
+            // B-14: `weavable` is what makes "no hooks woven" readable — the
+            // agent found classes it could rewrite but rewrote none, which is a
+            // different failure from finding none at all.
+            "weavable": health.weavable,
             "woven": health.woven,
             "matched": health.matched,
             "failed": health.failed,
@@ -155,6 +214,14 @@ fn build_state() -> Value {
         .count();
     let n_plus_one = filtered.iter().filter(|row| row.n_plus_one).count();
     let blocked = state.blocked.len();
+    // B-15: the summary strip an `⨉N` badge opens. Computed over the filtered
+    // rows — the buffer cap below only shortens the list, it does not change
+    // what the group is — and `null` when the group has no row left, so a stale
+    // focus draws nothing instead of an empty strip.
+    let n1_summary = state
+        .n1_focus
+        .as_deref()
+        .and_then(|key| n_plus_one_summary_json(&filtered, key));
 
     // The buffer cap keeps the newest `cap` rows in capture order, then the
     // display order sorts that window. Sorting before the cap would let a
@@ -341,6 +408,11 @@ fn build_state() -> Value {
             // them); the count stays in `counts.blocked`.
             "blocked": blocked_keys,
         },
+        // B-15: the `⨉N` badge's summary strip — `null` while it is closed.
+        "nPlusOne": match &n1_summary {
+            Some(summary) => summary.clone(),
+            None => Value::Null,
+        },
         "counts": {
             "total": total,
             "shown": shown.len(),
@@ -434,6 +506,11 @@ fn labels_base() -> Value {
         // the platform's muted `StatusText` ink (`log.panel.empty`), not a
         // one-line note.
         "emptyHint": t("view.logs.empty.hint"),
+        // B-18: the empty state's action row. Three entries, three real paths
+        // into data — none of them is a hint dressed as a button.
+        "emptyActionCapture": t("view.logs.empty.action_capture"),
+        "emptyActionLogToSql": t("view.logs.empty.action_log_to_sql"),
+        "emptyActionCopyExample": t("view.logs.empty.action_copy_example"),
         "paused": t("view.logs.paused"),
         "statusConsolePrefix": t("view.logs.status.console_prefix"),
         "statusConsoleSuffix": t("view.logs.status.console_suffix"),
@@ -447,10 +524,18 @@ fn labels_base() -> Value {
         "statusAgentGate": t("view.logs.status.agent_gate"),
         "statusAgentNoHooks": t("view.logs.status.agent_no_hooks"),
         "statusAgentIdle": t("view.logs.status.agent_idle"),
+        // B-14: the diagnosis segment's counter template. `{weavable}`,
+        // `{woven}`, `{failed}`, `{matched}`, `{unmodifiable}`, `{gate}` and
+        // `{dropped}` are filled by the page from `status.agent_health`.
+        "statusHealthWhy": t("view.logs.status.health_why"),
         "totalPrefix": t("view.logs.status.total_prefix"),
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
         "nPlusOne": t("view.logs.badge.n_plus_one_suspect"),
+        // B-15: the N+1 summary strip's "back to all" entry. The strip's own
+        // wording travels ready-made in `nPlusOne.text`.
+        "n1Back": t("view.logs.n1.back"),
+        "n1Expand": t("view.logs.n1.expand"),
         "dedupeBadgePrefix": t("view.logs.badge.dedupe_prefix"),
         "groupBadgePrefix": t("view.logs.badge.group_prefix"),
         "menuCopySql": t("view.logs.menu.copy_sql"),
@@ -727,6 +812,9 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "copy-all" => logs::copy_all()?,
         "copy-line" => logs::copy_line(&message)?,
         "copy-time" => logs::copy_time(&message)?,
+        // B-18: the empty state's "copy a sample log" entry — the third path
+        // into data that costs no permission at all.
+        "copy-example" => logs::copy_example()?,
         // B-13: `format` picks one of the four shapes (`sql` / `csv` / `md` /
         // `json`); the host builds the text and the page saves it through the
         // platform's dialog. `export-output` is the fallback a page without
@@ -815,6 +903,8 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "sort" => logs::sort(&message)?,
         // Group expansion (lane L26): the ⨉N / ×N badges toggle their group.
         "toggle-group" => logs::toggle_group_op(&message)?,
+        // B-15: the `⨉N` badge's summary strip (open by key, or `clear`).
+        "n-plus-one-summary" => logs::n_plus_one_summary(&message)?,
         // The platform has no API to open the settings page, so the button
         // points the user there through a notification and the Output channel
         // instead of doing nothing.
@@ -2891,5 +2981,176 @@ mod tests {
             plugin.render("no-such-view", None, &host.invocation()),
             Err(Error::NotFound(_))
         ));
+    }
+
+    // Lane W10 / B-14: the diagnosis segment. An empty list with a live socket
+    // used to be a mystery; the segment answers it from the agent's own
+    // heartbeat counters, all seven of which have to reach the page.
+    #[test]
+    fn the_diagnosis_segment_names_every_heartbeat_counter() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        // No heartbeat in a test host: the field is null, never a zeroed body
+        // that would read as "the agent reported nothing".
+        assert_eq!(state["status"]["agent_health"], Value::Null);
+        // The wording is the host's; the page only fills the numbers in.
+        let why = state["labels"]["statusHealthWhy"]
+            .as_str()
+            .expect("the health template is pushed");
+        for placeholder in [
+            "{weavable}",
+            "{woven}",
+            "{failed}",
+            "{matched}",
+            "{unmodifiable}",
+            "{gate}",
+            "{dropped}",
+        ] {
+            assert!(why.contains(placeholder), "{placeholder} missing in {why}");
+        }
+        // The page draws the segment and reads every counter from the push.
+        assert!(PAGE.contains("id=\"statusWhy\""), "the segment exists");
+        assert!(
+            PAGE.contains("function renderHealthSegment(s)"),
+            "the segment is rendered from the heartbeat"
+        );
+        for field in [
+            "weavable",
+            "woven",
+            "failed",
+            "matched",
+            "unmodifiable",
+            "gate",
+            "dropped",
+        ] {
+            assert!(
+                PAGE.contains(&format!(".replace('{{{field}}}', String(h.{field} || 0))")),
+                "the page fills {field}"
+            );
+        }
+        // An idle channel draws no diagnosis: a list with rows needs none, and
+        // an off channel is already stated by the right-hand segment.
+        assert!(PAGE.contains("if (!h || !s.agent_connected || s.agent_events > 0) {"));
+        // `weavable` — the counter this lane added to the push — keeps its own
+        // name in the heartbeat body, so the page's template can name it.
+        let health = crate::capture::ws::AgentHealth {
+            weavable: 7,
+            woven: 3,
+            ..Default::default()
+        };
+        let raw = serde_json::to_value(health).unwrap();
+        assert_eq!(raw["weavable"], 7);
+        assert_eq!(raw["woven"], 3);
+    }
+
+    // Lane W10 / B-15: the `N+1` capsule opens a summary of its group instead of
+    // only asserting "suspicious". Count, first/last time and threads come from
+    // the rows the host already sends; "back to all" closes it again.
+    #[test]
+    fn the_n_plus_one_badge_summarises_its_group() {
+        let (host, _guard) = test_host();
+        // Every statement keeps its own row: the parser folds duplicates when
+        // the gap to the previous one is *below* `log.dedupeWindowMs`, so a 1 ms
+        // window splits entries that are 1 ms apart. (0 means "no window at
+        // all", which folds the whole text into one group.)
+        host.set_setting("log.dedupe", "false");
+        host.set_setting("log.dedupeWindowMs", "1");
+        let mut log = String::new();
+        for (index, thread) in ["nio-8080-exec-1", "nio-8080-exec-2"].iter().enumerate() {
+            for id in 0..3 {
+                log.push_str(&format!(
+                    "2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n\
+                     2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Long)\n"
+                ));
+            }
+        }
+        set_log_text(&log);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["nPlusOne"], Value::Null, "the strip starts closed");
+        let rows = state["rows"].as_array().expect("rows");
+        let key = rows
+            .iter()
+            .find(|row| row["n_plus_one"] == true)
+            .and_then(|row| row["n_plus_one_key"].as_str())
+            .expect("the group carries a key")
+            .to_string();
+        assert!(!key.is_empty());
+
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"n-plus-one-summary\",\"key\":\"{key}\"}}"),
+        )
+        .unwrap();
+        let state = state_of(&host);
+        let summary = &state["nPlusOne"];
+        assert_eq!(summary["key"], key, "the strip names its group");
+        assert_eq!(summary["count"], 6, "every statement of the group counts");
+        assert_ne!(summary["first"], "-", "the earliest time is stated");
+        assert_ne!(summary["last"], "-", "the newest time is stated");
+        let threads = summary["threads"].as_array().expect("threads");
+        assert_eq!(threads.len(), 2, "both threads are listed: {threads:?}");
+        let text = summary["text"].as_str().expect("one ready-made line");
+        assert!(text.contains('6'), "the count is in the line: {text}");
+        assert!(
+            text.contains("nio-8080-exec-1"),
+            "the threads are in the line: {text}"
+        );
+
+        // The page renders that line and closes the strip through the same op.
+        assert!(PAGE.contains("id=\"n1Summary\""), "the strip exists");
+        assert!(PAGE.contains("function updateN1Summary(state)"));
+        assert!(PAGE.contains("post({ op: 'n-plus-one-summary', key: row.n_plus_one_key })"));
+        assert!(PAGE.contains("post({ op: 'n-plus-one-summary', clear: true })"));
+        assert!(PAGE.contains("setText($('n1Back'), L.n1Back || '');"));
+
+        handle_panel_message(&host, "{\"op\":\"n-plus-one-summary\",\"clear\":true}").unwrap();
+        assert_eq!(
+            state_of(&host)["nPlusOne"],
+            Value::Null,
+            "back to all closes it"
+        );
+        // A key that no longer has a row draws nothing rather than an empty
+        // strip claiming a group that is not on screen.
+        handle_panel_message(&host, "{\"op\":\"n-plus-one-summary\",\"key\":\"n:gone\"}").unwrap();
+        assert_eq!(state_of(&host)["nPlusOne"], Value::Null);
+    }
+
+    // Lane W10 / B-18: an empty list offers a way out. The three entries are
+    // wired to real ops — no text-only empty state, no dead button.
+    #[test]
+    fn the_empty_state_offers_three_working_entries() {
+        let (host, _guard) = test_host();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        for key in [
+            "emptyActionCapture",
+            "emptyActionLogToSql",
+            "emptyActionCopyExample",
+        ] {
+            let label = state["labels"][key]
+                .as_str()
+                .unwrap_or_else(|| panic!("{key} is pushed"));
+            assert!(!label.is_empty(), "{key} has text");
+        }
+        // The page builds the row and wires each entry.
+        assert!(
+            PAGE.contains("className = 'emptyactions'"),
+            "the row exists"
+        );
+        assert!(PAGE.contains("post({ op: 'capture-start' })"), "capture");
+        assert!(PAGE.contains("selectTab('logToSql', true)"), "tab switch");
+        assert!(PAGE.contains("post({ op: 'copy-example' })"), "sample copy");
+        // The third entry really copies: the host owns the sample text, so the
+        // page never carries a hard-coded log block of its own.
+        handle_panel_message(&host, "{\"op\":\"copy-example\"}").unwrap();
+        let copied = host.clipboard().expect("the sample reached the clipboard");
+        assert!(copied.contains("Preparing: SELECT"), "{copied}");
+        assert!(
+            !PAGE.contains("Preparing: SELECT"),
+            "the sample text lives in the i18n table, not in the page"
+        );
     }
 }
