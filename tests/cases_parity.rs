@@ -3,7 +3,7 @@
 //! One JSON object per line, one line per case. The runner:
 //!
 //! 1. parses every line and dispatches on `kind` (`xml`, `annotation`,
-//!    `ibatis`, `params`, `dialect`, `perf`, `gen`, `log`);
+//!    `ibatis`, `params`, `dialect`, `perf`, `gen`, `log`, `wrapper`);
 //! 2. asserts only the fields the case declares under `expect`, so a case can
 //!    pin SQL alone or SQL plus confidence plus parameter values;
 //! 3. prints `cases: N, passed: N, whitelisted: M, failed: F`;
@@ -19,6 +19,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
+use openidea_plugin_mybatis_plus_sql_visualizer::analyze::{
+    EntityColumns, inject::EntityIntercepts, sources,
+};
 use openidea_plugin_mybatis_plus_sql_visualizer::core::{
     annotation, dialect, r#gen, ibatis, log, params, perf, xml,
 };
@@ -200,6 +203,7 @@ fn evaluate(case: &Case) -> Result<Vec<String>, String> {
         "perf" => perf_case(case),
         "gen" => gen_case(case),
         "log" => log_case(case),
+        "wrapper" => wrapper_case(case),
         other => Err(format!("case {}: unknown kind {other:?}", case.id)),
     }
 }
@@ -1111,6 +1115,179 @@ fn log_case(case: &Case) -> Result<Vec<String>, String> {
 }
 
 // ---------------------------------------------------------------------------
+// Wrapper chains
+// ---------------------------------------------------------------------------
+
+/// One entity projection as a case writes it: the same object
+/// `sqlv_render_sql(kind = "wrapper")` takes under `entity`, plus the two
+/// annotation-derived facts (`@TableLogic` / `@Version`) that the MCP call has
+/// no project to read and therefore does not carry.
+///
+/// | key | meaning |
+/// | --- | --- |
+/// | `class` | the entity class name, as the chain's lambdas spell it |
+/// | `table` | the table name (required) |
+/// | `columns` | field → column, required, at least one entry |
+/// | `logicDelete` | the `@TableLogic` column, if the entity has one |
+/// | `version` | the `@Version` column, if the entity has one |
+/// | `logicDeleteValue` | the literal it compares against (`0`) |
+fn wrapper_entity(value: &Value, case: &Case) -> Result<EntityColumns, String> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| format!("case {}: entity must be a JSON object", case.id))?;
+    let table = object
+        .get("table")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default();
+    if table.is_empty() {
+        return Err(format!("case {}: entity.table is missing", case.id));
+    }
+    let class = object
+        .get("class")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mapping = object
+        .get("columns")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("case {}: entity.columns must be a JSON object", case.id))?;
+    if mapping.is_empty() {
+        return Err(format!("case {}: entity.columns maps no field", case.id));
+    }
+    let mut columns = EntityColumns::new(class, table);
+    for (field, column) in mapping {
+        let Some(column) = column.as_str().filter(|column| !column.trim().is_empty()) else {
+            return Err(format!(
+                "case {}: entity.columns[{field:?}] must be a non-empty string",
+                case.id
+            ));
+        };
+        columns = columns.with_column(field, column, "");
+    }
+    columns.intercepts = EntityIntercepts {
+        version: object
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        logic_delete: object
+            .get("logicDelete")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        logic_delete_value: object
+            .get("logicDeleteValue")
+            .and_then(Value::as_str)
+            .unwrap_or("0")
+            .to_string(),
+    };
+    Ok(columns)
+}
+
+/// `kind = "wrapper"`: a wrapper chain rendered by
+/// [`sources::wrapper_render_detailed`] — the same call behind
+/// `sqlv_render_sql(kind = "wrapper")` and behind the IDE preview.
+///
+/// Input:
+///
+/// - `text` — the chain (`new LambdaQueryWrapper<User>().eq(...)`);
+/// - `entity` — the projection, see [`wrapper_entity`];
+/// - `related` — the same object shape, once per entity the chain joins to /
+///   unions to / selects from, since a joined column has no mapping otherwise;
+/// - `dialect` — default `mysql`.
+///
+/// `expect` may pin:
+///
+/// - `sql` (whitespace-insensitive), `confidence`, `keys_contains`,
+///   `keys_empty` — the shared render contract the MCP surface returns;
+/// - `params` — the preview's parameter rows, i.e. one `#name` per `?` in
+///   statement order (the detailed render keeps them; the `RenderOutput`
+///   projection drops them, so the corpus reads the richer call);
+/// - `notes_contains` — substrings, at least one note each;
+/// - `unsupported` — the exact list of methods the chain recorded as unrendered.
+fn wrapper_case(case: &Case) -> Result<Vec<String>, String> {
+    let text = case
+        .input
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or_else(|| missing("text", &case.id))?;
+    let entity = case
+        .input
+        .get("entity")
+        .ok_or_else(|| missing("entity", &case.id))?;
+    let mut columns = wrapper_entity(entity, case)?;
+    if let Some(related) = case.input.get("related").and_then(Value::as_array) {
+        for entry in related {
+            columns = columns.with_related(wrapper_entity(entry, case)?);
+        }
+    }
+    let dialect_name = case
+        .input
+        .get("dialect")
+        .and_then(Value::as_str)
+        .unwrap_or("mysql");
+    let dialect = dialect::by_name(dialect_name)
+        .or_else(|| {
+            dialect::all()
+                .iter()
+                .find(|known| known.name.eq_ignore_ascii_case(dialect_name))
+        })
+        .ok_or_else(|| format!("case {}: unknown dialect {dialect_name:?}", case.id))?;
+    // Every mapping above was declared by the case, so nothing is derived and
+    // nothing downgrades for a guessed column.
+    let rendered = sources::wrapper_render_detailed(text, &columns, false, dialect);
+    let output = &rendered.output;
+
+    let mut diffs = Vec::new();
+    if let Some(expected) = case.expect.get("sql") {
+        diff_sql(
+            &mut diffs,
+            "sql",
+            expected.as_str().unwrap_or_default(),
+            &output.sql,
+        );
+    }
+    if let Some(expected) = case.expect.get("confidence") {
+        diff_confidence(&mut diffs, expected, xml_confidence(output.confidence));
+    }
+    if let Some(expected) = case.expect.get("params") {
+        check_json(&mut diffs, "params", expected, &json!(rendered.params));
+    }
+    if let Some(expected) = case.expect.get("keys_contains") {
+        contains_keys(&mut diffs, expected, &output.message_keys);
+    }
+    if case.expect.get("keys_empty") == Some(&Value::Bool(true)) && !output.message_keys.is_empty()
+    {
+        diffs.push(format!(
+            "message_keys: expected empty, actual {:?}",
+            output.message_keys
+        ));
+    }
+    if let Some(expected) = case.expect.get("notes_contains").and_then(Value::as_array) {
+        let details: Vec<&str> = output
+            .notes
+            .iter()
+            .map(|note| note.detail.as_str())
+            .collect();
+        for needle in expected {
+            let needle = needle.as_str().unwrap_or_default();
+            if !details.iter().any(|detail| detail.contains(needle)) {
+                diffs.push(format!(
+                    "notes: expected a note containing {needle:?}, actual {details:?}"
+                ));
+            }
+        }
+    }
+    if let Some(expected) = case.expect.get("unsupported") {
+        check_json(
+            &mut diffs,
+            "unsupported",
+            expected,
+            &json!(rendered.chain.unsupported),
+        );
+    }
+    Ok(diffs)
+}
+
+// ---------------------------------------------------------------------------
 // The test
 // ---------------------------------------------------------------------------
 
@@ -1260,6 +1437,7 @@ fn case_inventory_is_sane() {
         "perf",
         "gen",
         "log",
+        "wrapper",
     ] {
         assert!(
             counts.get(kind).copied().unwrap_or(0) > 0,

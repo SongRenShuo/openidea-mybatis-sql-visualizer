@@ -58,6 +58,45 @@ impl Default for EntityIntercepts {
     }
 }
 
+/// The chain-level logic-delete switches, MPJ's official six methods
+/// (`JoinAbstractWrapper.disableLogicDel()` …), evaluated in source order the
+/// way the reference's `evaluateLogicDeleteState` does — a chain may turn the
+/// injection off and back on, and the last call wins.
+///
+/// | method | field |
+/// | --- | --- |
+/// | `disableLogicDel` / `enableLogicDel` | [`main_active`] |
+/// | `disableSubLogicDel` / `enableSubLogicDel` | [`sub_active`] |
+/// | `logicDelToOn` / `logicDelToWhere` | [`sub_to_where`] |
+///
+/// `logicDelToOn` / `logicDelToWhere` move only the **joined** tables'
+/// condition (ON ↔ end of WHERE); the main table's stays in the WHERE either
+/// way, which is what MPJ does (the reference documents this as a correction to
+/// its own first approximation).
+///
+/// [`main_active`]: LogicDeleteState::main_active
+/// [`sub_active`]: LogicDeleteState::sub_active
+/// [`sub_to_where`]: LogicDeleteState::sub_to_where
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogicDeleteState {
+    /// Inject the main table's logic-delete condition (default on).
+    pub main_active: bool,
+    /// Inject the joined tables' logic-delete conditions (default on).
+    pub sub_active: bool,
+    /// Put the joined tables' conditions in the WHERE instead of their ON.
+    pub sub_to_where: bool,
+}
+
+impl Default for LogicDeleteState {
+    fn default() -> Self {
+        LogicDeleteState {
+            main_active: true,
+            sub_active: true,
+            sub_to_where: false,
+        }
+    }
+}
+
 /// The condition to append at the end of the statement's top-level WHERE.
 ///
 /// SELECT and DELETE get the logic-delete condition; UPDATE gets the
@@ -161,6 +200,7 @@ pub fn plan(
     dialect: &Dialect,
 ) -> Injection {
     let main = &columns.intercepts;
+    let state = chain.logic_del;
     let mut injection = Injection::default();
     match chain.kind {
         WrapperKind::Update => {
@@ -189,6 +229,12 @@ pub fn plan(
                     injection.notes.push(format!(
                         "`{column}` is already part of the conditions; the logic-delete condition was not appended twice"
                     ));
+                } else if !state.main_active {
+                    // `disableLogicDel()` on the chain: the runtime injects no
+                    // main-table condition, so neither does the preview.
+                    injection.notes.push(format!(
+                        "the chain disables the logic delete (`disableLogicDel`), so `{column}` is not appended"
+                    ));
                 } else {
                     injection.where_cond = where_suffix(chain.kind, main, alias, dialect);
                 }
@@ -196,10 +242,16 @@ pub fn plan(
         }
     }
     // A joined table's logic delete goes into that join's ON (the reference's
-    // `SqlPreviewServiceEnhancements.kt:404-416`). UPDATE and DELETE never
+    // `SqlPreviewServiceEnhancements.kt:404-416`) — or, after
+    // `logicDelToWhere()`, to the end of the WHERE. UPDATE and DELETE never
     // inject logic delete, so only a joined SELECT gets here.
+    //
+    // The WHERE-resident conditions trail the main table's: the reference
+    // builds `conditions = statement.conditions + main + subWhere`, so the
+    // order here has to match or the two statements differ.
+    let mut sub_where: Vec<String> = Vec::new();
     for join in &chain.joins {
-        let condition = if chain.kind == WrapperKind::Query {
+        let condition = if chain.kind == WrapperKind::Query && state.sub_active {
             columns
                 .related
                 .iter()
@@ -214,7 +266,26 @@ pub fn plan(
         } else {
             None
         };
-        injection.join_conds.push(condition);
+        match (condition, state.sub_to_where) {
+            (Some(condition), true) => {
+                sub_where.push(condition);
+                injection.join_conds.push(None);
+            }
+            (condition, _) => injection.join_conds.push(condition),
+        }
+    }
+    if !sub_where.is_empty() {
+        let joined = sub_where.join(" AND ");
+        injection.where_cond = Some(match injection.where_cond.take() {
+            Some(existing) => format!("{existing} AND {joined}"),
+            None => joined,
+        });
+    }
+    if chain.kind == WrapperKind::Query && !state.sub_active && !chain.joins.is_empty() {
+        injection.notes.push(
+            "the chain disables the joined tables' logic delete (`disableSubLogicDel`), so no joined condition is appended"
+                .to_string(),
+        );
     }
     injection
 }
@@ -527,5 +598,66 @@ mod tests {
         assert!(mentions("`deleted`", "deleted"));
         assert!(mentions("version = version + 1", "version"));
         assert!(!mentions("t.deleted_at = 0", "deleted"));
+    }
+
+    /// MPJ's `disableLogicDel()`: the chain-level switch wins over the entity's
+    /// `@TableLogic`, so the main table's condition is not appended — and the
+    /// note names the method, because a silently missing `deleted = 0` changes
+    /// which rows the statement touches.
+    #[test]
+    fn disable_logic_del_skips_the_main_table_condition() {
+        let mut chain = query(vec![condition("status")]);
+        chain.logic_del.main_active = false;
+        let injection = plan(&chain, &columns(None, Some("deleted")), None, mysql());
+        assert_eq!(injection.where_cond, None, "{injection:?}");
+        assert_eq!(injection.notes.len(), 1, "{injection:?}");
+        assert!(
+            injection.notes[0].contains("disableLogicDel"),
+            "{injection:?}"
+        );
+        assert_eq!(
+            append_where(
+                Some("WHERE status = 'A'".to_string()),
+                injection.where_cond.as_deref()
+            ),
+            Some("WHERE status = 'A'".to_string())
+        );
+    }
+
+    /// MPJ's `logicDelToWhere()`: the joined tables' conditions move out of
+    /// their `ON` clauses to the **end** of the WHERE, after the main table's
+    /// one — the reference's `conditions + main + subWhere` order. The two
+    /// statements differ, so the order is part of the contract.
+    #[test]
+    fn logic_del_to_where_moves_the_joined_condition_after_the_main_one() {
+        let mut columns = columns(None, Some("deleted"));
+        let mut address = EntityColumns::new("Address", "user_address");
+        address.intercepts = EntityIntercepts {
+            version: None,
+            logic_delete: Some("deleted".to_string()),
+            logic_delete_value: "0".to_string(),
+        };
+        columns = columns.with_related(address);
+        let mut chain = WrapperChain {
+            kind: WrapperKind::Query,
+            joins: vec![Join {
+                kind: JoinKind::Left,
+                table: "user_address".to_string(),
+                alias: "address".to_string(),
+                on: Vec::new(),
+                raw: None,
+                sub_select: None,
+            }],
+            ..Default::default()
+        };
+        chain.logic_del.sub_to_where = true;
+        let injection = plan(&chain, &columns, Some("t"), mysql());
+        // The ON clause keeps nothing; both conditions live in the WHERE.
+        assert_eq!(injection.join_conds, vec![None], "{injection:?}");
+        assert_eq!(
+            injection.where_cond.as_deref(),
+            Some("t.deleted = 0 AND address.deleted = 0"),
+            "{injection:?}"
+        );
     }
 }

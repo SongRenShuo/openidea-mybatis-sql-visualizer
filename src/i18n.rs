@@ -2602,6 +2602,29 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Export cancelled",
         "已取消导出",
     ),
+    // Wrapper lane (w4): the fragment/limit families it added. The three
+    // wrapper keys above predate it; these four are appended at the table's end
+    // per the lane contract.
+    (
+        "wrapper.limit_param",
+        "limit() got a runtime row count; the statement renders it as ?",
+        "limit() 的行数是运行期取值，语句里按 ? 渲染",
+    ),
+    (
+        "wrapper.limit_dialect_gated",
+        "The dialect has no UPDATE/DELETE … LIMIT clause, so the row limit is not rendered",
+        "该方言不支持 UPDATE/DELETE … LIMIT，行数限制未渲染",
+    ),
+    (
+        "wrapper.last_placeholder",
+        "The last() fragment carries hand-written ? without a bound value",
+        "last() 片段里有手写的 ?，MyBatis-Plus 不会为它绑定值",
+    ),
+    (
+        "wrapper.select_filter_unsupported",
+        "A selectFilter predicate could not be read statically; the entity's whole column list is selected",
+        "selectFilter 的谓词静态读不出来，已按该实体全列选择",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
