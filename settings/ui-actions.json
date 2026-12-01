@@ -5,105 +5,98 @@
       "title": "在代码左侧显示预览 SQL 图标",
       "group": "Gutter",
       "default": true,
-      "description": "关闭后左侧不再出现预览图标，预览命令与右键入口不受影响。"
+      "description": "总开关：关闭后左侧不再出现预览与跳转图标（宿主图与本地绘制都不画），预览命令与右键入口不受影响。"
     },
     "nav.localMarkers": {
       "type": "boolean",
       "title": "本地绘制跳转图标（不等对端索引）",
       "group": "Gutter",
       "default": true,
-      "description": "用本机索引直接画出跳转图标，不等对端文件索引完成；关闭后回退到宿主导航图，大工程要等数十秒才出现。"
+      "description": "用本机索引直接画出跳转图标，不等宿主图索引完成；关闭后回退到宿主导航图，大工程要等数十秒才出现。"
     },
     "ui.gutter.mapperXml": {
       "type": "boolean",
       "title": "mapper XML 语句",
       "group": "Gutter",
       "default": true,
-      "description": "按来源分组显示预览图标。本仓当前只有 mapper XML 语句会产出图标，这一组即其开关。"
+      "description": "在 mapper XML 语句行显示预览图标（已接线：关闭后该来源不再产出图标）。"
     },
     "ui.gutter.annotation": {
       "type": "boolean",
       "title": "注解 SQL（@Select 族）",
       "group": "Gutter",
       "default": true,
-      "description": "按来源分组显示预览图标。是否在 @Select 族注解行显示（已接线）。"
+      "description": "在 @Select/@Insert/@Update/@Delete 注解行显示预览图标（已接线：关闭后该来源不再产出图标）。"
     },
     "ui.gutter.jpaHql": {
       "type": "boolean",
       "title": "JPA / HQL 族",
       "group": "Gutter",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现 JPA / HQL 的图标通道。"
+      "description": "本版未实现 JPA/HQL 预览：没有该来源的图标通道，改动不生效。"
     },
     "ui.gutter.jdbc": {
       "type": "boolean",
       "title": "JdbcTemplate 字符串 SQL",
       "group": "Gutter",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现 JdbcTemplate 的图标通道。"
+      "description": "本版未实现 JdbcTemplate 字符串 SQL 预览：没有该来源的图标通道，改动不生效。"
     },
     "ui.gutter.inlineFallback": {
       "type": "boolean",
       "title": "通用 XML 内嵌兜底",
       "group": "Gutter",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现通用 XML 内嵌 SQL 的图标通道。"
+      "description": "本版未实现通用 XML 内嵌 SQL 预览：没有该来源的图标通道，改动不生效。"
     },
     "ui.gutter.wrapperChain": {
       "type": "boolean",
       "title": "Wrapper 链 / 方法名字符串 SQL",
       "group": "Gutter",
       "default": true,
-      "description": "按来源分组显示预览图标。是否在 Wrapper 链根（声明行 / 内联 new）显示（已接线）。"
+      "description": "在 Wrapper 链根（声明行与内联 new 行）显示预览图标（已接线：关闭后该来源不再产出图标）。"
     },
     "ui.mapperNavYield": {
       "type": "boolean",
       "title": "与同类 MyBatis 导航插件共存时让出 XML 与 Mapper 跳转图标",
       "group": "Gutter",
       "default": true,
-      "description": "检测到同类 MyBatis 导航插件（MyBatisCodeHelperPro、MyBatisX、MyBatisPlus）启用时，隐藏本插件在 Mapper XML 语句行与 Mapper 接口方法行的跳转图标。仅存储，尚未接线：本仓未做同类插件探测，跳转图标恒定显示。"
+      "description": "本版未实现同类插件探测：无法判断 MyBatisCodeHelperPro / MyBatisX 是否启用，跳转图标恒定显示，改动不生效。"
     },
     "ui.xmlInlineSql": {
       "type": "boolean",
       "title": "识别通用 XML 内嵌 SQL（叶子标签文本/CDATA）",
       "group": "XML support",
       "default": true,
-      "description": "对任意自研框架 XML 生效：叶子标签文本以 SELECT/INSERT/UPDATE/DELETE 等开头即显示预览图标。仅存储，尚未接线：本仓尚未实现通用 XML 内嵌 SQL 识别。"
+      "description": "本版未实现通用 XML 内嵌 SQL 识别：只认 mapper XML 与 iBatis 结构，任意叶子标签文本不产出图标。"
     },
     "ui.ibatisXml": {
       "type": "boolean",
       "title": "预览 iBatis 2.x sqlMap 语句",
       "group": "XML support",
       "default": true,
-      "description": "对 iBatis 2.x 的 <sqlMap> 文件生效，把 #name# 识别为参数。仅存储，尚未接线：本仓尚未实现 iBatis 2.x 语句预览。"
-    },
-    "ui.xmlSyntaxHighlight": {
-      "type": "boolean",
-      "title": "mapper XML 语法高亮（关键字 + 参数占位着色）",
-      "group": "XML support",
-      "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现 mapper XML 注入着色，关闭后仍走平台原生 XML 着色。"
+      "description": "本版未实现 iBatis 2.x 编辑器预览：渲染器认得 sqlMap，编辑器侧没有图标与跳转，改动不生效。"
     },
     "injections.enabled": {
       "type": "boolean",
       "title": "mapper XML 内嵌 SQL 注入",
       "group": "XML support",
       "default": true,
-      "description": "在 mapper XML 的语句体内提供 SQL 语言能力。改动后需重开文件或重启 IDE。"
+      "description": "在 mapper XML 的语句体内按「注入语言 ID」提供 SQL 语言能力；改动后需重开文件或重启 IDE。"
     },
     "injections.language": {
       "type": "string",
       "title": "注入语言 ID",
       "group": "XML support",
       "default": "sql",
-      "description": "注入时使用的语言标识，默认 sql。改动后需重开文件或重启 IDE。"
+      "description": "注入使用的宿主语言 ID，默认 sql（可填 mysql、pgsql 等宿主已注册的 ID）；改动后需重开文件或重启 IDE。"
     },
     "nav.enabled": {
       "type": "boolean",
       "title": "Mapper 与 XML 双向跳转",
       "group": "XML support",
       "default": true,
-      "description": "跳转到 mapper 接口方法或对应 SQL 语句。改动后需重启 IDE。"
+      "description": "从 mapper 接口方法跳到对应 SQL 语句，反之亦然；改动后需重启 IDE。"
     },
     "ui.consolePrepMode": {
       "type": "string",
@@ -111,7 +104,7 @@
       "group": "Editor",
       "enum": ["lazy", "lazy_silent", "eager"],
       "default": "lazy",
-      "description": "预览打开时是否立刻准备 SQL 控制台：lazy = 按需准备（带入口）；lazy_silent = 按需准备（不放入口）；eager = 打开即准备。仅存储，尚未接线：本仓预览直接读取编辑器，没有执行控制台准备阶段。"
+      "description": "本版未实现执行控制台准备阶段：预览直接读编辑器里的 SQL，没有控制台预热，改动不生效。"
     },
     "ui.pagesXmlSourceMode": {
       "type": "string",
@@ -119,74 +112,70 @@
       "group": "Editor",
       "enum": ["auto", "sql", "hql"],
       "default": "auto",
-      "description": "适用于 <pages> 下页面标签的 <datasource>：自动按 entityClass 与语句根标识符的关系推断 HQL/SQL，或固定按 SQL / HQL 处理。仅存储，尚未接线：本仓尚未实现该解析链。"
+      "description": "本版未实现 <pages> 自研框架数据源解析：没有该解析链，改动不生效。"
     },
     "ui.joinDiagramNative": {
       "type": "boolean",
       "title": "使用 IDE 原生图框架渲染 JOIN 图",
       "group": "Editor",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚未实现 JOIN 图。"
-    },
-    "ui.showWhitespaces": {
-      "type": "boolean",
-      "title": "在插件自建编辑器中显示空白符",
-      "group": "Editor",
-      "default": false,
-      "description": "关闭时沿用 IDE 全局「显示空白符」偏好。仅存储，尚未接线：本仓面板编辑器还未读取该值。"
+      "description": "本版未实现 JOIN 图：没有图视图可渲染，改动不生效。"
     },
     "inlay.enabled": {
       "type": "boolean",
       "title": "内联提示",
       "group": "Editor",
       "default": true,
-      "description": "改动后需重开文件或重启 IDE。"
+      "description": "在语句旁显示内联提示（需要列来源才有内容）；改动后需重开文件或重启 IDE。"
     },
     "inlay.insertColumns": {
       "type": "boolean",
       "title": "显示 INSERT 目标列",
       "group": "Editor",
-      "default": true
+      "default": true,
+      "description": "在 INSERT 语句里标出目标列；没有列来源时不显示提示。"
     },
     "diagnostics.enabled": {
       "type": "boolean",
       "title": "诊断",
       "group": "Editor",
       "default": false,
-      "description": "默认关闭：没有列来源的工程不应收到告警。改动后需重开文件或重启 IDE。"
+      "description": "未知列与方言引号诊断的总开关；默认关闭，没有列来源的工程不会收到告警。改动后需重开文件或重启 IDE。"
     },
     "diagnostics.unknownColumn": {
       "type": "boolean",
       "title": "报告未知列",
       "group": "Editor",
-      "default": true
+      "default": true,
+      "description": "报告 SQL 里查不到的列；没有列来源时不产生告警。"
     },
     "diagnostics.dialectQuotes": {
       "type": "boolean",
       "title": "报告方言引号不匹配",
       "group": "Editor",
-      "default": true
+      "default": true,
+      "description": "报告与所选方言不匹配的标识符引号（例如 MySQL 里用了双引号）。"
     },
     "ui.onboardingAnchorTip": {
       "type": "boolean",
       "title": "首次检测到可预览的 SQL 代码时显示一次性引导通知",
       "group": "Onboarding",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚无该引导通知。"
+      "description": "本版未实现首次可预览引导通知：没有该通知，改动不生效。"
     },
     "ui.dialectTip": {
       "type": "boolean",
       "title": "SQL 方言无法确定时显示一次性提示",
       "group": "Onboarding",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚无方言死路提示。"
+      "description": "本版未实现方言未确定提示：没有该提示，改动不生效。"
     },
     "ui.firstCaptureGuide": {
       "type": "boolean",
       "title": "首次捕获 SQL 时显示一次性提示",
       "group": "Onboarding",
       "default": true,
-      "description": "仅存储，尚未接线：本仓尚无首次捕获引导。"
+      "description": "本版未实现首次捕获引导：没有该提示，改动不生效。"
     },
     "ui.language": {
       "type": "string",
@@ -194,7 +183,7 @@
       "group": "Language",
       "enum": ["auto", "zh", "en"],
       "default": "auto",
-      "description": "auto = 跟随系统，zh = 简体中文，en = English。本仓恒跟随系统语言，该键保留只读语义，改写不生效。"
+      "description": "本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。"
     }
   }
 }

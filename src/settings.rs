@@ -97,65 +97,33 @@ pub struct SettingDef {
     pub needs_restart: bool,
 }
 
-/// The first release's settings, the L34 parity keys, the L48 preview shell,
-/// the C14 MyBatis-Plus interceptor simulation and the L-SettingsParity
-/// expansion to the IntelliJ edition's 81 application-level fields.
-/// Not every key has a consumer in this port yet. The list below is kept next
-/// to the table so a reader (and the lane report) can tell a working switch
-/// from a placeholder; each such row repeats the boundary in its `description`
-/// on the settings page.
+/// Every setting this plugin declares, one row per key.
 ///
-/// stored, not wired:
-/// - UI and Actions: `ui.gutter.mapperXml/annotation/jpaHql/jdbc/
-///   inlineFallback/wrapperChain` (only the master switch
-///   `nav.showLineMarkers` is read; this build produces mapper XML icons
-///   only), `ui.mapperNavYield`, `ui.xmlInlineSql`, `ui.ibatisXml`,
-///   `ui.xmlSyntaxHighlight`, `ui.consolePrepMode`, `ui.pagesXmlSourceMode`,
-///   `ui.joinDiagramNative`, `ui.showWhitespaces`, `ui.onboardingAnchorTip`,
-///   `ui.dialectTip`, `ui.firstCaptureGuide`, `ui.language` (this port always
-///   follows the host locale).
-/// - Shortcuts: every row is read-only text; the platform has no key recorder,
-///   so the reference's default keys are shown and changed in IDE Keymap.
-/// - SQL Preview: `preview.replaceParams`, `preview.verticalPairAnnotation`,
-///   `preview.autoFoldEnabled/Threshold`, `preview.emptyParamFill`,
-///   `preview.literalParamRecovery`, `preview.injectTenantOnInsert`,
-///   `preview.dataPermissionHint/Condition`, `preview.paginationCount`,
-///   `preview.jdbcPreview`, `preview.explainStructured`,
-///   `preview.explainRetention`, `preview.executionTimeoutSeconds`,
-///   `preview.embeddedColumnNaming`, and the code-generation trio (there is no
-///   SQL → Java command in this port).
-/// - Dialect / Rendering (pre-existing placeholders): `dialect.mode` (only
-///   `dialect.default` is read), `dialect.detectFromUrl`,
-///   `dialect.autoDetectFromMappers`, `dialect.quoteIdentifiers`,
-///   `dialect.keywordCase`, `render.paramsSeparator`, `render.sqlCase`,
-///   `render.dateFormat`, `render.showConfidence`, `render.formatSql`,
-///   `render.indentWidth`, `render.truncateSql`, `render.exportFormat`.
-/// - Table Name Mapping: all except `preview.tablePrefix` (preview page);
-///   entity inference stays fixed to camel → snake.
-/// - SQL Log: the panel / auto-save half — `log.autoCaptureOnStart`,
-///   `log.autoOpenOnCapture`, `log.autoOpenYield`, `log.stopOnWindowClose`,
-///   `log.timestampEnabled`, `log.timestampFormat`, `log.timestampSource`,
-///   `log.formatRestored`, `log.showMethodName`, `log.dataSourceBadgeDetail`,
-///   `logs.crud.style`, `logs.crud.select/insert/update/delete`,
-///   `log.shardingSphereEnabled`, `log.autoSaveEnabled/Path/FileNamePattern/
-///   MaxFiles`, `log.stackMaxFrames` (no call-stack collection),
-///   `log.sourceFrameSkipPrefixes`, `log.sourceFrameBizJarPrefixes`,
-///   `log.desensitize`, plus the reference's capture-channel switches this
-///   port declares for parity — `log.autoInjectInterceptor` (no interceptor
-///   injection into project sources), `log.enhancedCapture` (the capture
-///   channel is driven by `capture-start` instead) and `log.displayMask`
-///   (no display/export masking yet).
-/// - MCP Tools: `mcp.enabled`, `mcp.disabledTools`, `mcp.mask`.
-/// - About: `about.buildNumber` (a read-only identity row; the reference's
-///   update channel is not shipped and its two buttons are the `cache-clear`
-///   and `build-info` settings-page actions).
+/// **Disposition of every key** (wired / merged away / declared unavailable in
+/// this build) is the table in §十二 of
+/// `docs/开发计划/20261201-2207-T-原版功能对齐与隐藏缺陷清账-开发计划.md`; the
+/// `description` on the settings page carries the same fact for the reader who
+/// never opens that document. Three rules hold for the whole table:
 ///
-/// Wired by this lane through `core::log::ParseOptions` (read by the capture
-/// bridge and the log commands): `log.prefix`, `log.paramPrefix`,
+/// 1. A key either changes behaviour or says in its `description` what it does
+///    not do in this build. There is no third state ("stored, not wired" with no
+///    explanation) — that wording was removed in lane L5.
+/// 2. One meaning, one key. The duplicates that shipped earlier are gone:
+///    `render.formatSql` (kept `render.formatOnPreview`), `log.formatRestored`
+///    (same switch, kept `render.formatOnPreview`), `preview.tablePrefix` (kept
+///    `table.prefix`), `dialect.keywordCase` (kept `render.sqlCase`) and the two
+///    dialect auto-detection rows (folded into `dialect.mode`).
+/// 3. A key whose consumer is another lane is a *helper* here — the security and
+///    display keys (`mcp.*`, `log.desensitize`, `log.displayMask`,
+///    `logs.crud.*`, `engine.*`) are read through the accessors at the bottom of
+///    this file, so the caller never repeats a key string or a default.
+///
+/// Keys wired through `core::log::ParseOptions` (the capture bridge, the panel
+/// and `render-log` all read it): `log.prefix`, `log.paramPrefix`,
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 145] = [
+pub static DEFINITIONS: [SettingDef; 137] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -244,14 +212,17 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         needs_restart: false,
     },
     // The wrapper path reads `@TableLogic` off the entity, so it can tell
-    // whether the project uses the interceptor; it starts on like the
-    // reference. The XML path above cannot, which is why its switch stays off.
+    // whether the project uses the interceptor; the reference starts it on. It
+    // stays off here because this repository cannot see the entity at all — the
+    // XML path is the preview that ships, and a switch that is on while nothing
+    // reads it is a lie the first Wrapper preview would cash in. Lane L3 turns it
+    // on together with the wrapper path's first consumer.
     SettingDef {
         key: "preview.injectEntityLogicDelete",
         title: "实体逻辑删除自动追加（Wrapper 预览）",
         group: "MyBatis Plus",
         kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
+        default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
@@ -342,14 +313,6 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         default: DefaultValue::Int(10),
         needs_restart: false,
     },
-    SettingDef {
-        key: "preview.tablePrefix",
-        title: "预览时的表名前缀",
-        group: "MyBatis Plus",
-        kind: Kind::String,
-        default: DefaultValue::Str(""),
-        needs_restart: false,
-    },
     // Dialect -------------------------------------------------------------
     SettingDef {
         key: "dialect.mode",
@@ -368,34 +331,10 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         needs_restart: false,
     },
     SettingDef {
-        key: "dialect.detectFromUrl",
-        title: "从 JDBC URL 推断方言",
-        group: "Dialect",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        needs_restart: false,
-    },
-    SettingDef {
-        key: "dialect.autoDetectFromMappers",
-        title: "从 mapper 语句推断方言",
-        group: "Dialect",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        needs_restart: false,
-    },
-    SettingDef {
         key: "dialect.quoteIdentifiers",
         title: "标识符加引号",
         group: "Dialect",
         kind: Kind::Enum(&["auto", "always", "never"]),
-        default: DefaultValue::Str("auto"),
-        needs_restart: false,
-    },
-    SettingDef {
-        key: "dialect.keywordCase",
-        title: "关键字大小写",
-        group: "Dialect",
-        kind: Kind::Enum(&["auto", "upper", "lower"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
     },
@@ -626,14 +565,6 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         needs_restart: false,
     },
     SettingDef {
-        key: "log.formatRestored",
-        title: "预览时格式化还原 SQL",
-        group: "MyBatis core",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        needs_restart: false,
-    },
-    SettingDef {
         key: "log.filterKeywords",
         title: "过滤包含关键字的 SQL",
         group: "MyBatis core",
@@ -782,7 +713,7 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         title: "SELECT 颜色",
         group: "CRUD colors",
         kind: Kind::String,
-        default: DefaultValue::Str("#4A86E8"),
+        default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
@@ -790,7 +721,7 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         title: "INSERT 颜色",
         group: "CRUD colors",
         kind: Kind::String,
-        default: DefaultValue::Str("#4CAF50"),
+        default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
@@ -798,7 +729,7 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         title: "UPDATE 颜色",
         group: "CRUD colors",
         kind: Kind::String,
-        default: DefaultValue::Str("#E67E22"),
+        default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
@@ -806,7 +737,7 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         title: "DELETE 颜色",
         group: "CRUD colors",
         kind: Kind::String,
-        default: DefaultValue::Str("#D32F2F"),
+        default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
@@ -950,8 +881,8 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         key: "render.sqlCase",
         title: "渲染 SQL 大小写",
         group: "Rendering",
-        kind: Kind::Enum(&["preserve", "upper", "lower"]),
-        default: DefaultValue::Str("preserve"),
+        kind: Kind::Enum(&["upper", "lower"]),
+        default: DefaultValue::Str("upper"),
         needs_restart: false,
     },
     SettingDef {
@@ -971,14 +902,6 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         needs_restart: false,
     },
     SettingDef {
-        key: "render.formatSql",
-        title: "SQL 格式化输出（多行缩进；关闭则压缩）",
-        group: "Preview",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        needs_restart: false,
-    },
-    SettingDef {
         key: "render.formatOnPreview",
         title: "预览时格式化还原 SQL",
         group: "Rendering",
@@ -991,7 +914,7 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         title: "缩进宽度",
         group: "Rendering",
         kind: Kind::Integer,
-        default: DefaultValue::Int(2),
+        default: DefaultValue::Int(4),
         needs_restart: false,
     },
     SettingDef {
@@ -1174,14 +1097,6 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         needs_restart: true,
     },
     SettingDef {
-        key: "ui.xmlSyntaxHighlight",
-        title: "mapper XML 语法高亮（关键字 + 参数占位着色）",
-        group: "XML support",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(true),
-        needs_restart: true,
-    },
-    SettingDef {
         key: "ui.consolePrepMode",
         title: "执行控制台",
         group: "Editor",
@@ -1203,14 +1118,6 @@ pub static DEFINITIONS: [SettingDef; 145] = [
         group: "Editor",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
-        needs_restart: false,
-    },
-    SettingDef {
-        key: "ui.showWhitespaces",
-        title: "在插件自建编辑器中显示空白符",
-        group: "Editor",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
@@ -1490,6 +1397,297 @@ pub fn log_parse_options() -> crate::core::log::ParseOptions {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Lane contracts (plan §11.2)
+// ---------------------------------------------------------------------------
+//
+// The functions below are the *only* way another lane reads these keys: the key
+// string, its default and its clamp live here, so a caller cannot drift from the
+// settings page. Every one of them is a plain read — no state, no caching — so a
+// changed value applies to the next render/push.
+
+/// True when the plugin's MCP tools may be exposed at all (`mcp.enabled`).
+///
+/// The consumer lives in `src/mcp/**` (lane L7): it is expected to refuse
+/// `tools/call` (and hide the tools from `tools/list`) when this is false.
+pub fn mcp_enabled() -> bool {
+    bool_setting("mcp.enabled")
+}
+
+/// The tool names `mcp.disabledTools` switches off, comma separated.
+///
+/// Whitespace around an entry is dropped and empty entries are skipped, so
+/// `" sqlv_explain , ,sqlv_render_logs "` yields two names. A name that is not
+/// one of the twelve declared tools is kept in the list on purpose: the consumer
+/// matches by name and ignores what it does not know, which is what lets a user
+/// pre-block a tool a newer build adds.
+pub fn mcp_disabled_tools() -> Vec<String> {
+    string_setting("mcp.disabledTools")
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// True when any of the three masking switches is on.
+///
+/// One intent, three rows on two pages: `mcp.mask` (MCP output),
+/// `log.desensitize` (capture) and `log.displayMask` (panel and export). A user
+/// who turns on "脱敏" means all of them, so a single helper answers for the
+/// whole plugin instead of each path inventing its own combination.
+pub fn mask_enabled() -> bool {
+    bool_setting("mcp.mask") || bool_setting("log.desensitize") || bool_setting("log.displayMask")
+}
+
+/// Masks the sensitive shapes in `input` as `***`.
+///
+/// Pure: no settings read, no allocation beyond the output string, so it is the
+/// same function the MCP output filter, the panel and `render-log` call.
+///
+/// Masked shapes — deliberately few and conservative, because a false positive
+/// costs a debugging detail while a false negative leaks a real value:
+/// - a run of **11 or more digits** (mainland mobile numbers, 15/18-digit ID
+///   numbers, bank cards), with a single `-` or space allowed between digit
+///   groups so `138-1234-5678` is caught,
+/// - the `x`/`X` check digit that ends an 18-digit ID number, so the masked
+///   result is `***` rather than `***X`,
+/// - an e-mail address (`name@host.tld`).
+///
+/// Everything else — identifiers, ordinary text, SQL keywords, single digits,
+/// numbers shorter than 11 digits — is returned unchanged.
+pub fn mask_text(input: &str) -> String {
+    /// Masked replacement for every hit.
+    const MASK: &str = "***";
+    /// A digit run this long is one of the sensitive shapes.
+    const MIN_DIGITS: usize = 11;
+
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0usize;
+    while index < chars.len() {
+        // Digits first: an address character run is scanned below and digits are
+        // address characters, so testing for an e-mail first would swallow every
+        // number before the digit count could reject or mask it.
+        if chars[index].is_ascii_digit() {
+            let mut digits = 0usize;
+            let start = index;
+            while index < chars.len() {
+                if chars[index].is_ascii_digit() {
+                    digits += 1;
+                    index += 1;
+                } else if matches!(chars[index], '-' | ' ')
+                    && chars.get(index + 1).is_some_and(char::is_ascii_digit)
+                {
+                    // Separator inside a grouped number: keep scanning, do not
+                    // count it as a digit.
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits >= MIN_DIGITS {
+                // An 18-digit ID number ends in a letter check digit.
+                if chars.get(index).is_some_and(|c| matches!(c, 'x' | 'X')) {
+                    index += 1;
+                }
+                out.push_str(MASK);
+            } else {
+                out.extend(&chars[start..index]);
+            }
+            continue;
+        }
+        // An e-mail address: a token of address characters containing `@`,
+        // with a dot after it.
+        if is_email_char(chars[index]) {
+            let start = index;
+            while index < chars.len() && is_email_char(chars[index]) {
+                index += 1;
+            }
+            let token: String = chars[start..index].iter().collect();
+            if is_email(&token) {
+                out.push_str(MASK);
+            } else {
+                out.push_str(&token);
+            }
+            continue;
+        }
+        out.push(chars[index]);
+        index += 1;
+    }
+    out
+}
+
+/// Characters an e-mail address is made of, for the masker's scan.
+fn is_email_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-' | '@')
+}
+
+/// True when `token` has the shape `local@host.tld`.
+fn is_email(token: &str) -> bool {
+    let Some((local, domain)) = token.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !domain.contains('@')
+}
+
+/// The truncation budget for a statement in a list (`render.truncateSql`).
+///
+/// Characters, not bytes; clamped to 10..=100000 so a stored 0 or a negative
+/// number cannot hide every row and a huge value cannot defeat the purpose.
+/// The default (180) is the one the reference ships.
+pub fn truncate_chars() -> usize {
+    integer_setting("render.truncateSql").clamp(10, 100_000) as usize
+}
+
+/// The four CRUD colours the log list marks rows with (`logs.crud.*`).
+///
+/// A field is a CSS colour: `#RRGGBB` when the user set one, otherwise the IDE
+/// theme variable the panel has always used. Anything that is not a plain
+/// hex colour falls back to the theme variable — the value ends up in a `style`
+/// attribute, so a stricter shape is also the safe one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrudColors {
+    pub select: String,
+    pub insert: String,
+    pub update: String,
+    pub delete: String,
+}
+
+impl CrudColors {
+    /// The colour for a SQL token, or an empty string when this build has no
+    /// row of its own for it (`CREATE` / `DROP` / `other` keep the panel's
+    /// theme colour).
+    pub fn for_type(&self, sql_type: &str) -> &str {
+        match sql_type {
+            "select" => &self.select,
+            "insert" => &self.insert,
+            "update" => &self.update,
+            "delete" => &self.delete,
+            _ => "",
+        }
+    }
+}
+
+/// The log list's CRUD colours (`logs.crud.select/insert/update/delete`).
+pub fn crud_colors() -> CrudColors {
+    CrudColors {
+        select: color_setting("logs.crud.select", "var(--openidea-link)"),
+        insert: color_setting("logs.crud.insert", "var(--openidea-success)"),
+        update: color_setting("logs.crud.update", "var(--openidea-warning)"),
+        delete: color_setting("logs.crud.delete", "var(--openidea-danger)"),
+    }
+}
+
+/// A `#RRGGBB` / `#RGB` colour setting, or `fallback` for anything else.
+fn color_setting(key: &str, fallback: &str) -> String {
+    let stored = string_setting(key);
+    let value = stored.trim();
+    if let Some(hex) = value.strip_prefix('#')
+        && matches!(hex.len(), 3 | 6)
+        && hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return value.to_string();
+    }
+    fallback.to_string()
+}
+
+/// The engine timeouts and restart budget (`engine.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EngineTimeouts {
+    /// Handshake budget for a cold start, milliseconds.
+    pub startup_ms: u32,
+    /// Per-request budget, milliseconds.
+    pub request_ms: u32,
+    /// Restarts before the chain degrades to text mode.
+    pub max_restarts: u32,
+}
+
+/// The engine timeouts, clamped to 500..=600000 ms and 0..=20 restarts.
+///
+/// Consumer: `sidecar::lifecycle` (lane L7 owns the production caller — the
+/// engine chain has none yet, see the plan's D-01).
+pub fn engine_timeouts() -> EngineTimeouts {
+    EngineTimeouts {
+        startup_ms: integer_setting("engine.startupTimeoutMs").clamp(500, 600_000) as u32,
+        request_ms: integer_setting("engine.requestTimeoutMs").clamp(500, 600_000) as u32,
+        max_restarts: integer_setting("engine.maxRestarts").clamp(0, 20) as u32,
+    }
+}
+
+/// `logs.pageSize`: the one entry budget for the panel, the capture bridge and
+/// `render-log`.
+///
+/// Those three used to clamp the same key three different ways (50/5 000,
+/// 50/5 000 and 50/100 000), so one stored value meant three different answers.
+/// The range here is the schema's: 1..=20000.
+pub fn page_size() -> usize {
+    integer_setting("logs.pageSize").clamp(1, 20_000) as usize
+}
+
+/// `render.paramsSeparator`: what goes between two parameter values.
+///
+/// An empty value falls back to `", "` instead of gluing the values together.
+pub fn params_separator() -> String {
+    let value = string_setting("render.paramsSeparator");
+    if value.is_empty() {
+        ", ".to_string()
+    } else {
+        value
+    }
+}
+
+/// `render.showConfidence`: whether a render's confidence badge is shown.
+pub fn show_confidence() -> bool {
+    bool_setting("render.showConfidence")
+}
+
+/// `log.showRawLine`: whether an unparsed statement's original line is shown.
+pub fn show_raw_line() -> bool {
+    bool_setting("log.showRawLine")
+}
+
+/// `table.prefix` as the render's table prefix (`None` when unset or blank).
+pub fn table_prefix() -> Option<String> {
+    Some(string_setting("table.prefix"))
+        .map(|prefix| prefix.trim().to_string())
+        .filter(|prefix| !prefix.is_empty())
+}
+
+/// `render.sqlCase` as the formatter's keyword case.
+pub fn keyword_case() -> crate::core::dialect::KeywordCase {
+    match string_setting("render.sqlCase").as_str() {
+        "lower" => crate::core::dialect::KeywordCase::Lower,
+        _ => crate::core::dialect::KeywordCase::Upper,
+    }
+}
+
+/// `render.indentWidth` as a space count, clamped to 1..=8.
+pub fn indent_width() -> usize {
+    integer_setting("render.indentWidth").clamp(1, 8) as usize
+}
+
+/// Formats `sql` the way the settings page asks: `render.sqlCase` for the
+/// keyword case, `render.indentWidth` for the indent step.
+///
+/// Every view formats through this, so the two settings have one consumer each
+/// instead of eight call sites repeating `core::format::format`. The configured
+/// dialect still decides everything language-specific; the setting overrides the
+/// keyword case, because `render.sqlCase` is the row the settings page owns and
+/// `upper` is the value it declares for every dialect.
+pub fn format_sql(sql: &str) -> String {
+    let mut dialect = *crate::core::dialect::by_name(&string_setting("dialect.default"))
+        .unwrap_or_else(|| {
+            crate::core::dialect::by_name("MySQL").expect("MySQL is a declared dialect")
+        });
+    dialect.capabilities.keyword_case = keyword_case();
+    crate::core::format::format_with_indent(sql, &dialect, indent_width())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1590,6 +1788,52 @@ mod tests {
                 assert!(catalog.contains_key(*group), "{name} misses group {group}");
             }
         }
+    }
+
+    #[test]
+    fn locales_cover_every_description_with_the_same_key_set() {
+        // Same contract as the titles: the page prints the schema's
+        // `description` verbatim, so the Chinese description *is* the catalog
+        // key and every language must carry a row for it. Lane L5 added the 108
+        // missing English rows; this test is what keeps the next one from being
+        // forgotten.
+        let en: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../locales/en.json")).expect("en catalog");
+        let zh: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../locales/zh-CN.json")).expect("zh catalog");
+        assert_eq!(
+            en.keys().collect::<Vec<_>>(),
+            zh.keys().collect::<Vec<_>>(),
+            "the two catalogs must share one key set"
+        );
+        let schema = schema();
+        let properties = schema["properties"].as_object().expect("properties");
+        let mut described = 0usize;
+        for (key, property) in properties {
+            let Some(description) = property.get("description").and_then(Value::as_str) else {
+                // A row without a `description` has nothing to translate.
+                continue;
+            };
+            described += 1;
+            for (name, catalog) in [("en", &en), ("zh-CN", &zh)] {
+                let text = catalog.get(description).unwrap_or_else(|| {
+                    panic!("{name} misses the description of {key}: {description}")
+                });
+                assert!(
+                    !text.trim().is_empty(),
+                    "{name} description is empty for {key}"
+                );
+            }
+            // The English row is a translation: leaving the Chinese source text
+            // in place (the failure mode this lane fixed for 108 rows) is not a
+            // translation.
+            assert_ne!(
+                en.get(description).map(String::as_str),
+                Some(description),
+                "en still shows the Chinese description of {key}"
+            );
+        }
+        assert!(described >= 100, "{} described rows", described);
     }
 
     #[test]
@@ -1758,7 +2002,6 @@ mod tests {
             ("preview.logicDeleteValue", "0"),
             ("preview.tenantColumnName", "tenant_id"),
             ("preview.tenantColumnDefault", "1"),
-            ("preview.tablePrefix", ""),
         ];
         for (key, default) in strings {
             let def = definition(key).unwrap_or_else(|| panic!("{key} is missing"));
@@ -1775,13 +2018,20 @@ mod tests {
     }
 
     #[test]
-    fn the_entity_logic_delete_switch_starts_on_like_the_reference() {
-        // The wrapper path reads `@TableLogic` off the entity, so it knows
-        // whether the project uses the interceptor; the reference starts this
-        // one on (`PluginSettings.kt:191-196`). The XML path's switch above
-        // stays off because it cannot know.
+    fn the_entity_logic_delete_switch_starts_off_because_xml_previews_cannot_see_the_entity() {
+        // The reference starts this one on (`PluginSettings.kt:191-196`) because
+        // its wrapper path reads `@TableLogic` off the entity. This repository
+        // ships the XML path, which cannot see the entity at all, so the switch
+        // starts **off**: the XML path's row above is off for the same reason,
+        // and an on switch nothing reads is exactly the "fake setting" the lane
+        // is cleaning up. Lane L3 turns it on together with the wrapper path's
+        // first consumer.
         let def = definition("preview.injectEntityLogicDelete").expect("the entity switch exists");
-        assert_eq!(def.default, DefaultValue::Bool(true));
+        assert_eq!(
+            def.default,
+            DefaultValue::Bool(false),
+            "off until the wrapper path reads it"
+        );
         assert_eq!(def.group, "MyBatis Plus");
         assert!(!def.needs_restart, "read on the next render");
     }
@@ -1790,7 +2040,7 @@ mod tests {
     fn the_setting_helpers_read_the_declared_default() {
         let _host = MockHost::install();
         assert!(!bool_setting("preview.injectLogicDelete"));
-        assert!(bool_setting("preview.injectEntityLogicDelete"));
+        assert!(!bool_setting("preview.injectEntityLogicDelete"));
         assert_eq!(string_setting("preview.logicDeleteColumn"), "deleted");
         assert_eq!(integer_setting("preview.paginationSize"), 10);
         assert_eq!(string_setting("no.such.key"), "");
@@ -1863,5 +2113,237 @@ mod tests {
         for key in properties.keys() {
             assert!(definition(key).is_some(), "{key} is not in DEFINITIONS");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane contracts (plan §11.2)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn the_mcp_gate_reads_its_three_keys() {
+        let host = MockHost::install();
+        assert!(mcp_enabled(), "MCP tools ship enabled");
+        assert!(mcp_disabled_tools().is_empty());
+        host.set_setting("mcp.enabled", "false");
+        host.set_setting(
+            "mcp.disabledTools",
+            "\" sqlv_explain , ,sqlv_render_logs \"",
+        );
+        assert!(!mcp_enabled());
+        assert_eq!(
+            mcp_disabled_tools(),
+            vec!["sqlv_explain".to_string(), "sqlv_render_logs".to_string()],
+            "whitespace is trimmed and empty entries are dropped"
+        );
+    }
+
+    #[test]
+    fn masking_is_one_switch_across_three_keys() {
+        let host = MockHost::install();
+        assert!(!mask_enabled(), "masking ships off");
+        for key in ["mcp.mask", "log.desensitize", "log.displayMask"] {
+            host.set_setting(key, "true");
+            assert!(mask_enabled(), "{key} alone turns masking on");
+            host.set_setting(key, "false");
+            assert!(!mask_enabled());
+        }
+    }
+
+    #[test]
+    fn mask_text_masks_the_sensitive_shapes_and_nothing_else() {
+        // Pure function: no host, no settings.
+        assert_eq!(mask_text("13812345678"), "***", "a mobile number");
+        assert_eq!(mask_text("138-1234-5678"), "***", "a grouped mobile number");
+        assert_eq!(mask_text("11010519900307123X"), "***", "an 18-digit ID");
+        assert_eq!(mask_text("110105199003071"), "***", "a 15-digit ID");
+        assert_eq!(mask_text("6222020200112233445"), "***", "a bank card");
+        assert_eq!(
+            mask_text("zhang.san+tag@corp.example.com"),
+            "***",
+            "an e-mail"
+        );
+        assert_eq!(
+            mask_text("select * from t where phone = '13812345678'"),
+            "select * from t where phone = '***'"
+        );
+        assert_eq!(mask_text(""), "", "the empty string");
+        assert_eq!(
+            mask_text("张三的手机号是13812345678"),
+            "张三的手机号是***",
+            "Chinese text keeps its characters"
+        );
+        assert_eq!(
+            mask_text("select id, name from user where id = 42 limit 100"),
+            "select id, name from user where id = 42 limit 100",
+            "ordinary SQL is untouched"
+        );
+        assert_eq!(
+            mask_text("order_id"),
+            "order_id",
+            "identifiers are untouched"
+        );
+        assert_eq!(mask_text("2026-12-01 22:07:00"), "2026-12-01 22:07:00");
+    }
+
+    #[test]
+    fn truncate_chars_reads_the_setting_and_clamps_it() {
+        let host = MockHost::install();
+        assert_eq!(truncate_chars(), 180, "the reference default");
+        host.set_setting("render.truncateSql", "500");
+        assert_eq!(truncate_chars(), 500);
+        host.set_setting("render.truncateSql", "0");
+        assert_eq!(truncate_chars(), 10, "clamped up");
+        host.set_setting("render.truncateSql", "1000000");
+        assert_eq!(truncate_chars(), 100_000, "clamped down");
+    }
+
+    #[test]
+    fn crud_colors_fall_back_to_the_theme_variables() {
+        let host = MockHost::install();
+        let defaults = crud_colors();
+        assert_eq!(defaults.select, "var(--openidea-link)");
+        assert_eq!(defaults.insert, "var(--openidea-success)");
+        assert_eq!(defaults.update, "var(--openidea-warning)");
+        assert_eq!(defaults.delete, "var(--openidea-danger)");
+        assert_eq!(defaults.for_type("create"), "", "no row for CREATE");
+
+        host.set_setting("logs.crud.select", "\"#FF0000\"");
+        assert_eq!(crud_colors().select, "#FF0000");
+        host.set_setting("logs.crud.select", "\"red; background: url(x)\"");
+        assert_eq!(
+            crud_colors().select,
+            "var(--openidea-link)",
+            "anything that is not a hex colour falls back"
+        );
+        host.set_setting("logs.crud.insert", "\"#abc\"");
+        assert_eq!(
+            crud_colors().insert,
+            "#abc",
+            "the three-digit form is a colour"
+        );
+    }
+
+    #[test]
+    fn engine_timeouts_read_the_engine_page() {
+        let host = MockHost::install();
+        let defaults = engine_timeouts();
+        assert_eq!(defaults.startup_ms, 5000);
+        assert_eq!(defaults.request_ms, 30000);
+        assert_eq!(defaults.max_restarts, 3);
+        host.set_setting("engine.startupTimeoutMs", "30000");
+        host.set_setting("engine.requestTimeoutMs", "10");
+        host.set_setting("engine.maxRestarts", "99");
+        let changed = engine_timeouts();
+        assert_eq!(changed.startup_ms, 30_000);
+        assert_eq!(changed.request_ms, 500, "clamped up to the floor");
+        assert_eq!(changed.max_restarts, 20, "clamped to the ceiling");
+    }
+
+    #[test]
+    fn page_size_is_one_range_for_every_reader() {
+        let host = MockHost::install();
+        assert_eq!(page_size(), 200, "the schema's default");
+        host.set_setting("logs.pageSize", "20000");
+        assert_eq!(page_size(), 20_000);
+        host.set_setting("logs.pageSize", "999999");
+        assert_eq!(page_size(), 20_000, "clamped to the schema's maximum");
+        host.set_setting("logs.pageSize", "0");
+        assert_eq!(page_size(), 1, "clamped to the schema's minimum");
+        let def = definition("logs.pageSize").expect("logs.pageSize");
+        assert_eq!(def.default, DefaultValue::Int(200));
+        let page: Value =
+            serde_json::from_str(include_str!("../settings/sql-log.json")).expect("sql-log page");
+        let property = &page["properties"]["logs.pageSize"];
+        assert_eq!(property["minimum"], Value::from(1));
+        assert_eq!(property["maximum"], Value::from(20_000));
+    }
+
+    #[test]
+    fn the_render_display_helpers_read_their_keys() {
+        let host = MockHost::install();
+        assert_eq!(params_separator(), ", ", "the reference default");
+        assert!(show_confidence());
+        assert!(show_raw_line());
+        assert_eq!(table_prefix(), None, "an empty prefix means off");
+        assert_eq!(indent_width(), 4, "the formatter's own step");
+        assert_eq!(keyword_case(), crate::core::dialect::KeywordCase::Upper);
+
+        host.set_setting("render.paramsSeparator", "\" | \"");
+        host.set_setting("render.showConfidence", "false");
+        host.set_setting("log.showRawLine", "false");
+        host.set_setting("table.prefix", "\" sys_ \"");
+        host.set_setting("render.indentWidth", "99");
+        host.set_setting("render.sqlCase", "\"lower\"");
+        host.set_setting("render.paramsSeparator", "\"\"");
+        assert_eq!(params_separator(), ", ", "an empty separator falls back");
+        assert!(!show_confidence());
+        assert!(!show_raw_line());
+        assert_eq!(table_prefix(), Some("sys_".to_string()), "trimmed");
+        assert_eq!(indent_width(), 8, "clamped to the ceiling");
+        assert_eq!(keyword_case(), crate::core::dialect::KeywordCase::Lower);
+    }
+
+    #[test]
+    fn the_render_and_colour_rows_declare_the_values_their_readers_assume() {
+        // Three rows changed defaults when their readers landed, and each one is
+        // a value a user can observe on the first render, so they are pinned
+        // here rather than only through behaviour tests:
+        // - `render.sqlCase` has no `preserve`: the formatter normalises keywords
+        //   and cannot keep the source casing, so the row offers upper/lower and
+        //   starts at `upper`, which is what every dialect table declares.
+        // - `render.indentWidth` starts at 4, the width `core::format`'s layout is
+        //   written against (its `DEFAULT_INDENT_WIDTH`).
+        // - `logs.crud.*` start empty, meaning "follow the IDE theme"; a hex value
+        //   is what fixes a colour.
+        let sql_case = definition("render.sqlCase").expect("render.sqlCase");
+        assert_eq!(sql_case.kind, Kind::Enum(&["upper", "lower"]));
+        assert_eq!(sql_case.default, DefaultValue::Str("upper"));
+
+        let indent = definition("render.indentWidth").expect("render.indentWidth");
+        assert_eq!(indent.default, DefaultValue::Int(4));
+        assert_eq!(
+            indent.default,
+            DefaultValue::Int(crate::core::format::DEFAULT_INDENT_WIDTH as i64),
+            "the setting's default is the formatter's own step"
+        );
+
+        for key in [
+            "logs.crud.select",
+            "logs.crud.insert",
+            "logs.crud.update",
+            "logs.crud.delete",
+        ] {
+            let def = definition(key).unwrap_or_else(|| panic!("{key} is missing"));
+            assert_eq!(
+                def.default,
+                DefaultValue::Str(""),
+                "{key} follows the theme until a hex colour is set"
+            );
+        }
+    }
+
+    #[test]
+    fn format_sql_follows_the_two_render_settings() {
+        let host = MockHost::install();
+        let upper = format_sql("select id from t where a = 1 and b = 2");
+        assert!(upper.contains("SELECT"), "{upper}");
+        host.set_setting("render.sqlCase", "\"lower\"");
+        let lower = format_sql("SELECT id FROM t WHERE a = 1");
+        assert!(
+            !lower.chars().any(|c| c.is_ascii_uppercase()),
+            "keywords are lower-cased: {lower}"
+        );
+        host.set_setting("render.sqlCase", "\"upper\"");
+        host.set_setting("render.indentWidth", "2");
+        let narrow = format_sql("select id from t where a = 1 and b = 2");
+        let wide = {
+            host.set_setting("render.indentWidth", "4");
+            format_sql("select id from t where a = 1 and b = 2")
+        };
+        assert_ne!(narrow, wide, "the indent step changes the layout");
+        assert!(
+            wide.lines().any(|line| line.starts_with("    ")),
+            "a four-space step: {wide}"
+        );
     }
 }
