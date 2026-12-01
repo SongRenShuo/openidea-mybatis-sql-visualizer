@@ -215,10 +215,27 @@ pub struct Timeouts {
     pub request_ms: u32,
 }
 
+/// The compiled-in pair: the handshake target the chain was built around, kept
+/// as the fallback a build without a settings host resolves to.
 pub const DEFAULT_TIMEOUTS: Timeouts = Timeouts {
     cold_start_ms: 2_000,
     request_ms: 5_000,
 };
+
+/// [`Timeouts`] in force: `engine.startupTimeoutMs` / `engine.requestTimeoutMs`,
+/// clamped to 500..=600000 ms by [`crate::settings::engine_timeouts`].
+///
+/// The two rows are the Engine settings page's, so raising them changes the
+/// handshake and reply budgets with no restart. Read per use (one host call per
+/// handshake / request), never cached: a value changed while the engine is
+/// down must apply to the next spawn.
+pub fn timeouts() -> Timeouts {
+    let configured = crate::settings::engine_timeouts();
+    Timeouts {
+        cold_start_ms: configured.startup_ms,
+        request_ms: configured.request_ms,
+    }
+}
 
 /// Exponential backoff (ms) for up to `max` restarts: 250, 500, 1000, …
 pub fn retry_delays_ms(max: u32) -> Vec<u32> {
@@ -440,7 +457,7 @@ impl EngineHandle {
     ///
     /// Returns the raw reply text; protocol decoding lives in [`crate::sidecar::proto`].
     pub fn request_line(&self, line: &str) -> Result<String, DegradeReason> {
-        self.request_line_with_timeout(line, DEFAULT_TIMEOUTS.request_ms)
+        self.request_line_with_timeout(line, timeouts().request_ms)
     }
 
     /// [`EngineHandle::request_line`] with an explicit reply budget.
@@ -513,7 +530,7 @@ pub fn engine_command(jar: &str) -> (String, Vec<String>) {
 /// Start the pinned engine over stdin/stdout JSON lines.
 ///
 /// Steps: resolve → verify sha256 → spawn `java -jar <jar> --stdio` →
-/// handshake (a `ping` line, version check) within [`DEFAULT_TIMEOUTS`].
+/// handshake (a `ping` line, version check) within [`timeouts`].
 pub fn start(version: &str) -> Result<EngineHandle, DegradeReason> {
     let resolved = resolve_engine_path(version)?;
 
@@ -565,7 +582,7 @@ impl EngineHandle {
             .write("{\"protocol\":1,\"kind\":\"ping\"}\n")
             .map_err(|e| DegradeReason::HandshakeFailed(e.to_string()))?;
         let chunk = child
-            .wait(DEFAULT_TIMEOUTS.cold_start_ms)
+            .wait(timeouts().cold_start_ms)
             .map_err(|e| DegradeReason::HandshakeFailed(e.to_string()))?;
 
         if let Some(reported) = parse_health_version(&chunk.stdout) {
@@ -602,6 +619,7 @@ pub fn stop(handle: &mut EngineHandle) -> Result<(), DegradeReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
     use std::collections::HashSet;
 
     // ---- health state machine (≥4 cases) ----
@@ -694,6 +712,22 @@ mod tests {
     fn default_cold_start_budget_meets_the_two_second_target() {
         assert_eq!(DEFAULT_TIMEOUTS.cold_start_ms, 2_000);
         assert!(DEFAULT_TIMEOUTS.request_ms >= DEFAULT_TIMEOUTS.cold_start_ms);
+    }
+
+    #[test]
+    fn the_timeouts_come_from_the_engine_settings() {
+        // The Engine page owns both rows; the chain reads them per use, so a
+        // stored value lands on the next handshake / request.
+        let host = MockHost::install();
+        host.set_setting("engine.startupTimeoutMs", "30000");
+        host.set_setting("engine.requestTimeoutMs", "60000");
+        let configured = timeouts();
+        assert_eq!(configured.cold_start_ms, 30_000);
+        assert_eq!(configured.request_ms, 60_000);
+        // The accessor's clamp still applies: an unusable value cannot make the
+        // chain give up in a millisecond or wait forever.
+        host.set_setting("engine.startupTimeoutMs", "1");
+        assert_eq!(timeouts().cold_start_ms, 500);
     }
 
     // ---- path candidates ----
