@@ -81,3 +81,21 @@
 | --- | --- | --- |
 | 实体注解注入（Wrapper 预览） | 变通可做 | 读到实体 `@TableLogic` 时给查询 / 删除追加逻辑删除条件（联表 SELECT 的副表进 ON），读到 `@Version` 时给联表 UPDATE 加 SET 自增与 WHERE 版本条件；值取设置项，不读注解的 `value`/`delval`，不读工程 yml。原版对应「模拟 MP 拦截器」，本仓此前只做了 XML 路径的设置项版本 |
 
+## 7 「与原版一致」的例外（2026-12-01 复核更正）
+
+此前若干处把注解来源写成「与原版一致」。逐条核过之后只有直写形态一致，**provider 形态不一致**，
+所以结论要更正，不要再用「Provider 一致」这种说法：
+
+- **`@*Provider`（`@SelectProvider` / `@InsertProvider` / `@UpdateProvider` / `@DeleteProvider`）**
+  本仓**未实现**。原版 `AnnotationSqlPreviewService` 会把 provider 的 `type` + `method` 解析到方法体里，
+  再按 L1 口径做常量折叠，最终拼出 SQL；本仓是纯文本抽取器（`src/core/annotation.rs` 开头即写明
+  provider 注解 out of scope），没有 PSI、也不执行用户代码，因此 provider 形态只能判 `unresolved`
+  并给出原因，不出 SQL。对应主计划的 **C-11**（`@*Provider` L1 常量折叠）与 **C-12**（`@Lang`
+  非默认驱动提示），两条都还是缺口。
+- **直写注解 SQL 一致**：`@Select` / `@Insert` / `@Update` / `@Delete` 的字符串或 `<script>` 体，
+  照原版语义渲染（`${}` / `#{}` 与 mapper 文本同口径），这一档没打折。
+- **另有 `@Lang` 未识别**：写了自定义 `languageDriver` 的注解按默认 XML 语义渲染，不提示驱动不同。
+
+登记位置：差距与成本见 `docs/开发计划/20261201-2207-T-原版功能对齐与隐藏缺陷清账-开发计划.md`
+§4.3 的 C-11/C-12；本文件第 2 节 A5 组的条数不变（仍是 9 条），变的是「注解 SQL」这一条的完成度。
+

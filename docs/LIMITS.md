@@ -42,7 +42,8 @@
 
 22. ~~**本版还没有插件模态对话框**~~ → **已支持（2026-11-27，插件 API 1.18）**：原版「SQL 预览」
     从 gutter 图标/`Alt+Shift+Q` 弹出 `SqlPreviewDialog`（模态窗），本版现在也是模态弹窗
-    （`sqlv-preview`，`[[contributes.dialogs]]`，900×640，Esc／关闭按钮／尺寸记忆由 IDE 负责），
+    （`sqlv-preview`，`[[contributes.dialogs]]`，900×600——尺寸以 `plugin.toml` 的
+    `width`/`height` 为准，2026-12-01 复核改正过此处；Esc／关闭按钮／尺寸记忆由 IDE 负责），
     渲染链与原版一致。页签形态仍可选：设置 `SQL Preview › Open preview in` 选 `tab` 即回到
     `SQL 日志` 工具窗第 5 页签（`SQL 预览`），工具窗里的「在弹框中打开」也能随时弹出当前语句。
     关掉弹窗再打开保留上次的输入与结果（清掉的只是「待打开/待改写输入框」这类瞬态标记）。
@@ -231,3 +232,34 @@
    字面量内部、`--` / `#` 行注释与 `/* … */` 块注释内部的空行原样保留，非空白字符的内容与
    顺序不变。多余空白对数据库没有意义，预览、复制、导出的 SQL 与真机执行语义等价；但把预览
    结果当文本做 diff 时，这些空行两边都不会出现。
+25. **同时只能挂一个目标应用，日志缓冲不按工程隔离**（2026-12-01 登记，计划 D-05）：捕获侧只有一个
+   会话（`src/capture/bridge.rs` 的单个 `Session` + `OnceLock`），`capture-start` 一次只连一个
+   agent，第二个工程要连就得先停掉第一个；日志面板的缓冲也不带工程键（`src/views/log_panel/state.rs`
+   单个 `Store`），所以在同一个 IDE 里切换工程时看到的是同一份流，不是「每工程一份」。
+   替代做法：一次盯一个应用，换应用先 `capture-stop`；需要真并行时开第二个 IDE 窗口（各挂一个工程）。
+26. **GBK 日志读成乱码**（2026-12-01 登记，计划 D-10）：文件通道只按 UTF-8 切行
+   （`src/capture/file_tail.rs` 的“分段永远落在行边界、不切断 UTF-8 字符”这条不变量就是这么来的），
+   中文 Windows 上 `-Dfile.encoding=GBK` 导出的控制台日志会被替换成 U+FFFD 或整行读不出，
+   `Parameters:` 段的中文参数尤其明显。原版 IntelliJ 版也只在 `Charset.defaultCharset()` 上「碰巧能用」，
+   没有专门的编码协商。替代做法：重跑一次加 `-Dfile.encoding=UTF-8`（或 `-Dsun.stdout.encoding=UTF-8`）
+   再导出；或把日志文本直接粘进「日志转 SQL」页签——那条通道收的是插件消息里的字符串，
+   不经文件解码。
+27. **`@类@常量` 静态引用不支持**（2026-12-01 登记，C-05）：OGNL 里 `@c.e.Const@FIELD` 这种静态引用
+   在 `src/core/xml/ognl.rs` 遇到 `@` 就判 unsupported（`static references (@Class@field / @Class@method)
+   are not supported`）。出现在 `test` 里时当前实现把整条判 `unresolved`（不出 SQL；计划决策 1 落地后
+   改为 fail-open：出 SQL + `partial` + 告警行）；出现在 `${}` / `<bind>` 值槽时一律不出 SQL，
+   因为那两处直接改 SQL 文本，猜错会产出伪 SQL。替代做法：把常量写成字面量，或先用 `<bind>`
+   赋一个字面量再引用。
+28. **增强捕获、脱敏、栈帧数等 6 项设置暂不单独生效**（2026-12-01 登记，计划 D-07）：
+   `log.enhancedCapture`、`log.stackMaxFrames`、`log.sourceFrameSkipPrefixes`、
+   `log.sourceFrameBizJarPrefixes`、`log.desensitize`、`log.displayMask` 都声明在 SQL 日志设置页，
+   但捕获行为实际由 `capture-start` 与 manifest 的 `javaAgents.args`（`plugin.toml` 里
+   `args = "port=17890,stackFrames=24"`）直接决定——改设置页的值暂时不改变捕获与展示结果。
+   要改栈帧数就改 agent 参数并重启目标 JVM；要脱敏请先用 MCP 之外的通道处理，或等这 6 项接线
+   （计划 §五 S-25 与 W3 波次）。设置页这些项的描述已按「仅存储」口径改过，不再承诺行为。
+29. **ShardingSphere 日志族未实现**（2026-12-01 登记，计划 D-09）：本仓的日志解析只认四族
+   MyBatis / p6spy / Hibernate / JdbcTemplate（`src/core/log/mod.rs` 的模块注释就是这么写的），
+   ShardingSphere 的 `Logic SQL:` / `Actual SQL:` 双段形态没有解析器；而 SQL 日志设置页里
+   `log.shardingSphereEnabled` 这个开关仍然在。开了它不会有任何变化——那段日志会被当成未识别行，
+   面板显示为 `unparsed`。替代做法：先把 `Logic SQL:` / `Actual SQL:` 任一段单独粘进
+   「日志转 SQL」页签（单段形态能当普通 SQL 还原），或直接 `sqlv_render_sql` 渲染语句文本。

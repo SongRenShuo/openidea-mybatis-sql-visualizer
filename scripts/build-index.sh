@@ -46,7 +46,7 @@ toml_top_level() {
 }
 
 command -v openidea-plugin >/dev/null 2>&1 ||
-  die "openidea-plugin not found on PATH — install the 0.1.51 CLI (see scripts/README.md)."
+  die "openidea-plugin not found on PATH — install the 0.1.56 CLI (see scripts/README.md)."
 
 [[ -n "${MPSV_KEY_FILE:-}" ]] || die "MPSV_KEY_FILE is not set.
   With a key the index registers the publisher; without one the CLI only lists
