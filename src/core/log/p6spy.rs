@@ -7,6 +7,11 @@
 //!
 //! - `1723456789012|123|statement|select * from t where id = 1`
 //! - `#1723456789012 | elapsed 5 ms | exec | INSERT INTO ...`
+//! - `2026-12-01 10:00:00.123 | took 5ms | statement | connection 0 | select *
+//!   from t where id = ? | select * from t where id = 1 |` — the real p6spy
+//!   row, whose 4th field is the JDBC connection (`connection 0`, no space in
+//!   older releases). The connection field is skipped so `raw_sql` is the SQL
+//!   form and the field after it is the effective SQL with values.
 //! - `... | statement | SELECT ... | SELECT ... |` (the 5th field is the
 //!   effective SQL with values, used as the restored form)
 //!
@@ -63,7 +68,19 @@ pub(crate) fn feed(line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> boo
         return true;
     }
 
-    let raw = fields.get(index + 1).map(|s| s.trim()).unwrap_or("");
+    // Real p6spy rows put the JDBC connection between the category and the
+    // SQL: `… | statement | connection 0 | select … | select … |`. Skipping it
+    // keeps `raw_sql` on the SQL field instead of on `connection 0`.
+    let mut sql_index = index + 1;
+    if fields
+        .get(sql_index)
+        .map(|field| is_connection_field(field))
+        .unwrap_or(false)
+    {
+        sql_index += 1;
+    }
+
+    let raw = fields.get(sql_index).map(|s| s.trim()).unwrap_or("");
     if raw.is_empty() {
         if let Some(duration) = duration {
             emitter.notice_duration(line_no, duration);
@@ -71,7 +88,7 @@ pub(crate) fn feed(line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> boo
         return true;
     }
     let effective = fields
-        .get(index + 2)
+        .get(sql_index + 1)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty() && starts_with_sql_keyword(s));
 
@@ -111,6 +128,21 @@ pub(crate) fn feed(line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> boo
         thread: emitter.current_thread(),
     });
     true
+}
+
+/// True for p6spy's connection field: `connection 0` / `connection0` /
+/// `Connection 12`, case-insensitive, nothing but digits after the label.
+fn is_connection_field(field: &str) -> bool {
+    let field = field.trim();
+    let rest = match field
+        .get(..10)
+        .filter(|head| head.eq_ignore_ascii_case("connection"))
+    {
+        Some(_) => &field[10..],
+        None => return false,
+    };
+    let digits = rest.trim_start();
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn category_index(fields: &[&str]) -> Option<(usize, Category)> {
@@ -209,6 +241,72 @@ mod tests {
         assert_eq!(entries[0].duration_ms, Some(5.0));
         assert_eq!(entries[0].class, super::super::model::EntryClass::Insert);
         assert_eq!(entries[0].confidence, Confidence::Partial);
+    }
+
+    /// M-1: the real p6spy row carries the JDBC connection between the
+    /// category and the SQL. Reading `fields[index + 1]` blindly made the
+    /// connection text the `raw_sql`, so `class` degraded to `other`.
+    #[test]
+    fn connection_field_is_skipped_before_the_sql() {
+        let entries = parse(
+            "2026-12-01 10:00:00.123 | took 5ms | statement | connection 0| SELECT * FROM sys_user WHERE id = ? | SELECT * FROM sys_user WHERE id = 1 |",
+            &ParseOptions::default(),
+        )
+        .entries;
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.family, Family::P6Spy);
+        assert_eq!(entry.raw_sql, "SELECT * FROM sys_user WHERE id = ?");
+        assert_eq!(entry.sql, "SELECT * FROM sys_user WHERE id = 1");
+        assert_eq!(entry.class, super::super::model::EntryClass::Select);
+        assert_eq!(entry.confidence, Confidence::Exact);
+        assert_eq!(entry.duration_ms, Some(5.0));
+    }
+
+    #[test]
+    fn connection_field_without_a_space_and_in_upper_case_is_recognised() {
+        for field in ["connection0", "Connection 12", "CONNECTION  3"] {
+            let line = format!("1723456789012|7|statement|{field}|select * from t where id = 1");
+            let entries = parse(&line, &ParseOptions::default()).entries;
+            assert_eq!(entries.len(), 1, "{field}");
+            assert_eq!(
+                entries[0].raw_sql, "select * from t where id = 1",
+                "{field}: raw_sql must be the SQL, not the connection"
+            );
+            assert_eq!(
+                entries[0].class,
+                super::super::model::EntryClass::Select,
+                "{field}"
+            );
+        }
+    }
+
+    /// The connection field may be the last one (`statement | connection 0 |`):
+    /// there is no SQL, so the row only contributes its duration.
+    #[test]
+    fn connection_field_without_sql_only_contributes_duration() {
+        let analysis = parse(
+            "1723456789012|123|statement|connection 0|\n1723456789013|7|result|",
+            &ParseOptions::default(),
+        );
+        assert!(analysis.entries.is_empty(), "{:?}", analysis.entries);
+        assert!(
+            analysis.unparsed_lines.is_empty(),
+            "both rows are recognised p6spy rows, so neither is unparsed: {:?}",
+            analysis.unparsed_lines
+        );
+    }
+
+    /// SQL that merely starts with `connection` is not a connection field.
+    #[test]
+    fn sql_starting_with_the_word_connection_is_kept() {
+        let entries = parse(
+            "1723456789012|7|statement|connection_id = 3|select 1",
+            &ParseOptions::default(),
+        )
+        .entries;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].raw_sql, "connection_id = 3");
     }
 
     #[test]

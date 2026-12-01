@@ -10,7 +10,7 @@
 //! - `sql = SELECT ... , parameters = {a=1, b=x}` (NamedParameterJdbcTemplate)
 
 use super::model::{Confidence, Family, message_keys};
-use super::params::{Param, parse_jdbc_setting, parse_named_map, render_param, render_untyped};
+use super::params::{Param, parse_jdbc_setting, parse_named_map, render_params, render_untyped};
 use super::parser::{Emitter, PendingEntry, cap_sql};
 use super::restore::restore;
 use super::text::{classify, find_ci};
@@ -265,7 +265,11 @@ impl JdbcState {
             confidence = Confidence::Partial;
             message_keys.push(message_keys::ENTRY_PARAMS_UNUSED.to_string());
         }
-        let rendered = params.iter().map(render_param).collect();
+        let (rendered, param_note) = render_params(&params);
+        if let Some(key) = param_note {
+            confidence = Confidence::Partial;
+            message_keys.push(key.to_string());
+        }
         emitter.emit(PendingEntry {
             family: Family::JdbcTemplate,
             line_no: self.pending_line_no,

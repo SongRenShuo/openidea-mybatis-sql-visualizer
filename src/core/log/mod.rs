@@ -33,7 +33,7 @@ mod params;
 mod parser;
 mod restore;
 mod source;
-mod text;
+pub(crate) mod text;
 mod timestamp;
 
 #[cfg(test)]

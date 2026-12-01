@@ -35,6 +35,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::core::dialect::Dialect;
+use crate::core::log::text::{is_date_shape, is_timestamp_shape, normalize_timestamp};
 
 /// Result confidence. `unresolved` exists for API symmetry; `bind` never
 /// emits it (it always returns some SQL, possibly degraded to `partial`).
@@ -405,7 +406,7 @@ fn render_temporal(v: &Value, kind: TemporalKind, ctx: &mut Ctx) -> (SqlLiteral,
 
     // Decide whether the text is a pure date or a timestamp shape.
     let is_date = is_date_shape(&raw);
-    let is_ts = is_ts_shape(&raw);
+    let is_ts = is_timestamp_shape(&raw);
 
     if !ansi {
         // SQL Server / SQLite: ANSI typed literal unsupported → quoted string.
@@ -425,7 +426,7 @@ fn render_temporal(v: &Value, kind: TemporalKind, ctx: &mut Ctx) -> (SqlLiteral,
             if is_date {
                 (SqlLiteral::Date(raw.clone()), format!("DATE '{raw}'"))
             } else if is_ts {
-                let norm = normalize_ts(&raw);
+                let norm = normalize_timestamp(&raw);
                 (
                     SqlLiteral::Timestamp(norm.clone()),
                     format!("TIMESTAMP '{norm}'"),
@@ -437,7 +438,7 @@ fn render_temporal(v: &Value, kind: TemporalKind, ctx: &mut Ctx) -> (SqlLiteral,
         }
         TemporalKind::Timestamp => {
             if is_ts {
-                let norm = normalize_ts(&raw);
+                let norm = normalize_timestamp(&raw);
                 (
                     SqlLiteral::Timestamp(norm.clone()),
                     format!("TIMESTAMP '{norm}'"),
@@ -551,68 +552,11 @@ fn is_numeric(s: &str) -> bool {
     digits > 0
 }
 
-fn is_date_shape(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b[4] == b'-'
-        && b[7] == b'-'
-        && b[..4].iter().all(|c| c.is_ascii_digit())
-        && b[5..7].iter().all(|c| c.is_ascii_digit())
-        && b[8..10].iter().all(|c| c.is_ascii_digit())
-}
-
-fn is_ts_shape(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() < 16 {
-        return false;
-    }
-    if !is_date_shape(&s[..10]) {
-        return false;
-    }
-    if b[10] != b' ' && b[10] != b'T' {
-        return false;
-    }
-    if !(b[11].is_ascii_digit()
-        && b[12].is_ascii_digit()
-        && b[13] == b':'
-        && b[14].is_ascii_digit()
-        && b[15].is_ascii_digit())
-    {
-        return false;
-    }
-    let mut i = 16;
-    if i + 2 < b.len() && b[i] == b':' {
-        if !(b[i + 1].is_ascii_digit() && b[i + 2].is_ascii_digit()) {
-            return false;
-        }
-        i += 3;
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            let start = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i == start || i - start > 9 {
-                return false;
-            }
-        }
-    }
-    i == b.len()
-}
-
-/// Normalise an ISO timestamp: `T` → space, add `:00` seconds if omitted.
-fn normalize_ts(s: &str) -> String {
-    let mut out = if s.len() > 10 && s.as_bytes()[10] == b'T' {
-        format!("{} {}", &s[..10], &s[11..])
-    } else {
-        s.to_string()
-    };
-    // `yyyy-MM-dd HH:mm` (16 chars, no seconds) → append ":00".
-    if out.len() == 16 && is_ts_shape(&out) {
-        out.push_str(":00");
-    }
-    out
-}
+// `is_date_shape` / `is_timestamp_shape` / `normalize_timestamp` live in
+// `core::log::text` and are shared with the log parameter renderer: the two
+// renderers used to carry byte-identical copies, and both copies sliced
+// `&text[..10]` without a char-boundary check (non-ASCII input aborted the
+// wasm instance).
 
 #[cfg(test)]
 mod tests;

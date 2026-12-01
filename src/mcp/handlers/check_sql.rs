@@ -15,7 +15,8 @@
 //!
 //! The historical payload fields keep their meaning; a multi-statement input
 //! adds `statements` (per-statement summary) and `evidence` (which statements
-//! triggered each verdict). Performance findings come from the same core
+//! triggered each verdict), and each finding carries `count` plus the
+//! `statements` that produced it. Performance findings come from the same core
 //! module, so rule ids and message keys match the rest of the plugin.
 
 use serde::Deserialize;
@@ -23,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::core::log::EntryClass;
 use crate::core::perf::dialect::profile;
-use crate::core::perf::{Finding, SqlCheck, check};
+use crate::core::perf::{SqlCheck, check};
 use crate::mcp::contract::{invalid, parse_args, success};
 
 #[derive(Debug, Deserialize)]
@@ -118,30 +119,44 @@ fn check_entries(report: &SqlCheck) -> Vec<Value> {
     checks
 }
 
-/// Findings for the payload: a single statement keeps every hit in rule order
-/// (historical payload); several statements collapse to one entry per
-/// `rule_id` so a rule that fires in each statement is not repeated.
-fn findings_payload(report: &SqlCheck) -> Vec<Finding> {
+/// Findings for the payload.
+///
+/// A single statement keeps the historical shape: every raw hit, in rule order,
+/// with its byte `range` and structured `detail`.
+///
+/// Several statements reuse `SqlCheck::findings`, which is already merged by
+/// `rule_id`, and add back the evidence the collapse used to drop: `count` (how
+/// many hits in total) and `statements` (1-based indexes of the statements that
+/// hit). Without them a rule that fired three times was indistinguishable from
+/// one that fired once.
+fn findings_payload(report: &SqlCheck) -> Vec<Value> {
     if !report.is_multi_statement() {
         return report
             .statements
             .first()
-            .map_or_else(Vec::new, |statement| statement.findings.clone());
+            .map_or_else(Vec::new, |statement| {
+                statement
+                    .findings
+                    .iter()
+                    .map(|finding| serde_json::to_value(finding).unwrap_or(Value::Null))
+                    .collect()
+            });
     }
-    let mut seen: Vec<&str> = Vec::new();
-    let mut out: Vec<Finding> = Vec::new();
-    for finding in report
-        .statements
+    report
+        .findings
         .iter()
-        .flat_map(|statement| statement.findings.iter())
-    {
-        if seen.contains(&finding.rule_id.as_str()) {
-            continue;
-        }
-        seen.push(&finding.rule_id);
-        out.push(finding.clone());
-    }
-    out
+        .map(|summary| {
+            json!({
+                "rule_id": summary.rule_id,
+                "message_key": summary.message_key,
+                "severity": summary.severity,
+                "range": summary.range,
+                "detail": summary.detail,
+                "count": summary.count,
+                "statements": summary.statements,
+            })
+        })
+        .collect()
 }
 
 fn statement_keyword(report: &SqlCheck, index: usize) -> &str {
@@ -157,5 +172,86 @@ fn class_name(class: EntryClass) -> &'static str {
         EntryClass::Insert | EntryClass::Update | EntryClass::Delete => "DML",
         EntryClass::Ddl => "DDL",
         EntryClass::Other | EntryClass::Error => "UNKNOWN",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(arguments: Value) -> Value {
+        let raw = run(&arguments.to_string());
+        serde_json::from_str(&raw).expect("handler must answer with JSON")
+    }
+
+    fn finding<'a>(data: &'a Value, rule_id: &str) -> &'a Value {
+        data["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .find(|finding| finding["rule_id"] == rule_id)
+            .unwrap_or_else(|| panic!("finding {rule_id} missing: {data}"))
+    }
+
+    /// M-5: the historical single-statement payload is untouched — raw hits in
+    /// rule order, no merge fields.
+    #[test]
+    fn single_statement_findings_keep_their_historical_shape() {
+        let response = call(json!({ "sql": "UPDATE user SET name = 'x'" }));
+        assert_eq!(response["ok"], true);
+        let findings = response["data"]["findings"].as_array().expect("findings");
+        assert!(!findings.is_empty());
+        for finding in findings {
+            assert!(
+                finding.get("count").is_none() && finding.get("statements").is_none(),
+                "single-statement findings stay unmerged: {finding}"
+            );
+            assert!(finding.get("rule_id").is_some());
+            assert!(finding.get("message_key").is_some());
+            assert!(finding.get("severity").is_some());
+            assert!(finding.get("detail").is_some());
+        }
+        assert_eq!(findings[0]["rule_id"], "missing_where");
+    }
+
+    /// M-5: a multi-statement input used to collapse by `rule_id` and lose how
+    /// often the rule fired and where.
+    #[test]
+    fn multi_statement_findings_report_count_and_statements() {
+        let response = call(json!({
+            "sql": "DELETE FROM users;\nDELETE FROM orders WHERE id = 1;\nUPDATE users SET name = 'x';"
+        }));
+        let data = &response["data"];
+        assert_eq!(data["statements"].as_array().map(Vec::len), Some(3));
+
+        let missing_where = finding(data, "missing_where");
+        assert_eq!(missing_where["count"], 2, "two statements had no WHERE");
+        assert_eq!(missing_where["statements"], json!([1, 3]));
+        assert!(missing_where["message_key"].is_string());
+        assert!(missing_where["severity"].is_string());
+        assert!(missing_where.get("range").is_some(), "range stays reported");
+
+        // Rules are still reported once each, in first-hit order.
+        let rules: Vec<&str> = data["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .map(|finding| finding["rule_id"].as_str().expect("rule id"))
+            .collect();
+        let mut unique = rules.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(rules.len(), unique.len(), "findings must not repeat a rule");
+    }
+
+    /// A rule that fires in every statement of a longer text keeps counting.
+    #[test]
+    fn a_rule_hitting_every_statement_keeps_the_full_count() {
+        let response = call(json!({
+            "sql": "DELETE FROM a;\nDELETE FROM b;\nDELETE FROM c;"
+        }));
+        let missing_where = finding(&response["data"], "missing_where");
+        assert_eq!(missing_where["count"], 3);
+        assert_eq!(missing_where["statements"], json!([1, 2, 3]));
     }
 }

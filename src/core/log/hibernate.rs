@@ -25,7 +25,7 @@
 //!   (unprefixed) line: only the bare-row rule sees that SQL.
 
 use super::model::{Confidence, Family, ParseOptions, message_keys};
-use super::params::{Param, parse_binding_with, render_param};
+use super::params::{Param, parse_binding_with, render_params};
 use super::parser::{Emitter, PendingEntry, cap_sql, is_continuation_candidate};
 use super::restore::restore;
 use super::text::{
@@ -260,7 +260,11 @@ impl HibernateState {
             message_keys.push(message_keys::ENTRY_PARAMS_UNUSED.to_string());
         }
 
-        let rendered = params.iter().map(render_param).collect();
+        let (rendered, param_note) = render_params(&params);
+        if let Some(key) = param_note {
+            confidence = Confidence::Partial;
+            message_keys.push(key.to_string());
+        }
         emitter.emit(PendingEntry {
             family: Family::Hibernate,
             line_no: self.first_line_no,

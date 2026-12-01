@@ -267,4 +267,9 @@ pub mod message_keys {
     pub const UNPARSED_ORPHAN_PREPARING: &str = "log.unparsed.orphan_preparing";
     pub const UNPARSED_UNRECOGNIZED_SQL: &str = "log.unparsed.unrecognized_sql";
     pub const UNPARSED_SQL_TOO_LONG: &str = "log.unparsed.sql_too_long";
+
+    /// A value declared `Date` / `Timestamp` that is not in a date shape.
+    /// Shared with `core::params` on purpose: the same value must not carry two
+    /// different confidences depending on which path rendered it.
+    pub const PARAMS_UNKNOWN_DATE: &str = "params.unknown_date";
 }
