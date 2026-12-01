@@ -898,9 +898,10 @@ fn intercept_config() -> InterceptConfig {
         logic_delete,
         tenant,
         pagination,
-        // An empty prefix is "off", not "prefix everything with nothing".
-        table_prefix: Some(settings::string_setting("preview.tablePrefix"))
-            .filter(|prefix| !prefix.trim().is_empty()),
+        // `table.prefix` is the single source of truth (the old
+        // `preview.tablePrefix` duplicate was removed in P13); the helper
+        // already maps an empty prefix to "off".
+        table_prefix: settings::table_prefix(),
     }
 }
 
@@ -4417,7 +4418,7 @@ mod tests {
         // Product rule: a table position found by a text heuristic is never
         // `exact`, so the render says `partial` and the reason says why.
         let (host, _guard) = test_host();
-        host.set_setting("preview.tablePrefix", "\"sys_\"");
+        host.set_setting("table.prefix", "\"sys_\"");
         send(json!({
             "op": "preview-render",
             "text": "<mapper namespace=\"a\"><select id=\"s\">SELECT u.id FROM user u JOIN dept d ON d.id = u.dept_id WHERE u.id = #{id}</select></mapper>",
