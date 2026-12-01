@@ -24,6 +24,7 @@
 //!   column); it becomes `analyze::flag::condition_flag` once that module
 //!   lands.
 
+use super::flag::{FlagKind, FlagOwner, condition_flag};
 use super::wrapper::{
     Condition, Connector, Ctx, EntityColumns, Op, Value, push_key, render_column_name,
     render_value, resolve_column, split_args, string_literal,
@@ -90,6 +91,80 @@ pub(super) fn in_sql(name: &str, args: &[String], connector: Connector, ctx: &mu
         values: params,
         flag: None,
         flag_source: None,
+    })
+}
+
+/// `eqSql` / `gtSql` / `geSql` / `ltSql` / `leSql` — `col op (fragment)`.
+///
+/// Reference: `QueryWrapperParser.compareSql`, MP's own
+/// `AbstractWrapper.eqSql` (`appendSqlSegments(column, EQ, () -> "(" + sql + ")")`).
+/// The right side is caller-written SQL — a literal (`eqSql("id", "1")` renders
+/// `id = (1)`) or a whole sub-select (`eqSql("id", "select max(id) from t")`).
+/// The result is `Partial` for the same reason `inSql` is: what the fragment
+/// returns is a runtime fact this renderer cannot see, so the statement is an
+/// honest outline rather than a claim of `Exact`.
+///
+/// The conditional form `eqSql(cond, col, fragment)` keeps the flag on the
+/// node, so a `false` prefix still shows up as a switched-off row instead of
+/// disappearing (`parse_leaf`'s rule, shared through [`crate::analyze::flag`]).
+pub(super) fn compare_sql(
+    name: &str,
+    args: &[String],
+    connector: Connector,
+    ctx: &mut Ctx,
+) -> Outcome {
+    let operator = match name {
+        "eqSql" => "=",
+        "gtSql" => ">",
+        "geSql" => ">=",
+        "ltSql" => "<",
+        _ => "<=",
+    };
+    // Arity is the guard, exactly as in `parse_leaf`: two arguments are the
+    // plain shape, a third makes the first one a condition prefix.
+    let mut rest: &[String] = args;
+    let mut flag = None;
+    let mut flag_source = None;
+    if rest.len() > 2
+        && let Some(kind) = rest
+            .first()
+            .and_then(|arg| condition_flag(arg, FlagOwner::Condition))
+    {
+        if kind == FlagKind::Runtime {
+            ctx.partial = true;
+            push_key(ctx, "wrapper.condition_runtime");
+            ctx.notes.push(format!(
+                "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
+                rest[0].trim()
+            ));
+        }
+        flag = Some(kind);
+        flag_source = Some(rest[0].trim().to_string());
+        rest = &rest[1..];
+    }
+    // Two lookups, one after the other: both need `ctx`.
+    let column = rest.first().and_then(|raw| resolve_column(raw, ctx));
+    let fragment = rest
+        .get(1)
+        .and_then(|raw| fragment_with_params(raw, Some(ctx)));
+    let Some((column, (fragment, params))) = column.zip(fragment) else {
+        ctx.unresolved = true;
+        push_key(ctx, "wrapper.unknown_field");
+        ctx.notes.push(format!(
+            "`.{name}` needs a mapped column and a string fragment"
+        ));
+        return Outcome::Failed;
+    };
+    ctx.partial = true;
+    push_key(ctx, "wrapper.raw_fragment");
+    let col = render_column_name(&column, ctx.dialect);
+    Outcome::Node(Condition {
+        connector,
+        op: Op::Raw,
+        column: format!("{col} {operator} ({fragment})"),
+        values: params,
+        flag,
+        flag_source,
     })
 }
 

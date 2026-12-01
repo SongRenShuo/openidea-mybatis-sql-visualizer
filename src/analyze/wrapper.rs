@@ -292,6 +292,19 @@ pub struct OrderBy {
     pub desc: bool,
 }
 
+/// One `union` / `unionAll` clause (MPJ's official API): the sub-select
+/// rendered single-line plus the parameter sources its own `?`s stand for, in
+/// SQL order. Rendered after every other clause, the reference's
+/// `SqlGenerator` order (`ORDER BY` → `LIMIT` → `UNION` → `comment`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnionClause {
+    /// `UNION ALL` when true, `UNION` otherwise.
+    pub all: bool,
+    pub sql: String,
+    /// The `#name` of every `?` in `sql`, in the order the SQL has them.
+    pub params: Vec<String>,
+}
+
 /// The structured wrapper chain (before rendering).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WrapperChain {
@@ -300,7 +313,25 @@ pub struct WrapperChain {
     pub conditions: Vec<CondNode>,
     pub order_by: Vec<OrderBy>,
     pub limit: Option<u64>,
+    /// `limit(<runtime expression>)`: the row count only exists at runtime, so
+    /// the clause renders `LIMIT ?` (the dialect's own shape, with the number
+    /// left open) and the expression becomes a parameter row. `None` when the
+    /// chain's limit is a literal (then [`limit`] holds it) or absent.
+    ///
+    /// [`limit`]: WrapperChain::limit
+    pub limit_param: Option<String>,
     pub last: Option<String>,
+    /// Parameter sources the `last("… ? …")` tail carries, in SQL order. MP's
+    /// `last` is a raw tail with no binding, so a hand-written `?` there has no
+    /// value of its own; registering it keeps the preview's parameter rows
+    /// lined up with the statement instead of silently dropping a placeholder.
+    pub last_params: Vec<String>,
+    /// `union` / `unionAll` clauses, in call order.
+    pub unions: Vec<UnionClause>,
+    /// The chain-level logic-delete switches (`disableLogicDel()` and the other
+    /// five MPJ methods). They override what [`inject::plan`] injects; the
+    /// defaults inject both the main table's condition and the joined ones'.
+    pub logic_del: inject::LogicDeleteState,
     /// Methods seen but not rendered (each also raises a `message_key`).
     pub unsupported: Vec<String>,
     /// MPJ join clauses, in call order.
@@ -894,6 +925,15 @@ fn render_inner(
         Value::Param(source) => Some(source.clone()),
         _ => None,
     }));
+    // LIMIT → UNION → `last`: the render order of `render_clauses`, and the
+    // order of the `?`s their own clauses carry.
+    if let Some(source) = &chain.limit_param {
+        params.push(source.clone());
+    }
+    for union in &chain.unions {
+        params.extend(union.params.iter().cloned());
+    }
+    params.extend(chain.last_params.iter().cloned());
     ctx.notes.extend(injection.notes.iter().cloned());
     WrapperOutput {
         confidence,
@@ -1194,6 +1234,23 @@ fn parse_calls(
             // no-op here; the join-delete's `delete(X.class, …)` names the
             // tables to delete.
             "lambdaQuery" | "query" | "lambdaUpdate" | "update" | "lambda" => {}
+            // Marker methods with no SQL of their own: `stringQuery()` and
+            // `lambda()` convert between the two wrapper dialects,
+            // `pageByMain()` only steers the paging COUNT towards the main
+            // table, and MPJ's `fill(...)` fills result objects after the
+            // query. None of them changes the statement, and none of them is a
+            // custom method of the reader — recording them as "unsupported"
+            // would report a defect that is not there.
+            "stringQuery" | "pageByMain" | "fill" => {}
+            // The chain-level logic-delete switches (MPJ's official six
+            // methods). They decide what `inject::plan` appends; the last call
+            // of each pair wins, exactly as the runtime evaluates them.
+            "disableLogicDel" => chain.logic_del.main_active = false,
+            "enableLogicDel" => chain.logic_del.main_active = true,
+            "disableSubLogicDel" => chain.logic_del.sub_active = false,
+            "enableSubLogicDel" => chain.logic_del.sub_active = true,
+            "logicDelToOn" => chain.logic_del.sub_to_where = false,
+            "logicDelToWhere" => chain.logic_del.sub_to_where = true,
             "delete" if !ctx.mpj || call.args.is_empty() => {}
             name @ ("delete" | "deleteAll") if ctx.mpj => {
                 parse_delete_call(name, &call.args, chain)
@@ -1350,11 +1407,22 @@ fn parse_calls(
             }
             name if is_join_method(name) => parse_join(name, &call.args, chain, ctx),
             name @ ("selectAll" | "select" | "selectAs" | "selectIgnore" | "selectCount"
-            | "selectSum" | "selectMax" | "selectMin" | "selectAvg") => {
+            | "selectSum" | "selectMax" | "selectMin" | "selectAvg" | "selectLen") => {
                 parse_select(name, &call.args, ctx, chain)
             }
+            // MPJ's `selectAsClass(源类, 目标类)`: the two entities' common
+            // field names become the SELECT list (`t.col AS field`).
+            "selectAsClass" if ctx.mpj => parse_select_as_class(&call.args, ctx, chain),
+            // MPJ's `selectFilter(类, 谓词)`: the entity's columns filtered by a
+            // statically readable whitelist / blacklist predicate.
+            "selectFilter" if ctx.mpj => parse_select_filter(&call.args, ctx, chain),
             "selectFunc" => parse_select_func(&call.args, ctx, chain),
             "selectSub" if ctx.mpj => parse_select_sub(&call.args, ctx, chain),
+            // `union(SubClass.class, w -> …)` / `unionAll(…)`: the sub-select
+            // appended after the main statement.
+            name @ ("union" | "unionAll") if ctx.mpj => {
+                parse_union(name == "unionAll", &call.args, ctx, chain)
+            }
             // `selectCollection` builds its sub-select join after the whole chain
             // is read (it reuses the same-child-class `leftJoin`'s ON conditions,
             // which may be declared later), so the call is recorded and applied
@@ -1470,22 +1538,105 @@ fn parse_calls(
                     chain.unsupported.push("comment".to_string());
                 }
             },
-            "limit" => match call.args.first().and_then(|a| parse_u64(a)) {
-                Some(n) => chain.limit = Some(n),
-                None => {
+            // `limit(n)`: a literal row count renders the dialect's own clause;
+            // a runtime expression (`limit(pageSize)`) renders the same clause
+            // with the count left as `?`, and the expression becomes a
+            // parameter row — dropping it would change how many rows come back,
+            // which no `Partial` can paper over honestly.
+            "limit" => {
+                // `UPDATE … LIMIT` / `DELETE … LIMIT` exist only in dialects
+                // whose `supports_delete_limit` bit is set (the MySQL family).
+                // Any other dialect gets no tail at all, and the chain says so
+                // rather than dropping the caller's limit silently.
+                //
+                // 待合并 L4 的 `append_row_limit` / `supports_update_limit`：the
+                // UPDATE arm borrows the DELETE bit until the dialect lane adds
+                // its own `supports_update_limit`, and the row-limit tail moves
+                // to the shared `append_row_limit` helper at the same time.
+                let write_tail = chain.kind == WrapperKind::Delete
+                    || (chain.kind == WrapperKind::Update && ctx.mpj);
+                if write_tail && !ctx.dialect.capabilities.supports_delete_limit {
                     ctx.partial = true;
-                    push_key(ctx, "wrapper.limit_not_literal");
+                    push_key(ctx, "wrapper.limit_dialect_gated");
+                    ctx.notes.push(format!(
+                        "`{}` has no `{} … LIMIT` clause, so the row limit is not rendered",
+                        ctx.dialect.name,
+                        if chain.kind == WrapperKind::Delete {
+                            "DELETE"
+                        } else {
+                            "UPDATE"
+                        }
+                    ));
                     chain.unsupported.push("limit".to_string());
+                } else {
+                    match call.args.first().and_then(|a| parse_u64(a)) {
+                        Some(n) => chain.limit = Some(n),
+                        None => match call.args.first() {
+                            Some(raw) => {
+                                let source = raw.trim().to_string();
+                                ctx.partial = true;
+                                push_key(ctx, "wrapper.limit_param");
+                                ctx.notes.push(format!(
+                                    "the row count `{source}` only exists at runtime; the statement renders it as `?`"
+                                ));
+                                chain.limit_param = Some(source);
+                            }
+                            None => {
+                                ctx.partial = true;
+                                push_key(ctx, "wrapper.limit_not_literal");
+                                chain.unsupported.push("limit".to_string());
+                            }
+                        },
+                    }
                 }
-            },
+            }
             "last" => match call.args.first().and_then(|a| string_literal(a)) {
-                Some(s) => chain.last = Some(s),
+                Some(s) => {
+                    // `last("LIMIT ?")` writes a placeholder into a tail MP
+                    // never binds. The text stays verbatim (it is the caller's
+                    // own SQL) but its `?`s are registered as parameter rows,
+                    // so the preview cannot show a statement with more
+                    // placeholders than the parameter list has values.
+                    let placeholders = s.matches('?').count();
+                    if placeholders > 0 {
+                        ctx.partial = true;
+                        push_key(ctx, "wrapper.last_placeholder");
+                        ctx.notes.push(format!(
+                            "the `last(…)` fragment carries {placeholders} hand-written `?`; MyBatis-Plus binds no value for them"
+                        ));
+                        for index in 0..placeholders {
+                            chain.last_params.push(if index == 0 {
+                                "last".to_string()
+                            } else {
+                                format!("last#{}", index + 1)
+                            });
+                        }
+                    }
+                    chain.last = Some(s)
+                }
                 None => {
                     ctx.partial = true;
                     push_key(ctx, "wrapper.last_not_literal");
                     chain.unsupported.push("last".to_string());
                 }
             },
+            // `eqOrIsNull(col, val)` (MP 3.5.17+, the reference's `eqOrIsNull`):
+            // a value that is statically `null` renders `col IS NULL`, every
+            // other value — a literal or a runtime expression — renders
+            // `col = val`, which is exactly what MP's
+            // `AbstractWrapper.eqOrIsNull` does at runtime.
+            "eqOrIsNull" => match parse_eq_or_is_null(&call.args, *pending, ctx) {
+                LeafOutcome::Node(node) => nodes.push(CondNode::Leaf(node)),
+                LeafOutcome::Failed => {}
+            },
+            // The comparison-fragment family (`eqSql` / `gtSql` / `geSql` /
+            // `ltSql` / `leSql`, MP 3.5.6+): `col op (fragment)`. It belongs to
+            // the fragment family because the right side is caller-written SQL,
+            // not a value.
+            name @ ("eqSql" | "gtSql" | "geSql" | "ltSql" | "leSql") => {
+                let outcome = fragment::compare_sql(name, &call.args, *pending, ctx);
+                apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
+            }
             name => {
                 if let Some(op) = op_of(name) {
                     match parse_leaf(op, &call.args, *pending, ctx) {
@@ -2303,6 +2454,9 @@ fn parse_select(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperC
                 "selectSum" => "SUM",
                 "selectMax" => "MAX",
                 "selectMin" => "MIN",
+                // MPJ's `selectLen` wraps the column in `LENGTH(…)` — the
+                // reference's `parseAggregate(call, "LENGTH")`.
+                "selectLen" => "LENGTH",
                 _ => "AVG",
             };
             let Some(first) = args.first() else {
@@ -2335,6 +2489,221 @@ fn parse_select(name: &str, args: &[String], ctx: &mut Ctx, chain: &mut WrapperC
             });
         }
     }
+}
+
+/// `selectAsClass(源类, 目标类)` (MPJ's official API) → one column per **field
+/// name** the two entities share, rendered `t.col AS field` — the target
+/// entity's own property name is the result-mapping alias.
+///
+/// The reference's `parseSelectAsClass` builds the same list from the two
+/// projections' `fieldName` intersection and prefixes with the main alias.
+/// Here the source class resolves through [`expand_select_table`], so a joined
+/// source renders under its own join alias instead of the main one (the
+/// reference documents that as a known residual: it has no alias table at that
+/// layer).
+///
+/// A source or target class the projection does not hold leaves the SELECT
+/// list unknown — the statement would answer with different columns — so the
+/// chain is `Unresolved`, the same rule [`STRUCTURAL_METHODS`] states.
+fn parse_select_as_class(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
+    let source = args.first().and_then(|arg| class_literal(arg));
+    let target = args.get(1).and_then(|arg| class_literal(arg));
+    let (Some(source), Some(target)) = (source, target) else {
+        structural(
+            ctx,
+            "`selectAsClass` needs a source and a target entity class".to_string(),
+        );
+        chain.unsupported.push("selectAsClass".to_string());
+        return;
+    };
+    let Some(target_entity) = ctx.columns.find(&target).cloned() else {
+        structural(
+            ctx,
+            format!(
+                "the `selectAsClass` target entity `{target}` is not in the projection; the shared field names are unknown"
+            ),
+        );
+        chain.unsupported.push("selectAsClass".to_string());
+        return;
+    };
+    let Some((source_entity, alias)) = expand_select_table(&source, chain, ctx.columns) else {
+        structural(
+            ctx,
+            format!("the `selectAsClass` source entity `{source}` is not in the projection"),
+        );
+        chain.unsupported.push("selectAsClass".to_string());
+        return;
+    };
+    let shared: Vec<(String, String)> = source_entity
+        .columns
+        .iter()
+        .filter(|(field, _, _)| {
+            target_entity
+                .columns
+                .iter()
+                .any(|(target_field, _, _)| target_field == field)
+        })
+        .map(|(field, column, _)| (field.clone(), column.clone()))
+        .collect();
+    if shared.is_empty() {
+        structural(
+            ctx,
+            format!(
+                "`{source}` and `{target}` share no field name, so `selectAsClass` selects nothing"
+            ),
+        );
+        chain.unsupported.push("selectAsClass".to_string());
+        return;
+    }
+    for (field, column) in shared {
+        chain.select.push(SelectColumn {
+            alias: alias.clone(),
+            column,
+            as_name: Some(field),
+            function: None,
+            raw_expr: false,
+        });
+    }
+}
+
+/// `selectFilter(类, 谓词)` (MPJ's official API): the given entity's columns
+/// filtered by a predicate over the entity's field list.
+///
+/// The static reading is the reference's `resolveSelectPredicate` plus
+/// `selectColumnsByPredicate`: the string literals inside the predicate body
+/// name the columns, and a negation (`!`) anywhere in the body turns the list
+/// from a whitelist into a blacklist. Both the field name and the column name
+/// are accepted — MPJ's own examples name properties while the reference
+/// compares column names, and a projection that declares both makes the two
+/// readings agree anyway.
+///
+/// A predicate with no readable literal leaves the column set unknown. The
+/// statement still runs, it just selects whatever the runtime predicate picks,
+/// so the search keys say so (`Partial`) rather than dropping the call
+/// silently — the reference's `noteParseFailure` channel.
+fn parse_select_filter(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
+    let class = args.first().and_then(|arg| class_literal(arg));
+    let Some(class) = class else {
+        // `select(Class, Predicate)` shares the predicate slot; without the
+        // class the column set has no source at all.
+        structural(
+            ctx,
+            "`selectFilter` names no entity class, so the columns it selects are unknown"
+                .to_string(),
+        );
+        chain.unsupported.push("selectFilter".to_string());
+        return;
+    };
+    let Some((entity, alias)) = expand_select_table(&class, chain, ctx.columns) else {
+        structural(
+            ctx,
+            format!("the `selectFilter` entity `{class}` is not in the projection"),
+        );
+        chain.unsupported.push("selectFilter".to_string());
+        return;
+    };
+    let columns: Vec<(String, String)> = entity
+        .columns
+        .iter()
+        .map(|(field, column, _)| (field.clone(), column.clone()))
+        .collect();
+    let Some(predicate) = args.iter().find(|arg| arg.contains("->")) else {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.select_filter_unsupported");
+        ctx.notes.push(
+            "`selectFilter`'s predicate is not a lambda this renderer can read; the entity's whole column list is selected"
+                .to_string(),
+        );
+        chain.unsupported.push("selectFilter".to_string());
+        return;
+    };
+    let body = strip_lambda_prefix(predicate);
+    let names: Vec<String> = extract_calls(&body)
+        .into_iter()
+        .flat_map(|call| call.args)
+        .filter_map(|arg| string_literal(&arg))
+        .collect();
+    if names.is_empty() {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.select_filter_unsupported");
+        ctx.notes.push(
+            "`selectFilter`'s predicate names no column literal, so the filtered column list is unknown; the entity's whole column list is selected"
+                .to_string(),
+        );
+        chain.unsupported.push("selectFilter".to_string());
+        return;
+    }
+    // A negation makes the same literals a blacklist, the reference's
+    // `hasNegation` rule.
+    let excluded = body.contains('!');
+    let selected: Vec<(String, String)> = columns
+        .into_iter()
+        .filter(|(field, column)| {
+            let named = names.iter().any(|name| {
+                name == field
+                    || name == column
+                    || field_from_getter(name) == *field
+                    || field_from_getter(name) == *column
+            });
+            named != excluded
+        })
+        .collect();
+    if selected.is_empty() {
+        structural(
+            ctx,
+            "`selectFilter` filtered every column out, so the SELECT list is empty".to_string(),
+        );
+        chain.unsupported.push("selectFilter".to_string());
+        return;
+    }
+    for (_, column) in selected {
+        chain.select.push(SelectColumn {
+            alias: alias.clone(),
+            column,
+            as_name: None,
+            function: None,
+            raw_expr: false,
+        });
+    }
+}
+
+/// `union(SubClass.class, w -> …)` / `unionAll(…)` (MPJ's official API): the
+/// lambda renders as its own single-line SELECT over the sub entity, appended
+/// after every other clause as `UNION (…)` / `UNION ALL (…)`.
+///
+/// The sub-statement is deliberately parsed against the sub entity alone (the
+/// reference's `QueryWrapperParser(subTable)`), so its columns carry no outer
+/// alias; its `?`s keep their sources and ride along in SQL order, which is
+/// what keeps the preview's parameter rows aligned across the union boundary.
+fn parse_union(all: bool, args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
+    let name = if all { "unionAll" } else { "union" };
+    let refuse = |ctx: &mut Ctx, chain: &mut WrapperChain, note: String| {
+        structural(ctx, note);
+        chain.unsupported.push(name.to_string());
+    };
+    let Some(class) = args.first().and_then(|arg| class_literal(arg)) else {
+        refuse(
+            ctx,
+            chain,
+            format!("`.{name}` names no sub-entity class this renderer can read"),
+        );
+        return;
+    };
+    let Some(lambda) = args.get(1) else {
+        refuse(ctx, chain, format!("`.{name}` needs a sub-query lambda"));
+        return;
+    };
+    let Some((sql, params)) = subquery_sql(&class, lambda, ctx) else {
+        refuse(
+            ctx,
+            chain,
+            format!(
+                "`.{name}`'s sub-select could not be rendered as a literal statement; no SQL is emitted"
+            ),
+        );
+        return;
+    };
+    chain.unions.push(UnionClause { all, sql, params });
 }
 
 /// `selectFunc(template, func -> func.accept(col).values(v), alias)` → the
@@ -3125,6 +3494,10 @@ fn parse_having(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
         return;
     };
     ctx.partial = true;
+    // The clause is the caller's own SQL rendered verbatim, so it downgrades to
+    // `Partial` for the same reason `apply` does — and says so with the same
+    // key, instead of leaving a bare `partial` with no reason to show.
+    push_key(ctx, "wrapper.raw_fragment");
     let mut out = template;
     let mut params: Vec<Value> = Vec::new();
     for (index, arg) in args.iter().enumerate().skip(1) {
@@ -3182,6 +3555,41 @@ fn op_of(name: &str) -> Option<Op> {
 enum LeafOutcome {
     Node(Condition),
     Failed,
+}
+
+/// `eqOrIsNull(col, val)` — MP's "equal, or `IS NULL` when the value is null"
+/// comparison (3.5.17+, `AbstractWrapper.eqOrIsNull`).
+///
+/// The semantics is **not** `col = ? OR col IS NULL`: MP checks the value at
+/// runtime and appends exactly one of the two conditions —
+///
+/// ```java
+/// if (StringUtils.checkValNotNull(val)) addCondition(true, column, EQ, val);
+/// else appendSqlSegments(columnToSqlSegment(column), IS_NULL);
+/// ```
+///
+/// so a statically `null` value renders `col IS NULL` and anything else renders
+/// `col = val`. A runtime expression cannot be judged here and therefore keeps
+/// the `= ?` shape, which is what MP does whenever the value is non-null (the
+/// reference's `eqOrIsNull` takes the same two branches).
+///
+/// Both branches are decided by dropping the last argument and handing the rest
+/// to [`parse_leaf`], so the conditional form `eqOrIsNull(cond, col, null)`
+/// keeps the same flag handling as every other leaf.
+///
+/// This is deliberately **not** the `col = ? OR col IS NULL` shape the lane
+/// brief first asked for: that would widen the filter at runtime, while MP
+/// appends one equality or one `IS NULL`. 与原 brief 的 `OR IS NULL` 说法不同，
+/// 以 MyBatis-Plus 3.5.18 `AbstractWrapper#eqOrIsNull` 为准.
+fn parse_eq_or_is_null(raw_args: &[String], connector: Connector, ctx: &mut Ctx) -> LeafOutcome {
+    let static_null = raw_args
+        .last()
+        .is_some_and(|arg| parse_value(arg) == Value::Null);
+    if static_null && raw_args.len() > 1 {
+        parse_leaf(Op::IsNull, &raw_args[..raw_args.len() - 1], connector, ctx)
+    } else {
+        parse_leaf(Op::Eq, raw_args, connector, ctx)
+    }
 }
 
 fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) -> LeafOutcome {
@@ -3851,11 +4259,30 @@ fn render_update(
         sql.push_str(nl);
         sql.push_str(&where_sql);
     }
+    if let Some(tail) = write_limit_tail(chain, dialect) {
+        sql.push_str(nl);
+        sql.push_str(&tail);
+    }
     if let Some(last) = &chain.last {
         sql.push_str(nl);
         sql.push_str(last);
     }
     sql
+}
+
+/// The `LIMIT` clause of an `UPDATE` / `DELETE` statement, when the chain
+/// carries one.
+///
+/// Parsing already dropped the limit when the dialect has no such clause
+/// (`supports_delete_limit`), so this only renders what survived: the literal
+/// through [`Dialect::render_limit`], a runtime count through
+/// [`render_limit_placeholder`].
+fn write_limit_tail(chain: &WrapperChain, dialect: &Dialect) -> Option<String> {
+    match (chain.limit, chain.limit_param.is_some()) {
+        (Some(limit), _) => Some(dialect.render_limit(limit, None)),
+        (None, true) => Some(render_limit_placeholder(dialect)),
+        (None, false) => None,
+    }
 }
 
 /// The join-delete statement: `DELETE <targets> FROM <table> <alias>
@@ -3929,6 +4356,10 @@ fn render_delete(
         sql.push_str(nl);
         sql.push_str(&where_sql);
     }
+    if let Some(tail) = write_limit_tail(chain, dialect) {
+        sql.push_str(nl);
+        sql.push_str(&tail);
+    }
     if let Some(last) = &chain.last {
         sql.push_str(nl);
         sql.push_str(last);
@@ -3980,12 +4411,47 @@ fn render_clauses(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> Str
     if let Some(limit) = chain.limit {
         out.push_str(nl);
         out.push_str(&dialect.render_limit(limit, None));
+    } else if chain.limit_param.is_some() {
+        out.push_str(nl);
+        out.push_str(&render_limit_placeholder(dialect));
+    }
+    // `union` / `unionAll` render after every other clause, the reference's
+    // `SqlGenerator` order (LIMIT → UNION → comment).
+    for union in &chain.unions {
+        out.push_str(nl);
+        out.push_str(union_keyword(union.all));
+        out.push_str(&format!(" ({})", union.sql));
     }
     if let Some(last) = &chain.last {
         out.push_str(nl);
         out.push_str(last);
     }
     out
+}
+
+fn union_keyword(all: bool) -> &'static str {
+    if all { "UNION ALL" } else { "UNION" }
+}
+
+/// The dialect's row-limit clause with the row count left as a `?`, for
+/// `limit(<runtime expression>)`.
+///
+/// It goes through [`Dialect::render_limit`] with a sentinel count, so the
+/// clause keeps the dialect's own shape (`LIMIT ?` / `FETCH FIRST ? ROWS
+/// ONLY` / `OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY`) without a second copy of the
+/// pagination table living in this module.
+///
+/// The dialect-capability decision for parameterised row limits belongs to
+/// `src/core/dialect`: 待合并 L4 的 `append_row_limit` / `supports_update_limit`.
+/// This helper is the interim shape — it renders through the dialect's own
+/// literal clause and swaps the sentinel for `?` — and L4's `append_row_limit`
+/// replaces it wholesale (both the tail rendering and the capability bits) once
+/// that lands in this branch. It is deliberately not reimplemented here.
+fn render_limit_placeholder(dialect: &Dialect) -> String {
+    const SENTINEL: u64 = u64::MAX;
+    dialect
+        .render_limit(SENTINEL, None)
+        .replace(&SENTINEL.to_string(), "?")
 }
 
 fn render_where(chain: &WrapperChain, dialect: &Dialect, compact: bool) -> Option<String> {
