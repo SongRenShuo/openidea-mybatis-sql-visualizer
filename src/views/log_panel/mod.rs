@@ -2304,8 +2304,9 @@ mod tests {
             "pvExport",
             "pvDiff",
             "pvShare",
-            "pvQualify",
-            "pvRollback",
+            // `pvQualify` / `pvRollback` are gone since B-01: this build cannot
+            // honour either, and a menu of dead buttons is worse than a shorter
+            // menu (see workbench's `the_preview_page_wears_the_reference_layout`).
             "pvBanner",
             "pvBannerText",
             "pvBannerClose",
@@ -2340,20 +2341,32 @@ mod tests {
             module.contains("split(/[\\r\\n,]+/)"),
             "comma/newline parsing"
         );
-        assert!(module.contains("op: 'preview-rollback'"), "the rollback op");
-        assert!(module.contains("labels.rollbackNote"), "the rollback note");
-        // Lane L44: Diff and Share post their ops; Qualify stays disabled with
-        // the renderer reason in its tooltip (no SQL rewriting on this side).
+        // B-01 dropped rollback and qualify instead of shipping them disabled
+        // (no primary-key metadata here, and qualifying belongs to the renderer).
+        assert!(
+            !module.contains("op: 'preview-rollback'"),
+            "the rollback entry is gone"
+        );
+        assert!(
+            !module.contains("labels.qualifyNote"),
+            "the qualify entry is gone"
+        );
         assert!(module.contains("op: 'preview-diff'"), "the diff op");
         assert!(module.contains("op: 'preview-share'"), "the share op");
-        assert!(module.contains("labels.qualifyNote"), "the qualify note");
         assert!(
-            module.contains("qualifyBtn.disabled = true"),
-            "Qualify stays disabled: the renderer owns the flag"
+            module.contains("op: 'ai-context', idents: true"),
+            "the AI-context pair posts"
+        );
+        assert!(module.contains("op: 'dml-impact'"), "the DML impact op");
+        // B-01 removed the entry outright: the renderer owns the flag, so there
+        // is nothing for this page to disable.
+        assert!(
+            !module.contains("qualifyBtn.disabled"),
+            "Qualify is gone, not disabled"
         );
         assert!(
             !module.contains("op: 'preview-qualify'"),
-            "the page never asks for qualify, so the entry cannot look usable"
+            "the page never asks for qualify"
         );
         // Explain stays disabled with the reason in its tooltip; the page has
         // no external link, no storage and builds no markup from data.

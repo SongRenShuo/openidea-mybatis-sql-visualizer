@@ -3120,20 +3120,27 @@ mod tests {
             "the reason"
         );
         // The "More" fold holds the reference's ten low-frequency entries in
-        // order; Qualify is this build's extra disabled entry, out of sight.
+        // order. B-01 removed every entry this build cannot honour (rollback
+        // needs primary-key metadata the panel never sees, switch-data-source
+        // and replay have no backend, Qualify lives in the renderer): a menu
+        // without dead buttons, not a menu with greyed ones.
         for id in [
-            "id=\"pvRollback\"",
-            "id=\"pvSwitchDataSource\"",
             "id=\"pvImportParams\"",
             "id=\"pvDiff\"",
             "id=\"pvShare\"",
             "id=\"pvExport\"",
-            "id=\"pvReplayExport\"",
             "id=\"pvAiContext\"",
             "id=\"pvAiContextIds\"",
             "id=\"pvDmlImpact\"",
         ] {
             assert!(module.contains(id), "{id} lives in More");
+        }
+        for gone in [
+            "id=\"pvRollback\"",
+            "id=\"pvSwitchDataSource\"",
+            "id=\"pvReplayExport\"",
+        ] {
+            assert!(!module.contains(gone), "{gone} must be gone, not disabled");
         }
         assert!(module.contains("role=\"menu\""), "the fold is a menu");
         // What the fold can honour is wired; what it cannot is disabled with
@@ -3146,28 +3153,16 @@ mod tests {
             // the `preview-export` op when the host has no such API.
             "on('pvExport', function () { closeMore(); exportSql(); });",
             "on('pvCopyError', function () { closeMore(); post({ op: 'preview-copy-error' }); });",
+            "on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });",
+            "on('pvAiContextIds', function () { closeMore(); post({ op: 'ai-context', idents: true }); });",
+            "on('pvDmlImpact', function () { closeMore(); post({ op: 'dml-impact' }); });",
         ] {
             assert!(module.contains(op), "missing wiring: {op}");
         }
-        for reason in [
-            "L('rollbackNote')",
-            "L('switchDataSourceNote')",
-            "L('replayExportNote')",
-            "L('aiContextNote')",
-            "L('dmlImpactNote')",
-        ] {
-            assert!(module.contains(reason), "missing disabled reason: {reason}");
+        // Every remaining entry states what it does in its tooltip.
+        for reason in ["L('aiContextNote')", "L('dmlImpactNote')"] {
+            assert!(module.contains(reason), "missing note: {reason}");
         }
-        // Lane L44: the fold gained Diff and Share (both live) and Qualify (the
-        // one entry the renderer would have to provide, so it is disabled with
-        // the reason in its tooltip).
-        for id in ["id=\"pvDiff\"", "id=\"pvShare\"", "id=\"pvQualify\""] {
-            assert!(module.contains(id), "{id} lives in More");
-        }
-        assert!(
-            module.contains("id=\"pvQualify\" class=\"pv-more-item\" type=\"button\" role=\"menuitem\"\n                disabled"),
-            "Qualify is disabled in the markup too"
-        );
 
         // Two columns: parameters at 30%, result tabs beside them, in the
         // reference tab order SQL / Original / Columns.
