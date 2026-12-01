@@ -9,6 +9,8 @@ pub mod schema;
 mod parity;
 
 pub use explain::{
-    ExplainError, ExplainErrorKind, ExplainFormat, ExplainNode, ExplainPlan, ExplainRow,
+    ExplainError, ExplainErrorKind, ExplainFormat, ExplainNode, ExplainPlan, ExplainResult,
+    ExplainRow, ExplainTransport, ExplainUnavailable, KEY_EXPLAIN_UNAVAILABLE, exchange,
+    request_timeout_ms, run_explain, validate_live_sql,
 };
 pub use schema::{ColumnSchema, IndexSchema, SchemaCache, SchemaMiss, TableSchema};
