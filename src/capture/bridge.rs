@@ -38,8 +38,6 @@ pub const WS_PATH: &str = "/mpsv";
 
 /// Entries the `capture-open-log` output admits it is not showing.
 pub const PAGE_SIZE_SETTING: &str = "logs.pageSize";
-pub const DEFAULT_PAGE_SIZE: usize = 50;
-pub const MAX_PAGE_SIZE: usize = 5000;
 
 pub const KEY_BAD_PORT: &str = "capture.port.invalid";
 pub const KEY_GUIDANCE: &str = "capture.port.guidance";
@@ -764,12 +762,13 @@ pub fn parse_options() -> ParseOptions {
     settings::log_parse_options()
 }
 
-/// `logs.pageSize`, clamped to the same range `render-log` uses.
+/// `logs.pageSize` through [`settings::page_size`], the one read the panel
+/// buffer and `render-log` share (clamped to 1..=20000).
+///
+/// This used to clamp its own copy to 1..=5000 with a 50 fallback, so the
+/// bridge, the panel (1..=100000) and the command disagreed about one key.
 pub fn panel_page_size() -> usize {
-    match host::setting_number(PAGE_SIZE_SETTING) {
-        Some(value) if value >= 1.0 => (value as usize).clamp(1, MAX_PAGE_SIZE),
-        _ => DEFAULT_PAGE_SIZE,
-    }
+    settings::page_size()
 }
 
 #[cfg(test)]
@@ -815,6 +814,17 @@ mod tests {
             source: "T.java:1".to_string(),
             error: error.map(str::to_string),
         }
+    }
+
+    /// `logs.pageSize` is read through `settings::page_size` here, in
+    /// `render-log` and in the panel buffer: the schema's 20000 maximum
+    /// therefore arrives unchanged in all three.
+    #[test]
+    fn the_panel_page_size_is_the_one_shared_read() {
+        let host = install();
+        host.set_setting(PAGE_SIZE_SETTING, "20000");
+        assert_eq!(panel_page_size(), 20000);
+        assert_eq!(crate::settings::page_size(), 20000);
     }
 
     // -- port resolution ---------------------------------------------------

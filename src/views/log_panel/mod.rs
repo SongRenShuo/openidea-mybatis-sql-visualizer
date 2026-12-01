@@ -1469,6 +1469,18 @@ mod tests {
         assert_eq!(state["counts"]["truncated"], true);
     }
 
+    /// The buffer cap is `settings::page_size` — the same read `render-log` and
+    /// the capture bridge use, so the schema's 20000 maximum survives intact.
+    #[test]
+    fn the_buffer_cap_is_the_shared_page_size() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "20000");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["cap"], 20000);
+    }
+
     #[test]
     fn truncate_sql_setting_caps_the_list() {
         let (host, _guard) = test_host();

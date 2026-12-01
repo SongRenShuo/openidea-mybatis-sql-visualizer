@@ -2,13 +2,13 @@
 //!
 //! The argument is a log path (or `@<path>`) inside the project. Parsing is
 //! [`crate::core::log::parse`]; only the first `logs.pageSize` entries (default
-//! 50) are formatted, so a 100k-line log stays inside the command budget and
-//! the Output cap.
+//! 200, the value the settings page declares) are formatted, so a 100k-line log
+//! stays inside the command budget and the Output cap.
 
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use openidea_plugin::{Error, Invocation, host};
+use openidea_plugin::{Error, Invocation};
 
 use crate::commands::common::{self, CliError};
 use crate::core::log::{EntryClass, parse};
@@ -20,8 +20,6 @@ pub const ID: &str = "render-log";
 pub const USAGE: &str = "<log path> | @<log path>";
 
 pub const PAGE_SIZE_SETTING: &str = "logs.pageSize";
-pub const DEFAULT_PAGE_SIZE: usize = 50;
-pub const MAX_PAGE_SIZE: usize = 5000;
 
 pub const KEY_NO_ENTRIES: &str = "render_log.no_entries";
 pub const KEY_PAGE_LIMITED: &str = "render_log.page_limited";
@@ -106,11 +104,10 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     Ok(out)
 }
 
+/// `logs.pageSize` through [`crate::settings::page_size`] — the same read the
+/// panel buffer and the capture bridge use (clamped to 1..=20000).
 fn page_size() -> usize {
-    match host::setting_number(PAGE_SIZE_SETTING) {
-        Some(value) if value >= 1.0 => (value as usize).clamp(1, MAX_PAGE_SIZE),
-        _ => DEFAULT_PAGE_SIZE,
-    }
+    crate::settings::page_size()
 }
 
 fn class_label(class: EntryClass) -> &'static str {
@@ -203,6 +200,18 @@ mod tests {
         assert!(!text.contains("DELETE FROM b"));
     }
 
+    /// The three readers of `logs.pageSize` (this command, the capture bridge
+    /// and the panel buffer) all go through `settings::page_size`, so one
+    /// stored value yields one answer — here the schema's 20000 maximum.
+    #[test]
+    fn the_page_size_is_the_one_shared_read() {
+        let host = MockHost::install();
+        host.set_setting(PAGE_SIZE_SETTING, "20000");
+        assert_eq!(page_size(), 20000, "render-log");
+        assert_eq!(crate::capture::bridge::panel_page_size(), 20000, "bridge");
+        assert_eq!(crate::settings::page_size(), 20000, "the shared accessor");
+    }
+
     #[test]
     fn a_file_without_sql_entries_says_so() {
         let host = MockHost::install();
@@ -239,6 +248,6 @@ mod tests {
         );
         let text = text(&host);
         assert!(text.contains("entries: 50000"));
-        assert_eq!(text.matches("\n#").count(), DEFAULT_PAGE_SIZE);
+        assert_eq!(text.matches("\n#").count(), crate::settings::page_size());
     }
 }
