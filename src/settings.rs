@@ -1694,31 +1694,60 @@ mod tests {
     use openidea_plugin::mock::MockHost;
     use serde_json::Value;
 
-    fn schema() -> Value {
-        // The settings node is split into pages, one schema file each; the tests
-        // assert every code-defined key is declared exactly once across them.
-        let mut merged = serde_json::Map::new();
-        for text in [
-            include_str!("../settings/ui-actions.json"),
-            include_str!("../settings/shortcuts.json"),
-            include_str!("../settings/sql-preview.json"),
-            include_str!("../settings/table-mapping.json"),
-            include_str!("../settings/sql-log.json"),
-            include_str!("../settings/mcp.json"),
-            include_str!("../settings/about.json"),
-            include_str!("../settings/engine.json"),
-        ] {
-            let page: Value = serde_json::from_str(text).expect("a page schema is valid JSON");
-            for (key, value) in page["properties"]
+    /// The eight settings pages as `(file stem, parsed schema)`, in manifest
+    /// order.
+    ///
+    /// This is the only place the tests name a page: which page a key lives on
+    /// is answered by looking the key up in these eight documents, so nobody
+    /// has to maintain a 137-row key → file table by hand.
+    fn pages() -> Vec<(&'static str, Value)> {
+        [
+            ("ui-actions", include_str!("../settings/ui-actions.json")),
+            ("shortcuts", include_str!("../settings/shortcuts.json")),
+            ("sql-preview", include_str!("../settings/sql-preview.json")),
+            (
+                "table-mapping",
+                include_str!("../settings/table-mapping.json"),
+            ),
+            ("sql-log", include_str!("../settings/sql-log.json")),
+            ("mcp", include_str!("../settings/mcp.json")),
+            ("about", include_str!("../settings/about.json")),
+            ("engine", include_str!("../settings/engine.json")),
+        ]
+        .into_iter()
+        .map(|(name, text)| {
+            let page: Value = serde_json::from_str(text)
+                .unwrap_or_else(|err| panic!("settings/{name}.json is not valid JSON: {err}"));
+            (name, page)
+        })
+        .collect()
+    }
+
+    /// Every declared property, with the page it was declared on.
+    fn declared_properties() -> std::collections::BTreeMap<String, (&'static str, Value)> {
+        let mut declared = std::collections::BTreeMap::new();
+        for (page, schema) in pages() {
+            let properties = schema["properties"]
                 .as_object()
-                .expect("a page schema has properties")
-            {
+                .unwrap_or_else(|| panic!("settings/{page}.json declares properties"))
+                .clone();
+            for (key, property) in properties {
                 assert!(
-                    merged.insert(key.clone(), value.clone()).is_none(),
+                    declared.insert(key.clone(), (page, property)).is_none(),
                     "{key} is declared on two settings pages"
                 );
             }
         }
+        declared
+    }
+
+    fn schema() -> Value {
+        // The settings node is split into pages, one schema file each; the tests
+        // assert every code-defined key is declared exactly once across them.
+        let merged = declared_properties()
+            .into_iter()
+            .map(|(key, (_, property))| (key, property))
+            .collect::<serde_json::Map<String, Value>>();
         Value::Object(serde_json::Map::from_iter([(
             "properties".to_string(),
             Value::Object(merged),
@@ -2047,35 +2076,122 @@ mod tests {
         assert_eq!(integer_setting("no.such.key"), 0);
     }
 
+    /// Integer keys whose readers clamp or reject out-of-range values, with the
+    /// boundary each reader enforces, and the reader it comes from.
+    ///
+    /// Trade-off: the numbers are a hand copy, because a `clamp(10, 100_000)`
+    /// argument is not a value Rust can export as a constant and inventing one
+    /// per call site just to satisfy a test would put test scaffolding in
+    /// production code. The copy is what the reconciliation below checks
+    /// against the schema, so a drift between the page and the clamp fails here
+    /// instead of at a user's keyboard. A new integer key with a clamp must be
+    /// added to one of these three tables — the test refuses to guess.
+    const CODE_BOUNDS: &[(&str, Option<i64>, Option<i64>)] = &[
+        // `views/log_panel/state.rs`: `.max(0)`.
+        ("log.slowThresholdMs", Some(0), None),
+        // `log_parse_options`: `(window > 0).then_some(window)`, so a negative
+        // stored value means "no window".
+        ("log.dedupeWindowMs", Some(0), None),
+        // `log_parse_options`: `.max(2)`, a group of one is not N+1.
+        ("log.nPlusOneThreshold", Some(2), None),
+        // `log_parse_options` and `providers/hover.rs`: `.max(256)`.
+        ("log.maxSqlLength", Some(256), None),
+        // `capture/bridge.rs::refresh_policy`: `.max(1)`.
+        ("log.refreshIntervalMs", Some(1), None),
+        // `capture/bridge.rs::resolve_port` rejects anything outside 1..=65535.
+        ("capture.port", Some(1), Some(65_535)),
+        // `truncate_chars`: `.clamp(10, 100_000)`.
+        ("render.truncateSql", Some(10), Some(100_000)),
+        // `indent_width`: `.clamp(1, 8)`.
+        ("render.indentWidth", Some(1), Some(8)),
+        // `page_size`: `.clamp(1, 20_000)`.
+        ("logs.pageSize", Some(1), Some(20_000)),
+        // `engine_timeouts`: `.clamp(500, 600_000)` twice and `.clamp(0, 20)`.
+        ("engine.startupTimeoutMs", Some(500), Some(600_000)),
+        ("engine.requestTimeoutMs", Some(500), Some(600_000)),
+        ("engine.maxRestarts", Some(0), Some(20)),
+    ];
+
+    /// The `CODE_BOUNDS` rows whose page declares no `minimum`/`maximum`.
+    ///
+    /// Registered inconsistency (lane W14 only records it; the schema fix is a
+    /// separate piece of work): the three `engine.*` rows are clamped in
+    /// `engine_timeouts`, and the range lives only in the `description` prose
+    /// ("范围 500–600000", "0–20"). A machine reading the schema sees no bound
+    /// at all. The test asserts the absence, so adding the bound later fails
+    /// with the instruction to delete the row here.
+    const CLAMP_WITHOUT_SCHEMA_BOUNDS: &[&str] = &[
+        "engine.startupTimeoutMs",
+        "engine.requestTimeoutMs",
+        "engine.maxRestarts",
+    ];
+
+    /// Integer keys whose only reader stores the number as-is, so the schema's
+    /// `minimum`/`maximum` is the whole contract and there is no clamp to
+    /// compare with (the JSON is the authority here).
+    const BOUNDS_ONLY_IN_SCHEMA: &[&str] = &[
+        "log.timestampOffsetMinutes",
+        "log.autoSaveMaxFiles",
+        "log.stackMaxFrames",
+        "preview.autoFoldThreshold",
+        "preview.paginationCurrent",
+        "preview.paginationSize",
+        "preview.executionTimeoutSeconds",
+    ];
+
+    /// The clamp a reader applies to `key`, if it applies one.
+    fn code_bounds(key: &str) -> Option<(Option<i64>, Option<i64>)> {
+        CODE_BOUNDS
+            .iter()
+            .find(|row| row.0 == key)
+            .map(|row| (row.1, row.2))
+    }
+
     #[test]
     fn schema_json_matches_the_code_definitions() {
-        let schema = schema();
-        let properties = schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .expect("the schema has a properties object");
-        assert_eq!(properties.len(), definitions().len());
+        // Layer 1 of lane W14: one table-driven reconciliation over all 137
+        // keys. `declared_properties()` reverse-looks the eight `include_str!`
+        // pages, so "which file does this key belong to" is answered by the
+        // files themselves — a key that moved pages or lost its row fails with
+        // the page name in the message, and there is no 137-row table to keep
+        // in sync by hand.
+        for (key, _, _) in CODE_BOUNDS {
+            let def = definition(key)
+                .unwrap_or_else(|| panic!("{key} is in CODE_BOUNDS but not in DEFINITIONS"));
+            assert!(
+                matches!(def.kind, Kind::Integer),
+                "{key} carries a numeric clamp but is not an integer setting"
+            );
+        }
+        let declared = declared_properties();
+        assert_eq!(
+            declared.len(),
+            definitions().len(),
+            "the eight pages declare {} properties, DEFINITIONS has {}",
+            declared.len(),
+            definitions().len()
+        );
 
         for def in definitions() {
-            let property = properties
-                .get(def.key)
-                .unwrap_or_else(|| panic!("{} missing from settings.schema.json", def.key));
+            let Some((page, property)) = declared.get(def.key) else {
+                panic!("{} is on none of the eight settings pages", def.key)
+            };
             assert_eq!(
                 property.get("type").and_then(Value::as_str),
                 Some(def.kind.json_type()),
-                "type of {}",
+                "type of {} (settings/{page}.json)",
                 def.key
             );
             assert_eq!(
                 property.get("title").and_then(Value::as_str),
                 Some(def.title),
-                "title of {}",
+                "title of {} (settings/{page}.json)",
                 def.key
             );
             assert_eq!(
                 property.get("group").and_then(Value::as_str),
                 Some(def.group),
-                "group of {}",
+                "group of {} (settings/{page}.json)",
                 def.key
             );
             match (def.kind, def.default) {
@@ -2098,6 +2214,38 @@ mod tests {
                 }
                 (_, DefaultValue::Str(value)) => {
                     assert_eq!(property.get("default"), Some(&Value::from(value)))
+                }
+            }
+            if matches!(def.kind, Kind::Integer) {
+                let schema_bounds = (
+                    property.get("minimum").and_then(Value::as_i64),
+                    property.get("maximum").and_then(Value::as_i64),
+                );
+                match code_bounds(def.key) {
+                    // A clamp without a declared bound is only allowed for the
+                    // registered rows above; everything else is a finding.
+                    Some(bounds) if CLAMP_WITHOUT_SCHEMA_BOUNDS.contains(&def.key) => assert_eq!(
+                        schema_bounds,
+                        (None, None),
+                        "{0} now declares minimum/maximum — remove it from \
+                         CLAMP_WITHOUT_SCHEMA_BOUNDS and let this row compare \
+                         against the clamp ({1:?})",
+                        def.key,
+                        bounds
+                    ),
+                    Some(bounds) => assert_eq!(
+                        schema_bounds, bounds,
+                        "the page and the reader disagree on the range of {} \
+                         (settings/{page}.json)",
+                        def.key
+                    ),
+                    None => assert!(
+                        BOUNDS_ONLY_IN_SCHEMA.contains(&def.key),
+                        "{} is an integer key with no row in CODE_BOUNDS: say \
+                         whether a reader clamps it, then add it to CODE_BOUNDS \
+                         or to BOUNDS_ONLY_IN_SCHEMA",
+                        def.key
+                    ),
                 }
             }
         }
@@ -2345,5 +2493,348 @@ mod tests {
             wide.lines().any(|line| line.starts_with("    ")),
             "a four-space step: {wide}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane W14, layer 2: every key's read-back
+    // -----------------------------------------------------------------------
+    //
+    // The tests above name their keys by hand, which is why 80 of the 137 had
+    // never been touched by a test at all: a key was covered only if someone
+    // happened to write a behaviour test around it. The two tests below are the
+    // other shape — they start from `definitions()` and finish at the accessor,
+    // so a new key is covered the moment it is declared.
+
+    /// One round-tripped value: what went into the store, and what the accessor
+    /// must hand back.
+    #[derive(Debug, PartialEq)]
+    enum Probe {
+        Bool(bool),
+        Int(i64),
+        Str(String),
+    }
+
+    impl Probe {
+        /// The value as the JSON text the host stores (`true`, `2500`, `"sql"`).
+        fn stored(&self) -> String {
+            match self {
+                Probe::Bool(value) => value.to_string(),
+                Probe::Int(value) => value.to_string(),
+                Probe::Str(value) => {
+                    serde_json::to_string(value).expect("a string carries over to JSON")
+                }
+            }
+        }
+    }
+
+    /// `default` as the value an unset key must read back.
+    fn probe_of_default(default: DefaultValue) -> Probe {
+        match default {
+            DefaultValue::Bool(value) => Probe::Bool(value),
+            DefaultValue::Int(value) => Probe::Int(value),
+            DefaultValue::Str(value) => Probe::Str(value.to_string()),
+        }
+    }
+
+    /// A legal stored value that differs from `def`'s declared default.
+    ///
+    /// Integers stay inside the schema's range on purpose: this layer proves the
+    /// store → typed read chain, and feeding a clamped key an out-of-range value
+    /// would mix "did the value arrive" with "did the clamp fire" into one
+    /// assertion. The clamps have their own tests (layer 1 pins their bounds).
+    fn probe_for(def: &SettingDef, property: &Value) -> Probe {
+        match (def.kind, def.default) {
+            (Kind::Bool, DefaultValue::Bool(default)) => Probe::Bool(!default),
+            (Kind::Integer, DefaultValue::Int(default)) => {
+                let minimum = property.get("minimum").and_then(Value::as_i64);
+                let maximum = property.get("maximum").and_then(Value::as_i64);
+                let inside = |value: &i64| {
+                    minimum.is_none_or(|min| *value >= min)
+                        && maximum.is_none_or(|max| *value <= max)
+                };
+                let value = [default + 1, default - 1]
+                    .into_iter()
+                    .find(inside)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{}: the schema range holds no value other than the default {default}",
+                            def.key
+                        )
+                    });
+                Probe::Int(value)
+            }
+            (Kind::Enum(options), DefaultValue::Str(default)) => Probe::Str(
+                options
+                    .iter()
+                    .find(|option| **option != default)
+                    .unwrap_or_else(|| {
+                        panic!("{}: the enum offers no value other than {default}", def.key)
+                    })
+                    .to_string(),
+            ),
+            (Kind::String, DefaultValue::Str(default)) => {
+                let value = format!("{} probe", def.key);
+                assert_ne!(
+                    value, default,
+                    "{}: the probe must differ from the default",
+                    def.key
+                );
+                Probe::Str(value)
+            }
+            other => panic!("default/kind mismatch on {:?}", other),
+        }
+    }
+
+    /// The typed helper production code reads `def`'s kind through.
+    fn read_back(def: &SettingDef) -> Probe {
+        match def.kind {
+            Kind::Bool => Probe::Bool(bool_setting(def.key)),
+            Kind::Integer => Probe::Int(integer_setting(def.key)),
+            Kind::String | Kind::Enum(_) => Probe::Str(string_setting(def.key)),
+        }
+    }
+
+    /// Keys this layer cannot prove, one reason per line.
+    ///
+    /// Empty, and that is the finding rather than an omission: every one of the
+    /// 137 rows has a parameterless reader for its kind — `bool_setting`,
+    /// `integer_setting` and `string_setting` resolve the declared default from
+    /// `DEFINITIONS` and take only the key, and the named accessors below take
+    /// no arguments either. Nothing here needs the "set it and assert it does
+    /// not panic" fallback. A new key whose only reader needs an argument (so
+    /// it is not a pure getter) belongs here, one line with its reason — not as
+    /// a batch.
+    const EXEMPT: &[(&str, &str)] = &[];
+
+    /// The 80 keys no test had ever named before lane W14.
+    ///
+    /// Measured as "the key string appears in no `#[cfg(test)]` module of `src/`
+    /// or `tests/`". Listed so the number in the lane report stays checkable and
+    /// a rename shows up as a failure instead of a silently narrower layer 2.
+    /// They are a subset of the `definitions()` walk below, so the walk — not
+    /// this list — is what actually covers them.
+    const PREVIOUSLY_UNNAMED: &[&str] = &[
+        // ui-actions (22)
+        "nav.showLineMarkers",
+        "nav.localMarkers",
+        "ui.gutter.mapperXml",
+        "ui.gutter.annotation",
+        "ui.gutter.jpaHql",
+        "ui.gutter.jdbc",
+        "ui.gutter.inlineFallback",
+        "ui.gutter.wrapperChain",
+        "ui.mapperNavYield",
+        "ui.xmlInlineSql",
+        "ui.ibatisXml",
+        "injections.language",
+        "ui.consolePrepMode",
+        "ui.pagesXmlSourceMode",
+        "ui.joinDiagramNative",
+        "inlay.insertColumns",
+        "diagnostics.unknownColumn",
+        "diagnostics.dialectQuotes",
+        "ui.onboardingAnchorTip",
+        "ui.dialectTip",
+        "ui.firstCaptureGuide",
+        "ui.language",
+        // shortcuts (5)
+        "shortcuts.preview",
+        "shortcuts.sqlToJava",
+        "shortcuts.explain",
+        "shortcuts.count",
+        "shortcuts.sample",
+        // sql-preview (20)
+        "dialect.quoteIdentifiers",
+        "preview.replaceParams",
+        "preview.emptyParamFill",
+        "preview.verticalPairAnnotation",
+        "preview.autoFoldEnabled",
+        "preview.autoFoldThreshold",
+        "preview.literalParamRecovery",
+        "preview.injectTenantOnInsert",
+        "preview.dataPermissionHint",
+        "preview.dataPermissionCondition",
+        "preview.paginationCount",
+        "preview.jdbcPreview",
+        "preview.explainStructured",
+        "preview.explainRetention",
+        "preview.executionTimeoutSeconds",
+        "codegen.reverseWrapperFormat",
+        "codegen.manualEntitySelection",
+        "codegen.libraryEntitySweep",
+        "render.dateFormat",
+        "render.exportFormat",
+        // table-mapping (4)
+        "table.ignoredFields",
+        "table.inferenceStrategy",
+        "table.columnCalibration",
+        "preview.embeddedColumnNaming",
+        // sql-log (25)
+        "log.autoCaptureOnStart",
+        "log.autoOpenOnCapture",
+        "log.autoOpenYield",
+        "log.stopOnWindowClose",
+        "log.timestampEnabled",
+        "log.timestampFormat",
+        "log.timestampSource",
+        "log.showMethodName",
+        "log.dataSourceBadgeDetail",
+        "log.nPlusOneThreshold",
+        "log.ignoreParamsInDedupe",
+        "log.refreshIntervalMs",
+        "log.timestampOffsetMinutes",
+        "log.hibernateSqlPrefix",
+        "log.hibernateParamPrefix",
+        "log.shardingSphereEnabled",
+        "log.autoSaveEnabled",
+        "log.autoSavePath",
+        "log.autoSaveFileNamePattern",
+        "log.autoSaveMaxFiles",
+        "log.autoInjectInterceptor",
+        "log.enhancedCapture",
+        "log.stackMaxFrames",
+        "log.sourceFrameSkipPrefixes",
+        "log.sourceFrameBizJarPrefixes",
+        // engine (4)
+        "engine.downloadUrl",
+        "engine.autoDownload",
+        "engine.degradePolicy",
+        "engine.javaPath",
+    ];
+
+    #[test]
+    fn every_key_reads_back_what_the_user_stored() {
+        // One pass over all 137 rows: unset reads the declared default, set
+        // reads the stored value. What this proves is the key → store → typed
+        // accessor chain for every key — the half that used to be untested for
+        // the 80 keys below. It does not prove what the *consumer* does with
+        // the value: for keys whose only reader in this build is the store
+        // (`shortcuts.*`, `engine.javaPath`, the `ui.*` switches the panel
+        // reads on the JS side), the chain is all there is to prove, and the
+        // settings page's `description` is what tells the user so.
+        let host = MockHost::install();
+        let declared = declared_properties();
+        let mut covered = 0usize;
+        for def in definitions() {
+            let (_, property) = declared
+                .get(def.key)
+                .unwrap_or_else(|| panic!("{} is on none of the eight settings pages", def.key));
+            assert_eq!(
+                read_back(def),
+                probe_of_default(def.default),
+                "{} does not read its declared default when unset",
+                def.key
+            );
+            let stored = probe_for(def, property);
+            host.set_setting(def.key, &stored.stored());
+            assert_eq!(
+                read_back(def),
+                stored,
+                "{} does not read back the value the user stored",
+                def.key
+            );
+            covered += 1;
+        }
+        assert_eq!(
+            covered,
+            definitions().len(),
+            "every key in DEFINITIONS is read back"
+        );
+
+        assert_eq!(
+            PREVIOUSLY_UNNAMED.len(),
+            80,
+            "the lane measured 80 keys with no test of their own"
+        );
+        for key in PREVIOUSLY_UNNAMED {
+            assert!(
+                definition(key).is_some(),
+                "{key} is no longer a setting — drop it from PREVIOUSLY_UNNAMED"
+            );
+        }
+
+        // Printed on purpose: the two numbers the lane report quotes, and the
+        // exemption table (empty today) for whoever reviews the coverage.
+        eprintln!(
+            "W14 layer 2: {} keys read back, {} of them previously unnamed, EXEMPT {} entries {:?}",
+            covered,
+            PREVIOUSLY_UNNAMED.len(),
+            EXEMPT.len(),
+            EXEMPT
+        );
+    }
+
+    #[test]
+    fn the_log_parse_options_read_every_key_they_own() {
+        // The one named accessor that owns keys from the previously-unnamed
+        // set: `log_parse_options` is the single reader the panel, the capture
+        // bridge and `render-log` share, and four of the 80
+        // (`log.nPlusOneThreshold`, `log.ignoreParamsInDedupe`,
+        // `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`) reach behaviour
+        // only through it. So these keys get the semantic assertion, not just
+        // the store echo: every field of the struct it returns is pinned.
+        let host = MockHost::install();
+        let defaults = log_parse_options();
+        assert_eq!(defaults.slow_threshold_ms, 1000.0);
+        assert_eq!(defaults.n_plus_one_threshold, 5);
+        assert!(!defaults.ignore_params_in_dedupe);
+        assert_eq!(defaults.max_sql_len, 20_000);
+        assert_eq!(defaults.timestamp_offset_minutes, 0);
+        assert_eq!(defaults.sql_prefix, "Preparing:");
+        assert_eq!(defaults.param_prefix, "Parameters:");
+        assert!(defaults.mixed_prefix);
+        assert!(defaults.filter_keywords.is_empty());
+        assert_eq!(defaults.time_prefix, "Time:");
+        assert!(defaults.hibernate_enabled);
+        assert_eq!(defaults.hibernate_sql_prefix, "Hibernate:");
+        assert_eq!(defaults.hibernate_param_prefix, "binding parameter");
+        assert!(defaults.jdbc_enabled);
+        // Registered inconsistency (lane W14 only records it, the fix is the
+        // reader's one-line fallback): `log.dedupeWindowMs` declares 60 000 on
+        // the page, but `log_parse_options` falls back to 0, so a user who never
+        // opens the setting gets no time window. When the reader is fixed, this
+        // pair of assertions becomes `Some(60_000)` and this comment goes away.
+        assert_eq!(
+            definition("log.dedupeWindowMs").map(|def| def.default),
+            Some(DefaultValue::Int(60_000))
+        );
+        assert_eq!(defaults.dedupe_window_ms, None);
+
+        host.set_setting("log.slowThresholdMs", "2500");
+        host.set_setting("log.nPlusOneThreshold", "7");
+        host.set_setting("log.ignoreParamsInDedupe", "true");
+        host.set_setting("log.dedupeWindowMs", "9000");
+        host.set_setting("log.maxSqlLength", "4096");
+        host.set_setting("log.timestampOffsetMinutes", "-480");
+        host.set_setting("log.prefix", "\"==> Preparing:\"");
+        host.set_setting("log.paramPrefix", "\"==> Parameters:\"");
+        host.set_setting("log.mixedPrefix", "false");
+        host.set_setting("log.filterKeywords", "\"select; ;exec \"");
+        host.set_setting("log.timePrefix", "\"Elapsed:\"");
+        host.set_setting("log.hibernateEnabled", "false");
+        host.set_setting("log.hibernateSqlPrefix", "\"Hibernate SQL:\"");
+        host.set_setting("log.hibernateParamPrefix", "\"binding:\"");
+        host.set_setting("log.jdbcEnabled", "false");
+
+        let changed = log_parse_options();
+        assert_eq!(changed.slow_threshold_ms, 2500.0);
+        assert_eq!(changed.n_plus_one_threshold, 7);
+        assert!(changed.ignore_params_in_dedupe);
+        assert_eq!(changed.dedupe_window_ms, Some(9000));
+        assert_eq!(changed.max_sql_len, 4096);
+        assert_eq!(changed.timestamp_offset_minutes, -480);
+        assert_eq!(changed.sql_prefix, "==> Preparing:");
+        assert_eq!(changed.param_prefix, "==> Parameters:");
+        assert!(!changed.mixed_prefix);
+        assert_eq!(
+            changed.filter_keywords,
+            vec!["select".to_string(), "exec".to_string()],
+            "semicolon separated, trimmed, empties dropped"
+        );
+        assert_eq!(changed.time_prefix, "Elapsed:");
+        assert!(!changed.hibernate_enabled);
+        assert_eq!(changed.hibernate_sql_prefix, "Hibernate SQL:");
+        assert_eq!(changed.hibernate_param_prefix, "binding:");
+        assert!(!changed.jdbc_enabled);
     }
 }
