@@ -36,6 +36,12 @@ use serde_json::Value;
 
 use xmltree::Element;
 
+/// Deepest element nesting a render will walk (see [`render::MAX_NEST_DEPTH`]).
+/// Re-exported here because it is part of this module's contract: a caller that
+/// hands arbitrary XML in (MCP `sqlv_render_sql`, the paste box) can quote the
+/// limit, and `xml.too_deep` is what exceeding it produces.
+pub use render::MAX_NEST_DEPTH;
+
 pub const KEY_PARSE_FAILED: &str = "xml.parse.failed";
 pub const KEY_ROOT_INVALID: &str = "xml.mapper.root_invalid";
 pub const KEY_STATEMENT_NOT_FOUND: &str = "xml.statement.not_found";
@@ -241,7 +247,14 @@ pub fn render_statement_detailed_with(
     let root = match xmltree::parse_document(xml) {
         Ok(root) => root,
         Err(e) => {
-            return DetailedRender::plain(RenderOutput::unresolved(KEY_PARSE_FAILED, e.message));
+            // A document refused for nesting depth is still an unrenderable
+            // input, but the reason is the depth limit, not bad syntax.
+            let key = if e.too_deep {
+                render::KEY_TOO_DEEP
+            } else {
+                KEY_PARSE_FAILED
+            };
+            return DetailedRender::plain(RenderOutput::unresolved(key, e.message));
         }
     };
     if root.name != "mapper" {
@@ -351,6 +364,25 @@ pub fn render_nodes_detailed(
     notes: Vec<Note>,
     switched: ConditionSwitches<'_>,
 ) -> DetailedRender {
+    // Checked before anything walks the tree: the depth guard inside
+    // `render_node` would fire too late, because the condition collection pass
+    // recurses over the same tree first — and a native stack overflow cannot
+    // be caught (E-03). Measuring is iterative, so the check itself is safe.
+    let depth = render::nest_depth(node);
+    if depth > MAX_NEST_DEPTH {
+        let mut found = notes;
+        found.push(Note {
+            message_key: render::KEY_TOO_DEEP.to_string(),
+            detail: format!("element nesting is {depth} deep, the limit is {MAX_NEST_DEPTH}"),
+        });
+        return DetailedRender::plain(RenderOutput {
+            sql: String::new(),
+            params: Vec::new(),
+            confidence: Confidence::Unresolved,
+            notes: finalize_notes(found),
+            message_keys: vec![render::KEY_TOO_DEEP.to_string()],
+        });
+    }
     // Collected before the render: the collection pass walks the whole tree,
     // while the render pass skips false branches. Both number the nodes by
     // position, so the two agree on every id.
@@ -427,7 +459,11 @@ impl MapperSet {
                 Err(e) => {
                     issues.push(LoadIssue {
                         path: (*path).to_string(),
-                        message_key: KEY_FILE_UNPARSEABLE.to_string(),
+                        message_key: if e.too_deep {
+                            render::KEY_TOO_DEEP.to_string()
+                        } else {
+                            KEY_FILE_UNPARSEABLE.to_string()
+                        },
                         detail: e.message,
                     });
                     continue;
@@ -766,6 +802,48 @@ mod tests {
         let out = set.render("b.t", &json!({}));
         assert_eq!(out.confidence, Confidence::Partial);
         assert!(out.sql.contains("include not found: cols"));
+    }
+
+    /// `count` `<if>`s, one inside the next, around `SELECT 1`.
+    fn nested_ifs(count: usize) -> String {
+        let mut body = String::new();
+        for _ in 0..count {
+            body.push_str("<if test=\"a != null\">");
+        }
+        body.push_str("SELECT 1");
+        for _ in 0..count {
+            body.push_str("</if>");
+        }
+        format!("<mapper namespace=\"n\"><select id=\"s\">{body}</select></mapper>")
+    }
+
+    #[test]
+    fn nesting_at_the_limit_renders_and_one_past_it_is_unresolved() {
+        let ok = render_statement(&nested_ifs(MAX_NEST_DEPTH), "s", &json!({"a": 1}));
+        assert_eq!(ok.confidence, Confidence::Exact);
+        assert_eq!(ok.sql, "SELECT 1");
+
+        let deep = render_statement(&nested_ifs(MAX_NEST_DEPTH + 1), "s", &json!({"a": 1}));
+        assert_eq!(deep.confidence, Confidence::Unresolved);
+        assert_eq!(deep.sql, "");
+        assert_eq!(deep.message_keys, vec![render::KEY_TOO_DEEP.to_string()]);
+    }
+
+    #[test]
+    fn a_document_deeper_than_the_parser_walks_is_refused_not_crashed() {
+        // E-03: 400 nested `<if>`s overflowed the native stack in debug builds
+        // (`0xc00000fd`, not a catchable panic). The parser refuses before the
+        // tree exists, so every later recursion (build, include expansion,
+        // clone, drop, render) is bounded.
+        let out = render_statement(&nested_ifs(400), "s", &json!({"a": 1}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(out.sql, "");
+        assert_eq!(out.message_keys, vec![render::KEY_TOO_DEEP.to_string()]);
+        assert!(
+            out.notes[0].detail.contains("nesting"),
+            "{}",
+            out.notes[0].detail
+        );
     }
 
     #[test]

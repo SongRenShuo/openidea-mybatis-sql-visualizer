@@ -7,6 +7,8 @@
 //!   tolerant path);
 //! - unknown elements are a build error (`xml.unknown_element`) — MyBatis
 //!   raises "Unknown element" for `<include>`/`<sql>` inside a `<script>`;
+//! - `<selectKey>` is the one exception: MyBatis strips it while building the
+//!   statement, so it becomes a [`SqlNode::SelectKey`] marker the render skips;
 //! - comments are ignored.
 //!
 //! `where` and `set` are trims with MyBatis' exact built-in overrides,
@@ -49,6 +51,15 @@ pub enum SqlNode {
         name: String,
         value: String,
     },
+    /// A `<selectKey>` marker, with its children already dropped.
+    ///
+    /// MyBatis 3.5.19 removes the element while building the statement
+    /// (`XMLStatementBuilder.removeSelectKeyNodes`): the `<selectKey>` is a
+    /// *second* statement the runtime runs for the generated key, so the
+    /// insert's SQL never contains it. Keeping the marker (instead of
+    /// discarding it here) lets the render report the skip instead of
+    /// silently shortening the statement.
+    SelectKey,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,6 +176,12 @@ fn parse_element(child: &Element, contents: &mut Vec<SqlNode>) -> Result<(), Bui
                 value: child.attr_or_empty("value").to_string(),
             });
         }
+        // C-08: `<selectKey>` is not part of this statement's SQL — MyBatis
+        // 3.5.19 strips it while building (its `keyProperty`/`order` drive a
+        // separate round trip). Its subtree is dropped here and the render
+        // leaves a note, so the insert stays previewable (the reference
+        // implementation reports "Unknown element" instead).
+        "selectKey" => contents.push(SqlNode::SelectKey),
         other => return Err(BuildError::unknown(other)),
     }
     Ok(())
