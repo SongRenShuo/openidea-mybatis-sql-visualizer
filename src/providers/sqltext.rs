@@ -11,24 +11,36 @@ use crate::indexer::{StatementKind, index_java};
 /// One statement's SQL text spans (byte offsets into the document).
 pub(crate) struct Region {
     /// The statement kind; `None` for a `<sql>` fragment, which is SQL text
-    /// without a statement of its own.
+    /// without a statement of its own, and for an iBatis-only `<statement>` /
+    /// `<procedure>` row, whose kind the mapper model does not carry.
     pub kind: Option<StatementKind>,
     pub spans: Vec<(usize, usize)>,
 }
 
-/// The SQL text of a mapper XML document, or of a Java file's annotated
-/// methods. Non-mapper XML yields nothing.
+/// The SQL text of a mapper XML document, an iBatis 2 `<sqlMap>` document, or a
+/// Java file's annotated methods. Any other XML yields nothing.
+///
+/// The root element — not the file name — decides which: `<mapper>` and
+/// `<sqlMap>` are the same document shape to this scanner (a namespace, top-level
+/// statement elements, `<sql>`/`<include>` fragments), and the two families differ
+/// only in their tag set (A-05).
 pub(crate) fn regions(text: &str) -> Vec<Region> {
     let elements = scan::elements(text);
-    if let Some(root) = elements.iter().find(|e| e.parent.is_none())
-        && root.name == "mapper"
-    {
-        return xml_regions(text, &elements);
+    let root = elements.iter().find(|e| e.parent.is_none()).map(|e| e.name);
+    match root {
+        Some("mapper") => xml_regions(text, &elements, &crate::core::xml::STATEMENT_TAGS),
+        Some("sqlMap") => xml_regions(text, &elements, &super::gutter::IBATIS_STATEMENT_TAGS),
+        _ => java_regions(text),
     }
-    java_regions(text)
 }
 
-fn xml_regions(text: &str, elements: &[scan::Element<'_>]) -> Vec<Region> {
+/// The SQL text nodes of a statement-rooted XML document.
+///
+/// `statement_tags` is the family's own list, so an iBatis `<statement>` /
+/// `<procedure>` is SQL text too — it simply carries no mapper statement kind
+/// (`Region::kind` is `None`), which is what keeps the kind-specific diagnostics
+/// off it without hiding its colouring.
+fn xml_regions(text: &str, elements: &[scan::Element<'_>], statement_tags: &[&str]) -> Vec<Region> {
     let Some(root) = elements.iter().position(|e| e.parent.is_none()) else {
         return Vec::new();
     };
@@ -37,11 +49,13 @@ fn xml_regions(text: &str, elements: &[scan::Element<'_>]) -> Vec<Region> {
         if element.parent != Some(root) {
             continue;
         }
-        let kind = match StatementKind::from_tag(element.name) {
-            Some(kind) => Some(kind),
+        let kind = if statement_tags.contains(&element.name) {
+            StatementKind::from_tag(element.name)
+        } else if element.name == "sql" {
             // A `<sql>` fragment is SQL text too, but it is not a statement.
-            None if element.name == "sql" => None,
-            None => continue,
+            None
+        } else {
+            continue;
         };
         let spans = scan::text_nodes(text, element.content_start, element.content_end)
             .into_iter()
@@ -171,6 +185,32 @@ mod tests {
     #[test]
     fn a_non_mapper_root_has_no_regions() {
         assert!(regions("<beans><select id=\"x\">select 1</select></beans>").is_empty());
+    }
+
+    #[test]
+    fn a_sqlmap_root_reports_the_sql_of_its_statement_rows() {
+        // A-05: an iBatis 2 document is the same shape, so its statements are
+        // SQL text here as well. The four shared tags keep their kind; an
+        // iBatis-only `<statement>`/`<procedure>` is SQL text without one.
+        let text = "<sqlMap namespace=\"User\">\n  <select id=\"selectById\">select id from t_user</select>\n  <statement id=\"any\">select 1</statement>\n  <sql id=\"cols\">id, name</sql>\n</sqlMap>";
+        let regions = regions(text);
+        let kinds: Vec<Option<StatementKind>> = regions.iter().map(|region| region.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![Some(StatementKind::Select), None, None],
+            "one region per statement row and fragment"
+        );
+        assert_eq!(regions[0].kind, Some(StatementKind::Select));
+        assert_eq!(
+            &text[regions[0].spans[0].0..regions[0].spans[0].1],
+            "select id from t_user"
+        );
+        assert_eq!(regions[1].kind, None, "iBatis `<statement>`");
+        assert_eq!(
+            &text[regions[1].spans[0].0..regions[1].spans[0].1],
+            "select 1"
+        );
+        assert_eq!(regions[2].kind, None, "`<sql>` fragment");
     }
 
     #[test]

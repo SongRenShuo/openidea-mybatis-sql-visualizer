@@ -735,6 +735,27 @@ public interface UserMapper {
     }
 
     #[test]
+    fn a_sqlmap_fragment_reference_resolves_inside_the_document() {
+        // A-05: an iBatis 2 `<sqlMap>` is the same document shape, so `include
+        // refid` keeps its local jump. (The iBatis goto handlers and the XML
+        // reference contributions are deliberately out of this lane.)
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        host.set_setting(SETTING, "true");
+        let mut plugin = crate::Main;
+        let text = "<sqlMap namespace=\"User\">\n  <sql id=\"cols\">id, name</sql>\n  <select id=\"one\">select <include refid=\"cols\"/> from t_user</select>\n</sqlMap>";
+        let document = Document {
+            path: "/p/sqlmap/User.xml".into(),
+            language: "xml".into(),
+            version: 1,
+            text: text.into(),
+        };
+        let found = Providers::definition(&mut plugin, &document, at(text, "cols\"/>"));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].range.start.line, 1, "the `<sql id=\"cols\">` row");
+    }
+
+    #[test]
     fn definition_answers_on_a_statement_tag_name_and_on_an_id_attribute_name() {
         // A-02: the reference offers Ctrl+B on three positions of one statement
         // line — the tag name, the `id=` name and the `id` value. All three jump

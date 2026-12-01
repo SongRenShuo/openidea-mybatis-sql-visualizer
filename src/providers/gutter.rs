@@ -18,6 +18,7 @@
 //! | document | anchor | argument |
 //! | --- | --- | --- |
 //! | mapper XML | every statement's start tag | `<path>#<id>` |
+//! | iBatis `<sqlMap>` | the same rows (plus `<statement>`/`<procedure>`) | `<path>#<id>` |
 //! | Java | `@Select` family annotation, and every wrapper chain root | `<path>@<offset>` |
 //! | Java | a mapper interface's method row (A-01) | `<path>@<offset>`, `mapper-preview` |
 //!
@@ -144,7 +145,7 @@ impl crate::Main {
         }
         // Cheap gates first: a non-mapper XML must not even cost the locale
         // lookup the tooltip needs.
-        if !super::is_xml(&doc.path) || !doc.text.contains("<mapper") {
+        if !super::is_xml(&doc.path) || !has_statement_root(&doc.text) {
             return Vec::new();
         }
         if !crate::providers::nav::local_markers() && !super::setting_on(MAPPER_XML_SETTING) {
@@ -449,11 +450,12 @@ impl<'a> LineOffsets<'a> {
     }
 }
 
-/// One action per mapper statement, on the line of its start tag.
+/// One action per mapper (or iBatis `<sqlMap>`) statement, on the line of its
+/// start tag.
 ///
 /// `path` becomes the command argument's prefix (`<path>#<id>`); `tooltip` is
-/// already localised. A document without a `<mapper` root produces nothing, so
-/// a random `.xml` file costs one substring search.
+/// already localised. A document without a `<mapper` or `<sqlMap` root produces
+/// nothing, so a random `.xml` file costs two substring searches.
 pub fn actions_for(path: &str, text: &str, tooltip: &str) -> Vec<GutterAction> {
     xml_actions(
         path,
@@ -474,10 +476,16 @@ pub fn actions_for(path: &str, text: &str, tooltip: &str) -> Vec<GutterAction> {
 /// on, the jump button on the same line; the host draws both (`iconArea.ts`
 /// sizes the column for the most icons on any line). The root `<mapper>` row
 /// carries only the jump to the interface.
+///
+/// An iBatis 2 `<sqlMap>` gets the same statement-row preview button (A-05): it
+/// is the same document shape with its own tag set, and the preview argument is
+/// the same `<path>#<id>` — `preview-sql` picks the renderer by the root element,
+/// not by the file name. The root row gets no icon: a `<sqlMap>` namespace is an
+/// iBatis name, not a Java interface, so there is nothing to jump to.
 pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<GutterAction> {
     let preview_on = super::setting_on(MAPPER_XML_SETTING);
     let nav_on = crate::providers::nav::local_markers();
-    if !text.contains("<mapper") || (!preview_on && !nav_on) {
+    if !has_statement_root(text) || (!preview_on && !nav_on) {
         return Vec::new();
     }
     // `actions_for` is a public entry that does not go through `gutter_actions`;
@@ -488,12 +496,27 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
         return Vec::new();
     }
     let elements = crate::indexer::scan::elements(text);
-    let namespace = elements
+    let root = elements
         .iter()
-        .find(|element| element.name == "mapper" && element.parent.is_none())
-        .and_then(|element| element.attr("namespace"))
-        .map(|attr| (attr.value.trim(), attr.value_start))
-        .filter(|(name, _)| !name.is_empty());
+        .find(|element| element.parent.is_none())
+        .map(|element| element.name);
+    // The root decides both the tag set and whether a namespace can jump: only a
+    // `<mapper>` namespace names a Java type.
+    let (statement_tags, mapper_root): (&[&str], bool) = match root {
+        Some("mapper") => (&crate::core::xml::STATEMENT_TAGS, true),
+        Some("sqlMap") => (&IBATIS_STATEMENT_TAGS, false),
+        _ => return Vec::new(),
+    };
+    let namespace = if mapper_root {
+        elements
+            .iter()
+            .find(|element| element.name == "mapper" && element.parent.is_none())
+            .and_then(|element| element.attr("namespace"))
+            .map(|attr| (attr.value.trim(), attr.value_start))
+            .filter(|(name, _)| !name.is_empty())
+    } else {
+        None
+    };
     let mut positions = crate::indexer::scan::Positions::new(text);
     let mut out: Vec<(usize, GutterAction)> = Vec::new();
     if nav_on && let Some((namespace, at)) = namespace {
@@ -509,7 +532,7 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
         ));
     }
     for element in &elements {
-        if !crate::core::xml::STATEMENT_TAGS.contains(&element.name) {
+        if !statement_tags.contains(&element.name) {
             continue;
         }
         let Some(attr) = element.attr("id") else {
@@ -553,12 +576,38 @@ pub(crate) fn xml_actions(path: &str, text: &str, tooltips: &Tooltips) -> Vec<Gu
     out.into_iter().map(|(_, action)| action).collect()
 }
 
-/// True when `text` opens at least one statement tag. Every entry of
-/// [`crate::core::xml::STATEMENT_TAGS`] is checked, so the gate can only skip a
-/// document that would have produced no action.
+/// The iBatis 2 `<sqlMap>` statement tags (A-05): the four MyBatis spellings plus
+/// the two iBatis-only ones.
+///
+/// `core::ibatis::StatementKind::by_tag` is the authority on this list, but it is
+/// private to `core` (another lane's directory), so the tags are repeated here.
+/// A tag added there and not here would only lose its gutter button — the
+/// renderer never reads this list.
+pub(crate) const IBATIS_STATEMENT_TAGS: [&str; 6] = [
+    "select",
+    "insert",
+    "update",
+    "delete",
+    "statement",
+    "procedure",
+];
+
+/// True when the document opens a `<mapper>` or an iBatis `<sqlMap>`: the two
+/// roots whose statement rows carry a preview button. One substring each keeps a
+/// random `.xml` file at two `contains` calls, the same budget the `<mapper`
+/// check had.
+fn has_statement_root(text: &str) -> bool {
+    text.contains("<mapper") || text.contains("<sqlMap")
+}
+
+/// True when `text` opens at least one statement tag of either family. Every entry
+/// of [`crate::core::xml::STATEMENT_TAGS`] and [`IBATIS_STATEMENT_TAGS`] is
+/// checked, so the gate can only skip a document that would have produced no
+/// action.
 fn has_statement_tag(text: &str) -> bool {
     crate::core::xml::STATEMENT_TAGS
         .iter()
+        .chain(IBATIS_STATEMENT_TAGS.iter())
         .any(|tag| text.contains(&format!("<{tag}")))
 }
 
@@ -611,6 +660,57 @@ mod tests {
             "Preview SQL",
         );
         assert!(actions.is_empty());
+    }
+
+    /// An iBatis 2 document (A-05): the same statement rows under a `<sqlMap>`
+    /// root, plus one iBatis-only `<statement>` row.
+    const SQLMAP: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sqlMap namespace="User">
+  <sql id="cols">id, name</sql>
+  <select id="selectById">SELECT * FROM t_user WHERE id = #id#</select>
+  <statement id="ping">SELECT 1</statement>
+</sqlMap>"#;
+
+    #[test]
+    fn providers_gutter_puts_the_preview_button_on_sqlmap_statement_rows() {
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
+        let actions = actions_for("/project/User.xml", SQLMAP, "Preview SQL");
+        // Three rows: the `<sql>` fragment is SQL text without a statement, so it
+        // is the one element the mapper family also skips.
+        assert_eq!(actions.len(), 2, "{actions:?}");
+        assert_eq!(actions[0].line, 3, "the `<select>` row");
+        assert_eq!(actions[0].command, COMMAND);
+        assert_eq!(actions[0].icon.as_deref(), Some(ICON));
+        assert_eq!(
+            actions[0].argument.as_deref(),
+            Some("/project/User.xml#selectById"),
+            "the same `<path>#<id>` a mapper statement passes"
+        );
+        assert_eq!(actions[1].line, 4, "the iBatis-only `<statement>` row");
+        assert_eq!(
+            actions[1].argument.as_deref(),
+            Some("/project/User.xml#ping")
+        );
+    }
+
+    #[test]
+    fn providers_gutter_draws_no_jump_icon_on_a_sqlmap_root() {
+        let _host = openidea_plugin::mock::MockHost::install();
+        // The `<sqlMap>` namespace is an iBatis name, not a Java interface: the
+        // root row carries no jump, while the statement rows keep their preview.
+        let mut main = crate::Main;
+        let actions = main.gutter_actions(&doc("/project/sqlmap/User.xml", SQLMAP));
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.command != crate::commands::mapper_goto::ID),
+            "{actions:?}"
+        );
+        assert!(
+            actions.iter().any(|action| action.command == COMMAND),
+            "{actions:?}"
+        );
     }
 
     #[test]
