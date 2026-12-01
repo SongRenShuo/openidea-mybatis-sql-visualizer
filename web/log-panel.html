@@ -365,6 +365,19 @@
        push it past the bar, instead of squeezing the two state segments. */
     .status #statusWhy { min-width: 0; flex: 0 1 auto; }
 
+    /* B-15: the N+1 summary strip above the list. */
+    .n1summary {
+      flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+      margin: 0 8px 4px; padding: 3px 8px;
+      font-size: 11px; color: var(--openidea-fg);
+      border: 1px solid var(--openidea-warning); border-radius: 3px;
+      background: color-mix(in srgb, var(--openidea-warning) 12%, transparent);
+    }
+    .n1summary .n1text { flex: 1 1 auto; min-width: 0; }
+    /* The badge that opened the strip, and the rows it describes. */
+    .badge.n1.on { outline: 1px solid var(--openidea-warning); }
+    .row.n1member { background: color-mix(in srgb, var(--openidea-warning) 8%, transparent); }
+
     /* In-panel sheets (L2): a dimmed backdrop and a centred card inside the log
        panel. The platform has no API to open the settings page or a dialog from
        a packaged page, so these three entries explain themselves in place. */
@@ -789,6 +802,15 @@
     <button id="regexBtn" class="tog" type="button"></button>
     <span id="hitCount" class="muted"></span>
     <span id="regexErr" class="danger" hidden></span>
+  </div>
+
+  <!-- B-15: the N+1 summary strip. Clicking a row's `N+1` capsule opens this
+       line above the list — how many statements the group holds, when the first
+       and the last ran, on which threads — with the entry that closes it. The
+       rows are not filtered by it: the strip describes the group. -->
+  <div id="n1Summary" class="n1summary" hidden>
+    <span id="n1SummaryText" class="n1text"></span>
+    <button id="n1Back" class="linkbtn" type="button"></button>
   </div>
 
   <div id="list" class="list"></div>
@@ -1376,6 +1398,7 @@
         labelIconButton($('helpBtn'), L.help || 'Help');
         labelIconButton($('searchBtn'), L.search || 'Search');
         setText($('dedupeLabel'), L.dedupe);
+        setText($('n1Back'), L.n1Back || '');
         setText($('slowOnlyLabel'), L.slowOnly);
         setText($('selectAll'), L.selectAll);
         setText($('selectNone'), L.selectNone);
@@ -1662,6 +1685,9 @@
         var el = document.createElement('div');
         el.className = 'row';
         el.setAttribute('data-line', String(row.line));
+        // B-15: the strip above the list marks the rows of the group it
+        // describes; the key travels on the row so the marking needs no rebuild.
+        if (row.n_plus_one_key) { el.setAttribute('data-n1key', row.n_plus_one_key); }
         // The CRUD marker colour rides a custom property: the stylesheet picks
         // it up for the bar, the DDL dash pattern and the background tint, so
         // no colour literal is ever written into this page.
@@ -1733,8 +1759,20 @@
           }
         }
         if (row.n_plus_one) {
-          var n1 = makePart('badge n1', L.nPlusOne || 'N+1');
-          meta.appendChild(n1);
+          // B-15: the capsule is a button. It opens the group's summary strip
+          // above the list; without a template key there is nothing to describe,
+          // so the plain capsule stays.
+          if (row.n_plus_one_key) {
+            var n1Button = badgeButton(
+              L.nPlusOne || 'N+1', 'n1', L.n1Expand || '',
+              function () { post({ op: 'n-plus-one-summary', key: row.n_plus_one_key }); }
+            );
+            n1Button.setAttribute('data-n1key', row.n_plus_one_key);
+            meta.appendChild(n1Button);
+          } else {
+            var n1 = makePart('badge n1', L.nPlusOne || 'N+1');
+            meta.appendChild(n1);
+          }
         }
         // Provenance (lane L28), last in the left flow: [file:line] then
         // [Class#method], the reference panel's order. A row that stated no
@@ -2023,6 +2061,29 @@
         err.hidden = !invalid;
         if (invalid) { setText(err, L.regexError); }
         updateFilterBar();
+      }
+
+      // B-15: the N+1 summary strip. The host computes the line (count, first
+      // and last time, threads) from the rows it is already sending, so this
+      // only writes it down, marks the group's rows and badges, and shows the
+      // entry that closes it. A `null` payload means the strip is closed.
+      function updateN1Summary(state) {
+        var strip = $('n1Summary');
+        if (!strip) { return; }
+        var summary = state.nPlusOne || null;
+        var text = summary && summary.text ? summary.text : '';
+        setText($('n1SummaryText'), text);
+        strip.title = text;
+        strip.hidden = !text;
+        var key = summary && summary.key ? summary.key : '';
+        var rows = $('list').querySelectorAll('.row');
+        for (var i = 0; i < rows.length; i++) {
+          rows[i].classList.toggle('n1member', !!key && rows[i].getAttribute('data-n1key') === key);
+        }
+        var badges = $('list').querySelectorAll('.badge.n1[data-n1key]');
+        for (var j = 0; j < badges.length; j++) {
+          badges[j].classList.toggle('on', !!key && badges[j].getAttribute('data-n1key') === key);
+        }
       }
 
       // The chips row only takes space while it states something (L32). The slow
@@ -2469,6 +2530,7 @@
         }
         updateCounts(state);
         updateStatus(state);
+        updateN1Summary(state);
         // A pending export (B-13) arrives once and opens the platform's save
         // dialog; `null` on every other push.
         applyExportFile(state.exportFile);
@@ -2912,6 +2974,12 @@
       });
 
       $('dedupe').addEventListener('change', function () { ui.dedupe = this.checked; postFilter(); });
+
+      // B-15: "back to all" closes the N+1 summary strip. The rows were never
+      // filtered by it, so nothing else has to be restored.
+      $('n1Back').addEventListener('click', function () {
+        post({ op: 'n-plus-one-summary', clear: true });
+      });
 
       $('exportMenu').addEventListener('click', function (event) {
         event.stopPropagation();

@@ -861,6 +861,33 @@ pub(super) fn toggle_group_op(message: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// `n-plus-one-summary` (B-15): the `⨉N` badge opens a summary strip above the
+/// list.
+///
+/// The badge used to be a plain capsule: it said "N+1" and nothing else, so a
+/// reader could not tell whether the suspicion was five statements or five
+/// hundred, over 3 ms or 3 s, on one thread or eight. The message names the
+/// template key (`key`) to open, or clears the strip with `clear: true`. This
+/// only records which group is described — the rows are never filtered by it,
+/// and `build_state` does the counting from the rows it is already sending.
+pub(super) fn n_plus_one_summary(message: &Value) -> Result<(), Error> {
+    let clear = message
+        .get("clear")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let key = message.get("key").and_then(Value::as_str).unwrap_or("");
+    {
+        let mut state = store();
+        state.n1_focus = if clear || key.is_empty() {
+            None
+        } else {
+            Some(key.to_string())
+        };
+    }
+    let _ = push_state();
+    Ok(())
+}
+
 /// `settings`: opens the plugin's own "SQL Log" settings page (API 1.19
 /// `host::open_settings`), so the gear reaches the real controls with live
 /// values instead of a read-only copy of them inside the panel.

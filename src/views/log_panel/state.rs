@@ -256,6 +256,10 @@ pub(super) struct Store {
     /// The groups the user expanded (`×N` / `⨉N` badges, lane L26), keyed
     /// `d:<dedupe key>` / `n:<n+1 template>`.
     pub(super) expanded: BTreeSet<String>,
+    /// The N+1 template the reader opened the summary strip for (B-15): the
+    /// `⨉N` badge's key. `None` means the strip is closed; the rows themselves
+    /// are never filtered by it — the strip *describes* the group.
+    pub(super) n1_focus: Option<String>,
     pub(super) dirty: bool,
     pub(super) filter: Filter,
     /// Once the page sends a filter, its `dedupe` choice wins over the setting.
@@ -312,6 +316,7 @@ impl Default for Store {
             removed: BTreeSet::new(),
             blocked: BTreeSet::new(),
             expanded: BTreeSet::new(),
+            n1_focus: None,
             dirty: false,
             filter: Filter::default(),
             filter_touched: false,
@@ -387,6 +392,8 @@ pub fn clear() {
     state.removed.clear();
     state.blocked.clear();
     state.filter.focus = None;
+    // B-15: the N+1 strip described rows that no longer exist.
+    state.n1_focus = None;
     state.dirty = false;
     // The two input tabs are standalone panes (lane L33): their text and
     // results do not come from the buffer, so clearing the log leaves them

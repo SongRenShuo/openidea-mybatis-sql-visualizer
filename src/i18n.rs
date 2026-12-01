@@ -2688,6 +2688,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Copy a sample log",
         "复制示例日志",
     ),
+    // B-15 (lane W10): the N+1 summary strip an `⨉N` badge opens. One template
+    // for the whole line — `{count}` statements, the first and the last time,
+    // and the threads they ran on — plus the entry that closes it.
+    (
+        "view.logs.n1.summary",
+        "N+1 group: {count} statements · {first} → {last} · threads: {threads}",
+        "N+1 同组：{count} 条 · {first} → {last} · 线程：{threads}",
+    ),
+    ("view.logs.n1.back", "Back to all", "返回全部"),
+    (
+        "view.logs.n1.expand",
+        "Show this N+1 group's summary",
+        "查看该 N+1 同组摘要",
+    ),
     // The text `copy-example` puts on the clipboard: a plain MyBatis console-log
     // block, which is exactly what the "Log → SQL" tab parses. Same in both
     // languages on purpose — it is sample *log output*, not prose.

@@ -81,6 +81,61 @@ pub(super) const SQL_DISPLAY_CHARS: usize = 180;
 // State push
 // ---------------------------------------------------------------------------
 
+/// B-15: one N+1 group described for the strip above the list — how many
+/// statements it holds, when the first and the last of them ran, and on which
+/// threads. The wording is the host's (`view.logs.n1.summary`), so the page
+/// renders one ready-made line and never assembles a sentence of its own.
+///
+/// `None` when the focused template has no row in the current view: a rule, a
+/// filter or a cleared buffer can all take them away, and an empty strip would
+/// claim a group that is not on screen.
+fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
+    let members: Vec<&&PanelRow> = rows
+        .iter()
+        .filter(|row| row.n_plus_one_key == key)
+        .collect();
+    if members.is_empty() {
+        return None;
+    }
+    // Rows arrive in capture order (sorting happens after this), so "first" is
+    // the earliest statement of the group and "last" the newest.
+    let first = members
+        .first()
+        .map(|row| row.time_text())
+        .unwrap_or_default();
+    let last = members
+        .last()
+        .map(|row| row.time_text())
+        .unwrap_or_default();
+    let mut threads: Vec<String> = Vec::new();
+    for row in &members {
+        let thread = row.thread();
+        if !thread.is_empty() && !threads.iter().any(|known| known == thread) {
+            threads.push(thread.to_string());
+        }
+    }
+    // A row is a *folded* duplicate group: `dedupe_count` is how many statements
+    // it stands for. The user asked "how many queries did this group run", so
+    // the summary counts statements, not visible rows — with dedupe on, one row
+    // can stand for six.
+    let statements: usize = members.iter().map(|row| row.dedupe_count.max(1)).sum();
+    let thread_text = threads.join(", ");
+    let text = t("view.logs.n1.summary")
+        .replace("{count}", &statements.to_string())
+        .replace("{first}", &first)
+        .replace("{last}", &last)
+        .replace("{threads}", &thread_text);
+    Some(json!({
+        "key": key,
+        "count": statements,
+        "rows": members.len(),
+        "first": first,
+        "last": last,
+        "threads": threads,
+        "text": text,
+    }))
+}
+
 /// The agent's newest heartbeat counters, as the page reads them.
 ///
 /// `null` before the first heartbeat: the socket being up while the agent has
@@ -148,6 +203,14 @@ fn build_state() -> Value {
         .count();
     let n_plus_one = filtered.iter().filter(|row| row.n_plus_one).count();
     let blocked = state.blocked.len();
+    // B-15: the summary strip an `⨉N` badge opens. Computed over the filtered
+    // rows — the buffer cap below only shortens the list, it does not change
+    // what the group is — and `null` when the group has no row left, so a stale
+    // focus draws nothing instead of an empty strip.
+    let n1_summary = state
+        .n1_focus
+        .as_deref()
+        .and_then(|key| n_plus_one_summary_json(&filtered, key));
 
     // The buffer cap keeps the newest `cap` rows in capture order, then the
     // display order sorts that window. Sorting before the cap would let a
@@ -328,6 +391,11 @@ fn build_state() -> Value {
             // them); the count stays in `counts.blocked`.
             "blocked": blocked_keys,
         },
+        // B-15: the `⨉N` badge's summary strip — `null` while it is closed.
+        "nPlusOne": match &n1_summary {
+            Some(summary) => summary.clone(),
+            None => Value::Null,
+        },
         "counts": {
             "total": total,
             "shown": shown.len(),
@@ -447,6 +515,10 @@ fn labels_base() -> Value {
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
         "nPlusOne": t("view.logs.badge.n_plus_one_suspect"),
+        // B-15: the N+1 summary strip's "back to all" entry. The strip's own
+        // wording travels ready-made in `nPlusOne.text`.
+        "n1Back": t("view.logs.n1.back"),
+        "n1Expand": t("view.logs.n1.expand"),
         "dedupeBadgePrefix": t("view.logs.badge.dedupe_prefix"),
         "groupBadgePrefix": t("view.logs.badge.group_prefix"),
         "menuCopySql": t("view.logs.menu.copy_sql"),
@@ -814,6 +886,8 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "sort" => logs::sort(&message)?,
         // Group expansion (lane L26): the ⨉N / ×N badges toggle their group.
         "toggle-group" => logs::toggle_group_op(&message)?,
+        // B-15: the `⨉N` badge's summary strip (open by key, or `clear`).
+        "n-plus-one-summary" => logs::n_plus_one_summary(&message)?,
         // The platform has no API to open the settings page, so the button
         // points the user there through a notification and the Output channel
         // instead of doing nothing.
@@ -2918,6 +2992,79 @@ mod tests {
         let raw = serde_json::to_value(health).unwrap();
         assert_eq!(raw["weavable"], 7);
         assert_eq!(raw["woven"], 3);
+    }
+
+    // Lane W10 / B-15: the `N+1` capsule opens a summary of its group instead of
+    // only asserting "suspicious". Count, first/last time and threads come from
+    // the rows the host already sends; "back to all" closes it again.
+    #[test]
+    fn the_n_plus_one_badge_summarises_its_group() {
+        let (host, _guard) = test_host();
+        // Every statement keeps its own row: the parser folds duplicates when
+        // the gap to the previous one is *below* `log.dedupeWindowMs`, so a 1 ms
+        // window splits entries that are 1 ms apart. (0 means "no window at
+        // all", which folds the whole text into one group.)
+        host.set_setting("log.dedupe", "false");
+        host.set_setting("log.dedupeWindowMs", "1");
+        let mut log = String::new();
+        for (index, thread) in ["nio-8080-exec-1", "nio-8080-exec-2"].iter().enumerate() {
+            for id in 0..3 {
+                log.push_str(&format!(
+                    "2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n\
+                     2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Long)\n"
+                ));
+            }
+        }
+        set_log_text(&log);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["nPlusOne"], Value::Null, "the strip starts closed");
+        let rows = state["rows"].as_array().expect("rows");
+        let key = rows
+            .iter()
+            .find(|row| row["n_plus_one"] == true)
+            .and_then(|row| row["n_plus_one_key"].as_str())
+            .expect("the group carries a key")
+            .to_string();
+        assert!(!key.is_empty());
+
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"n-plus-one-summary\",\"key\":\"{key}\"}}"),
+        )
+        .unwrap();
+        let state = state_of(&host);
+        let summary = &state["nPlusOne"];
+        assert_eq!(summary["key"], key, "the strip names its group");
+        assert_eq!(summary["count"], 6, "every statement of the group counts");
+        assert_ne!(summary["first"], "-", "the earliest time is stated");
+        assert_ne!(summary["last"], "-", "the newest time is stated");
+        let threads = summary["threads"].as_array().expect("threads");
+        assert_eq!(threads.len(), 2, "both threads are listed: {threads:?}");
+        let text = summary["text"].as_str().expect("one ready-made line");
+        assert!(text.contains('6'), "the count is in the line: {text}");
+        assert!(
+            text.contains("nio-8080-exec-1"),
+            "the threads are in the line: {text}"
+        );
+
+        // The page renders that line and closes the strip through the same op.
+        assert!(PAGE.contains("id=\"n1Summary\""), "the strip exists");
+        assert!(PAGE.contains("function updateN1Summary(state)"));
+        assert!(PAGE.contains("post({ op: 'n-plus-one-summary', key: row.n_plus_one_key })"));
+        assert!(PAGE.contains("post({ op: 'n-plus-one-summary', clear: true })"));
+        assert!(PAGE.contains("setText($('n1Back'), L.n1Back || '');"));
+
+        handle_panel_message(&host, "{\"op\":\"n-plus-one-summary\",\"clear\":true}").unwrap();
+        assert_eq!(
+            state_of(&host)["nPlusOne"],
+            Value::Null,
+            "back to all closes it"
+        );
+        // A key that no longer has a row draws nothing rather than an empty
+        // strip claiming a group that is not on screen.
+        handle_panel_message(&host, "{\"op\":\"n-plus-one-summary\",\"key\":\"n:gone\"}").unwrap();
+        assert_eq!(state_of(&host)["nPlusOne"], Value::Null);
     }
 
     // Lane W10 / B-18: an empty list offers a way out. The three entries are
