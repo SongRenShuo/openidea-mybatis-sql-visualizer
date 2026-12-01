@@ -22,6 +22,35 @@ description: OpenIDEA 插件（plugin.toml + Rust/wasm 或纯声明）的真机�
 
 CLI 常不在 Git Bash 的 PATH 上，一律用绝对路径：`C:\Users\USER\.cargo\bin\openidea-plugin.exe`。
 
+## 1.5 用 WebView2 CDP 代替 robot-server（2026-12-02 实测）
+
+robot-server（`:8580`）是 IntelliJ 的 Swing 组件树，**OpenIDEA 没有**（Tauri + WebView2，自绘 UI）。
+但 WebView2 自带 DevTools 协议，拿到它就有了「可查询、可点击的活树」：
+
+```powershell
+Stop-Process -Name openidea -Force
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'
+Start-Process 'D:\RuanJian\OpenIDEA\openidea.exe'
+curl http://127.0.0.1:9222/json/list
+```
+
+`/json/list` 会列出：IDE 主界面（`http://tauri.localhost/`）+ 每个插件页面
+（`http://openidea-plugin.localhost/<plugin-id>/<version>/web/<page>.html`）+ 预览页
+（`…/web/preview.html?openid…`，**它是独立 webview，不是主窗 overlay**）。
+
+封装好的客户端：`record/cdp.py`（`targets()` / `attach('page'|'iframe')` / `eval(js)` / `shot(name)` /
+`click_text(text)`）。要点：
+
+- **编辑器是 CodeMirror 的 DOM**：`.cm-plugin-gutter-action` 就是插件的 gutter 图标，
+  按 `getBoundingClientRect().top` 分组即可数「一行几枚」，`aria-label` 直接给出动作名——
+  比 `rec.find_icons()` 的像素判色可靠得多（后者会把同行的两枚图标平均成一个 x）。
+- **插件页面状态可直接读**：`#pvExplain.disabled`、`#pvMoreMenu .pv-more-item` 的 id 与 disabled、
+  `#pvStatus.innerText`（降级原因就在这），改 `#pvInput.value` + `dispatchEvent('input')` 再点按钮，
+  就能在真实页面上把一条链路走完。
+- 页面是「推 state」模型：点完按钮等 2–3 秒再读，别在同一帧里断言。
+- 中文 Windows 控制台是 GBK：脚本输出中文一律 `PYTHONIOENCODING=utf-8`，否则 `UnicodeEncodeError` 打断整段。
+- 端口 9222 只在带环境变量启动的那一次存在；IDE 重启后要重新带变量启动。
+
 ## 2 夹具先行
 
 在测试项目里准备**能判定**的输入，每条对应一个可写进文档的预期：

@@ -40,7 +40,7 @@ when_to_use: "用户说「录一张演示 GIF」「补拍/重录 demo 动图」�
 |---|---|---|
 | 启动 | `./gradlew runIde -PgifRecord=true …` 起沙盒 | 直接开本机 IDE；无沙盒、无 gradle、无许可补丁 |
 | 插件生效 | runIde 每次重建并安装 | `openidea-plugin build` 后**重启 IDE**；判据是 `dist/plugin.wasm` 的 mtime **晚于进程启动时间** |
-| 组件定位 | robot-server（8580）查 Swing 组件树 | **没有**；只有图像锚点 + 几何/像素带 |
+| 组件定位 | robot-server（8580）查 Swing 组件树 | 没有 Swing 树；用 WebView2 CDP（`--remote-debugging-port=9222`）查 DOM，见 `record/cdp.py`；像素锚点仅作兜底 |
 | 语义操作 | IDE 内置 MCP（64342）开文件、跑 SQL | 只有插件自己的 12 个只读 `sqlv_*` 工具（宿主 MCP，`127.0.0.1:26371`，Bearer + `?project=`），**不能开文件、不能点按钮** |
 | 无障碍树 | UIA 只见 `SunAwtFrame`（已否决） | 同源（自绘 UI），UIA 一样不可用；**别再试 pywinauto/FlaUI/computer-use** |
 | 沙盒身份 | 只认日志落点判「在不在沙盒」 | 不存在这个问题：只有一个实例，`Get-Process openidea` 即可 |
