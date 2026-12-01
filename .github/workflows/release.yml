@@ -116,6 +116,14 @@ jobs:
       # are pinned), so scripts/verify-engine.sh cannot run here: it needs the
       # jar. The pin format and the resolver order are covered by `cargo test`
       # (sidecar module); the runtime checks the sha256 before starting the jar.
+      #
+      # The agent jar is different: it **is** committed, so the pin can be
+      # verified here and must be — the package ships those bytes to every user,
+      # and a matching sha256 is the only statement that the agent inside the
+      # release is the one the pin describes.
+      - name: Agent jar pin
+        run: bash scripts/sync-agent-jar.sh --check
+
       - name: Build, sign, verify
         id: pack
         env:

@@ -16,6 +16,11 @@ cannot break an unrelated release run.
 fails when `plugin.toml` declares a contributes key newer than its own
 `engines.openidea` floor allows.
 
+`scripts/sync-agent-jar.sh` is the java-agent pin: it copies the capture agent
+jar out of the IntelliJ repo and re-writes `agent/AGENT_VERSION`, and its
+`--check` mode verifies the bundled jar against that pin in CI. See
+[The agent jar pin](#the-agent-jar-pin).
+
 ## The manifest API gate
 
 ```sh
@@ -24,7 +29,7 @@ scripts/check-manifest-api.sh path/to/plugin.toml
 bash scripts/check-manifest-api.test.sh    # self-test, temp fixtures only
 ```
 
-It reads the lower bound of `engines.openidea` (the minor of `^1.15` → 15) and
+It reads the lower bound of `engines.openidea` (the minor of `^1.19` → 19) and
 each contributes key present, then compares against:
 
 | Key | Needs |
@@ -34,9 +39,9 @@ each contributes key present, then compares against:
 
 Everything else this repo ships today (commands, keymaps, menus, views,
 settings, providers, markerIcons, fileIcons, documentIndexers, mcpTools,
-javaAgents, skills) is 1.15 and is not judged. A key above the floor prints
-`error: <key> needs plugin API 1.18, but engines.openidea is "^1.15"` and exits
-1; a clean manifest prints `ok` and exits 0. A missing `engines.openidea` is
+javaAgents, skills) needs no newer API and is not judged. A key above the floor
+prints `error: <key> needs plugin API 1.20, but engines.openidea is "^1.19"` and
+exits 1; a clean manifest prints `ok` and exits 0. A missing `engines.openidea` is
 exit 2 (not a pass). An `engines.openidea` form the script cannot parse (e.g.
 `*`) yields a warning and exit 0 — the floor is unknown, so nothing is claimed
 in either direction.
@@ -67,16 +72,62 @@ inside the script and to the self-test in the same change. The self-test copies
 the real `plugin.toml` for its "all current keys" case, so it also breaks if
 someone lands an API 1.16+/1.18 key without raising `engines.openidea`.
 
+## The agent jar pin
+
+`agent/mps-sql-agent.jar` is the one **committed binary** in this repository
+(`plugin.toml`'s `javaAgents[].path` points at it), so the bytes in git are what
+every user's capture agent becomes. Nothing else watches it: cargo never reads
+it, `openidea-plugin check` validates the manifest rather than the jar, and a
+wrong agent only shows up at runtime as "connected but no data" — which is
+exactly the bug the 2026-11-27 rebuild fixed by hand.
+
+```sh
+scripts/sync-agent-jar.sh --check     # verify the bundled jar against the pin
+scripts/sync-agent-jar.sh             # copy from the IntelliJ repo + re-pin
+bash scripts/sync-agent-jar.test.sh   # self-test, temp fixtures only
+```
+
+`agent/AGENT_VERSION` carries two value lines — version (`YYYY.M.D`, the day the
+jar was synced; the jar has no `Implementation-Version`) then sha256 — followed
+by `#` comment lines that record where the jar came from. `--check` skips
+comments and blank lines, so the provenance can grow without breaking the gate.
+Exit codes: `0` match, `1` mismatch or malformed pin, `2` pin missing, `3`
+source jar missing (copy mode), `4` jar missing, `64` bad arguments.
+
+The source path is per-machine and therefore overridable:
+`MPSV_AGENT_JAR_SOURCE` names the jar outright; otherwise the script tries
+`<IntelliJ repo>/build/dist/mps-sql-agent.jar` and then the Gradle sub-project's
+real output (`sub-projects/sql-visualizer-agent/build/dist/`, which is where it
+actually lands), with `MPSV_INTELLIJ_REPO` overriding the repo root.
+
+CI runs `--check` in the `static` job: replacing the jar without re-pinning turns
+the gate red. Copy mode is never run in CI (the IntelliJ repo is not checked
+out there) and the jar itself is never re-committed by CI.
+
+## Two gates this repo does not own
+
+Two checks are produced by other lanes and wired into `build.yml` behind a
+file-existence guard, so a lane that has not landed yet cannot turn the gate red:
+
+| Script | Owner | What it guards |
+| --- | --- | --- |
+| `scripts/check-web-contract.mjs` | L6 (UI) | `web/**` behaviour: every `post({op})`, settings key and DOM id resolves to something on the Rust side — "parses fine, silently does nothing" is what `check-web-syntax.mjs` cannot see |
+| `scripts/check-agent-port.sh` | L5 (settings) | `capture.port` single source of truth: the `capture-start` constant and the agent's `args = "port=…"` in `plugin.toml` must agree |
+
+Both steps print a loud "not present yet — skipped" line when the file is
+missing, rather than passing silently.
+
 ## Prerequisites
 
 ```sh
 export PATH="/c/Users/USER/.cargo/bin:$PATH"   # Windows Git Bash
-openidea-plugin --version                      # must report 0.1.51
+openidea-plugin --version                      # must report 0.1.56
 ```
 
-Exactly 0.1.51: the CLI pins the SDK tag (`v0.1.51` → plugin API 1.15) that
-`build` writes into `Cargo.toml`. A CLI built from `main` targets API 1.16, and
-no released IDE loads such a component.
+Exactly 0.1.56: the CLI pins the SDK tag (`v0.1.56` → plugin API 1.19) that
+`build` writes into `Cargo.toml`, and that is what `plugin.toml`'s
+`engines.openidea = "^1.19"` claims. A CLI built from `main` targets a newer API
+line, and no released IDE loads such a component.
 
 ## One-time: the publisher key
 
@@ -175,7 +226,8 @@ MPSV_KEY_FILE=new.key MPSV_PREVIOUS_KEY=old.key scripts/build-index.sh
 
 ## Rollback
 
-There is no `revoke` subcommand in 0.1.51. What actually works:
+There is no `revoke` subcommand in 0.1.56 (see `market/PUBLISHING.md` §1 for the
+full subcommand list). What actually works:
 
 - **Stop offering a bad version**: remove that `.oiplugin` from `MPSV_DIST_DIR`
   and rebuild the index. The version disappears from the index; already
