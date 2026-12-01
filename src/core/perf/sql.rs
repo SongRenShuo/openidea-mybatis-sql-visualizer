@@ -287,6 +287,40 @@ fn scan_quoted(sc: &mut Scanner<'_>, open: char, close: char) -> String {
     value
 }
 
+/// Did the quote that opened `text` actually close?
+///
+/// [`scan_quoted`] runs to end of input when the closing quote never arrives,
+/// so the token text alone tells the two apart: replaying the same rules on it
+/// ends either on a closing delimiter or on the last character. The replay
+/// matters because a doubled closer stays inside the literal (`'it''s'`) and
+/// because MySQL's backslash escape applies to `'` only — a naive
+/// "does it end with the quote" test would read both as terminated.
+///
+/// `open` is the delimiter that starts the token (`N'x'` is a `Str` whose first
+/// quote is not the first character), `close` the one that ends it.
+fn closes_with(text: &str, open: char, close: char) -> bool {
+    let Some(start) = text.find(open) else {
+        return false;
+    };
+    let mut chars = text[start + open.len_utf8()..].chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && open == '\'' {
+            // The escaped character belongs to the literal.
+            chars.next();
+            continue;
+        }
+        if ch == close {
+            if chars.peek() == Some(&close) {
+                // Doubled closer: still inside the literal.
+                chars.next();
+                continue;
+            }
+            return true;
+        }
+    }
+    false
+}
+
 fn scan_number(sc: &mut Scanner<'_>) {
     while sc.peek().is_some_and(|c| c.is_ascii_digit()) {
         sc.bump();
@@ -491,6 +525,42 @@ pub(crate) struct Analysis {
     pub body_start: usize,
     /// Index of the main (outermost) `SELECT`, when the statement is a query.
     pub main_select: Option<usize>,
+    /// Index of the `)` that closes more than was open — the bracket that has
+    /// no opening partner, not merely the first `)` of the statement.
+    pub unbalanced_parens: Option<usize>,
+    /// Index of the outermost `(` still open at the end of the text.
+    pub unclosed_parens: Option<usize>,
+    /// Index of the first string literal / quoted identifier whose closing quote
+    /// never arrives (the scanner runs to end of input).
+    pub unterminated_quote: Option<usize>,
+}
+
+/// A structural defect the tokenizer cannot recover from.
+///
+/// The reference delegates to JSqlParser and turns a `ParseException` into a
+/// fail-closed "treat as unbounded write" finding. This port's scanner never
+/// throws, so the same verdict is derived from the defects below — the cases
+/// where the text cannot be trusted to mean anything. Each variant carries the
+/// token index of the offending bracket or quote, so a finding can point at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SyntaxProblem {
+    /// `)` without `(`.
+    ExtraCloseParen(usize),
+    /// A `(` that never closes.
+    UnclosedParen(usize),
+    /// `'…` / `"…` / `` `…` `` / `[…]` with no closing quote.
+    UnterminatedQuote(usize),
+}
+
+impl SyntaxProblem {
+    /// Token index of the offending bracket or quote.
+    pub fn token_index(self) -> usize {
+        match self {
+            SyntaxProblem::ExtraCloseParen(index)
+            | SyntaxProblem::UnclosedParen(index)
+            | SyntaxProblem::UnterminatedQuote(index) => index,
+        }
+    }
 }
 
 impl Analysis {
@@ -498,15 +568,34 @@ impl Analysis {
         let tokens = tokenize(sql);
         let mut depth = Vec::with_capacity(tokens.len());
         let mut current: u32 = 0;
-        for tok in &tokens {
+        // Brackets with no partner, by token index. The stack is what makes
+        // `a) AND (b` point at the first `)` rather than at the last one, and
+        // `f((a)` point at the inner `(` rather than at the outer.
+        let mut open_parens: Vec<usize> = Vec::new();
+        let mut unbalanced_parens: Option<usize> = None;
+        for (index, tok) in tokens.iter().enumerate() {
             if tok.is_punct(')') {
+                if open_parens.pop().is_none() && unbalanced_parens.is_none() {
+                    unbalanced_parens = Some(index);
+                }
                 current = current.saturating_sub(1);
             }
             depth.push(current);
             if tok.is_punct('(') {
+                open_parens.push(index);
                 current += 1;
             }
         }
+        // Everything left on the stack never closed; the outermost of those is
+        // the bracket whose partner the author has to add.
+        let unclosed_parens = open_parens.first().copied();
+        let unterminated_quote = tokens.iter().position(|token| match token.kind {
+            TokenKind::Str => !closes_with(&token.text, '\'', '\''),
+            TokenKind::QuotedIdent(open) => {
+                !closes_with(&token.text, open, if open == '[' { ']' } else { open })
+            }
+            _ => false,
+        });
 
         let mut stmt = StmtKind::Other;
         let mut body_start = 0;
@@ -548,7 +637,26 @@ impl Analysis {
             stmt,
             body_start,
             main_select,
+            unbalanced_parens,
+            unclosed_parens,
+            unterminated_quote,
         }
+    }
+
+    /// The first structural defect, if any (fail-closed input for the write
+    /// rules). An unterminated quote wins: everything after it was tokenized
+    /// from text the author probably did not write.
+    pub fn syntax_problem(&self) -> Option<SyntaxProblem> {
+        if let Some(index) = self.unterminated_quote {
+            return Some(SyntaxProblem::UnterminatedQuote(index));
+        }
+        if let Some(index) = self.unbalanced_parens {
+            return Some(SyntaxProblem::ExtraCloseParen(index));
+        }
+        if let Some(index) = self.unclosed_parens {
+            return Some(SyntaxProblem::UnclosedParen(index));
+        }
+        None
     }
 
     pub fn len(&self) -> usize {

@@ -2167,6 +2167,66 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Run the snapshot query before the forward statement: the reverse SQL's ? placeholders are filled from the listed columns in order.",
         "执行原语句之前，先跑给出的快照查询：回滚 SQL 里的 ? 按列出的列顺序，填入这些列的旧值。",
     ),
+    // C-22: the three extended CRUD families. A convention column (`deleted`,
+    // `version`) is only used when the table has one, so these two fire only
+    // when the caller names a column the table does not have.
+    (
+        "gen.crud.logic_column_missing",
+        "The table has no such logic-delete column, so the soft-delete statements cannot be generated.",
+        "表里没有指定的逻辑删除列，生成不出软删除语句。请核对该列名，或改用自动识别。",
+    ),
+    (
+        "gen.crud.version_column_missing",
+        "The table has no such version column, so the optimistic-lock UPDATE cannot be generated.",
+        "表里没有指定的版本列，生成不出乐观锁 UPDATE。请核对该列名，或改用自动识别。",
+    ),
+    // C-24: INSERT → DELETE. The reverse needs the inserted values themselves,
+    // so every rejection says which part of the INSERT it could not read.
+    (
+        "gen.rollback.insert_revert",
+        "The reverse of this INSERT is a DELETE located by the values it wrote.",
+        "这条 INSERT 的反向操作是用它写入的值定位行再 DELETE。执行前先确认影响到行数。",
+    ),
+    (
+        "gen.rollback.full_row_predicate",
+        "The reverse DELETE matches every column, so an identical duplicate row would be deleted too.",
+        "反向 DELETE 用整行值定位，值完全相同的另一行也会被一起删掉。执行前先确认行数。",
+    ),
+    (
+        "gen.rollback.insert_columns_required",
+        "The INSERT lists no columns, so the value order is unknown and the reverse cannot be built.",
+        "这条 INSERT 没写列名，列顺序只能靠表结构猜，生成不出回滚。请把列名补进 INSERT。",
+    ),
+    (
+        "gen.rollback.insert_values_required",
+        "The INSERT's values are not in the text (INSERT … SELECT), so the reverse cannot be built.",
+        "这条 INSERT 的值不在语句里（例如 INSERT … SELECT），回滚定位不到具体值。请改用带 VALUES 的 INSERT。",
+    ),
+    (
+        "gen.rollback.insert_column_unknown",
+        "The INSERT names a column the table description does not have.",
+        "INSERT 里的列在表描述里找不到，两边对不上。请确认表描述与语句用的是同一张表。",
+    ),
+    (
+        "gen.rollback.insert_value_count",
+        "A value row has a different number of values than the column list.",
+        "有一行的值与列数不一致，语句本身就有问题。先修正 INSERT 再生成回滚。",
+    ),
+    (
+        "gen.rollback.insert_value_expression",
+        "A value is an expression or a function call, so it cannot be turned into a locating predicate.",
+        "某个值是表达式或函数调用，无法据此拼出定位条件。请把该列改成字面量或 ? 参数。",
+    ),
+    (
+        "gen.rollback.insert_upsert_unsupported",
+        "The INSERT is an upsert (ON DUPLICATE KEY / ON CONFLICT), so it may also update existing rows.",
+        "这是 upsert（ON DUPLICATE KEY / ON CONFLICT），可能同时改动已存在的行，一份 DELETE 回滚不安全。请把 INSERT 与 UPDATE 分开生成。",
+    ),
+    (
+        "gen.rollback.insert_trailing_clause",
+        "The INSERT has a trailing clause this generator does not read, so the reverse would be a guess.",
+        "INSERT 后面还有本生成器读不懂的子句，回滚只能靠猜，所以不予生成。请去掉该子句后重试。",
+    ),
     // Performance rule advice (T-D306 §3). A finding reaches the preview pane
     // and the MCP payload as `[rule_id] message_key detail`, so the text has to
     // read as advice the user can act on ("the index is not used, do this"),
@@ -2177,6 +2237,44 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "perf.missing_where",
         "UPDATE or DELETE has no WHERE clause: it touches every row in the table.",
         "UPDATE / DELETE 没有 WHERE 条件，会改动全表的数据。确认这是有意的整表操作，否则先补上过滤条件。",
+    ),
+    // C-25: a WHERE clause that exists but does not select rows. Every one of
+    // these is an `error`, like `perf.missing_where` — each text below says
+    // which part of the predicate is vacuous and what to replace it with.
+    (
+        "perf.unbounded_always_true",
+        "The WHERE clause is a constant that is always true, so it selects every row.",
+        "WHERE 的条件恒为真，等于没有过滤，会命中全表。检查动态条件是不是全被跳过了；确实要整表操作就明说。",
+    ),
+    (
+        "perf.unbounded_or_true",
+        "One OR branch is always true, so the other branches no longer filter anything.",
+        "OR 里有一支恒为真，其余条件等于失效，会命中全表。把这一支去掉，或改用 AND 拼接条件。",
+    ),
+    (
+        "perf.unbounded_self_compare",
+        "A column is compared with itself, which holds for every non-NULL row.",
+        "拿一列和它自己比较，非 NULL 的行全部命中，等于没有过滤。请确认这一侧本应是比较某个值。",
+    ),
+    (
+        "perf.unbounded_like_wildcard",
+        "The only condition is a wildcard LIKE that matches every non-NULL value.",
+        "唯一的条件是通配符 LIKE（%），非 NULL 的值全部命中，等于没有过滤。请补上真正要匹配的内容。",
+    ),
+    (
+        "perf.unbounded_subquery_only",
+        "The predicate is a subquery that never references the written row, so its result is the same for every row.",
+        "过滤条件是一个不看当前行的子查询，对每一行的结果都一样，等于没有过滤。请改成与当前表关联的子查询或 JOIN。",
+    ),
+    (
+        "perf.unbounded_no_column",
+        "The WHERE clause names none of the table's columns, so nothing ties the write to specific rows.",
+        "WHERE 里没有任何一列参与，语句和具体哪些行没有关系，等于没有过滤。请补上按列过滤的条件。",
+    ),
+    (
+        "perf.unbounded_parse_failure",
+        "The statement has an unclosed bracket or quote, so its effect cannot be established — assuming the worst.",
+        "语句里有没闭合的括号或引号，看不出它到底会改哪些行，因此按最坏情况提示：当作无界写处理。先修好语法再跑。",
     ),
     (
         "perf.leading_wildcard",

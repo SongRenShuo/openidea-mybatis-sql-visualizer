@@ -332,6 +332,10 @@ fn identity_wrap_shapes() {
 
 #[test]
 fn delete_limit_capability() {
+    // Reference `Dialect.kt` overrides plus the temporary-table probes recorded
+    // there: the MySQL family, DM, Vastbase and the openGauss family accept
+    // `DELETE … LIMIT n`; the PostgreSQL (origin), Oracle, SQL Server, H2,
+    // SQLite, KingBase and HighGo families do not.
     for name in [
         "MySQL",
         "MariaDB",
@@ -339,6 +343,8 @@ fn delete_limit_capability() {
         "OceanBase",
         "GoldenDB",
         "Vastbase",
+        "openGauss",
+        "GaussDB",
     ] {
         assert!(d(name).capabilities.supports_delete_limit, "{name}");
     }
@@ -348,12 +354,255 @@ fn delete_limit_capability() {
         "SQL Server",
         "H2",
         "SQLite",
-        "openGauss",
-        "GaussDB",
+        "KingBase（人大金仓）",
         "HighGo",
     ] {
         assert!(!d(name).capabilities.supports_delete_limit, "{name}");
     }
+}
+
+#[test]
+fn update_limit_capability_follows_the_reference_table() {
+    // `Dialect.kt:273` derives the UPDATE bit from the DELETE bit, and the
+    // probe table at `:245-270` overrides nothing else.
+    for dialect in all() {
+        assert_eq!(
+            dialect.capabilities.supports_update_limit, dialect.capabilities.supports_delete_limit,
+            "{}",
+            dialect.name
+        );
+    }
+    assert!(supports_update_limit("mysql"));
+    assert!(supports_update_limit("opengauss"));
+    assert!(!supports_update_limit("postgresql"));
+    assert!(!supports_update_limit("sqlserver"));
+    // Unknown names must never read as "supported".
+    assert!(!supports_update_limit("no-such-dialect"));
+    assert!(!supports_delete_limit("no-such-dialect"));
+}
+
+#[test]
+fn dialect_names_resolve_through_aliases() {
+    assert_eq!(resolve("MySQL").map(|d| d.name), Some("MySQL"));
+    assert_eq!(resolve("mysql").map(|d| d.name), Some("MySQL"));
+    assert_eq!(resolve("PostgreSQL").map(|d| d.name), Some("PostgreSQL"));
+    assert_eq!(resolve("postgres").map(|d| d.name), Some("PostgreSQL"));
+    assert_eq!(resolve("pg").map(|d| d.name), Some("PostgreSQL"));
+    assert_eq!(resolve("sqlserver").map(|d| d.name), Some("SQL Server"));
+    assert_eq!(resolve("SQL Server").map(|d| d.name), Some("SQL Server"));
+    assert_eq!(resolve("DM（达梦）").map(|d| d.name), Some("DM（达梦）"));
+    assert_eq!(resolve("dm").map(|d| d.name), Some("DM（达梦）"));
+    assert_eq!(
+        resolve("kingbase").map(|d| d.name),
+        Some("KingBase（人大金仓）")
+    );
+    assert_eq!(resolve("openGauss").map(|d| d.name), Some("openGauss"));
+    assert!(resolve("").is_none());
+    assert!(resolve("no-such-dialect").is_none());
+}
+
+#[test]
+fn append_row_limit_respects_the_capability_bits() {
+    // Supported: the tail lands before a trailing `;`.
+    assert_eq!(
+        append_row_limit("DELETE FROM user WHERE id > 10", 100, "mysql").as_deref(),
+        Some("DELETE FROM user WHERE id > 10 LIMIT 100")
+    );
+    assert_eq!(
+        append_row_limit("DELETE FROM user WHERE id > 10;", 100, "mysql").as_deref(),
+        Some("DELETE FROM user WHERE id > 10 LIMIT 100;")
+    );
+    assert_eq!(
+        append_row_limit("UPDATE user SET name = 'x' WHERE id > 10", 1, "opengauss").as_deref(),
+        Some("UPDATE user SET name = 'x' WHERE id > 10 LIMIT 1")
+    );
+    // Unsupported: `None`, never a silently truncated statement.
+    assert_eq!(
+        append_row_limit("DELETE FROM user WHERE id > 10", 100, "postgresql"),
+        None
+    );
+    assert_eq!(
+        append_row_limit("UPDATE user SET name = 'x' WHERE id > 10", 1, "sqlserver"),
+        None
+    );
+    // Only UPDATE/DELETE take the tail; a SELECT paginates through
+    // `render_limit_sql` instead.
+    assert_eq!(append_row_limit("SELECT id FROM user", 10, "mysql"), None);
+    // Unknown dialect: no claim.
+    assert_eq!(append_row_limit("DELETE FROM user", 10, "nope"), None);
+    // Already bounded: the text comes back untouched and claims no parameter.
+    let bounded =
+        append_row_limit_params("DELETE FROM user LIMIT 5", LimitValue::Rows(10), "mysql")
+            .expect("mysql supports the tail");
+    assert_eq!(bounded.sql, "DELETE FROM user LIMIT 5");
+    assert_eq!(bounded.params, 0);
+    // A subquery's own LIMIT is not the statement's tail.
+    assert_eq!(
+        append_row_limit(
+            "DELETE FROM user WHERE id IN (SELECT id FROM t LIMIT 3)",
+            100,
+            "mysql"
+        )
+        .as_deref(),
+        Some("DELETE FROM user WHERE id IN (SELECT id FROM t LIMIT 3) LIMIT 100")
+    );
+}
+
+#[test]
+fn append_row_limit_handles_with_preambles_and_comments() {
+    assert_eq!(
+        append_row_limit(
+            "WITH x AS (SELECT id FROM t) DELETE FROM user WHERE id IN (SELECT id FROM x)",
+            10,
+            "mysql"
+        )
+        .as_deref(),
+        Some(
+            "WITH x AS (SELECT id FROM t) DELETE FROM user WHERE id IN (SELECT id FROM x) LIMIT 10"
+        )
+    );
+    assert_eq!(
+        append_row_limit("-- clean up\nDELETE FROM user WHERE id > 10", 10, "mysql").as_deref(),
+        Some("-- clean up\nDELETE FROM user WHERE id > 10 LIMIT 10")
+    );
+    // A `WITH` preamble in front of a SELECT is still not a write.
+    assert_eq!(
+        append_row_limit("WITH x AS (SELECT 1) SELECT * FROM x", 10, "mysql"),
+        None
+    );
+}
+
+#[test]
+fn append_row_limit_reports_the_placeholder_parameter() {
+    let appended = append_row_limit_params(
+        "DELETE FROM user WHERE id > 10",
+        LimitValue::Placeholder,
+        "mysql",
+    )
+    .expect("mysql supports the tail");
+    assert_eq!(appended.sql, "DELETE FROM user WHERE id > 10 LIMIT ?");
+    assert_eq!(appended.params, 1);
+}
+
+#[test]
+fn append_row_limit_reports_the_dialect_parameter_order() {
+    // A placeholder tail carries the count alone; the dialect decides where its
+    // offset slot sits, which is what L3 needs to append its own parameters.
+    let mysql = append_row_limit_params(
+        "DELETE FROM user WHERE id > 10",
+        LimitValue::Placeholder,
+        "mysql",
+    )
+    .expect("mysql supports the tail");
+    assert_eq!(mysql.param_order, LimitParamOrder::OffsetThenCount);
+
+    // `LIMIT ? OFFSET ?` reads the count first.
+    let postgres = append_row_limit_params(
+        "DELETE FROM user WHERE id > 10",
+        LimitValue::Placeholder,
+        "postgresql",
+    );
+    assert!(
+        postgres.is_none(),
+        "postgresql has no UPDATE/DELETE limit tail; the order still comes from its style"
+    );
+    assert_eq!(
+        d("PostgreSQL").render_limit_params(LimitValue::Placeholder, Some(LimitValue::Placeholder)),
+        RenderedLimit {
+            sql: "LIMIT ? OFFSET ?".to_string(),
+            params: 2,
+        }
+    );
+
+    // A literal count binds nothing, so there is no order to follow.
+    let literal = append_row_limit_params(
+        "DELETE FROM user WHERE id > 10",
+        LimitValue::Rows(100),
+        "mysql",
+    )
+    .expect("mysql supports the tail");
+    assert_eq!(literal.param_order, LimitParamOrder::CountOnly);
+
+    // Already bounded by the caller: no tail, no parameters.
+    let bounded =
+        append_row_limit_params("DELETE FROM user LIMIT 5", LimitValue::Placeholder, "mysql")
+            .expect("mysql supports the tail");
+    assert_eq!(bounded.param_order, LimitParamOrder::CountOnly);
+    assert_eq!(bounded.params, 0);
+}
+
+#[test]
+fn the_parameter_order_follows_the_pagination_style() {
+    // Two dialects that both take an UPDATE tail but paginate differently: the
+    // order is a property of the clause, not of "a limit was appended".
+    for (name, expected) in [
+        ("mysql", LimitParamOrder::OffsetThenCount),
+        // `LIMIT ? OFFSET ?`: the count comes first.
+        ("opengauss", LimitParamOrder::CountThenOffset),
+    ] {
+        let appended = append_row_limit_params(
+            "UPDATE user SET name = 'x' WHERE id > 1",
+            LimitValue::Placeholder,
+            name,
+        )
+        .expect("dialect supports the tail");
+        assert_eq!(appended.param_order, expected, "{name}");
+        assert_eq!(appended.params, 1, "{name}");
+    }
+    // Oracle reads its offset first, matching the MySQL wording in the enum.
+    assert_eq!(
+        limit_param_order(d("Oracle").capabilities.pagination),
+        LimitParamOrder::OffsetThenCount
+    );
+    assert_eq!(
+        limit_param_order(d("SQL Server").capabilities.pagination),
+        LimitParamOrder::OffsetThenCount
+    );
+    assert_eq!(
+        limit_param_order(d("PostgreSQL").capabilities.pagination),
+        LimitParamOrder::CountThenOffset
+    );
+}
+
+#[test]
+fn render_limit_params_counts_placeholders() {
+    let literal = render_limit_sql("mysql", LimitValue::Rows(10), Some(LimitValue::Rows(5)))
+        .expect("known dialect");
+    assert_eq!(literal.sql, "LIMIT 5, 10");
+    assert_eq!(literal.params, 0);
+
+    let runtime = render_limit_sql(
+        "mysql",
+        LimitValue::Placeholder,
+        Some(LimitValue::Placeholder),
+    )
+    .expect("known dialect");
+    assert_eq!(runtime.sql, "LIMIT ?, ?");
+    assert_eq!(runtime.params, 2);
+
+    // Literal rendering stays byte-identical to the pre-existing renderer.
+    assert_eq!(
+        d("PostgreSQL").render_limit_params(LimitValue::Rows(10), Some(LimitValue::Rows(5))),
+        RenderedLimit {
+            sql: d("PostgreSQL").render_limit(10, Some(5)),
+            params: 0,
+        }
+    );
+    // Oracle's runtime pagination keeps its shape.
+    let oracle = render_limit_sql(
+        "oracle",
+        LimitValue::Placeholder,
+        Some(LimitValue::Placeholder),
+    )
+    .expect("known dialect");
+    assert_eq!(oracle.sql, "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY");
+    assert_eq!(oracle.params, 2);
+    // SQL Server has no explicit offset: the default row count is a literal.
+    let sqlserver =
+        render_limit_sql("sqlserver", LimitValue::Placeholder, None).expect("known dialect");
+    assert_eq!(sqlserver.sql, "OFFSET 0 ROWS FETCH NEXT ? ROWS ONLY");
+    assert_eq!(sqlserver.params, 1);
+    assert!(render_limit_sql("nope", LimitValue::Rows(1), None).is_none());
 }
 
 #[test]
