@@ -279,6 +279,29 @@ pub(super) struct Store {
     /// A "发送到 SQL→Java" / "发送到 日志→SQL" hand-off (lane L32), carried in
     /// `sendToTab` until the page reports the tab it now shows.
     pub(super) send_to_tab: Option<SendToTab>,
+    /// A file for the page to save through `window.openidea.saveFile` (B-13):
+    /// the host writes no file itself, the platform's save dialog does. One
+    /// shot — `build_state` takes it, so a later push cannot reopen a dialog.
+    pub(super) export_file: Option<ExportFile>,
+    /// The export the page reported on, kept for the one-line notice
+    /// (`export-done` carries only the chosen path).
+    pub(super) last_export: Option<ExportFile>,
+}
+
+/// One "save this" payload: a default file name, the text and which format it
+/// is in.
+///
+/// The text is built by the host, not the page: the list's rows carry the
+/// display form of a statement (truncated), the full statement lives here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportFile {
+    /// `sql` / `csv` / `md` / `json`.
+    pub format: &'static str,
+    /// Default name the dialog starts with; the user picks the directory.
+    pub name: String,
+    pub text: String,
+    /// Rows the file covers (the notice states it).
+    pub rows: usize,
 }
 impl Default for Store {
     fn default() -> Self {
@@ -299,6 +322,8 @@ impl Default for Store {
             sql_to_java: SqlToJavaTab::default(),
             history: HistoryTab::default(),
             send_to_tab: None,
+            export_file: None,
+            last_export: None,
         }
     }
 }

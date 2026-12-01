@@ -1627,6 +1627,12 @@ fn labels(confidence: &str) -> Value {
         "paramsNoPlaceholder": t("view.workbench.status.params_no_placeholder"),
         "rebound": t("view.workbench.status.rebound"),
         "rollbackRefused": t("view.workbench.status.rollback_refused"),
+        // B-12: the page saves the export through the platform's dialog
+        // (`window.openidea.saveFile`), so the status line names the chosen
+        // path; the host's Output-channel export keeps its own two texts.
+        "exportSaved": t("view.workbench.status.export_saved"),
+        "exportCancelled": t("view.workbench.status.export_cancelled"),
+        "exportEmpty": t("view.workbench.status.export_empty"),
         // Lane L44: "更多" gained diff / share / qualify. Diff and share work;
         // qualify cannot, because the renderer, not this page, would have to
         // resolve each column's table — the entry stays disabled and its

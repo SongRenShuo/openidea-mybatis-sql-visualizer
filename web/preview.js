@@ -1597,6 +1597,84 @@ export function mountPreview(root, deps) {
     if (target) { target.addEventListener('click', handler); }
   }
 
+  /* ---- Export (B-12) ------------------------------------------------------
+   * The platform's save dialog is the only writer: the page asks for no path,
+   * so no `fs.write:<path>` grant is needed. `window.openidea.saveFile({name,
+   * data, filters})` is documented under "Web views" in the platform's
+   * `plugins/README.md`; on a host that does not offer it the same text goes to
+   * the host's Output channel (`preview-export`), which is what this entry did
+   * before, so the button is never a dead end.
+   */
+  const SQL_FILTERS = [{ name: 'SQL', extensions: ['sql'] }];
+
+  function pad2(value) { return (value < 10 ? '0' : '') + value; }
+
+  function exportFileName() {
+    const now = new Date();
+    const stamp = '' + now.getFullYear() + pad2(now.getMonth() + 1) + pad2(now.getDate()) +
+      '-' + pad2(now.getHours()) + pad2(now.getMinutes()) + pad2(now.getSeconds());
+    return 'sqlv-preview-' + stamp + '.sql';
+  }
+
+  /* The file's body: the same header the host writes on the Output fallback
+     (`-- dialect, confidence, source`), then the formatted statement — the tab
+     a reader would copy. */
+  function exportText() {
+    const model = preview.model || {};
+    const tabs = model.tabs || {};
+    const body = (tabs.formatted || model.sql || '').replace(/\s+$/, '');
+    if (!body) { return ''; }
+    const dialect = model.dialect || (preview.dialect || {}).name || '';
+    const confidence = model.confidence || 'n/a';
+    const source = model.source || 'pasted';
+    return '-- mybatis-sql workbench export (dialect: ' + dialect +
+      ', confidence: ' + confidence + ')\n-- source: ' + source + '\n' + body + '\n';
+  }
+
+  function setStatusText(text) {
+    setText(node('pvStatus'), text || '');
+    updateFooter();
+  }
+
+  function baseName(path) {
+    const parts = String(path || '').split(/[\\/]/);
+    return parts[parts.length - 1] || String(path || '');
+  }
+
+  function exportSql() {
+    const text = exportText();
+    const labels = preview.labels || {};
+    if (!text) {
+      setStatusText(labels.exportEmpty || '');
+      return;
+    }
+    const bridge = window.openidea;
+    if (!bridge || typeof bridge.saveFile !== 'function') {
+      // No dialog on this host: the host's Output channel still gets the file's
+      // exact contents, and its own status line says so.
+      post({ op: 'preview-export' });
+      return;
+    }
+    let saving;
+    try {
+      saving = bridge.saveFile({ name: exportFileName(), data: text, filters: SQL_FILTERS });
+    } catch (error) {
+      post({ op: 'preview-export' });
+      return;
+    }
+    Promise.resolve(saving).then(function (path) {
+      if (path) {
+        setStatusText(String(labels.exportSaved || '').replace('{0}', baseName(path)));
+      } else {
+        setStatusText(labels.exportCancelled || '');
+      }
+    }).catch(function () {
+      // A refused dialog (no user gesture, host gone) still leaves the host's
+      // own export path, so the action is not silently lost.
+      post({ op: 'preview-export' });
+    });
+  }
+
   // Actions -------------------------------------------------------------
   on('pvResolve', function () {
     post({ op: 'preview-render', text: inputText(), kind: '' });
@@ -1633,7 +1711,7 @@ export function mountPreview(root, deps) {
   });
   on('pvCancel', closeDialog);
   on('pvCopyError', function () { closeMore(); post({ op: 'preview-copy-error' }); });
-  on('pvExport', function () { closeMore(); post({ op: 'preview-export' }); });
+  on('pvExport', function () { closeMore(); exportSql(); });
   // Diff / Share (lane L44): both close the fold first, so the menu never sits
   // over the diff tab the host opens.
   on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });

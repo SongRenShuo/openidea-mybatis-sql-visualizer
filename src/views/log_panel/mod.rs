@@ -226,6 +226,9 @@ fn build_state() -> Value {
     let sql_to_java = sql_to_java_state(&mut state.sql_to_java);
     let history = history_state(&state.history);
     let send_to_tab = state.send_to_tab.clone();
+    // B-13: a pending export rides this push and nobody else's (`take`), so a
+    // later refresh cannot reopen the platform's save dialog.
+    let export_file = state.export_file.take();
     drop(state);
 
     // Lane L34: the duration segment switch. Read on every push, so a change
@@ -257,6 +260,17 @@ fn build_state() -> Value {
         }),
         None => Value::Null,
     };
+    // B-13: the file the page hands to `window.openidea.saveFile`. `null` on
+    // every other push, so the page's check doubles as "a dialog is due".
+    let export_file_json = match &export_file {
+        Some(file) => json!({
+            "format": file.format,
+            "name": file.name,
+            "text": file.text,
+            "rows": file.rows,
+        }),
+        None => Value::Null,
+    };
 
     let stats = crate::capture::bridge::Stats::current();
     // A capture start whose dial was refused (the target application is not up
@@ -283,6 +297,8 @@ fn build_state() -> Value {
         "selectTab": select_tab,
         "dialect": dialect_name,
         "sendToTab": send_to_tab_json,
+        // B-13: a one-shot "save this file" payload (see `logs::export`).
+        "exportFile": export_file_json,
         "tabs": {
             "logToSql": log_to_sql,
             "sqlToJava": sql_to_java,
@@ -423,6 +439,13 @@ fn labels_base() -> Value {
         "menuCopySql": t("view.logs.menu.copy_sql"),
         "menuCopyTime": t("view.logs.menu.copy_time"),
         "menuExport": t("view.logs.menu.export"),
+        // B-13: the four shapes the export entry offers. The labels live here
+        // so the popup is translated with the rest of the page.
+        "exportTitle": t("view.logs.export.menu"),
+        "exportSql": t("view.logs.export.sql"),
+        "exportCsv": t("view.logs.export.csv"),
+        "exportMd": t("view.logs.export.md"),
+        "exportJson": t("view.logs.export.json"),
         // Row actions (lane L28).
         "menuJumpJava": t("view.logs.menu.jump_java"),
         "menuJumpXml": t("view.logs.menu.jump_xml"),
@@ -687,7 +710,14 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "copy-all" => logs::copy_all()?,
         "copy-line" => logs::copy_line(&message)?,
         "copy-time" => logs::copy_time(&message)?,
-        "export" => logs::export()?,
+        // B-13: `format` picks one of the four shapes (`sql` / `csv` / `md` /
+        // `json`); the host builds the text and the page saves it through the
+        // platform's dialog. `export-output` is the fallback a page without
+        // `window.openidea.saveFile` uses, and `export-done` is the page's
+        // report after the dialog closed.
+        "export" => logs::export(&message)?,
+        "export-output" => logs::export_output()?,
+        "export-done" => logs::export_done(&message)?,
         "open-line" => logs::open_line(&message, ctx)?,
         // Tab strip: the page reports the tab it now shows, which closes a
         // pending "switch to the preview tab" request and any pending

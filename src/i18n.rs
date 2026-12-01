@@ -2458,6 +2458,52 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The collection this <foreach> iterates is empty, so it contributed nothing — the SQL is missing that IN list and is not runnable.",
         "这个 `<foreach>` 的集合是空集合，因此什么也没产出——SQL 缺了这段 IN 列表，不能直接执行。",
     ),
+    // Lane L6 (W4-W6): the UI workbench and the log panel's export, presets,
+    // diagnostics and history entries. `t_in` reads this table, so a key here is
+    // translated in both languages; the settings pages' `locales/*.json` files
+    // are the settings lane's half of the contract (§11.2).
+    (
+        "view.logs.status.export_empty",
+        "Nothing to export: no visible row carries a statement.",
+        "没有可导出的内容：当前可见行里没有语句。",
+    ),
+    (
+        "view.logs.status.export_saved",
+        "Exported the visible rows",
+        "已导出可见行",
+    ),
+    ("view.logs.export.title", "SQL log export", "SQL 日志导出"),
+    (
+        "view.logs.export.menu",
+        "Export visible rows",
+        "导出可见行集",
+    ),
+    (
+        "view.logs.export.sql",
+        "SQL file (.sql)",
+        "SQL 文件（.sql）",
+    ),
+    ("view.logs.export.csv", "Spreadsheet (.csv)", "表格（.csv）"),
+    (
+        "view.logs.export.md",
+        "Markdown table (.md)",
+        "Markdown 表格（.md）",
+    ),
+    (
+        "view.logs.export.json",
+        "JSON array (.json)",
+        "JSON 数组（.json）",
+    ),
+    (
+        "view.workbench.status.export_saved",
+        "Saved to {0}",
+        "已导出到 {0}",
+    ),
+    (
+        "view.workbench.status.export_cancelled",
+        "Export cancelled",
+        "已取消导出",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
