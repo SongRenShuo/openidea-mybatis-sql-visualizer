@@ -1,7 +1,7 @@
 # Issue 草稿（合并版）：启动高峰 5 分钟起步，期间宿主命令往返慢 90–110 倍（可见症状：首次打开 Settings 16.8 s）
 
 - 目标仓：`l0ng-ai/openidea`
-- 状态：**草稿（未提交）**，等用户过目后再决定是否开 issue
+- 状态：**已提交** —— https://github.com/l0ng-ai/openidea/issues/7363 （2026-12-02 11:20，账号 SongRenShuo）
 - 本机：`0.1.56`（`tauri.conf.json` 版本号 `0.1.56`），Windows 11；启动时恢复两个工程，合计约 **26.4 万文件**
   （`mybatis-plus-sql-visualizer` 206 695 + `mybatis-plus-sql-visualizer-demo` 57 535）
 - 关联：**#3942**（`perf(settings)`：entry code-split + warm WebView reuse + single-IPC bootstrap + batched registrations，2026-11-24 已关闭）
