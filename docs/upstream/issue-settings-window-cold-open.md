@@ -1,0 +1,84 @@
+# Issue 草稿：首次打开 Settings 若落在启动高峰，耗时可达 16.8 s（安静期约 1.4 s）
+
+- 目标仓：`l0ng-ai/openidea`
+- 状态：**草稿（未提交）**，等用户过目后再决定是否开 issue
+- 本机：`0.1.56`（`tauri.conf.json` 版本号 `0.1.56`），Windows 11；启动时恢复两个工程，合计约 **26.4 万文件**
+  （`mybatis-plus-sql-visualizer` 206 695 + `mybatis-plus-sql-visualizer-demo` 57 535）
+- 关联：**#3942**（`perf(settings)`：entry code-split + warm WebView reuse + single-IPC bootstrap + batched registrations，2026-11-24 已关闭）
+  —— 那条解决的是「第二次及以后」；本条只剩「**第一次，且正好落在启动高峰**」这一段
+- 相关：**#6630**（burst 里重复开设置窗）已由 `016240ac1`（#6870）修
+
+---
+
+## 标题（建议）
+
+`perf(settings): 首次打开 Settings 落在启动高峰时可达 16.8 s（安静期约 1.4 s）`
+
+## 一、现象
+
+同一个进程内：
+
+| 场景 | target 出现 | 导航到设置页 | 完全可用 |
+| --- | --- | --- | --- |
+| 启动高峰（进程启动后前几分钟）第一次点齿轮 | 156 ms | — | **16 828 ms** |
+| 安静期第一次点齿轮 | 312 ms | 1 141 ms | **1 406 ms** |
+| 窗口已在，再点一次 | **14 ms** | — | 554 ms |
+
+同一变体内方差 **17 倍**（984 ms ↔ 16 828 ms），远大于任何插件侧差异。
+
+## 二、已排除：与本仓插件无关
+
+设置页是本仓插件声明的 8 页 / 137 键。把这 8 页临时裁到 **1 页 / 3 键**（只改 manifest + schema，重启再测）后，高峰读数**没有改善**：
+
+- 高峰：A 组（8 页）3 328 / 3 563 ms，B 组（1 页）13 468 / 14 718 ms —— B 反而更慢；
+- 安静：A 984 / 1 938 ms，B 953 / 1 297 ms，差 ≤0.4 s 且区间重叠。
+
+⇒ 设置页数量不是自变量，慢的是「窗口创建 + 前端 boot」排在了启动高峰后面。
+
+## 三、启动高峰有多长、期间多慢
+
+进程启动后每 5 s 采样，连续 5 分钟以上，共三个 run（`t0` = `openidea.exe` 的 `StartTime`）：
+
+| 探针 | 安静期 | 高峰典型 | 高峰最坏 | 放大倍数 |
+| --- | --- | --- | --- | --- |
+| 日志面板命令往返（`{op:'page'}` → `{op:'state'}`） | 46–50 ms | 0.3–2.0 s | **4 539 / 5 510 ms** | **约 90–110 倍** |
+| MCP `sqlv_check_sql` 往返 | 47–62 ms | — | **1 125 ms** | 约 24 倍 |
+
+- 高峰起点约 **t=10 s**，到 **t=300 s 仍未结束**（第三个 mvn `test-compile` 在 t=290 s 才开跑；run3 的索引快照一直写到 **t=581 s**）⇒ **高峰 5 分钟起步**。
+- 高峰期间单次往返 >300 ms 的采样占比：**22 % / 24 % / 10 %**（三个 run）。
+
+## 四、高峰里宿主在做什么（日志原文）
+
+- `index snapshot: written in 9.6s / 1.1s / 10.9s`；**工程内容未改动也反复写**：三次冷启分别 **17 次 / 320 s、13 次 / 372 s、30 次 / 900 s**（约 15–20 s 一轮），覆盖 `files=` 4 998 / 57 002 / 158 139 / 160 313 四个工程。
+- 三份 `jdtls` 依次启动：`startup_to_initialize_ms` **6 299–39 511**。
+- 三份 mvn 串行：t=40 s / 157 s / 290 s。
+- 索引 fallback 重建：`elapsed_ms=16 646`。
+- **停顿与快照强相关**：所有停顿点里，落在某次 `snapshot written` 之后 10 s 内的比例是 **10/12、10/13、4/6**。
+
+## 五、代码线索（读 `0.1.56` 与 main `35a6bec1c`）
+
+1. **没有预热**：`src-tauri/src/windows.rs:1793` `open_settings_window` → `:1627` `open_auxiliary_window`，按需创建（`config.visible = false` 后 `WebviewWindowBuilder::from_config(...).build()`）。全仓 `prewarm` 只有 `src-tauri/src/commands/plugin.rs:137 host.warm_component_cache()`（插件组件缓存，与窗口无关）。#3942 的 warm reuse 只在**第一次打开之后**才生效。
+2. **设置窗启动全量静态导入**：`src/settingsWindowBoot.ts` 在模块顶层 `import` 了 agents / database / github / plugins / templates / todo / tools / vcs / vim 九个功能的设置页，交给 `activateList`（`src/windowBoot.tsx:21`）**同步**逐个 `activate()`；只有 terminal 是动态 `import()`。⇒ 冷开要一次性解析并执行全部功能页代码。
+3. **快照写盘在索引 worker 线程**：`crates/ide-index/src/worker.rs:696`，持 `self.data.read()` 写盘，期间 CPU/IO 被占满。
+4. **值得核实的一点**：`crates/ide-index/src/filter.rs:19` 的 `ALWAYS_SKIP` 只有 `[".git", ".hg", ".svn", ".jj"]`，`node_modules` / `target` 依赖 `.gitignore`；而同文件 `:259` 的注释写着「Git-ignore rules classify files as filename-only, not excluded」。本机两个工程里 `node_modules` + Rust `target` 占绝大多数文件，日志 `files=` 却报到 **16 万** —— 想确认这类被忽略目录是否仍被完整扫描/计数；若是，这本身就是启动高峰的主要来源。
+
+## 六、建议（任选其一即可显著改善）
+
+1. **预热**：项目索引空闲后（例如 `snapshot` 结束后 5 s）创建隐藏的 Settings 窗口保持暖态，用户第一次点齿轮直接复用；或至少在 `open_settings_window` 里把窗口创建丢到后台任务，主线程只回「已受理」。
+2. **让路**：快照写盘期间给窗口创建 / 前端 boot 一个明确让路点，或把快照写盘降 IO 优先级、分块 yield，避免 4.5–5.5 s 的命令往返停顿。
+3. **诊断**：给 aux 窗口创建加一条分阶段耗时日志（`create` / `navigate` / `first-paint`）。现在用户报「设置慢」只能靠 CDP 自己测，宿主侧一条日志都没有。
+4. 可选：`settingsWindowBoot.ts` 的九个 `activateSettingsPages` 改成「先注册页面描述、选中时再 `import()` 页面体」，冷开只解析树。
+5. 可选（若第五节第 4 条成立）：把 `node_modules` / `target` / `build` / `.gradle` 等加入 `ALWAYS_SKIP`，或让 gitignore 命中的目录整目录跳过而非仅降级为文件名索引。
+
+## 七、可提供的复现材料
+
+- 设置窗冷开脚本：`record/measure_settings_open.py`（每 50 ms 轮询 target，拆 `target_ms / nav_ms / total_ms`）。
+- 启动高峰采样脚本与原始读数：`.local/peak/`（`run{1,2,3}.jsonl` 每 5 s 一行 + CPU 采样 + t0）。
+- 完整测量报告：`docs/调研报告/20261202-1030-OpenIDEA启动高峰测量-调研报告.md`（三个 run 的逐点表与判读）。
+- 插件侧已做的缓解（参考，不替代平台修复）：点齿轮后 **8 ms** 内在状态栏显示「正在打开设置…」。
+
+## 八、待用户确认
+
+1. 直接开 issue，还是先开一个 PR/讨论？
+2. 建议 1（预热）写成首选吗——它改动最小、收益最大，代价是多一个常驻隐藏 WebView 的内存。
+3. 第五节第 4 条（`ALWAYS_SKIP` 不含 `node_modules`/`target`）要不要单独拆一个 issue？它可能比设置窗慢更值得修。
