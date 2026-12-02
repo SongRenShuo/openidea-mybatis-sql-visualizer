@@ -1,20 +1,20 @@
 # T8-3 上游提案：语言服务器只读方法白名单
 
 状态：Draft
-目标版本：1.15 之后的下一个 minor（接口草案按 `@1.16.0` 写，实际版本由上游排期决定）
+目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 
-> 证据基线：上游 checkout `30e72ffa5`（tag `v0.1.51`，SDK `openidea-plugin` 0.1.51）。
-> 下文 `wit/…`、`crates/…`、`plugins/README.md` 均相对该 checkout；行号在该提交上核对，
-> 升级 SDK 后需复核。本仓路径相对 openidea-mybatis-sql-visualizer。
+> 证据基线：上游 `main` 提交 `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20）。`language-servers`
+> 接口现在位于 `wit/host.wit:222`；下文 `wit/…`、`crates/…`、`plugins/README.md` 均相对该提交，
+> 行号已于 2026-12-03 逐条回读。本仓路径相对本仓根目录。
 
 ## 问题
 
 插件的导航目前只能靠文本启发：`src/providers/nav.rs:1` 的 definition / line-markers 自己解析
 mapper XML 与 Java。IDE 的语言定义把 Java 交给 `jdtls`（`languages/java.toml:32-34`），但插件
 碰不到任何 LSP 标准方法。
-1.15 的 `language-servers` 只放行服务器自有方法，所有 LSP 命名空间一律 `invalid`
-（`crates/ide-lsp/src/plugin_requests.rs:32-38`、`plugins/README.md:938-943`）。于是
+1.20 的 `language-servers`（`wit/host.wit:222`）只放行服务器自有方法，所有 LSP 命名空间一律 `invalid`
+（`crates/ide-lsp/src/plugin_requests.rs:32-38`、`plugins/README.md:1086-1091`）。于是
 `textDocument/definition`、`hover`、`documentSymbol`、`diagnostic` 这些只读查询也一并被挡，
 插件只能重复实现或放弃语义精度。
 
@@ -28,16 +28,16 @@ mapper XML 与 Java。IDE 的语言定义把 Java 交给 `jdtls`（`languages/ja
 | 14 个 LSP 命名空间全部拒绝：`textDocument` / `workspace` / `window` / `notebookDocument` / `callHierarchy` / `typeHierarchy` / `completionItem` / `codeAction` / `codeLens` / `documentLink` / `inlayHint` / `workspaceSymbol` / `client` / `telemetry` | `crates/ide-lsp/src/plugin_requests.rs:11-26` |
 | 生命周期方法单独拒绝：`initialize` / `initialized` / `shutdown` / `exit` | `crates/ide-lsp/src/plugin_requests.rs:27` |
 | 白名单实现就是「非空、不以 `$/` 开头、首段不在 LSP_NAMESPACES 且非生命周期」 | `crates/ide-lsp/src/plugin_requests.rs:32-38` |
-| 宿主在插件边界再拒一次，并要求项目受信任 | `crates/ide-host/src/plugins/api.rs:2447-2449`、`:2452-2455` |
-| README 的同一份禁令与理由 | `plugins/README.md:938-943` |
-| 现有能力 `lsp:<server>` 是 high 风险：服务器会代插件读写项目文件 | `plugins/README.md:364`、`:914-918` |
-| 调用只在本项目已运行的服务器上发生，永不启动服务器 | `plugins/README.md:945-946`、`crates/ide-lsp/src/plugin_requests.rs:54-56` |
-| 请求随调用的取消与时间预算结束；method ≤256 字节、params ≤1 MiB；未声明结果上限 | `plugins/README.md:947-948` |
-| SDK 包装只暴露 `language_server_request` / `language_server_notify` | `sdk/rust/openidea-plugin/src/host.rs:1168-1181` |
-| IDE 侧已认识这些方法及其 server capability 键 | `crates/ide-lsp/src/caps.rs:199-212` |
+| 宿主在插件边界再拒一次，并要求项目受信任 | `crates/ide-host/src/plugins/api.rs:2839-2841`、`:2847-2849` |
+| README 的同一份禁令与理由 | `plugins/README.md:1086-1091` |
+| 现有能力 `lsp:<server>` 是 high 风险：服务器会代插件读写项目文件 | `plugins/README.md:371`、`:1064-1066` |
+| 调用只在本项目已运行的服务器上发生，永不启动服务器 | `plugins/README.md:1093-1094`、`crates/ide-lsp/src/plugin_requests.rs:54-56` |
+| 请求随调用的取消与时间预算结束；method ≤256 字节、params ≤1 MiB；未声明结果上限 | `plugins/README.md:1095-1096` |
+| SDK 包装只暴露 `language_server_request` / `language_server_notify` | `sdk/rust/openidea-plugin/src/host.rs:1357-1370` |
+| IDE 侧已认识这些方法及其 server capability 键 | `crates/ide-lsp/src/caps.rs:271-284` |
 | Java 默认语言服务器是 `jdtls`（能力声明里的 server 名） | `languages/java.toml:32-34` |
-| provider 预算 50 ms 软 / 500 ms 硬；命令 5 s；task 60 s | `plugins/README.md:1506`、`:2649-2653` |
-| 语言特性列表上限 10,000 项、单串 64 KiB | `plugins/README.md:1668-1672` |
+| provider 预算 50 ms 软 / 500 ms 硬；命令 5 s；task 60 s | `plugins/README.md:1795`、`:3152-3156` |
+| 语言特性列表上限 10,000 项、单串 64 KiB | `plugins/README.md:1957-1961` |
 | 语义 token 导出上限 65,536；hover 内容上限 64 KiB | `wit/semantic.wit:28-30`、`wit/hover.wit:20-21` |
 
 ## 提议
@@ -49,10 +49,10 @@ mapper XML 与 Java。IDE 的语言定义把 Java 交给 `jdtls`（`languages/ja
 - 现有 `lsp:<server>` 继续只放行服务器自有方法（`phoxite/laravel/routes` 这类），语义不变；
 - `lsp.read:<server>` 只放行下面固定白名单里的 LSP 标准只读方法，建议定 medium 风险。
 
-在 `language-servers` 接口新增一个函数（宿主接口可以增长，`plugins/README.md:3040-3043`）：
+在 `language-servers` 接口新增一个函数（宿主接口可以增长，`plugins/README.md:3543-3546`）：
 
 ```wit
-package openidea:plugin@1.16.0;
+package openidea:plugin@1.21.0;
 
 interface language-servers {
     use types.{error};
@@ -97,7 +97,7 @@ interface language-servers {
 | `typeHierarchy/subtypes` | 子类型 | 100 项 |
 | `workspace/symbol` | 全项目符号 | 100 项 / 1 MiB（与 `project.symbols` 重叠，可选） |
 
-上限与语言特性列表口径一致（10,000 项、单串 64 KiB，`plugins/README.md:1668-1672`），结果总字节
+上限与语言特性列表口径一致（10,000 项、单串 64 KiB，`plugins/README.md:1957-1961`），结果总字节
 另设 1 MiB 硬上限。超限一律 `failed("result too large")`，不截断 JSON（截断会破坏调用方对结构的假设）。
 
 ### 禁止的方法
@@ -122,9 +122,9 @@ interface language-servers {
 ### 宿主侧校验（安全）
 
 1. 方法必须在固定白名单里；服务器没声明该 capability 时 `invalid`（IDE 已有 capability 表，
-   `crates/ide-lsp/src/caps.rs:199-212`）。
-2. 服务器必须已为本项目运行；永不启动服务器（`plugins/README.md:945-946`）。
-3. 项目必须受信任（`crates/ide-host/src/plugins/api.rs:2452-2455`）。
+   `crates/ide-lsp/src/caps.rs:271-284`）。
+2. 服务器必须已为本项目运行；永不启动服务器（`plugins/README.md:1093-1094`）。
+3. 项目必须受信任（`crates/ide-host/src/plugins/api.rs:2847-2849`）。
 4. `params` 必须是 JSON 对象、≤1 MiB；其中所有 `textDocument.uri` / `rootUri` / `workspaceFolders`
    路径必须解析到项目根内，拒绝 `file://` 越界、`untitled:`、符号链接逃逸。
 5. 防御性拒绝编辑类键：`newName`、`edit`、`edits`、`changes`、`documentChanges`、`arguments`；
@@ -142,9 +142,9 @@ interface language-servers {
 
 ### 预算与 provider 的关系
 
-- 现有 provider 走 50 ms 软 / 500 ms 硬（`plugins/README.md:1506`、`:2649-2653`）。一次 LSP 往返
+- 现有 provider 走 50 ms 软 / 500 ms 硬（`plugins/README.md:1795`、`:3152-3156`）。一次 LSP 往返
   通常超过 50 ms，**provider 不得同步等待 LSP**；只有缓存命中时可以在 provider 内使用结果。
-- 命令、视图动作、MCP 调用放进 task（60 s，`plugins/README.md:815`）；LSP 调用随 task 的预算结束。
+- 命令、视图动作、MCP 调用放进 task（60 s，`plugins/README.md:957`）；LSP 调用随 task 的预算结束。
 - 本仓的 definition / line-markers 继续作为基线（`src/providers/nav.rs:1`）；LSP 结果作为补充，
   合并时去重，LSP 不可用时回落到现有实现。不能把「LSP 没返回」显示成「没有定义」——要区分
   `unavailable` 与空结果。
@@ -173,18 +173,18 @@ interface language-servers {
 声明形态：
 
 ```toml
-engines.openidea = "^1.16"
+engines.openidea = "^1.21"
 
 [capabilities]
 optional = ["lsp.read:jdtls"]
 ```
 
-`<server>` 的名字来自语言定义里的 `[[language-servers]]`（`plugins/README.md:916-918`）；客户端
+`<server>` 的名字来自语言定义里的 `[[language-servers]]`（`plugins/README.md:1064-1066`）；客户端
 不能自定义服务器，也不能传入进程参数。
 
 ## 兼容与降级
 
-- 版本门：导入新函数要求宿主 minor 足够新；旧 IDE 会拒绝安装/`check`（`plugins/README.md:3045-3049`）。
+- 版本门：导入新函数要求宿主 minor 足够新；旧 IDE 会拒绝安装/`check`（`plugins/README.md:3548-3552`）。
   optional 只控制权限，不解决 API 不存在的问题。
 - 权限被拒或服务器未运行：`denied` / `not-found`；插件保持现有文本导航，不报错、不空转。
 - 服务器不支持某能力：`invalid` 或服务器的 `MethodNotFound`（`failed`）；插件按「该项不可用」降级。

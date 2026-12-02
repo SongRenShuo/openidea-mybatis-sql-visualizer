@@ -1,7 +1,7 @@
 # 上游提案索引（T8）
 
-状态：Draft（尚未提交到上游）
-范围：OpenIDEA 插件 API 的三项能力缺口。每份都是「问题 / 现状证据 / 提议 / 影响面 / 兼容与降级 /
+状态：Draft（已重基线到 `main@304674d0`；提交稿见 `submissions/`，尚未发送）
+范围：OpenIDEA 插件 API 的四项能力缺口。每份都是「问题 / 现状证据 / 提议 / 影响面 / 兼容与降级 /
 测试设计 / 开放问题」的完整提案，不含本仓实现代码。
 
 | 编号 | 提案 | 核心主张 | 建议能力 | 风险 |
@@ -10,6 +10,18 @@
 | T8-2 | [`T8-2-symbols-detail.md`](T8-2-symbols-detail.md) | 把宿主索引里已有的语法级 detail（字段类型、形参、返回类型、bases）暴露出来 | 无新能力（`project.read`） | 低 |
 | T8-3 | [`T8-3-lsp-readonly-whitelist.md`](T8-3-lsp-readonly-whitelist.md) | 只放行 LSP 只读方法白名单，不碰同步、生命周期与任何编辑 | `lsp.read:<server>` | medium，optional |
 | T8-4 | [`T8-4-mcp-tool-visibility.md`](T8-4-mcp-tool-visibility.md) | 让插件在运行时决定哪些 MCP 工具出现在 `tools/list`，而不是只能拒调 | 无新能力（扩 `mcp-provider`） | 低，optional 实现 |
+
+## 提交稿（已重基线，尚未发送）
+
+四份提案已按 `main` `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20）重校全部 `文件:行号`，
+并按上游 `feature_request.yml` 起草了可直接粘贴的 issue 正文：
+
+| 编号 | 提交稿 | 建议顺序 |
+| --- | --- | --- |
+| T8-4 | [`submissions/20261203-T8-4-mcp-tool-visibility-issue.md`](submissions/20261203-T8-4-mcp-tool-visibility-issue.md) | 1（最小、无新能力） |
+| T8-2 | [`submissions/20261203-T8-2-symbols-detail-issue.md`](submissions/20261203-T8-2-symbols-detail-issue.md) | 2（复用 `project.read`） |
+| T8-3 | [`submissions/20261203-T8-3-lsp-readonly-issue.md`](submissions/20261203-T8-3-lsp-readonly-issue.md) | 3（medium 风险） |
+| T8-1 | [`submissions/20261203-T8-1-database-execute-issue.md`](submissions/20261203-T8-1-database-execute-issue.md) | 4（high 风险，需产品决策） |
 
 ## 缺陷报告（非 API 提案）
 
@@ -27,10 +39,9 @@
 
 ## 证据基线
 
-上游 checkout `30e72ffa5`（tag `v0.1.51`，SDK `openidea-plugin` 0.1.51）。三份提案里的
-`wit/…`、`crates/…`、`plugins/README.md` 都相对这个提交；行号在该提交上逐一 `grep -n` 复核过。
-升级 SDK 后行号会漂移，提交 issue 前应按新 checkout 复核。本机 checkout 路径见本仓
-`docs/SDK-REF.md:7`。
+上游 `main` 提交 `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20）。四份提案里的 `wit/…`、
+`crates/…`、`plugins/README.md` 都相对这个提交；行号已于 2026-12-03 逐条 `grep -n` 回读。上游继续
+更新后行号仍会漂移，提交 issue 前应按最新 checkout 再复核一次。
 
 证据优先级：SDK/WIT 源码与 `plugins/README.md` 为一级；上游 `crates/` 实现为二级（用于宿主落点）；
 本仓 IntelliJ 调研报告分册为三级（只用于背景，不单独支撑 API 断言）。
@@ -45,12 +56,13 @@
 | 受理流程 | 一 issue 一事；维护者打 `planned` 后才进入实现 | `CONTRIBUTING.md:8`、`:12` |
 | PR 纪律 | 一 PR 一事；必须写「How it was verified」；UI 变更要前后截图 | `CONTRIBUTING.md:19`、`:27` |
 | CLA | 未在仓库根 `CONTRIBUTING.md` / `README.md` / `LICENSE` 找到 CLA 条款（grep 未命中）；是否另有外部 CLA 需向上游确认 | 未确认 |
-| API 演进 | 已发布版本冻结；新增宿主函数要升 minor、更新 `tests/api/released/` 快照，并同步 SDK 的 `wit/` 副本 | `plugins/README.md:3022-3056`、`:3059-3075` |
-| 新函数落点 | WIT、`wit_host.rs`、`runtime.rs`、`ide-host/plugins/api.rs`、SDK 与 mock、能力与同意 UI、README、快照 | `plugins/README.md:3077-3090` |
+| API 演进 | 已发布版本冻结；新增宿主函数要升 minor、更新 `tests/api/released/` 快照，并同步 SDK 的 `wit/` 副本 | `plugins/README.md:3518-3559`、`:3562-3578` |
+| 新函数落点 | WIT、`wit_host.rs`、`runtime.rs`、`ide-host/plugins/api.rs`、SDK 与 mock、能力与同意 UI、README、快照 | `plugins/README.md:3580-3593` |
 
-提交顺序建议：先 T8-2（不加能力、争议最小），再 T8-3（只读、边界清晰），最后 T8-1（涉及执行与
-高风险能力，需要产品决策）。三者都依赖同一次 minor 升级；若要一起提，可以合并成一个「插件 API
-1.16 能力包」的追踪 issue，但实现与评审仍应分开。
+提交顺序建议：先 T8-4（不加能力、不新增风险），再 T8-2（复用 `project.read`、争议最小），然后 T8-3
+（只读、边界清晰），最后 T8-1（涉及执行与高风险能力，需要产品决策）。四者都依赖同一次 minor 升级
+（`@1.21.0`）；按上游「一 issue 一事」，不要合成一个 issue；若要体现关联，可另开一个 tracking issue
+链到四个独立 issue，但实现与评审仍分开。
 
 ## 三份提案的共同约定
 

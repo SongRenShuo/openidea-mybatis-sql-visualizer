@@ -1,36 +1,36 @@
 # T8-2 上游提案：暴露符号 `detail`（方法形参、字段类型、返回类型）
 
 状态：Draft
-目标版本：1.15 之后的下一个 minor（接口草案按 `@1.16.0` 写，实际版本由上游排期决定）
+目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 
-> 证据基线：上游 checkout `30e72ffa5`（tag `v0.1.51`，SDK `openidea-plugin` 0.1.51）。
-> 下文 `wit/…`、`crates/…`、`plugins/README.md` 均相对该 checkout；行号在该提交上核对，
-> 升级 SDK 后需复核。本仓路径相对 openidea-mybatis-sql-visualizer。
+> 证据基线：上游 `main` 提交 `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20；`wit/workspace.wit`
+> 的 package 为 `openidea:plugin@1.20.0`）。下文 `wit/…`、`crates/…`、`plugins/README.md` 均相对
+> 该提交，行号已于 2026-12-03 逐条回读。本仓路径相对本仓根目录。
 
 ## 问题
 
-插件做 MyBatis 渲染时，需要把 Java 标识符落到列名、把方法形参落到 SQL 参数。1.15 的
-`workspace.symbols` 只返回名字、种类、容器和位置（`wit/workspace.wit:34-40`），没有字段类型、
+插件做 MyBatis 渲染时，需要把 Java 标识符落到列名、把方法形参落到 SQL 参数。1.20 的
+`workspace.symbols` 只返回名字、种类、容器和位置（`wit/workspace.wit:40-46`），没有字段类型、
 方法形参名/类型、返回类型。上游明确把类型解析与成员查询推迟到异步的 API 2.0
-（`plugins/README.md:873-874`）。结果是插件只能在 wasm 侧自写词法/结构解析，同一份 Java 源被
+（`plugins/README.md:1021-1022`）。结果是插件只能在 wasm 侧自写词法/结构解析，同一份 Java 源被
 重复解析，且拿不到方法签名里的形参名。
 
 ## 现状证据
 
 | 事实 | 出处 |
 | --- | --- |
-| `symbol-info` 只有 `name` / `kind` / `container` / `location` | `wit/workspace.wit:34-40` |
-| 查询入口是 `symbols(query, limit)`，模糊、只读当前内存索引 | `wit/workspace.wit:105` |
-| README 的 API 表同样只承诺「name、camelCase kind、container、UTF-16 location」 | `plugins/README.md:839` |
-| 结果可能不完整、位置可能落后于未保存编辑，取消/截止时间随调用 | `plugins/README.md:865-871` |
-| 类型解析与成员查询明确推迟到 API 2.0 | `plugins/README.md:873-874` |
+| `symbol-info` 只有 `name` / `kind` / `container` / `location` | `wit/workspace.wit:40-46` |
+| 查询入口是 `symbols(query, limit)`，模糊、只读当前内存索引 | `wit/workspace.wit:111` |
+| README 的 API 表同样只承诺「name、camelCase kind、container、UTF-16 location」 | `plugins/README.md:981` |
+| 结果可能不完整、位置可能落后于未保存编辑，取消/截止时间随调用 | `plugins/README.md:1013-1019` |
+| 类型解析与成员查询明确推迟到 API 2.0 | `plugins/README.md:1021-1022` |
 | 索引内部 `StoredSymbol` 只存 name / kind / container / range / bases | `crates/ide-index/src/data.rs:104-112` |
-| 对外 `SymbolMatch` 不含 detail，也不暴露 bases | `crates/ide-index/src/lib.rs:42-50` |
-| 宿主对符号查询的既有上限：query ≤256 UTF-8 字节、limit 夹到 1000 | `crates/ide-host/src/plugins/api.rs:2425`、`:2430` |
-| `document-symbol` 记录里有 `detail` 字段，但那是插件导出、且只在 LSP 没有文档符号时使用 | `wit/language-features.wit:71-78`（`detail` 在 `:73`）、`plugins/README.md:1648` |
-| 符号查询需要 `project.read` | `plugins/README.md:351` |
-| provider 预算 50 ms 软 / 500 ms 硬，命令 5 s，task 60 s | `plugins/README.md:1506`、`:2649-2653` |
+| 对外 `SymbolMatch` 不含 detail，也不暴露 bases | `crates/ide-index/src/lib.rs:49-59` |
+| 宿主对符号查询的既有上限：query ≤256 UTF-8 字节、limit 夹到 1000 | `crates/ide-host/src/plugins/api.rs:2817`、`:2822` |
+| `document-symbol` 记录里有 `detail` 字段，但那是插件导出、且只在 LSP 没有文档符号时使用 | `wit/language-features.wit:71-78`（`detail` 在 `:73`）、`plugins/README.md:1937` |
+| 符号查询需要 `project.read` | `plugins/README.md:358` |
+| provider 预算 50 ms 软 / 500 ms 硬，命令 5 s，task 60 s | `plugins/README.md:1795`、`:3152-3156` |
 
 本仓的现状是纯文本分析：Wrapper 链由 `src/analyze` 解析，实体列由调用方传入；不在
 `EntityColumns` 里的字段直接判 `unresolved`，不出 SQL（`src/analyze/wrapper.rs:13-18`）。
@@ -50,10 +50,10 @@
 ### WIT 草案
 
 新增独立接口 `symbol-details`，避免改动已发布的 `symbol-info`（给已发布记录加字段会导致组件
-不链接，`plugins/README.md:3031-3039`）。不新增能力：仍用 `project.read`（`plugins/README.md:351`）。
+不链接，`plugins/README.md:3534-3542`）。不新增能力：仍用 `project.read`（`plugins/README.md:358`）。
 
 ```wit
-package openidea:plugin@1.16.0;
+package openidea:plugin@1.21.0;
 
 interface symbol-details {
     use types.{error, location};
@@ -113,7 +113,7 @@ interface symbol-details {
 ```
 
 `fields` 用字符串列表而不是强类型位域：上游已把会增长的种类集合定成字符串，正是为了后续加值
-不改签名（`plugins/README.md:3035-3037`）。新增 detail 字段时，老插件忽略即可。
+不改签名（`plugins/README.md:3538-3540`）。新增 detail 字段时，老插件忽略即可。
 
 ### 可选字段与缺失语义
 
@@ -132,7 +132,7 @@ interface symbol-details {
 | --- | --- | --- |
 | 索引快照，可同步（provider 50 ms 内） | `name` / `kind` / `container` / `location` / `bases` | 已在 `StoredSymbol` 里（`crates/ide-index/src/data.rs:104-112`） |
 | 单文件语法解析，需要余量 | `type-text` / `return-type` / `parameters` / `signature` | 要重新走 tree-sitter；语言定义已开启符号提取（`languages/java.toml:59`），但索引没存签名 |
-| 批量成员详情 | `members` 的语法字段 | 1000 个成员逐个解析会超出 50 ms，必须进 task（60 s，`plugins/README.md:815`） |
+| 批量成员详情 | `members` 的语法字段 | 1000 个成员逐个解析会超出 50 ms，必须进 task（60 s，`plugins/README.md:957`） |
 
 实现建议：
 
@@ -141,11 +141,11 @@ interface symbol-details {
 - command/task 路径可以拿全量；宿主按 `path + 内容哈希` 做 LRU 文本解析缓存（建议 32 MiB），
   保存/关闭文档时失效。
 - 索引与未保存编辑不一致时返回 `reason="unsaved-edits"`，不回退到磁盘文本冒充索引结果。索引本身
-  已知会落后于未保存编辑（`plugins/README.md:867-869`）。
+  已知会落后于未保存编辑（`plugins/README.md:1015-1017`）。
 
 ### 查询方式：为什么用 location 而不是 symbol id
 
-`symbol-info` 没有 id，给已发布记录加字段会破坏链接（`plugins/README.md:3031-3039`）。`location`
+`symbol-info` 没有 id，给已发布记录加字段会破坏链接（`plugins/README.md:3534-3542`）。`location`
 （`path` + `range`，`wit/types.wit:50-53`）是 `symbol-info` 已经带的东西，因此：
 
 - 调用方把 `symbol-info.location` 原样传回 `detail-at`；
@@ -155,7 +155,7 @@ interface symbol-details {
 ### 宿主落点
 
 - `crates/ide-host/src/plugins/api.rs`：解析 `project.read` 与项目范围，复用现有 `symbols` 的
-  查询/截止时间/排除规则（`crates/ide-host/src/plugins/api.rs:2416-2432`），把结果交给新增的
+  查询/截止时间/排除规则（`crates/ide-host/src/plugins/api.rs:2808-2826`），把结果交给新增的
   detail 解析层。
 - `crates/ide-index`：v1 不改持久化格式。`StoredSymbol` 没有签名字段，强行加字段会触发索引格式
   迁移与全量重建；先按需解析（`crates/ide-index/src/data.rs:104-112`）。后续若命中率足够高，再在
@@ -177,7 +177,7 @@ interface symbol-details {
 | `plugins/README.md` API 表 | 新函数与字段语义 |
 
 不新增能力，`plugin.toml` 的能力声明不变；但组件导入了新接口后，宿主 minor 必须足够新
-（`plugins/README.md:3045-3049`）。
+（`plugins/README.md:3548-3552`）。
 
 ## 兼容与降级
 
@@ -208,7 +208,7 @@ interface symbol-details {
   需在实现前定死）。
 - 预算：800 行 Java 上，索引字段 p95 < 5 ms；全量语法字段在 task 内完成；provider 截止时间前
   返回 `deadline` 而不是硬中断。
-- 内存：1000 个成员的 detail 列表不超过既有列表上限与 64 KiB 单串上限（`plugins/README.md:1668-1672`）。
+- 内存：1000 个成员的 detail 列表不超过既有列表上限与 64 KiB 单串上限（`plugins/README.md:1957-1961`）。
 
 ## 开放问题
 
