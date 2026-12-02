@@ -1371,7 +1371,7 @@ pub fn integer_setting(key: &str) -> i64 {
 /// one but not the other made the panel and the command disagree about the same
 /// file. The bridge and the panel now delegate here.
 pub fn log_parse_options() -> crate::core::log::ParseOptions {
-    let window = get_i64("log.dedupeWindowMs", 0);
+    let window = integer_setting("log.dedupeWindowMs");
     crate::core::log::ParseOptions {
         slow_threshold_ms: get_i64("log.slowThresholdMs", 1000).max(0) as f64,
         n_plus_one_threshold: get_i64("log.nPlusOneThreshold", 5).max(2) as usize,
@@ -2085,12 +2085,12 @@ mod tests {
     /// production code. The copy is what the reconciliation below checks
     /// against the schema, so a drift between the page and the clamp fails here
     /// instead of at a user's keyboard. A new integer key with a clamp must be
-    /// added to one of these three tables — the test refuses to guess.
+    /// added here or to `BOUNDS_ONLY_IN_SCHEMA` — the test refuses to guess.
     const CODE_BOUNDS: &[(&str, Option<i64>, Option<i64>)] = &[
         // `views/log_panel/state.rs`: `.max(0)`.
         ("log.slowThresholdMs", Some(0), None),
-        // `log_parse_options`: `(window > 0).then_some(window)`, so a negative
-        // stored value means "no window".
+        // `log_parse_options`: `(window > 0).then_some(window)`, so a stored 0
+        // (or a negative) means "no time window".
         ("log.dedupeWindowMs", Some(0), None),
         // `log_parse_options`: `.max(2)`, a group of one is not N+1.
         ("log.nPlusOneThreshold", Some(2), None),
@@ -2110,20 +2110,6 @@ mod tests {
         ("engine.startupTimeoutMs", Some(500), Some(600_000)),
         ("engine.requestTimeoutMs", Some(500), Some(600_000)),
         ("engine.maxRestarts", Some(0), Some(20)),
-    ];
-
-    /// The `CODE_BOUNDS` rows whose page declares no `minimum`/`maximum`.
-    ///
-    /// Registered inconsistency (lane W14 only records it; the schema fix is a
-    /// separate piece of work): the three `engine.*` rows are clamped in
-    /// `engine_timeouts`, and the range lives only in the `description` prose
-    /// ("范围 500–600000", "0–20"). A machine reading the schema sees no bound
-    /// at all. The test asserts the absence, so adding the bound later fails
-    /// with the instruction to delete the row here.
-    const CLAMP_WITHOUT_SCHEMA_BOUNDS: &[&str] = &[
-        "engine.startupTimeoutMs",
-        "engine.requestTimeoutMs",
-        "engine.maxRestarts",
     ];
 
     /// Integer keys whose only reader stores the number as-is, so the schema's
@@ -2222,17 +2208,9 @@ mod tests {
                     property.get("maximum").and_then(Value::as_i64),
                 );
                 match code_bounds(def.key) {
-                    // A clamp without a declared bound is only allowed for the
-                    // registered rows above; everything else is a finding.
-                    Some(bounds) if CLAMP_WITHOUT_SCHEMA_BOUNDS.contains(&def.key) => assert_eq!(
-                        schema_bounds,
-                        (None, None),
-                        "{0} now declares minimum/maximum — remove it from \
-                         CLAMP_WITHOUT_SCHEMA_BOUNDS and let this row compare \
-                         against the clamp ({1:?})",
-                        def.key,
-                        bounds
-                    ),
+                    // A clamped key's page must declare exactly the clamp: a
+                    // user typing 10 into a 500-floor field gets clamped
+                    // silently, so the form has to show the boundary.
                     Some(bounds) => assert_eq!(
                         schema_bounds, bounds,
                         "the page and the reader disagree on the range of {} \
@@ -2789,16 +2767,16 @@ mod tests {
         assert_eq!(defaults.hibernate_sql_prefix, "Hibernate:");
         assert_eq!(defaults.hibernate_param_prefix, "binding parameter");
         assert!(defaults.jdbc_enabled);
-        // Registered inconsistency (lane W14 only records it, the fix is the
-        // reader's one-line fallback): `log.dedupeWindowMs` declares 60 000 on
-        // the page, but `log_parse_options` falls back to 0, so a user who never
-        // opens the setting gets no time window. When the reader is fixed, this
-        // pair of assertions becomes `Some(60_000)` and this comment goes away.
+        // `log.dedupeWindowMs` follows its declared default, like every other
+        // key here: unset means the reference's 60 s window is **on**
+        // (`PluginSettings.kt:910`), and a stored 0 still means "off". The
+        // fallback used to be a hard 0, which turned dedupe's time window off
+        // for every user who never opened the setting.
         assert_eq!(
             definition("log.dedupeWindowMs").map(|def| def.default),
             Some(DefaultValue::Int(60_000))
         );
-        assert_eq!(defaults.dedupe_window_ms, None);
+        assert_eq!(defaults.dedupe_window_ms, Some(60_000));
 
         host.set_setting("log.slowThresholdMs", "2500");
         host.set_setting("log.nPlusOneThreshold", "7");
@@ -2836,5 +2814,14 @@ mod tests {
         assert_eq!(changed.hibernate_sql_prefix, "Hibernate SQL:");
         assert_eq!(changed.hibernate_param_prefix, "binding:");
         assert!(!changed.jdbc_enabled);
+
+        // The page says 0 means "no window", and the reader agrees: only a
+        // positive window reaches the parser.
+        host.set_setting("log.dedupeWindowMs", "0");
+        assert_eq!(
+            log_parse_options().dedupe_window_ms,
+            None,
+            "a stored 0 still turns the time window off"
+        );
     }
 }
