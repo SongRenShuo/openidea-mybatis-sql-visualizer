@@ -77,7 +77,7 @@
 | 材料 | 地址 / 位置 |
 | --- | --- |
 | 被验插件（公开） | https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer |
-| 演示工程（公开，Gitee） | https://gitee.com/SongRenShuo/mybatis-plus-sql-visualizer-demo |
+| 演示工程（公开，GitHub） | https://github.com/SongRenShuo/mybatis-plus-sql-visualizer-demo |
 | 设置窗冷开脚本 | 插件仓 `record/measure_settings_open.py`（每 50 ms 轮询 target，拆 `target_ms / nav_ms / total_ms`） |
 | 启动高峰采样脚本 + 原始读数 | 本机 `.local/peak/`（未入库）；报告中已附三个 run 的逐点表 |
 | 完整测量报告 | 插件仓 `docs/调研报告/20261202-1030-OpenIDEA启动高峰测量-调研报告.md` |
