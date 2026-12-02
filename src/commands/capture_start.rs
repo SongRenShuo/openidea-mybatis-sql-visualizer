@@ -17,15 +17,23 @@
 
 use std::fmt::Write as _;
 
-use openidea_plugin::{Error, Invocation, host};
+use openidea_plugin::{Error, Invocation, LogLevel, host};
 
 use crate::capture::bridge::{self, BridgeError};
-use crate::capture::ws::MAX_QUEUED_FRAMES;
+use crate::capture::ws::{MAX_QUEUED_FRAMES, WsError};
 use crate::commands::common::{self, CliError};
 use crate::i18n::t;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "capture-start";
+
+/// `log.enhancedCapture` is off, so capture runs on the log-file fallback and
+/// the agent port is never dialled (lane W17). Said out loud on purpose: a
+/// silent fallback is what made the old empty-state button read as a lie.
+pub const KEY_SETTING_OFF: &str = "capture.start.setting_off";
+/// Where to turn the switch on. The plugin cannot write its own settings
+/// (the platform exposes no write call), so naming the row is all it can do.
+pub const KEY_SETTING_OFF_HINT: &str = "capture.start.setting_off_hint";
 
 /// Dispatch entry. The optional argument is the capture port; without it the
 /// `capture.port` setting (default 17890) is used.
@@ -39,12 +47,69 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
+/// One stage of the click-to-state clock (lane W17).
+///
+/// `host::log` is the only channel a shipped plugin can read back, so each
+/// stage writes one line with its own step and the running total: that is what
+/// turns "the click takes 2 s" into an owner.
+struct Clock {
+    start: u64,
+    last: u64,
+}
+
+impl Clock {
+    fn new() -> Self {
+        let now = crate::views::log_panel::now_ms();
+        Self {
+            start: now,
+            last: now,
+        }
+    }
+
+    fn mark(&mut self, stage: &str) {
+        let now = crate::views::log_panel::now_ms();
+        let step = now.saturating_sub(self.last);
+        let total = now.saturating_sub(self.start);
+        host::log(
+            LogLevel::Warn,
+            &format!("capture.start: {stage} took {step} ms (t+{total} ms)"),
+        );
+        self.last = now;
+    }
+}
+
 fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
+    let mut clock = Clock::new();
+    // Stage 1: the port (argument, then `capture.port`, then the default).
     let setting = host::setting_number(bridge::PORT_SETTING).map(|value| value as i64);
     let port = bridge::resolve_port(arg, setting)
         .map_err(|error| CliError::new(error.key, error.detail))?;
+    clock.mark("settings");
+    // Stage 2: the project handle.
     let project = common::project(ctx)?;
+    clock.mark("project");
     let url = bridge::capture_url(port);
+    let mut out = String::new();
+
+    // Lane W17: `log.enhancedCapture` is a real switch now. Off means "do not
+    // dial the agent at all", and it is said out loud.
+    if !bridge::enhanced_enabled() {
+        let _ = writeln!(
+            out,
+            "-- capture-start: {} [{}]",
+            t(KEY_SETTING_OFF),
+            KEY_SETTING_OFF
+        );
+        let _ = writeln!(
+            out,
+            "-- {} [{}]",
+            t(KEY_SETTING_OFF_HINT),
+            KEY_SETTING_OFF_HINT
+        );
+        let _ = crate::views::log_panel::push_state();
+        return Ok(out);
+    }
+
     // Subscribe before connecting: the first `websocket-ready` can arrive with
     // the very first frame, and an unsubscribed event is lost.
     let subscribed = bridge::ensure_websocket_subscription();
@@ -55,9 +120,65 @@ fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     } else {
         "unavailable (events denied?)"
     };
+    clock.mark("subscribe");
 
-    let mut out = String::new();
-    match bridge::connect(&project, &url) {
+    // The gate in front of the dial: a dial with no listener would spend the
+    // host's whole handshake budget before the panel could say "waiting". The
+    // probe answers within `PROBE_TIMEOUT_MS`, and its denial is the permission
+    // signal the setting cannot tell apart on its own (`stored && granted`).
+    let probe = bridge::probe_agent_port(port);
+    clock.mark("probe");
+    match probe {
+        bridge::Probe::Denied(capability) => {
+            // The one fallback that is allowed, and it is spelled out: the grant
+            // is missing, here is the way to it, and the log channel still works.
+            bridge::clear_waiting();
+            let text = denied_text(&capability);
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}] ({capability})",
+                text,
+                bridge::KEY_DENIED,
+            );
+            let _ = writeln!(
+                out,
+                "-- agent: start the JVM with `port={port}` [{}]",
+                bridge::KEY_GUIDANCE
+            );
+            let _ = crate::views::log_panel::push_state();
+            common::notify_denied(&text);
+            return Ok(out);
+        }
+        bridge::Probe::NotListening => {
+            // Say "waiting" now instead of after the handshake budget. The
+            // panel's 2 s tick dials the real WebSocket (`capture-retry`), so a
+            // probe that could not answer while the agent was up costs one tick
+            // and never a lost connection.
+            let error = BridgeError::Ws(WsError::Host(format!(
+                "nothing answered on 127.0.0.1:{port} within {} ms",
+                bridge::PROBE_TIMEOUT_MS
+            )));
+            let waiting = bridge::mark_waiting(port, &url, &error);
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}] ({})",
+                waiting_text(port),
+                bridge::KEY_WAITING,
+                waiting.last_error,
+            );
+            let _ = writeln!(
+                out,
+                "-- agent: start the JVM with `port={port}`; the panel retries every 2 s [{}]",
+                bridge::KEY_GUIDANCE
+            );
+            let _ = crate::views::log_panel::push_state();
+            return Ok(out);
+        }
+        bridge::Probe::Reachable => {}
+    }
+    let dial = bridge::connect(&project, &url);
+    clock.mark("dial");
+    match dial {
         Ok(socket) => {
             bridge::clear_waiting();
             let _ = writeln!(
@@ -133,6 +254,38 @@ fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
             Ok(out)
         }
     }
+}
+
+/// The panel's 「启用增强捕获」 entry (lane W17, choice A).
+///
+/// The platform gives a plugin no way to write its own setting, so "flip the row
+/// to true" stays the user's step; what this entry can do is the part that
+/// matters — dial the agent channel now, and when the permission is missing say
+/// so with the grant entry instead of falling back in silence.
+pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
+    if bridge::enhanced_enabled() {
+        return run(ctx, None);
+    }
+    // The switch is off: naming it and opening that page is the honest answer.
+    // Dialling anyway would make the stored row a lie, which is exactly the
+    // complaint this lane started from.
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "-- capture-start: {} [{}]",
+        t(KEY_SETTING_OFF),
+        KEY_SETTING_OFF
+    );
+    let _ = writeln!(
+        out,
+        "-- {} [{}]",
+        t(KEY_SETTING_OFF_HINT),
+        KEY_SETTING_OFF_HINT
+    );
+    let _ = host::open_settings(Some("sql-log"));
+    common::emit(&out)?;
+    let _ = crate::views::log_panel::push_state();
+    Ok(None)
 }
 
 /// The localized "waiting for the target application" sentence.
@@ -221,7 +374,9 @@ mod tests {
 
     #[test]
     fn commands_capture_start_uses_the_setting_when_no_argument_is_given() {
-        let host = MockHost::install();
+        // The probe needs the loopback grant; without it the branch is `denied`.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         // `run` now pushes the panel state; `test_guard()` already holds that lock.
         let _guard = crate::capture::bridge::test_guard();
         host.set_setting(bridge::PORT_SETTING, "17891");
@@ -238,8 +393,11 @@ mod tests {
     #[test]
     fn a_refused_dial_waits_instead_of_failing() {
         // The sandbox has no listening socket and the agent has to be up first:
-        // a refused dial must not turn the click into an error.
-        let host = MockHost::install();
+        // a refused dial must not turn the click into an error. Lane W17 puts a
+        // 300 ms port probe in front of the dial, so the recorded reason is the
+        // probe's, not the host's handshake error.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         // `run` now pushes the panel state; `test_guard()` already holds that lock.
         let _guard = crate::capture::bridge::test_guard();
         assert!(bridge::waiting().is_none(), "a clean baseline");
@@ -253,8 +411,8 @@ mod tests {
             "the line names the port and the wait: {text}"
         );
         assert!(
-            text.contains("17890)"),
-            "the refusal reason sits in parentheses: {text}"
+            text.contains("nothing answered on 127.0.0.1:17890"),
+            "the refusal reason sits in parentheses and names the probe: {text}"
         );
 
         let waiting = bridge::waiting().expect("the wait is recorded");
@@ -265,8 +423,33 @@ mod tests {
     }
 
     #[test]
-    fn retry_bumps_the_attempt_count_and_stays_quiet() {
+    fn a_disabled_switch_never_dials_the_agent() {
+        // Lane W17: `log.enhancedCapture` off means "log fallback, no agent
+        // dial" — and the Output says so instead of starting a silent wait.
         let host = MockHost::install();
+        let _guard = crate::capture::bridge::test_guard();
+        host.set_setting(bridge::ENHANCED_SETTING, "false");
+        assert!(bridge::waiting().is_none(), "a clean baseline");
+
+        let out = run(&host.invocation(), Some("17890")).unwrap();
+        assert!(out.is_none());
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains(KEY_SETTING_OFF), "{text}");
+        assert!(
+            !text.contains(bridge::KEY_WAITING),
+            "no dial, so no waiting state: {text}"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "the switch is off: the agent port must not be touched"
+        );
+    }
+
+    #[test]
+    fn retry_bumps_the_attempt_count_and_stays_quiet() {
+        // The probe needs the loopback grant; without it the branch is `denied`.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         // `run` now pushes the panel state; `test_guard()` already holds that lock.
         let _guard = crate::capture::bridge::test_guard();
         run(&host.invocation(), Some("17890")).unwrap();
@@ -294,7 +477,9 @@ mod tests {
 
     #[test]
     fn disconnect_clears_the_wait() {
-        let host = MockHost::install();
+        // The probe needs the loopback grant; without it the branch is `denied`.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         // `run` now pushes the panel state; `test_guard()` already holds that lock.
         let _guard = crate::capture::bridge::test_guard();
         run(&host.invocation(), Some("17890")).unwrap();

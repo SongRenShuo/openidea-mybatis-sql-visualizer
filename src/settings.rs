@@ -825,7 +825,10 @@ pub static DEFINITIONS: [SettingDef; 137] = [
         title: "增强捕获（agent 字节码通道，失败自动回落）",
         group: "Source capture",
         kind: Kind::Bool,
-        default: DefaultValue::Bool(false),
+        // Defaults to on, like the reference (`PluginSettings.enhancedCaptureEnabled
+        // = true`). The *effective* channel is `stored && net:127.0.0.1 granted`;
+        // without the grant the panel says so instead of claiming the channel is up.
+        default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
@@ -2382,6 +2385,31 @@ mod tests {
         let property = &page["properties"]["logs.pageSize"];
         assert_eq!(property["minimum"], Value::from(1));
         assert_eq!(property["maximum"], Value::from(20_000));
+    }
+
+    #[test]
+    fn the_enhanced_capture_rows_default_matches_the_schema() {
+        // Lane W17: the row is a real switch now, so its default is the
+        // reference's (`PluginSettings.enhancedCaptureEnabled = true`). Read from
+        // both sides: the Rust table and the shipped schema.
+        let def = definition("log.enhancedCapture").expect("log.enhancedCapture");
+        assert_eq!(def.kind, Kind::Bool);
+        assert_eq!(def.default, DefaultValue::Bool(true));
+        let page: Value =
+            serde_json::from_str(include_str!("../settings/sql-log.json")).expect("sql-log page");
+        let property = &page["properties"]["log.enhancedCapture"];
+        assert_eq!(property["default"], Value::from(true));
+        let description = property["description"]
+            .as_str()
+            .expect("the row describes itself");
+        assert!(
+            !description.contains("此项暂不单独生效"),
+            "the self-exemption is gone: {description}"
+        );
+        assert!(
+            description.contains("net:127.0.0.1"),
+            "the description names the grant that gates it: {description}"
+        );
     }
 
     #[test]

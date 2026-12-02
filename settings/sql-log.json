@@ -313,8 +313,8 @@
       "type": "boolean",
       "title": "增强捕获（agent 字节码通道，失败自动回落）",
       "group": "Source capture",
-      "default": false,
-      "description": "由 capture-start 命令控制：增强捕获（Java agent 通道）与日志文件回落由命令直接开关，此项暂不单独生效。"
+      "default": true,
+      "description": "增强捕获（Java agent 通道）的开关：开启时 capture-start 先拨 agent 的本地端口，拨通即走 agent 通道；关闭时一律走日志文件回落。总开关的生效值 = 此项 && net:127.0.0.1 权限已授予——权限未授予时本项不生效，面板状态栏显示「未授权，当前走日志回落」并给出授权入口。"
     },
     "log.desensitize": {
       "type": "boolean",

@@ -44,6 +44,12 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.button.pause", "Pause", "暂停"),
     ("view.logs.button.resume", "Resume", "继续"),
     ("view.logs.button.clear", "Clear", "清空"),
+    // Lane W17: the click's own answer, painted before the host replies.
+    (
+        "view.logs.button.capture_connecting",
+        "Connecting…",
+        "正在连接…",
+    ),
     ("view.logs.button.copy", "Copy SQL", "复制 SQL"),
     ("view.logs.filter.all", "All", "全部"),
     (
@@ -1255,6 +1261,40 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.start.denied",
         "Enhanced capture is unavailable: the {capability} permission was not granted. Tick it in Settings › Plugins › Installed › this plugin's Permissions (any time), or paste console logs into the \"Log to SQL\" tab to restore them without any permission.",
         "增强捕获不可用：未授予 {capability} 权限。在 设置 › 插件 › 已安装 › 本插件的 Permissions 里勾选即可随时补授；或直接把控制台日志粘进「日志转 SQL」页签还原（无需任何权限）。",
+    ),
+    // Lane W17: `log.enhancedCapture` is now a real switch, so "off" is a
+    // state the command has to explain instead of dialling anyway.
+    (
+        "capture.start.setting_off",
+        "Enhanced capture is off in Settings, so capture runs on the log-file fallback and does not dial the agent",
+        "设置页的「增强捕获」是关闭的，本次捕获走日志文件回落，不会去拨 agent 端口",
+    ),
+    (
+        "capture.start.setting_off_hint",
+        "Turn on Settings › SQL Log › Enhanced capture for the agent channel (a point-in-time run works too: capture-start still reads the row)",
+        "想走 agent 通道请在 设置 › SQL 日志 › 增强捕获 打开该项（改了即刻生效，下次 capture-start 就按新值走）",
+    ),
+    // Lane W17: the status bar's current-channel segment. The effective value
+    // is `stored && granted`, so "not granted" is its own state, never "on".
+    (
+        "view.logs.status.channel_agent",
+        "Enhanced: agent channel",
+        "增强捕获：agent 通道",
+    ),
+    (
+        "view.logs.status.channel_log",
+        "Enhanced: log-file fallback",
+        "增强捕获：未启用，走日志回落",
+    ),
+    (
+        "view.logs.status.channel_denied",
+        "Enhanced: not granted, using the log fallback",
+        "增强捕获：未授权，当前走日志回落",
+    ),
+    (
+        "view.logs.status.channel_action",
+        "Grant the permission",
+        "去授权",
     ),
     // Stopping while nothing is attached but the plugin is still waiting: the
     // generic "no WebSocket is open" reads like a mistake, because the user did

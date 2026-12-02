@@ -74,7 +74,8 @@ mod tests {
     /// so the text must say the wait was cancelled rather than imply a mistake.
     #[test]
     fn commands_capture_stop_cancels_a_waiting_start() {
-        let host = MockHost::install();
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         let _guard = test_guard();
         // A dial to a loopback port with no listener is what a start looks like
         // before the target application runs; the mock host refuses it the same

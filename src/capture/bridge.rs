@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::host::{self, Project};
-use openidea_plugin::{Error, EventKind, Invocation, LogLevel};
+use openidea_plugin::{Error, EventKind, HttpRequest, Invocation, LogLevel};
 use serde_json::Value;
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
@@ -110,6 +110,134 @@ fn checked_port(value: i64) -> Result<u16, PortError> {
 /// agent exposes (see [`crate::capture::ws::validate_url`]).
 pub fn capture_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}{WS_PATH}")
+}
+
+// ---------------------------------------------------------------------------
+// The enhanced-capture switch (lane W17)
+// ---------------------------------------------------------------------------
+
+/// The switch that decides whether `capture-start` dials the agent at all.
+/// The reference has the same row (`PluginSettings.enhancedCaptureEnabled = true`),
+/// so the default is on.
+pub const ENHANCED_SETTING: &str = "log.enhancedCapture";
+
+/// The **stored** switch. The effective channel also needs the
+/// `net:127.0.0.1` grant — see [`Channel`].
+pub fn enhanced_enabled() -> bool {
+    settings::get_bool(ENHANCED_SETTING, true)
+}
+
+/// The channel the panel is really on, which is what its status line shows.
+///
+/// No setting reading can tell the grant apart, so `stored && granted` is only
+/// knowable from a dial (or its probe): a denial is recorded in [`DENIAL`] and
+/// the panel then says "not granted, using the log fallback" instead of
+/// claiming the enhanced channel is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Channel {
+    /// The agent socket is open.
+    Agent,
+    /// No agent socket; capture runs on the log-file fallback.
+    Log,
+    /// A dial was refused for a missing capability: the switch cannot take
+    /// effect until the grant lands, so the log fallback is what runs.
+    Denied,
+}
+
+impl Channel {
+    /// The token the page renders (`state.status.capture_channel`).
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Log => "log",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+/// Connected wins, then a recorded denial, then the log fallback.
+pub fn channel() -> Channel {
+    channel_of(Stats::current().connected, denial().is_some())
+}
+
+/// The precedence rule itself, without touching the process-wide session slot.
+///
+/// Kept separate so a test can pin "connected beats a stale denial" without
+/// reading a session another test may still hold (that read goes through the
+/// host socket handle and is not safe outside a live session).
+fn channel_of(connected: bool, denied: bool) -> Channel {
+    if connected {
+        Channel::Agent
+    } else if denied {
+        Channel::Denied
+    } else {
+        Channel::Log
+    }
+}
+
+static DENIAL: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn denial_slot() -> MutexGuard<'static, Option<String>> {
+    let mutex = DENIAL.get_or_init(|| Mutex::new(None));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The capability the last refused dial named, until a dial goes through.
+pub fn denial() -> Option<String> {
+    denial_slot().clone()
+}
+
+/// Records a refusal the grant ledger caused (`net:127.0.0.1` missing).
+pub fn note_denial(capability: &str) {
+    *denial_slot() = Some(capability.to_owned());
+}
+
+/// Forgets the recorded denial (a dial that went through).
+pub fn clear_denial() {
+    *denial_slot() = None;
+}
+
+/// How long the port precheck may take.
+///
+/// A refused dial otherwise burns the host's whole WebSocket handshake budget
+/// (4.75 s at the default 5 s command limit) before the panel can say
+/// "waiting"; a loopback round-trip that has not answered in 300 ms has no
+/// listener worth waiting for.
+pub const PROBE_TIMEOUT_MS: u32 = 300;
+
+/// A bounded "is anything listening on the agent's port" precheck.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Probe {
+    /// Something answered on the port: dial it for real.
+    Reachable,
+    /// Nothing answered within [`PROBE_TIMEOUT_MS`]: say "waiting" now instead
+    /// of after the handshake budget expires.
+    NotListening,
+    /// The host refused the probe itself for a missing capability. That is the
+    /// permission signal the setting cannot tell apart on its own.
+    Denied(String),
+}
+
+/// Probes `http://127.0.0.1:<port>/` with a short budget.
+///
+/// The probe reuses the project's existing capability check: the same
+/// `net:127.0.0.1` grant the WebSocket dial needs guards this call, so
+/// `Error::Denied` names the missing capability without inventing a query API
+/// the platform does not have. The panel's 2 s retry tick dials the real
+/// WebSocket, so a probe that cannot answer while the agent is up costs one
+/// 2 s tick and never a lost connection.
+pub fn probe_agent_port(port: u16) -> Probe {
+    let request = HttpRequest {
+        timeout_ms: Some(PROBE_TIMEOUT_MS),
+        ..HttpRequest::get(&format!("http://127.0.0.1:{port}/"))
+    };
+    match host::fetch(&request) {
+        Ok(_) => Probe::Reachable,
+        Err(Error::Denied(capability)) => Probe::Denied(capability),
+        Err(_) => Probe::NotListening,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +392,19 @@ pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
     {
         return Err(BridgeError::AlreadyConnected);
     }
-    let consumer = WsConsumer::connect(project, url, Vec::new())?;
+    let consumer = match WsConsumer::connect(project, url, Vec::new()) {
+        Ok(consumer) => {
+            // A dial that went through proves the grant is there, so a denial
+            // recorded before the user granted it stops applying.
+            clear_denial();
+            consumer
+        }
+        Err(WsError::Denied { capability }) => {
+            note_denial(&capability);
+            return Err(BridgeError::Ws(WsError::Denied { capability }));
+        }
+        Err(error) => return Err(BridgeError::Ws(error)),
+    };
     let endpoint = consumer.endpoint().clone();
     let session = Session {
         port: endpoint.port.unwrap_or(DEFAULT_PORT),
@@ -864,6 +1004,43 @@ mod tests {
     }
 
     // -- denied dials ------------------------------------------------------
+
+    #[test]
+    fn the_enhanced_switch_is_on_by_default() {
+        // Same default as the reference (`PluginSettings.enhancedCaptureEnabled
+        // = true`); the *effective* channel still needs the grant, which is what
+        // the channel test below pins.
+        let _host = MockHost::install();
+        assert!(enhanced_enabled(), "the reference default is on");
+    }
+
+    #[test]
+    fn a_recorded_denial_is_what_the_channel_reports() {
+        // The precedence rule is pinned through the pure helper on purpose: the
+        // public `channel()` also reads the process-wide session slot, and
+        // reading it after another test's session has gone away touches a host
+        // socket handle (STATUS_STACK_BUFFER_OVERRUN in the full run).
+        clear_denial();
+        assert_eq!(
+            channel_of(false, denial().is_some()),
+            Channel::Log,
+            "no socket and no denial: the log fallback"
+        );
+        note_denial("net:127.0.0.1");
+        assert_eq!(
+            channel_of(false, denial().is_some()),
+            Channel::Denied,
+            "a stored `true` without the grant is not \"enhanced capture is on\""
+        );
+        assert_eq!(Channel::Denied.token(), "denied");
+        assert_eq!(
+            channel_of(true, denial().is_some()),
+            Channel::Agent,
+            "a live socket wins over a stale denial"
+        );
+        clear_denial();
+        assert_eq!(channel_of(false, denial().is_some()), Channel::Log);
+    }
 
     #[test]
     fn a_denied_dial_names_the_capability() {
