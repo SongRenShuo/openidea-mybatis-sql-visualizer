@@ -2875,6 +2875,12 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "the row count needs a query, which this plugin never runs",
         "行数需要执行查询，本插件从不执行 SQL",
     ),
+    // W16: the log panel's tab strip compresses its five labels and, once a
+    // label is cut down, offers this entry to read every title unclipped
+    // (`web/log-panel.html`, `syncTabMore` / `renderTabMoreMenu`). The page
+    // falls back to the English text; the key is here so the string lives in
+    // the one text table like every other caption.
+    ("view.logs.tab.more", "All tabs", "全部页签"),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
