@@ -458,21 +458,37 @@
     .ctxmenu button[disabled] { color: var(--openidea-fg-muted); opacity: 0.55; cursor: default; }
     .ctxmenu button[disabled]:hover { background: none; }
     .ctxmenu .sep { height: 1px; background: var(--openidea-border); margin: 4px 2px; }
-    /* Tab strip (L32): the new-UI **underline** tabs, not JBTabs cards. Every
-       tab is a borderless label sitting on the strip's 1px rule; the selected
-       one wears a 2px accent underline instead of a raised page. Tabs shrink
-       until the labels stop being readable and only then overflow: a ~320px
-       panel still shows all five, a narrower one scrolls and `selectTab`
-       brings the active tab into view. */
-    .tabstrip {
+    /* Tab strip (L32, W16): the new-UI **underline** tabs, not JBTabs cards.
+       Every tab is a borderless label sitting on the strip's 1px rule; the
+       selected one wears a 2px accent underline instead of a raised page.
+
+       The width contract is the IntelliJ edition's (`SqlLogPanel.kt` 222-240,
+       two rounds of review on 2026-10-14), in three steps and no fourth:
+       always one row → the labels compress toward a readable floor, the active
+       tab keeping its width while its neighbours give way → when even the
+       floor is not enough the strip stops pretending and the `⋯` entry lists
+       every title. An ellipsis is *not* a tab shown: it is a label cut down,
+       which is why the cut labels keep their full name in `title` (hover) and
+       stay readable unclipped in the `⋯` list. */
+    .tabbar {
       display: flex; align-items: stretch; flex: 0 0 auto;
       min-height: 32px; padding: 0 4px;
-      overflow-x: auto; overflow-y: hidden; white-space: nowrap;
       border-bottom: 1px solid var(--openidea-border);
       background: var(--openidea-bg);
     }
+    /* The scroller holds the tabs only: the `⋯` entry is its sibling, so a
+       horizontal scroll can never carry the entry out of sight. */
+    .tabstrip {
+      display: flex; align-items: stretch; flex: 1 1 auto; min-width: 0;
+      min-height: 32px;
+      overflow-x: auto; overflow-y: hidden; white-space: nowrap;
+    }
     .tab {
-      flex: 0 1 auto; min-width: 60px; height: 32px; padding: 0 10px; margin-right: 2px;
+      /* `flex: 0 1 auto` plus a 32px floor is the compression step: the label
+         gives up its width down to two characters and a `…`, and no further —
+         under that a tab stops naming anything, so the floor holds and the
+         `⋯` entry takes over rather than the strip growing a scrollbar. */
+      flex: 0 1 auto; min-width: 32px; height: 32px; padding: 0 6px; margin-right: 2px;
       overflow: hidden; text-overflow: ellipsis;
       background: transparent; border: none; border-bottom: 2px solid transparent;
       font-size: 12px; color: var(--openidea-fg-muted); cursor: pointer;
@@ -480,10 +496,31 @@
     }
     .tab:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg); }
     .tab.active {
+      /* The tab the user is on yields last: a quarter of its neighbours'
+         shrink weight, so it stays the widest label on the strip while there
+         is anything left to squeeze — and the last one to reach the floor, so
+         "which tab am I on" survives even a 240px sidebar. */
+      flex-shrink: 0.25;
       background: transparent;
       border-bottom-color: var(--openidea-accent);
       color: var(--openidea-fg-strong);
     }
+    /* The strip's overflow entry (W16): the third step above. A real button,
+       so the keyboard reaches it; hidden while no label is cut. */
+    .tabmore {
+      flex: 0 0 auto; display: flex; align-items: center; justify-content: center;
+      width: 20px; min-width: 20px; height: 32px; padding: 0; margin-left: 2px;
+      background: transparent; border: none; border-bottom: 2px solid transparent;
+      color: var(--openidea-fg-muted); font-size: 13px; line-height: 1; cursor: pointer;
+    }
+    .tabmore:hover { background: var(--openidea-bg-hover); color: var(--openidea-fg); }
+    .tabmore:focus-visible { border-bottom-color: var(--openidea-accent); outline: none; }
+    .tabmore[aria-expanded="true"] {
+      background: var(--openidea-bg-selected); color: var(--openidea-fg-strong);
+    }
+    /* The current tab inside the `⋯` list, in the `.on` language the row menu
+       and the icon buttons already speak. */
+    .ctxmenu button.on { background: var(--openidea-bg-selected); color: var(--openidea-fg-strong); }
 
     /* One panel per tab; only the selected one is visible */
     .panel {
@@ -651,6 +688,12 @@
   </style>
 </head>
 <body>
+  <!-- W16: the strip and its overflow entry. The five tabs are the scroller's
+       own children (`#tabStrip`), so `scrollWidth`/`clientWidth` on it is the
+       honest reading of whether they still fit; `#tabMore` is a sibling, which
+       is what keeps it in place while the tabs scroll under it. The entry only
+       exists while some label is cut down — see `syncTabMore`. -->
+  <div class="tabbar">
   <div class="tabstrip" id="tabStrip" role="tablist">
     <button class="tab active" type="button" role="tab" aria-selected="true" data-tab="logs" id="tab-logs"></button>
     <button class="tab" type="button" role="tab" aria-selected="false" data-tab="logToSql" id="tab-logToSql"></button>
@@ -660,6 +703,14 @@
          tab (there a Registry key decides whether it exists; here it is
          permanent, see docs/registration/L23.md). -->
     <button class="tab" type="button" role="tab" aria-selected="false" data-tab="preview" id="tab-preview"></button>
+  </div>
+    <!-- The third step of the strip's contract: every tab title, unclipped.
+         `aria-haspopup="menu"` + `aria-expanded` are kept true by
+         `openTabMore`; the glyph is decoration, the name comes from the label
+         table. -->
+    <button id="tabMore" class="tabmore" type="button" aria-haspopup="menu" aria-expanded="false" hidden>
+      <span aria-hidden="true">⋯</span>
+    </button>
   </div>
 
   <div class="panel" id="panelLogs">
@@ -1017,6 +1068,13 @@
     <button type="button" data-exp="md"></button>
     <button type="button" data-exp="json"></button>
   </div>
+
+  <!-- W16: the tab strip's overflow list — the same `.ctxmenu` plate the row
+       menu and the export popup use, rebuilt from the live tabs on every open
+       (`renderTabMoreMenu`), so it can never disagree with the strip about a
+       title or about which tab is current. `position: fixed` also means the
+       strip's own `overflow` cannot clip it. -->
+  <div id="tabMoreMenu" class="ctxmenu" role="menu" aria-label="" hidden></div>
 
   <!-- Both pages in `web/` load the workbench from the same two files: this
        page mounts it on the fifth tab, `preview.html` is the standalone shell
@@ -1550,10 +1608,15 @@
           var btn = tabButton(TAB_IDS[i]);
           if (!btn) { continue; }
           setText(btn, titles[TAB_IDS[i]]);
-          // A narrow strip ellipsises the label; the tooltip keeps the full
-          // name one hover away (the IDE does the same for squeezed tabs).
+          // A compressed strip ellipsises the label, and an ellipsis is not a
+          // tab name: `title` keeps the whole one a hover away, and the `⋯`
+          // list shows it unclipped (W16 — the IDE's own answer to squeezed
+          // tabs).
           btn.title = titles[TAB_IDS[i]];
         }
+        // The labels are what the tabs are measured against, so the overflow
+        // entry is judged again once they are on screen.
+        syncTabMore();
         setText($('l2sConvert'), L.tabLogToSqlConvert);
         setText($('l2sReadClipboard'), L.tabLogToSqlReadClipboard);
         setText($('l2sClearInput'), L.tabLogToSqlClearInput);
@@ -2187,9 +2250,95 @@
           var panel = tabPanel(id);
           if (panel) { panel.hidden = !on; }
         }
+        // The width the tabs may use just changed with the active one: the
+        // overflow entry has to be re-judged on every switch (W16).
+        syncTabMore();
         // `tab` is a hint only: the host does not answer it, so switching
         // never re-requests state.
         if (notify) { post({ op: 'tab', tab: tab }); }
+      }
+
+      // One switch, from either surface (the strip itself or the `⋯` list).
+      function activateTab(tab) {
+        selectTab(tab, true);
+        // The history tab is a two-level list and the host owns the level, so
+        // entering it asks for the level it was left on.
+        if (tab === 'history') {
+          post({ op: historyTab.level === 'entries' ? 'history-refresh' : 'history-list' });
+        }
+      }
+
+      // Tab strip overflow (W16) ---------------------------------------------
+      // The strip compresses before it hides anything, so "does it still fit"
+      // is not a width comparison but two questions in order: is a label cut
+      // down (the tab's own `scrollWidth` beats its box), and does the strip
+      // itself overflow (only possible below the 32px floor). Either way the
+      // full titles are one click away, which is the strip's third step.
+      function tabsAreCut() {
+        var strip = $('tabStrip');
+        if (!strip) { return false; }
+        var tabs = strip.querySelectorAll('.tab');
+        for (var i = 0; i < tabs.length; i++) {
+          if (tabs[i].scrollWidth > tabs[i].clientWidth + 1) { return true; }
+        }
+        return strip.scrollWidth > strip.clientWidth + 1;
+      }
+
+      function syncTabMore() {
+        var more = $('tabMore');
+        if (!more) { return; }
+        var cut = tabsAreCut();
+        more.hidden = !cut;
+        if (cut && !more.getAttribute('aria-label')) {
+          more.setAttribute('aria-label', L.tabMore || 'All tabs');
+          more.title = L.tabMore || 'All tabs';
+        }
+        // A list opened for a strip that now fits has nothing left to explain.
+        if (!cut) { openTabMore(false); }
+      }
+
+      // Rebuilt from the live tabs rather than from a second copy of the
+      // titles: the strip and this list cannot disagree about a name or about
+      // which tab is current (W16).
+      function renderTabMoreMenu() {
+        var menu = $('tabMoreMenu');
+        var strip = $('tabStrip');
+        if (!menu || !strip) { return; }
+        while (menu.firstChild) { menu.removeChild(menu.firstChild); }
+        var tabs = strip.querySelectorAll('.tab');
+        for (var i = 0; i < tabs.length; i++) {
+          var on = tabs[i].classList.contains('active');
+          var item = document.createElement('button');
+          item.type = 'button';
+          item.setAttribute('role', 'menuitemradio');
+          item.setAttribute('data-tab', tabs[i].getAttribute('data-tab'));
+          item.setAttribute('aria-checked', on ? 'true' : 'false');
+          item.textContent = tabs[i].textContent;
+          item.title = tabs[i].title || tabs[i].textContent;
+          if (on) { item.className = 'on'; }
+          menu.appendChild(item);
+        }
+        menu.setAttribute('aria-label', (L.tabMore || 'All tabs'));
+      }
+
+      function openTabMore(open) {
+        var menu = $('tabMoreMenu');
+        var more = $('tabMore');
+        if (!menu || !more) { return; }
+        more.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (!open) { menu.hidden = true; return; }
+        renderTabMoreMenu();
+        menu.hidden = false;
+        // Anchored under the entry and flipped inside the panel, the way the
+        // row menu and the export popup place themselves.
+        var rect = more.getBoundingClientRect();
+        var width = menu.offsetWidth || 160;
+        var height = menu.offsetHeight || 160;
+        menu.style.left = Math.max(4, Math.min(rect.right - width, window.innerWidth - width - 4)) + 'px';
+        menu.style.top = Math.max(4, Math.min(rect.bottom + 2, window.innerHeight - height - 4)) + 'px';
+        // Keyboard: landing on the current tab's row is what the list is for.
+        var current = menu.querySelector('button.on') || menu.querySelector('button');
+        if (current) { current.focus(); }
       }
 
       function cycleTab(delta) {
@@ -2698,16 +2847,54 @@
       for (var tabIndex = 0; tabIndex < TAB_IDS.length; tabIndex++) {
         (function (tab) {
           var btn = tabButton(tab);
-          if (btn) {
-            btn.addEventListener('click', function () {
-              selectTab(tab, true);
-              if (tab === 'history') {
-                post({ op: historyTab.level === 'entries' ? 'history-refresh' : 'history-list' });
-              }
-            });
-          }
+          if (btn) { btn.addEventListener('click', function () { activateTab(tab); }); }
         })(TAB_IDS[tabIndex]);
       }
+      // The strip's overflow entry (W16): the same open/close shape as the
+      // sort popup — the trigger stops the document-level close from eating its
+      // own click, and picking a row switches and closes.
+      $('tabMore').addEventListener('click', function (event) {
+        event.stopPropagation();
+        openTabMore($('tabMoreMenu').hidden);
+      });
+      $('tabMoreMenu').addEventListener('click', function (event) {
+        event.stopPropagation();
+        var item = event.target && event.target.closest ? event.target.closest('[data-tab]') : null;
+        if (!item) { return; }
+        openTabMore(false);
+        activateTab(item.getAttribute('data-tab'));
+      });
+      // Arrow keys walk the list, Escape closes it and hands focus back to the
+      // trigger, so the entry is reachable without ever leaving the keyboard.
+      $('tabMoreMenu').addEventListener('keydown', function (event) {
+        var items = this.querySelectorAll('button');
+        if (!items.length) { return; }
+        var index = -1;
+        for (var i = 0; i < items.length; i++) {
+          if (items[i] === document.activeElement) { index = i; }
+        }
+        if (event.key === 'ArrowDown') {
+          event.preventDefault();
+          items[(index + 1 + items.length) % items.length].focus();
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault();
+          items[(index - 1 + items.length) % items.length].focus();
+        } else if (event.key === 'Home' || event.key === 'End') {
+          event.preventDefault();
+          items[event.key === 'Home' ? 0 : items.length - 1].focus();
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          openTabMore(false);
+          $('tabMore').focus();
+        }
+      });
+      // The available width is not only the panel's: the user drags the tool
+      // window, the IDE docks and undocks it, a theme changes the font. The
+      // entry is re-judged on every one of those, not just on a tab switch.
+      if (window.ResizeObserver) {
+        new ResizeObserver(function () { syncTabMore(); }).observe($('tabStrip'));
+      }
+      window.addEventListener('resize', syncTabMore);
       // "日志 → SQL" (L33): each button is one op; the result pane's copy sends the
       // text the user sees (it is editable), not a host-side draft.
       $('l2sConvert').addEventListener('click', function () {
@@ -3019,6 +3206,7 @@
 
       document.addEventListener('click', function () {
         openTypeMenu(false); openSortMenu(false); closeCtx(); closeExportMenu();
+        openTabMore(false);
       });
       document.addEventListener('keydown', function (event) {
         // Ctrl+Tab / Ctrl+Shift+Tab cycle the four tabs. The IDE may consume
@@ -3041,6 +3229,7 @@
         if (event.key === 'Escape') {
           if (!$('sheet').hidden) { closeSheet(); return; }
           if (!$('exportMenu').hidden) { closeExportMenu(); return; }
+          if (!$('tabMoreMenu').hidden) { openTabMore(false); $('tabMore').focus(); return; }
           if (!$('ctxMenu').hidden) { closeCtx(); return; }
           if (!$('sortMenu').hidden) { openSortMenu(false); return; }
           if (!$('typeMenu').hidden) { openTypeMenu(false); return; }
