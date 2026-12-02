@@ -25,6 +25,7 @@
 | P12 演示动图与上架素材 | 未开始 | 计划：`docs/开发计划/20261129-1930-演示动图录制与上架素材-开发计划.md`；skill 已就位 `.agents/skills/ide-demo-gif/`（从原版仓复制并改写为 OpenIDEA 版）；官方上架规则经全文核对**无录屏要求** |
 | P10 UI 与设置对齐原版 | 进行中（三车道） | 计划：`docs/开发计划/20261127-2130-UI与设置对齐原版-三车道复刻计划.md`；前置已落：`web/sql-highlight.js`（两页共用词法高亮）、设置树 8 页骨架与中文化基线 |
 | P13 原版对齐与隐藏缺陷清账 | 实施完成、真机验收通过（2026-12-02：八车道合入，MCP 直连 10/10；GUI 走查经 CDP+ai-hands 验过 方法行双图标 / 更多菜单 7 项 / Explain 降级 / 日志面板 3 行与 N+1 摘要 / 设置页 137 键 0 缺失；B-17/B-19 与两份门禁脚本仍缺） | 计划：`docs/开发计划/20261201-2207-T-原版功能对齐与隐藏缺陷清账-开发计划.md`。六路并查 + MCP 真机直连：确认 3 处缺陷（`src/core/log/params.rs:427` 中文参数字节切片 panic 会 abort 整实例）、126 条开着的差距（A 17 / B 30 / C 27 / D 19 / S 28 / M 5）、145 个设置项里 96 个无消费者、OGNL `test` 失败策略与原版相反（fail-closed）。六个波次 W1–W6 已排，先做 W1-1 止血 |
+| P15 设置键接线清账 | 计划 | 计划：`docs/开发计划/20261202-0840-T-设置键接线清账-开发计划.md`。严格口径复算 **66/137 键生产代码零引用**（第一遍字面量口径 64，差的 `dialect.mode`／`preview.embeddedColumnNaming` 只在注释里出现）；逐键对原版核实后 **A 0（四条漏判通道全排除）/ B 42 / C 18 / D 4 / 另一车道 2**。C 类 18 条删完设置页 137→**119** 键（`about.buildNumber`、`engine.degradePolicy`、`shortcuts.*` 5 条、`dialect.mode`、`dialect.quoteIdentifiers`、`render.dateFormat`、`render.exportFormat`、`ui.consolePrepMode`、`ui.joinDiagramNative`、`log.autoOpenYield`、`log.stopOnWindowClose`、`log.autoSave*` 3 条）；四批 W1 ui-actions / W2 sql-preview / W3 sql-log / W4 其它，合计约 32–41 人日，每批带键数对账与「默认值不改行为 + 翻转后行为变」成对断言。`log.enhancedCapture`／`log.autoInjectInterceptor` 留在 P14 车道不重复排期 |
 
 ## 阶段验收（摘要）
 
