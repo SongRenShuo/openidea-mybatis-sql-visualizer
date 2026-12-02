@@ -242,6 +242,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Open Settings › Plugins › MyBatis SQL Visualizer › SQL Log to change the dialect and log options.",
         "请在 设置 › 插件 › MyBatis SQL Visualizer › SQL 日志 中修改方言与日志选项。",
     ),
+    // P16: the host builds the settings window once per process and that build
+    // is slow on the platform's side, so the gear answers before it opens.
+    (
+        "view.logs.settings.opening",
+        "Opening settings…",
+        "正在打开设置…",
+    ),
     ("view.logs.button.help", "Help", "帮助"),
     ("view.logs.status.follow_on", "Following latest", "跟随最新"),
     ("view.logs.status.follow_off", "Follow paused", "跟随已暂停"),

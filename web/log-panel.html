@@ -364,6 +364,15 @@
     /* B-14: the diagnosis segment wraps onto its own line when the counters
        push it past the bar, instead of squeezing the two state segments. */
     .status #statusWhy { min-width: 0; flex: 0 1 auto; }
+    /* P16: the gear's "opening settings…" line. The host builds the settings
+       window once per process and that first build can take seconds, so the
+       click has to answer before the window does; this segment is the answer.
+       It draws no separator while empty, so a warm window (14 ms) shows
+       nothing at all. */
+    .status #statusSettings:empty { display: none; }
+    .status #statusSettings::before {
+      content: '\00b7'; margin: 0 8px; opacity: 0.7;
+    }
 
     /* B-15: the N+1 summary strip above the list. */
     .n1summary {
@@ -890,6 +899,11 @@
     <span id="statusLeft"></span>
     <span id="statusMid"></span>
     <span id="statusWhy"></span>
+    <!-- P16: "opening settings…" while the host builds the settings window.
+         It is its own segment because `updateStatus` rewrites the other four
+         on every state push, and this line has to survive those pushes for as
+         long as the window takes. -->
+    <span id="statusSettings" role="status" aria-live="polite"></span>
     <span id="statusRight"></span>
   </div>
 
@@ -3172,11 +3186,49 @@
       // channel still records the request for anyone reading it.
       $('sheetClose').addEventListener('click', closeSheet);
       $('sheetBackdrop').addEventListener('click', closeSheet);
+      // P16: the host builds the settings window once per IDE process, and that
+      // first build is slow on the platform's side (measured 0.2–16.8 s here:
+      // the window target exists almost immediately, but the settings page
+      // inside it only loads once the host is free — during startup indexing it
+      // waited 16 s). Nothing in this plugin shortens that, so the click answers
+      // right away instead: a click that looks ignored is the actual bug report.
+      var settingsPending = false;
+      var settingsPendingTimer = null;
+      var settingsFocusTimer = null;
+      function setSettingsPending(on) {
+        var node = $('statusSettings');
+        settingsPending = !!on;
+        if (settingsPendingTimer) { clearTimeout(settingsPendingTimer); settingsPendingTimer = null; }
+        if (settingsFocusTimer) { clearInterval(settingsFocusTimer); settingsFocusTimer = null; }
+        if (!node) { return; }
+        setText(node, on ? (L.settingsOpening || 'Opening settings…') : '');
+        if (!on) { return; }
+        // The settings window takes the focus when it opens, so losing it here is
+        // the "it is there now" signal. Only watch when this page had the focus:
+        // a programmatic click (tests, MCP) never focuses the page and would
+        // otherwise clear the line in the same tick that drew it.
+        if (document.hasFocus()) {
+          settingsFocusTimer = setInterval(function () {
+            if (!document.hasFocus()) { setSettingsPending(false); }
+          }, 200);
+        }
+        // Bounded wait for the case where the window opens behind this one and
+        // the focus never moves: the line must not outlive the wait it describes.
+        settingsPendingTimer = setTimeout(function () { setSettingsPending(false); }, 20000);
+      }
+      // Coming back to the panel is the other end of the wait: the first
+      // pointer or key event here means the reader has stopped waiting.
+      document.addEventListener('pointerdown', function () {
+        if (settingsPending) { setSettingsPending(false); }
+      }, true);
+      document.addEventListener('keydown', function () {
+        if (settingsPending) { setSettingsPending(false); }
+      }, true);
       $('settingsBtn').addEventListener('click', function (event) {
         event.stopPropagation();
-        // The host opens the plugin's own "SQL Log" settings page for this op
-        // (API 1.19 `host::open_settings`); the panel no longer shows a
-        // read-only copy of those values.
+        // Answer first, then ask the host (API 1.19 `host::open_settings`): the
+        // line is drawn in this tick, the window may be seconds behind it.
+        setSettingsPending(true);
         post({ op: 'settings' });
       });
       $('helpBtn').addEventListener('click', function () {

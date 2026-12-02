@@ -564,6 +564,9 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        // P16: the gear's answer while the host builds the settings window
+        // (the first build in a process can take seconds on the platform side).
+        "settingsOpening": t("view.logs.settings.opening"),
         // Lane W17: the current-channel segment. `denied` is a state of its own
         // so the bar can never read "enhanced: on" without the grant.
         "statusChannelAgent": t("view.logs.status.channel_agent"),
@@ -2935,6 +2938,28 @@ mod tests {
         assert!(
             live_line(page, "post({ op: 'settings' })"),
             "the settings entry no longer posts its op"
+        );
+        // P16：宿主首次创建设置窗要按秒算（真机 0.2–16.8 s，慢的那次是启动索引
+        // 抢资源），插件侧改不动这段，只能让点击当场有回应。拦的是「反馈被删」：
+        // 状态栏那格还在、setter 还在、而且必须先回答再 post。
+        assert!(
+            live_line(
+                page,
+                "id=\"statusSettings\" role=\"status\" aria-live=\"polite\""
+            ),
+            "the status bar lost the segment the settings click answers in"
+        );
+        assert!(
+            live_line(page, "setSettingsPending(true);"),
+            "the settings click no longer answers before the window opens"
+        );
+        // 顺序也要管：先回答再问宿主，反过来就是「等了宿主一趟才画字」，
+        // 那正是这题要修的现象。
+        let answer = page.find("setSettingsPending(true);");
+        let ask = page.find("post({ op: 'settings' })");
+        assert!(
+            answer.is_some() && ask.is_some() && answer < ask,
+            "the settings click asks the host before it answers"
         );
         assert!(
             live_line(page, "$('helpBtn').addEventListener('click', function () {"),
