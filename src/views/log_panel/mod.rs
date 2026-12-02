@@ -1784,8 +1784,12 @@ mod tests {
             "tab selection stays on `.active`"
         );
         assert!(
-            page.contains("height: 32px; padding: 0 10px"),
-            "32px tabs with 10px side padding"
+            page.contains("min-width: 32px; height: 32px; padding: 0 6px"),
+            "32px tabs: the compression floor is 32px wide with 6px side padding"
+        );
+        assert!(
+            page.contains("flex-shrink: 0.25"),
+            "the active tab gives way last, so it keeps the widest slot"
         );
         assert!(
             page.contains("scrollIntoView({ inline: 'nearest', block: 'nearest' })"),
