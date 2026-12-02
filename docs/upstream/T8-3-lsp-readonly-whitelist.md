@@ -1,6 +1,6 @@
 # T8-3 上游提案：语言服务器只读方法白名单
 
-状态：Draft
+状态：已提交上游（[#7576](https://github.com/l0ng-ai/openidea/issues/7576)，2026-12-03），待 triage
 目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 

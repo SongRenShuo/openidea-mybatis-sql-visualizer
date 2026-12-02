@@ -1,6 +1,6 @@
 # 上游提案索引（T8）
 
-状态：Draft（已重基线到 `main@304674d0`；提交稿见 `submissions/`，尚未发送）
+状态：已提交上游（2026-12-03）：T8-4 #7574、T8-2 #7575、T8-3 #7576、T8-1 #7577。
 范围：OpenIDEA 插件 API 的四项能力缺口。每份都是「问题 / 现状证据 / 提议 / 影响面 / 兼容与降级 /
 测试设计 / 开放问题」的完整提案，不含本仓实现代码。
 
@@ -22,6 +22,8 @@
 | T8-2 | [`submissions/20261203-T8-2-symbols-detail-issue.md`](submissions/20261203-T8-2-symbols-detail-issue.md) | 2（复用 `project.read`） |
 | T8-3 | [`submissions/20261203-T8-3-lsp-readonly-issue.md`](submissions/20261203-T8-3-lsp-readonly-issue.md) | 3（medium 风险） |
 | T8-1 | [`submissions/20261203-T8-1-database-execute-issue.md`](submissions/20261203-T8-1-database-execute-issue.md) | 4（high 风险，需产品决策） |
+
+已按上表顺序于 2026-12-03 全部提交，对应 issue：T8-4 [#7574](https://github.com/l0ng-ai/openidea/issues/7574)、T8-2 [#7575](https://github.com/l0ng-ai/openidea/issues/7575)、T8-3 [#7576](https://github.com/l0ng-ai/openidea/issues/7576)、T8-1 [#7577](https://github.com/l0ng-ai/openidea/issues/7577)。
 
 ## 缺陷报告（非 API 提案）
 
