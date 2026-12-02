@@ -22,7 +22,7 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // "nothing was open" and "you cancelled a start that was waiting for the
     // application" are different outcomes and deserve different text.
     let was_waiting = bridge::waiting().is_some();
-    match bridge::disconnect() {
+    let result = match bridge::disconnect() {
         Ok(stats) => {
             let mut out = String::new();
             let _ = writeln!(
@@ -50,7 +50,12 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
             Ok(None)
         }
         Err(error) => common::fail(CliError::new(error.message_key(), error.detail())),
-    }
+    };
+    // The button's own frame: stopping is a state change like starting, and the
+    // page only repaints on a push. Without this the label waited for whatever
+    // tick came next (real machine: 109 ms once, 1.3–1.8 s the next two times).
+    let _ = crate::views::log_panel::push_state();
+    result
 }
 
 #[cfg(test)]
@@ -67,6 +72,14 @@ mod tests {
         let text = &host.output()[common::CHANNEL];
         assert!(text.contains(KEY_STOP_NOT_CONNECTED), "{text}");
         assert!(text.contains("-- capture-stop:"), "{text}");
+        // The page repaints only on a push, so stopping must push its own frame
+        // instead of waiting for the next tick (lane W19).
+        assert!(
+            host.view_messages()
+                .iter()
+                .any(|(view, _)| view == crate::views::log_panel::VIEW_ID),
+            "capture-stop pushes the panel state"
+        );
     }
 
     /// Stopping a capture that is still waiting for the target application is a
