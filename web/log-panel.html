@@ -2261,8 +2261,10 @@
         // fallback" and the segment becomes the grant entry, so the panel can
         // never claim the enhanced channel while the log fallback is what runs.
         if (capturePending && !s.agent_connected && !s.capture_waiting) {
-          capturePending = false;
-          if (capturePendingTimer) { clearTimeout(capturePendingTimer); capturePendingTimer = null; }
+          // Go through the setter: it repaints the button. Assigning the flag
+          // directly left the button stuck on "Connecting…" after a start that
+          // ended in the log fallback (no waiting, no socket, no further push).
+          setCapturePending(false);
         }
         var channel = s.capture_channel || 'log';
         var channelLabel = channel === 'agent'

@@ -1284,7 +1284,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     (
         "view.logs.status.channel_log",
         "Enhanced: log-file fallback",
-        "增强捕获：未启用，走日志回落",
+        "增强捕获：未连接，走日志回落",
     ),
     (
         "view.logs.status.channel_denied",
