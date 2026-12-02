@@ -1,4 +1,4 @@
-# Issue 草稿：首次打开 Settings 若落在启动高峰，耗时可达 16.8 s（安静期约 1.4 s）
+# Issue 草稿（合并版）：启动高峰 5 分钟起步，期间宿主命令往返慢 90–110 倍（可见症状：首次打开 Settings 16.8 s）
 
 - 目标仓：`l0ng-ai/openidea`
 - 状态：**草稿（未提交）**，等用户过目后再决定是否开 issue
@@ -70,15 +70,27 @@
 4. 可选：`settingsWindowBoot.ts` 的九个 `activateSettingsPages` 改成「先注册页面描述、选中时再 `import()` 页面体」，冷开只解析树。
 5. 可选（若第五节第 4 条成立）：把 `node_modules` / `target` / `build` / `.gradle` 等加入 `ALWAYS_SKIP`，或让 gitignore 命中的目录整目录跳过而非仅降级为文件名索引。
 
-## 七、可提供的复现材料
+## 七、复现材料（含仓库地址）
 
-- 设置窗冷开脚本：`record/measure_settings_open.py`（每 50 ms 轮询 target，拆 `target_ms / nav_ms / total_ms`）。
-- 启动高峰采样脚本与原始读数：`.local/peak/`（`run{1,2,3}.jsonl` 每 5 s 一行 + CPU 采样 + t0）。
-- 完整测量报告：`docs/调研报告/20261202-1030-OpenIDEA启动高峰测量-调研报告.md`（三个 run 的逐点表与判读）。
-- 插件侧已做的缓解（参考，不替代平台修复）：点齿轮后 **8 ms** 内在状态栏显示「正在打开设置…」。
+**关键前提**：复现**不依赖**我们的仓库——任何「三模块 + 大依赖树」的 Java 工程都能触发。给地址只是为了省事。
 
-## 八、待用户确认
+| 材料 | 地址 / 位置 |
+| --- | --- |
+| 被验插件（公开） | https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer |
+| 演示工程（公开，Gitee） | https://gitee.com/SongRenShuo/mybatis-plus-sql-visualizer-demo |
+| 设置窗冷开脚本 | 插件仓 `record/measure_settings_open.py`（每 50 ms 轮询 target，拆 `target_ms / nav_ms / total_ms`） |
+| 启动高峰采样脚本 + 原始读数 | 本机 `.local/peak/`（未入库）；报告中已附三个 run 的逐点表 |
+| 完整测量报告 | 插件仓 `docs/调研报告/20261202-1030-OpenIDEA启动高峰测量-调研报告.md` |
 
-1. 直接开 issue，还是先开一个 PR/讨论？
-2. 建议 1（预热）写成首选吗——它改动最小、收益最大，代价是多一个常驻隐藏 WebView 的内存。
-3. 第五节第 4 条（`ALWAYS_SKIP` 不含 `node_modules`/`target`）要不要单独拆一个 issue？它可能比设置窗慢更值得修。
+**通用复现步骤（不需要我们的仓库）**
+
+1. 准备一个 3 模块的 Spring/MyBatis 工程，跑过一次 `mvn test-compile`，并保留 `node_modules`/`target` 之类的大目录（合计 ≥10 万文件）；
+2. 启动 OpenIDEA（`0.1.56`，Windows 11），让它在启动时自动恢复该工程；
+3. 进程启动后 **10–300 s 内**点一次齿轮（`Settings…`）——首次打开耗时 3–17 s；
+4. 同期在日志面板点任意一次操作，或调一次 MCP 工具，量往返：安静期 ~50 ms，高峰 0.3–5.5 s。
+
+## 八、推荐结论（我方判断，供维护者取舍）
+
+1. **只提一单，不要拆两条**：本单的「设置窗 16.8 s」「命令往返 5.5 s」都是同一根因（启动高峰）的可见症状；把 `ALWAYS_SKIP` 那条作为**待核实线索**写在同一单里，让维护者一次判断。若维护者确认索引行为是设计如此，再单开一条「预热设置窗」的 perf 单。
+2. **首选修法排序**：① 让路/降 IO（快照写盘分块 yield 或降优先级）> ② 索引范围（若忽略目录仍被完整扫描，整目录跳过）> ③ 预热隐藏设置窗（改动最小但只是掩盖症状，且多一份常驻 WebView 内存）。
+3. **不建议**把「预热」写成首选——它会让人以为根因解决了，而高峰期其它操作仍然慢 90–110 倍。
