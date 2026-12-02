@@ -110,6 +110,17 @@ fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         return Ok(out);
     }
 
+    // The click's first frame (lane W19): paint "capture is on, waiting for the
+    // application" before the probe and the dial. Both of those spend the host's
+    // budget (the probe up to `PROBE_TIMEOUT_MS`, a refused dial up to 4.75 s),
+    // and until this push the button sits on "Connecting…" for that whole time.
+    // The frame carries no reason yet; the probe's answer overwrites it.
+    if bridge::waiting().is_none() {
+        bridge::mark_connecting(port, &url);
+        let _ = crate::views::log_panel::push_state();
+    }
+    clock.mark("first-frame");
+
     // Subscribe before connecting: the first `websocket-ready` can arrive with
     // the very first frame, and an unsubscribed event is lost.
     let subscribed = bridge::ensure_websocket_subscription();
@@ -443,6 +454,23 @@ mod tests {
             bridge::waiting().is_none(),
             "the switch is off: the agent port must not be touched"
         );
+    }
+
+    #[test]
+    fn the_first_frame_does_not_count_as_a_refused_dial() {
+        // Lane W19: `start` paints a provisional wait before the probe so the
+        // button settles in one round-trip. That frame must not inflate the
+        // attempt counter the status line shows — only the probe's own answer
+        // counts as attempt 1.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let _guard = crate::capture::bridge::test_guard();
+        assert!(bridge::waiting().is_none(), "a clean baseline");
+
+        run(&host.invocation(), Some("17890")).unwrap();
+        let waiting = bridge::waiting().expect("the refused probe waits");
+        assert_eq!(waiting.attempts, 1, "one dial, not two");
+        assert_eq!(waiting.port, 17890);
     }
 
     #[test]

@@ -498,6 +498,27 @@ pub fn mark_waiting(port: u16, url: &str, error: &BridgeError) -> Waiting {
     waiting
 }
 
+/// The click's **first frame**: a start is in progress, before the probe and the
+/// dial have answered.
+///
+/// Not a refused dial, so it does not bump `attempts` — the probe's own
+/// [`mark_waiting`] is what counts as attempt 1. Painting this before the probe
+/// is what makes the button settle in one host round-trip instead of after the
+/// probe's 300 ms budget (real machine: 428 ms → the round-trip alone).
+pub fn mark_connecting(port: u16, url: &str) -> Waiting {
+    let mut slot = waiting_slot();
+    let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts);
+    let waiting = Waiting {
+        port,
+        url: url.to_string(),
+        attempts,
+        last_error: String::new(),
+        last_key: KEY_WAITING.to_string(),
+    };
+    *slot = Some(waiting.clone());
+    waiting
+}
+
 /// Forgets the pending capture start (a successful dial, or `capture-stop`).
 pub fn clear_waiting() {
     *waiting_slot() = None;
