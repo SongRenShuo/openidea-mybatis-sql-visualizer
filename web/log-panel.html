@@ -1260,6 +1260,25 @@
         syncCapturePoll(state);
       }
 
+      // Optimistic capture start (lane W17). The button has to answer the click
+      // itself: a `capture-start` can spend a host round-trip dialling the agent,
+      // and "nothing happened for two seconds" is most of the reported latency.
+      // The pending state is dropped the moment any state push arrives, so the
+      // host's answer always wins, and an answer that never comes expires.
+      var capturePending = false;
+      var capturePendingTimer = null;
+      function setCapturePending(on) {
+        capturePending = !!on;
+        if (capturePendingTimer) { clearTimeout(capturePendingTimer); capturePendingTimer = null; }
+        if (capturePending) {
+          capturePendingTimer = setTimeout(function () {
+            capturePendingTimer = null;
+            setCapturePending(false);
+          }, 8000);
+        }
+        updateLabels();
+      }
+
       // Capture retry (lane A): the platform gives the plugin a WebSocket
       // client only, so the plugin dials the agent and the target application
       // has to be up first (the reference IDE side owns a listening socket).
@@ -1372,12 +1391,20 @@
         var status = (current && current.status) || {};
         var active = !!(status.agent_connected || status.capture_waiting);
         var captureBtn = $('captureBtn');
-        labelIconButton(captureBtn, active
-          ? (L.captureStop || 'Stop capture')
-          : (L.captureStart || 'Start capture'));
-        captureBtn.classList.toggle('run', !active);
-        setHidden($('captureRunIcon'), active);
-        setHidden($('captureStopIcon'), !active);
+        if (capturePending && !active) {
+          // Lane W17: the click's own frame. The button says what is happening
+          // and refuses a second click until the host answers.
+          labelIconButton(captureBtn, L.captureConnecting || 'Connecting…');
+          captureBtn.disabled = true;
+        } else {
+          captureBtn.disabled = false;
+          labelIconButton(captureBtn, active
+            ? (L.captureStop || 'Stop capture')
+            : (L.captureStart || 'Start capture'));
+          captureBtn.classList.toggle('run', !active);
+          setHidden($('captureRunIcon'), active);
+          setHidden($('captureStopIcon'), !active);
+        }
         // Sort (lane A): the button is a popup opener, so its tooltip states the
         // mode the list is in — the reference action's `Sort: <label>`
         // description. The popup itself is rebuilt from the host's label list.
@@ -1527,7 +1554,12 @@
         var actions = document.createElement('div');
         actions.className = 'emptyactions';
         actions.appendChild(emptyAction(L.emptyActionCapture || '', L.emptyActionCapture || '', function () {
-          post({ op: 'capture-start' });
+          // Lane W17: this entry is not a bare "start capture". It asks for the
+          // agent channel by name (`channel`), takes the same optimistic pending
+          // state the toolbar uses, and the host answers honestly when the
+          // permission is missing (a grant entry, never a silent fallback).
+          setCapturePending(true);
+          post({ op: 'capture-start', channel: 'agent' });
         }));
         actions.appendChild(emptyAction(L.emptyActionLogToSql || '', L.emptyActionLogToSql || '', function () {
           selectTab('logToSql', true);
@@ -2161,7 +2193,23 @@
         } else {
           right = L.statusAgentOff || '';
         }
+        // Lane W17: the current channel, always stated. A switch that is on
+        // without the grant reads `denied` — the bar says "not granted, log
+        // fallback" and the segment becomes the grant entry, so the panel can
+        // never claim the enhanced channel while the log fallback is what runs.
+        if (capturePending && !s.agent_connected && !s.capture_waiting) {
+          capturePending = false;
+          if (capturePendingTimer) { clearTimeout(capturePendingTimer); capturePendingTimer = null; }
+        }
+        var channel = s.capture_channel || 'log';
+        var channelLabel = channel === 'agent'
+          ? (L.statusChannelAgent || '')
+          : (channel === 'denied' ? (L.statusChannelDenied || '') : (L.statusChannelLog || ''));
+        if (channelLabel) { right = right ? (channelLabel + ' · ' + right) : channelLabel; }
         setText($('statusRight'), right);
+        var rightNode = $('statusRight');
+        rightNode.style.cursor = channel === 'denied' ? 'pointer' : '';
+        rightNode.title = channel === 'denied' ? (L.statusChannelAction || '') : '';
       }
 
       // Tabs ----------------------------------------------------------------
@@ -2890,7 +2938,16 @@
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
         var active = !!(s.agent_connected || s.capture_waiting);
+        // Lane W17: the click answers in one frame. Starting can take a host
+        // round-trip (dialling the agent), so the page paints "connecting…" and
+        // disables the button itself; the state that comes back overrides it.
+        if (!active) { setCapturePending(true); }
         post({ op: active ? 'capture-stop' : 'capture-start' });
+      });
+      // Lane W17: the status bar's "not granted" segment is the grant entry.
+      $('statusRight').addEventListener('click', function () {
+        var s = (current && current.status) || {};
+        if (s.capture_channel === 'denied') { post({ op: 'open-permissions' }); }
       });
       $('scrollEndBtn').addEventListener('click', function () {
         follow = true;

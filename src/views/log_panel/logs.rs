@@ -713,9 +713,22 @@ pub(super) fn suppress_sql(message: &Value) -> Result<(), Error> {
 
 /// `capture-start`: forwards to the capture command, which writes its own
 /// Output lines (connected / already connected / the failure reason).
-pub(super) fn capture_start(ctx: &Invocation) -> Result<(), Error> {
-    let _ = crate::commands::capture_start::run(ctx, None);
+pub(super) fn capture_start(ctx: &Invocation, message: &serde_json::Value) -> Result<(), Error> {
+    // Lane W17: the empty state's 「启用增强捕获」 entry asks for the agent channel
+    // by name instead of re-posting a bare `capture-start`; the toolbar and the
+    // palette keep following the stored switch.
+    if message.get("channel").and_then(|value| value.as_str()) == Some("agent") {
+        let _ = crate::commands::capture_start::request_enhanced(ctx);
+    } else {
+        let _ = crate::commands::capture_start::run(ctx, None);
+    }
     let _ = push_state();
+    Ok(())
+}
+
+/// `open-permissions`: the panel's 「去授权」 entry (lane W17).
+pub(super) fn open_permissions() -> Result<(), Error> {
+    let _ = host::open_permissions();
     Ok(())
 }
 
@@ -1299,7 +1312,16 @@ mod tests {
             "a tick with nothing pending is a no-op"
         );
 
-        handle_panel_message(&host, "{\"op\":\"capture-start\"}").unwrap();
+        // Seed the wait directly: `capture-start` now probes the loopback port
+        // first, and the mock host refuses that probe without the `net:` grant,
+        // which would take the denied branch instead of the waiting one. The
+        // tick under test only cares that a wait exists.
+        crate::capture::bridge::mark_waiting(
+            17890,
+            "ws://127.0.0.1:17890/",
+            &crate::capture::bridge::BridgeError::NotConnected,
+        );
+        crate::views::log_panel::push_state().unwrap();
         let state = state_of(&host);
         let waiting = &state["status"]["capture_waiting"];
         assert!(waiting.is_object(), "the refused start waits: {state}");

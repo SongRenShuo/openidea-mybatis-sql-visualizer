@@ -368,6 +368,10 @@ fn build_state() -> Value {
     // A capture start whose dial was refused (the target application is not up
     // yet) is a waiting state, not an error: the page ticks `capture-retry`
     // every 2 s while this is set.
+    // Lane W17: the channel the panel is really on. `stored && granted` is the
+    // effective value, so a switch that is on without the grant reads as
+    // `denied` here and the status bar never claims the enhanced channel is up.
+    let capture_channel = crate::capture::bridge::channel().token();
     let waiting = crate::capture::bridge::waiting();
     let capture_waiting = waiting
         .as_ref()
@@ -439,6 +443,10 @@ fn build_state() -> Value {
             // Non-null while a refused capture start waits for the target
             // application; `null` once it connected or capture stopped.
             "capture_waiting": capture_waiting,
+            // Lane W17: `agent` / `log` / `denied` — the channel capture is
+            // really on, and `capture_enhanced` the stored switch it comes from.
+            "capture_channel": capture_channel,
+            "capture_enhanced": crate::capture::bridge::enhanced_enabled(),
             // The agent's own counters from its heartbeat (lane W2-1): the only
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
@@ -556,6 +564,14 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        // Lane W17: the current-channel segment. `denied` is a state of its own
+        // so the bar can never read "enhanced: on" without the grant.
+        "statusChannelAgent": t("view.logs.status.channel_agent"),
+        "statusChannelLog": t("view.logs.status.channel_log"),
+        "statusChannelDenied": t("view.logs.status.channel_denied"),
+        "statusChannelAction": t("view.logs.status.channel_action"),
+        // Lane W17: the optimistic label the page paints on click.
+        "captureConnecting": t("view.logs.button.capture_connecting"),
         "statusAgentEventsPrefix": t("view.logs.status.agent_events_prefix"),
         // Why the enhanced channel is empty while the socket is up: the agent's
         // heartbeat counters (lane W2-1).
@@ -924,7 +940,12 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // existing commands, which write their own Output lines (connected /
         // already connected / the failure reason); the panel only refreshes the
         // state so the status line follows the connection.
-        "capture-start" => logs::capture_start(ctx)?,
+        // Lane W17: the empty state's entry names the channel it wants
+        // (`channel: "agent"`); the toolbar and the palette keep the setting.
+        "capture-start" => logs::capture_start(ctx, &message)?,
+        // The page's 「去授权」 entry: the same command the refusal notification
+        // carries, reachable from the status bar where the user was told.
+        "open-permissions" => logs::open_permissions()?,
         "capture-stop" => logs::capture_stop(ctx)?,
         // The page retries a refused capture start every 2 s (lane A).
         "capture-retry" => logs::capture_retry(ctx)?,
@@ -3232,7 +3253,10 @@ mod tests {
             PAGE.contains("className = 'emptyactions'"),
             "the row exists"
         );
-        assert!(PAGE.contains("post({ op: 'capture-start' })"), "capture");
+        assert!(
+            PAGE.contains("post({ op: 'capture-start', channel: 'agent' })"),
+            "capture asks for the agent channel explicitly"
+        );
         assert!(PAGE.contains("selectTab('logToSql', true)"), "tab switch");
         assert!(PAGE.contains("post({ op: 'copy-example' })"), "sample copy");
         // The third entry really copies: the host owns the sample text, so the
