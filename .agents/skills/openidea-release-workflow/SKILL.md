@@ -95,9 +95,16 @@ git push github master
 git push origin master
 git tag <版本>                          # 不带 v
 git push github <版本>                  # 这一步触发 release.yml
+git push origin <版本>                  # Gitee 也要有 tag，否则镜像那步 400
 ```
 
-**tag 必须指向包含全部改动的那个提交。** 如果打了 tag 之后又改了要发的东西，`git tag -f <版本> <新提交>` + `git push -f github <版本>`。
+**tag 必须指向包含全部改动的那个提交。** 如果打了 tag 之后又改了要发的东西，`git tag -f <版本> <新提交>` + `git push -f github <版本>`（Gitee 那侧同样补推）。
+
+**Gitee 必须先有这个 tag**（2026-12-03 踩到）：只推 GitHub 时 `release.yml` 前两个作业全绿，
+`Gitee mirror` 在 `POST /releases` 上以 `curl: (22) … 400` 死掉，`Both mirrors` 那步连带 skipped。
+本地用有效 token 复现 GET 正常、POST 才 400，说明不是 token 权限问题，而是 `tag_name` 指向的 tag
+在 Gitee 侧不存在（前两版 beta 的 tag 都在 Gitee 上，所以此前没暴露）。
+修法：`git push origin <版本>` 后 `gh workflow run release -f tag=<版本>` 重跑，别删 tag 重打。
 
 推送凭据：GitHub 走 `gh`（本机已 `gh auth setup-git`），Gitee 走仓库级令牌。
 推 Gitee 报 TLS 握手失败时用 `git -c http.proxy= -c https.proxy= push origin master` 直连。
@@ -252,6 +259,7 @@ curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/ma
 |---|---|
 | **两个构建者** | 见 §0。本地包与 CI 包哈希必然不同 |
 | **Gitee 400** | CI 的 `GITEE_TOKEN` secret 必须能写**本仓**。原版仓的 token 若「选择仓库」范围不含本仓，建 release 报 `curl: (22) ... 400`；手动用有效 token 复现能成功即证明是 token 问题。换法：`echo "$TOKEN" \| gh secret set GITEE_TOKEN` |
+| **Gitee 400 的第二种真因** | 同一个 `curl: (22) ... 400` 也可能是 **Gitee 侧没有这个 tag**。判据：本地 token 跑 GET `/releases` 正常、POST `/releases` 才 400，且 `git ls-remote --tags origin` 里查不到该 tag。修法见 §4：补推 tag 后 dispatch 重跑 |
 | **`prerelease` 空值被拒** | `--data-urlencode "prerelease="` 返回 `{"messages":["prerelease is invalid"]}`。只在值非空时追加该参数 |
 | **改标记必须 PATCH** | 对已有 tag 再 POST 报 `{"message":"验证错误，该标签已经存在发行版"}`。PATCH 是整条替换，`tag_name`/`name`/`body` 三必填，漏一个就 400 |
 | **步骤输出漏声明** | `needs.<job>.outputs.<k>` 只有在作业 `outputs:` 块里声明过才有值。漏了是空串，`[ = "true" ]` 判假，静默发成正式版 |
