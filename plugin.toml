@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.3-beta.1"
+version = "2026.12.3"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
@@ -10,14 +10,14 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.3-beta.1 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件
-2026.12.3-beta.1 — 插件详情页改用 Markdown 长描述（分段与列表），中英各一份
-2026.12.3-beta.1 — 授权对话框与设置页的每个能力下方显示本插件自写的用途说明与拒绝后的降级方式
-2026.12.3-beta.1 — 权限被拒的通知多了「打开权限面板」按钮，直达本插件的 Permissions 列表
-2026.12.3-beta.1 — 修复实体继承父类时 Wrapper 条件整条丢掉的问题；父类源码不在工程索引时如实说明
-2026.12.3-beta.1 — 修复未写 @TableField/@TableName 时驼峰转列名的规则：URLPath 转 u_r_l_path、userID 转 user_i_d
-2026.12.3-beta.1 — 日志面板齿轮直接打开 SQL 日志设置页；本版要求 OpenIDEA 0.1.56 或更新
-2026.12.3-beta.1 — 内测版：安装后可在插件页看到「预发布」标记，正式版发布后照常升级"""
+change-notes = """2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件
+2026.12.3 — 插件详情页改用 Markdown 长描述（分段与列表），中英各一份
+2026.12.3 — 授权对话框与设置页的每个能力下方显示本插件自写的用途说明与拒绝后的降级方式
+2026.12.3 — 权限被拒的通知多了「打开权限面板」按钮，直达本插件的 Permissions 列表
+2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉的问题；父类源码不在工程索引时如实说明
+2026.12.3 — 修复未写 @TableField/@TableName 时驼峰转列名的规则：URLPath 转 u_r_l_path、userID 转 user_i_d
+2026.12.3 — 日志面板齿轮直接打开 SQL 日志设置页；本版要求 OpenIDEA 0.1.56 或更新
+2026.12.3 — 正式版：上架插件市场；此前内测版用户照常升级"""
 homepage = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer"
 license = "Apache-2.0"
 categories = ["tools"]
