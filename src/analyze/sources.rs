@@ -605,6 +605,10 @@ pub struct WrapperRender {
     pub chain: wrapper::WrapperChain,
     /// The runtime expressions that became `?`, in SQL order.
     pub params: Vec<String>,
+    /// The wildcard side of each `?`, parallel to [`Self::params`] — the
+    /// reference's `ParamHint.likePosition`, so the preview can backfill a
+    /// `LIKE` value as `'%v'` / `'v%'` / `'%v%'` instead of a bare `'v'`.
+    pub param_hints: Vec<Option<wrapper::LikeSide>>,
 }
 
 /// [`wrapper_render`] keeping the chain and the parameter sources.
@@ -632,11 +636,13 @@ pub fn wrapper_render_detailed_with(
 ) -> WrapperRender {
     let out = wrapper::render_with(text, columns, dialect, disabled);
     let params = out.params.clone();
+    let param_hints = out.param_hints.clone();
     let chain = out.chain.clone();
     WrapperRender {
         output: from_wrapper(out, derived),
         chain,
         params,
+        param_hints,
     }
 }
 

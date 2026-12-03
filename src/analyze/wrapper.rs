@@ -220,6 +220,44 @@ pub enum Op {
     Raw,
 }
 
+/// Which side of a `LIKE` pattern the wildcard sits on — the reference's
+/// `LikePosition`, narrowed to the three shapes a wrapper can ask for.
+///
+/// A literal value gets its `%` at render time ([`crate::analyze::negate::like_pattern`]);
+/// a runtime value renders as `?` and the wildcard is applied **when the reader
+/// types a value into the preview**, which is why the side travels next to the
+/// parameter source instead of being folded into the SQL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LikeSide {
+    /// `%value` — `likeLeft` / `notLikeLeft`.
+    Left,
+    /// `value%` — `likeRight` / `notLikeRight`.
+    Right,
+    /// `%value%` — `like` / `notLike`.
+    Anywhere,
+}
+
+impl LikeSide {
+    /// The side a fuzzy operator asks for; `None` for every other operator.
+    pub fn of(op: Op) -> Option<LikeSide> {
+        Some(match op {
+            Op::Like | Op::NotLike => LikeSide::Anywhere,
+            Op::LikeLeft | Op::NotLikeLeft => LikeSide::Left,
+            Op::LikeRight | Op::NotLikeRight => LikeSide::Right,
+            _ => return None,
+        })
+    }
+
+    /// The wire form the page/state carries (`left` / `right` / `anywhere`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LikeSide::Left => "left",
+            LikeSide::Right => "right",
+            LikeSide::Anywhere => "anywhere",
+        }
+    }
+}
+
 /// A rendered value argument.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
@@ -469,6 +507,11 @@ pub struct WrapperOutput {
     /// The preview shows one editable row per entry, named after the expression
     /// (`#username`), the way the IntelliJ edition's parameter column does.
     pub params: Vec<String>,
+    /// Per-`?` backfill hint, parallel to [`Self::params`]: the wildcard side a
+    /// `LIKE` pattern must be wrapped with when the reader types a value, the
+    /// reference's `ParamHint.likePosition`. `None` for every `?` that is not a
+    /// fuzzy comparison.
+    pub param_hints: Vec<Option<LikeSide>>,
     /// Localization keys for the UI; empty when `Exact`.
     pub message_keys: Vec<String>,
     pub notes: Vec<String>,
@@ -761,6 +804,7 @@ fn render_inner(
                 ..Default::default()
             },
             params: Vec::new(),
+            param_hints: Vec::new(),
             message_keys: vec!["wrapper.not_a_wrapper".to_string()],
             notes: vec!["no wrapper class or method call found in the source".to_string()],
         };
@@ -895,6 +939,9 @@ fn render_inner(
     // The parameter order follows the statement: SET (`t.col = ?`) precedes
     // WHERE, and HAVING comes after the conditions.
     let mut params = Vec::new();
+    // Built alongside `params`, one entry per `?` in the same order (empty for
+    // now: lane A fills it from the condition tree).
+    let param_hints: Vec<Option<LikeSide>> = Vec::new();
     for value in &chain.set_params {
         if let Value::Param(source) = value {
             params.push(source.clone());
@@ -939,6 +986,10 @@ fn render_inner(
         confidence,
         sql,
         chain,
+        // Parallel to `params`: the wildcard side of each `?` that came from a
+        // fuzzy comparison (`LIKE` / `NOT LIKE` and their left/right forms).
+        // Built in the same walk as `params` so the two lists cannot drift.
+        param_hints,
         params,
         message_keys: ctx.message_keys,
         notes: ctx.notes,
