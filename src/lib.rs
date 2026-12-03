@@ -40,6 +40,20 @@ use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
 pub struct Main;
 
 impl Plugin for Main {
+    /// Writes the debug-timing boot line when `debug.timing` is on (S1 of the
+    /// cold-start gutter plan): the process's unix epoch in ms, the reference
+    /// point for "how long after startup did a provider request enter". Off (the
+    /// default) it writes nothing and formats nothing.
+    fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        if crate::providers::debug::enabled() {
+            crate::providers::debug::log(&format!(
+                "boot epoch_ms={}",
+                crate::providers::debug::epoch_ms()
+            ));
+        }
+        Ok(())
+    }
+
     fn run_command(
         &mut self,
         id: &str,
@@ -149,5 +163,34 @@ mod tests {
             .run_command("no-such-command", &host.invocation(), None)
             .unwrap_err();
         assert_eq!(err, Error::NotFound("command no-such-command".into()));
+    }
+
+    #[test]
+    fn boot_timing_line_is_written_only_when_the_switch_is_on() {
+        let host = MockHost::install();
+        let context = openidea_plugin::Context::default();
+        let mut plugin = Main;
+        // Off (the default): activating writes no timing line.
+        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        assert!(
+            host.logs()
+                .iter()
+                .all(|(_, message)| !message.contains("[mpsv-timing]")),
+            "off by default, so no boot line"
+        );
+        // On: exactly one boot line carrying the unix epoch in ms.
+        host.set_setting(crate::providers::debug::TIMING_SETTING, "true");
+        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        let boots: Vec<String> = host
+            .logs()
+            .into_iter()
+            .filter(|(level, message)| {
+                *level == openidea_plugin::LogLevel::Info
+                    && message.starts_with("[mpsv-timing] boot")
+            })
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(boots.len(), 1, "{boots:?}");
+        assert!(boots[0].contains("epoch_ms="), "{}", boots[0]);
     }
 }

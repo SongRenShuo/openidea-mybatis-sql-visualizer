@@ -123,7 +123,7 @@ pub struct SettingDef {
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 137] = [
+pub static DEFINITIONS: [SettingDef; 138] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -374,6 +374,19 @@ pub static DEFINITIONS: [SettingDef; 137] = [
         group: "Advanced",
         kind: Kind::Integer,
         default: DefaultValue::Int(30),
+        needs_restart: false,
+    },
+    // Debug timing (S1 of the cold-start gutter plan): a provider/index/boot
+    // log switch, off by default. It changes no behaviour — when on it only
+    // writes `[mpsv-timing]` lines to the IDE log — so it is not a user-facing
+    // feature. Read on every provider call (no restart needed), and the off
+    // path runs no formatting and writes nothing.
+    SettingDef {
+        key: "debug.timing",
+        title: "调试：provider 计时日志",
+        group: "Advanced",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     // Code generation group of the SQL Preview page. The port has no SQL → Java
@@ -1702,7 +1715,7 @@ mod tests {
     ///
     /// This is the only place the tests name a page: which page a key lives on
     /// is answered by looking the key up in these eight documents, so nobody
-    /// has to maintain a 137-row key → file table by hand.
+    /// has to maintain a 138-row key → file table by hand.
     fn pages() -> Vec<(&'static str, Value)> {
         [
             ("ui-actions", include_str!("../settings/ui-actions.json")),
@@ -2138,11 +2151,11 @@ mod tests {
 
     #[test]
     fn schema_json_matches_the_code_definitions() {
-        // Layer 1 of lane W14: one table-driven reconciliation over all 137
+        // Layer 1 of lane W14: one table-driven reconciliation over all 138
         // keys. `declared_properties()` reverse-looks the eight `include_str!`
         // pages, so "which file does this key belong to" is answered by the
         // files themselves — a key that moved pages or lost its row fails with
-        // the page name in the message, and there is no 137-row table to keep
+        // the page name in the message, and there is no 138-row table to keep
         // in sync by hand.
         for (key, _, _) in CODE_BOUNDS {
             let def = definition(key)
@@ -2505,7 +2518,7 @@ mod tests {
     // Lane W14, layer 2: every key's read-back
     // -----------------------------------------------------------------------
     //
-    // The tests above name their keys by hand, which is why 80 of the 137 had
+    // The tests above name their keys by hand, which is why 80 of the 138 had
     // never been touched by a test at all: a key was covered only if someone
     // happened to write a behaviour test around it. The two tests below are the
     // other shape — they start from `definitions()` and finish at the accessor,
@@ -2603,7 +2616,7 @@ mod tests {
     /// Keys this layer cannot prove, one reason per line.
     ///
     /// Empty, and that is the finding rather than an omission: every one of the
-    /// 137 rows has a parameterless reader for its kind — `bool_setting`,
+    /// 138 rows has a parameterless reader for its kind — `bool_setting`,
     /// `integer_setting` and `string_setting` resolve the declared default from
     /// `DEFINITIONS` and take only the key, and the named accessors below take
     /// no arguments either. Nothing here needs the "set it and assert it does
@@ -2710,7 +2723,7 @@ mod tests {
 
     #[test]
     fn every_key_reads_back_what_the_user_stored() {
-        // One pass over all 137 rows: unset reads the declared default, set
+        // One pass over all 138 rows: unset reads the declared default, set
         // reads the stored value. What this proves is the key → store → typed
         // accessor chain for every key — the half that used to be untested for
         // the 80 keys below. It does not prove what the *consumer* does with

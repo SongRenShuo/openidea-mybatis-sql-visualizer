@@ -91,6 +91,18 @@ pub const MAPPER_XML_SETTING: &str = "ui.gutter.mapperXml";
 
 impl LanguageFeatures for crate::Main {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        // Debug timing (`debug.timing`, off by default). The switch is read
+        // and the clock started **before** any other work; on the disabled
+        // path the one settings lookup below is the whole cost — no string is
+        // formatted and no log line is written. The plan that added this is
+        // `docs/开发计划/20261203-1620-T-冷启动gutter图标延迟-开发计划.md`.
+        let timing = crate::providers::debug::enabled();
+        let start = if timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+
         // A complete scan is memoised: the host's `gutter-actions` budget is
         // 50 ms soft / 500 ms hard and a soft timeout **drops** the result
         // (T-D305 §3). With the scan already in the memo, the next request for
@@ -105,12 +117,28 @@ impl LanguageFeatures for crate::Main {
             local_markers: crate::providers::nav::local_markers(),
             chinese: crate::i18n::is_chinese(),
         };
-        if let Some(actions) = memo_get(&key) {
-            return actions;
+        let (actions, hit) = match memo_get(&key) {
+            Some(actions) => (actions, true),
+            None => {
+                let actions = Arc::new(self.scan(doc));
+                memo_put(key, &actions);
+                ((*actions).clone(), false)
+            }
+        };
+
+        if let Some(start) = start {
+            crate::providers::debug::log(&format!(
+                "kind=gutter path={} ver={} len={} memo={} actions={} ms={:.2}",
+                doc.path,
+                doc.version,
+                doc.text.len(),
+                if hit { "hit" } else { "miss" },
+                actions.len(),
+                start.elapsed().as_secs_f64() * 1000.0,
+            ));
         }
-        let actions = Arc::new(self.scan(doc));
-        memo_put(key, &actions);
-        (*actions).clone()
+
+        actions
     }
 }
 
@@ -1140,5 +1168,71 @@ interface M {
                 .any(|action| action.command == crate::commands::mapper_goto::ID),
             "{after:?}"
         );
+    }
+
+    // Debug timing (`debug.timing`) -------------------------------------
+
+    /// A unique document so the process-wide memo cannot answer a call this
+    /// test means to be a fresh scan (the memo is shared across test threads).
+    fn timing_doc(version: u64) -> Document {
+        Document {
+            path: "/project/TimingProbe.java".to_string(),
+            language: "java".to_string(),
+            version,
+            text: SERVICE.to_string(),
+        }
+    }
+
+    #[test]
+    fn providers_gutter_timing_writes_nothing_when_the_switch_is_off() {
+        // The switch is off by default: the disabled path must not call
+        // `host::log` at all, so no `[mpsv-timing]` line appears.
+        let host = openidea_plugin::mock::MockHost::install();
+        let mut main = crate::Main;
+        let actions = main.gutter_actions(&timing_doc(1));
+        assert!(!actions.is_empty(), "the fixture produces icons");
+        assert!(
+            host.logs()
+                .iter()
+                .all(|(_, message)| !message.contains("[mpsv-timing]")),
+            "the switch defaults off, so no timing line is written"
+        );
+    }
+
+    #[test]
+    fn providers_gutter_timing_writes_a_miss_then_a_hit_when_the_switch_is_on() {
+        let host = openidea_plugin::mock::MockHost::install();
+        host.set_setting(crate::providers::debug::TIMING_SETTING, "true");
+        let mut main = crate::Main;
+        // First call scans (miss), second reads the memo (hit).
+        let first = main.gutter_actions(&timing_doc(1));
+        let second = main.gutter_actions(&timing_doc(1));
+        assert_eq!(first.len(), second.len());
+        let lines: Vec<String> = host
+            .logs()
+            .into_iter()
+            .filter(|(level, message)| {
+                *level == openidea_plugin::LogLevel::Info
+                    && message.starts_with("[mpsv-timing] kind=gutter")
+            })
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("memo=miss"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("path=/project/TimingProbe.java"),
+            "{}",
+            lines[0]
+        );
+        assert!(lines[0].contains("ver=1"), "{}", lines[0]);
+        assert!(lines[1].contains("memo=hit"), "{}", lines[1]);
+        // One greppable row each, with the `ms` field a two-decimal number.
+        for line in &lines {
+            let ms = line
+                .split(" ms=")
+                .nth(1)
+                .unwrap_or_else(|| panic!("no ms field in {line}"));
+            assert!(ms.parse::<f64>().is_ok(), "ms is not a number: {line}");
+        }
     }
 }
