@@ -58,24 +58,25 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
     workbench::set_model(model);
 
     // The page renders the `state` shape of the log panel and shows the
-    // statement in the preview tab's input pane. `request_tab` rides along as
-    // `selectTab`, and stays set until the page reports the tab it shows (a
-    // push sent before the page finished loading must not be the only chance
-    // it gets).
-    workbench::request_tab();
+    // statement in the preview tab's input pane. The tab is requested only by
+    // the tab shell: a dialog hand-off must not pull the tool window forward or
+    // leave a `selectTab` behind for the next unrelated state push.
     workbench::request_input_replace();
+    workbench::format_handoff_sql();
     // Lane L48: the shell comes from `preview.presentation`. The dialog is a
     // view of its own, so it is revealed instead of the tool window; the
     // payload follows from `push_dialog` / the page's `preview-ready`
     // handshake, never from the panel's `state` push.
     match workbench::preview_target() {
         workbench::PreviewTarget::Dialog => {
+            workbench::note_page_tab();
             workbench::push_dialog()
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
             host::reveal_view(workbench::DIALOG_VIEW_ID)
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
         }
         workbench::PreviewTarget::Tab => {
+            workbench::request_tab();
             log_panel::push_state()
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
             host::reveal_view(log_panel::VIEW_ID)
@@ -84,6 +85,46 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
     }
 
     Ok(())
+}
+
+/// Opens one log row in the preview dialog, with its parameters and raw form.
+///
+/// A double-click is the reference's `SqlPreviewDialog`: it always opens the
+/// dialog, never the preview tab, and it carries the row's placeholder form
+/// (`sql_base`) so the parameter boxes can rebind. Keeping this separate from
+/// [`open`] is deliberate — the `preview.presentation` setting belongs to the
+/// command, not to a double-click.
+pub fn open_dialog_model(model: workbench::WorkbenchModel, base: &str) -> Result<(), Error> {
+    // A dialog hand-off must not inherit a tab selection another hand-off left
+    // pending; the tab stays exactly where the reader put it.
+    workbench::note_page_tab();
+    workbench::set_model_with_base(model, base);
+    workbench::request_input_replace();
+    workbench::format_handoff_sql();
+    workbench::push_dialog()?;
+    host::reveal_view(workbench::DIALOG_VIEW_ID)?;
+    Ok(())
+}
+
+/// Opens a statement that has no structured parameters in the preview dialog.
+///
+/// The history tab keeps the full statement but not the log row's parameter
+/// list, so it cannot use [`open_dialog_model`]'s row model; it still gets the
+/// reference's dialog shell and the same on-open formatting.
+pub fn open_dialog_sql(sql: &str) -> Result<(), Error> {
+    let configured = common::configured_dialect();
+    let dialect = if configured.trim().is_empty() {
+        "MySQL".to_string()
+    } else {
+        configured
+    };
+    let mut model = workbench::WorkbenchModel::new(sql, Vec::new(), &dialect);
+    model.confidence = if sql.trim().is_empty() {
+        String::new()
+    } else {
+        "exact".to_string()
+    };
+    open_dialog_model(model, sql)
 }
 
 #[cfg(test)]
@@ -141,10 +182,14 @@ mod tests {
     fn commands_open_workbench_carries_the_statement_and_reveals_the_shell() {
         with_model_restore(|| {
             let host = MockHost::install();
+            host.set_setting("render.formatOnPreview", "false");
             run(&host.invocation(), Some("select * from user")).unwrap();
 
             let value = preview_state(&host);
-            assert_eq!(value["selectTab"], "preview");
+            assert!(
+                value["selectTab"].is_null(),
+                "a dialog hand-off does not select the tab"
+            );
             let preview = &value["tabs"]["preview"];
             assert_eq!(preview["model"]["sql"], "select * from user");
             assert_eq!(preview["model"]["params"], json!([]));
@@ -170,6 +215,7 @@ mod tests {
     fn commands_open_workbench_reads_an_at_path() {
         with_model_restore(|| {
             let host = MockHost::install();
+            host.set_setting("render.formatOnPreview", "false");
             host.add_file("/project/pick.sql", "SELECT id FROM user WHERE id = 1\n");
             run(&host.invocation(), Some("@/project/pick.sql")).unwrap();
             let value = preview_state(&host);
@@ -196,7 +242,10 @@ mod tests {
             let preview = &value["tabs"]["preview"]["model"];
             assert_eq!(preview["sql"], "");
             assert_eq!(preview["confidence"], "");
-            assert_eq!(value["selectTab"], "preview", "the preview still opens");
+            assert!(
+                value["selectTab"].is_null(),
+                "the dialog opens without selecting the tab"
+            );
         });
     }
 
@@ -208,6 +257,7 @@ mod tests {
         with_model_restore(|| {
             let host = MockHost::install();
             host.set_setting("preview.presentation", "\"tab\"");
+            host.set_setting("render.formatOnPreview", "false");
             run(&host.invocation(), Some("select 1")).unwrap();
 
             let value = preview_state(&host);
@@ -224,6 +274,7 @@ mod tests {
         // to `sqlv-preview` and the tool window stays where it is.
         with_model_restore(|| {
             let host = MockHost::install();
+            host.set_setting("render.formatOnPreview", "false");
             run(&host.invocation(), Some("select 2")).unwrap();
 
             let messages = host.view_messages();

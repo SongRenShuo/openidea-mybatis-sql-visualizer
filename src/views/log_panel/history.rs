@@ -571,12 +571,12 @@ pub(super) fn run(message: &Value) -> Result<(), Error> {
 
 /// `history-open`: an entry opens the preview workbench (the reference's
 /// double-click).
-pub(super) fn open(message: &Value, ctx: &Invocation) -> Result<(), Error> {
+pub(super) fn open(message: &Value, _ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message)
         && let Some(entry) = history_entry(line)
         && !entry.sql.trim().is_empty()
     {
-        crate::commands::open_workbench::run(ctx, Some(&entry.sql))?;
+        crate::commands::open_workbench::open_dialog_sql(&entry.sql)?;
     }
     Ok(())
 }
@@ -737,11 +737,8 @@ mod tests {
     #[test]
     fn history_actions_open_preview_copy_and_toggle_quick_preview() {
         let (host, _guard) = test_host();
-        // Lane L48: the history double-click opens whatever shell the setting
-        // names; this test follows the tab shell's `selectTab` hand-off. The
-        // dialog default is covered in `views::workbench` and
-        // `open_line_message_opens_the_preview_dialog`.
-        host.set_setting("preview.presentation", "\"tab\"");
+        // The reference's history double-click opens `SqlPreviewDialog`, not
+        // the preview tab; the tab stays independent.
         set_log_text(MIXED_LOG);
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
         let id = state_of(&host)["tabs"]["history"]["files"][0]["id"]
@@ -765,7 +762,11 @@ mod tests {
             &format!("{{\"op\":\"history-open\",\"line\":{line}}}"),
         )
         .unwrap();
-        assert_eq!(state_of(&host)["selectTab"], "preview");
+        assert_eq!(
+            host.revealed_views(),
+            [crate::views::workbench::DIALOG_VIEW_ID.to_string()],
+            "history double-click opens the dialog, not the preview tab"
+        );
 
         // Copy hands the full statement to the clipboard.
         handle_panel_message(

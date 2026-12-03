@@ -12,7 +12,7 @@ use openidea_plugin::{Error, Invocation, NotificationLevel, host};
 use serde_json::Value;
 
 use crate::commands::common;
-use crate::core::log::SourceRef;
+use crate::core::log::{LogEntry, SourceRef};
 use crate::i18n::t;
 use crate::indexer;
 use crate::settings;
@@ -520,11 +520,15 @@ pub(super) fn export_done(message: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn sql_of_line(line_no: usize) -> Option<String> {
+fn entry_of_line(line_no: usize) -> Option<LogEntry> {
     snapshot()
         .entries
         .into_iter()
         .find(|entry| entry.line_no == line_no)
+}
+
+pub(super) fn sql_of_line(line_no: usize) -> Option<String> {
+    entry_of_line(line_no)
         .map(|entry| entry.sql)
         .filter(|sql| !sql.is_empty())
 }
@@ -609,13 +613,19 @@ pub(super) fn copy_example() -> Result<(), Error> {
     Ok(())
 }
 
-/// `open-line`: the row's statement in the preview workbench.
-pub(super) fn open_line(message: &Value, ctx: &Invocation) -> Result<(), Error> {
-    if let Some(line) = message_line(message) {
-        let sql = sql_of_line(line).unwrap_or_default();
-        if !sql.is_empty() {
-            crate::commands::open_workbench::run(ctx, Some(&sql))?;
-        }
+/// `open-line`: the row's statement in the preview dialog.
+///
+/// The row is handed over whole, not as a string: the dialog needs the
+/// placeholder form for its rebind base and the parameters for its column. The
+/// reference's double-click always opens `SqlPreviewDialog`; it never selects
+/// or rewrites the independent preview tab.
+pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error> {
+    if let Some(line) = message_line(message)
+        && let Some(entry) = entry_of_line(line)
+        && !entry.sql.trim().is_empty()
+    {
+        let (model, base) = crate::views::workbench::log_model(&entry);
+        crate::commands::open_workbench::open_dialog_model(model, &base)?;
     }
     Ok(())
 }
@@ -1030,10 +1040,10 @@ mod tests {
     }
 
     #[test]
-    fn open_line_message_reveals_the_log_panel_on_the_preview_tab() {
+    fn open_line_always_opens_the_dialog_even_when_the_tab_shell_is_configured() {
         let (host, _guard) = test_host();
-        // Lane L48: this is the tab shell's behaviour; the dialog (the default)
-        // is covered by `open_line_message_opens_the_preview_dialog` below.
+        // The reference's double-click is `SqlPreviewDialog`, independent of
+        // the `preview.presentation` setting that belongs to the command.
         host.set_setting("preview.presentation", "\"tab\"");
         set_log_text(MIXED_LOG);
         let line = snapshot()
@@ -1044,21 +1054,70 @@ mod tests {
             .line_no;
         handle_panel_message(&host, &format!("{{\"op\":\"open-line\",\"line\":{line}}}")).unwrap();
         assert_eq!(
-            host.revealed_views()
-                .iter()
-                .filter(|view| *view == VIEW_ID)
-                .count(),
-            1,
-            "double-click reveals the log panel, not a separate view"
+            host.revealed_views(),
+            [crate::views::workbench::DIALOG_VIEW_ID.to_string()],
+            "double-click reveals the dialog, never the tool window"
         );
-        let state = state_of(&host);
-        assert_eq!(state["selectTab"], "preview");
         assert!(
-            state["tabs"]["preview"]["model"]["sql"]
-                .as_str()
-                .is_some_and(|sql| !sql.is_empty()),
-            "the statement reaches the preview tab"
+            !host.revealed_views().contains(&VIEW_ID.to_string()),
+            "no tool window comes forward over the editor"
         );
+        assert!(
+            host.view_messages()
+                .iter()
+                .any(|(view, _)| view == crate::views::workbench::DIALOG_VIEW_ID),
+            "the dialog receives the row"
+        );
+        // A later panel push (capture refresh, filter, …) must not carry a
+        // pending tab selection left by the double-click.
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert!(
+            state["selectTab"].is_null(),
+            "the dialog hand-off leaves no tab selection behind: {state}"
+        );
+    }
+
+    #[test]
+    fn open_line_backfills_the_rows_parameters_into_the_dialog() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        let line = snapshot()
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql() && !entry.params.is_empty())
+            .unwrap()
+            .line_no;
+        handle_panel_message(&host, &format!("{{\"op\":\"open-line\",\"line\":{line}}}")).unwrap();
+        let posted = host
+            .view_messages()
+            .iter()
+            .find(|(view, _)| view == crate::views::workbench::DIALOG_VIEW_ID)
+            .map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .expect("the dialog receives its payload");
+        let model = &posted["tab"]["model"];
+        assert_eq!(model["params"][0].as_str(), Some("1"), "{model}");
+        assert_eq!(
+            model["parameters"][0]["value"].as_str(),
+            Some("1"),
+            "{model}"
+        );
+        assert!(
+            model["sql"]
+                .as_str()
+                .is_some_and(|sql| sql.contains("id = 1")),
+            "the executable SQL keeps the restored value: {model}"
+        );
+        assert!(
+            model["sql"].as_str().is_some_and(|sql| sql.contains('\n')),
+            "the dialog formats the statement before the first paint: {model}"
+        );
+        assert_eq!(
+            model["tabs"]["raw"].as_str(),
+            Some("SELECT id FROM users WHERE id = ?"),
+            "the raw form stays the rebind base"
+        );
+        assert_eq!(model["confidence"].as_str(), Some("exact"));
     }
 
     #[test]

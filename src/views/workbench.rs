@@ -1197,8 +1197,20 @@ fn preview_store() -> MutexGuard<'static, PreviewStore> {
 /// for the picker to switch within. Callers that do hold the mapper text call
 /// [`set_mapper_source`] right after, which is the only way the stash is set.
 pub fn set_model(model: WorkbenchModel) {
+    let base = model.sql.clone();
+    set_model_with_base(model, &base);
+}
+
+/// Replaces the model and the SQL its parameter edits rebind from.
+///
+/// A log row is the one caller that needs the two apart: the model's `sql` is
+/// the restored statement the reader sees (parameters already written in),
+/// while `sql_base` keeps the `?` form so editing a parameter can still find
+/// its placeholder. Every other caller passes the model's own SQL and gets the
+/// behaviour of [`set_model`].
+pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
     let mut store = preview_store();
-    store.sql_base = model.sql.clone();
+    store.sql_base = base.to_string();
     store.model = model;
     store.mapper_xml = None;
     // A hand-set model carries no wrapper projection either; the caller that
@@ -1206,6 +1218,85 @@ pub fn set_model(model: WorkbenchModel) {
     store.wrapper = None;
     // C07: the switches belong to the document that produced them.
     store.conditions.clear();
+}
+
+/// Builds the preview model for one parsed log row.
+///
+/// The log's `sql` is the executable form (parameters restored where the
+/// parser could), `raw_sql` keeps the placeholders and `params` holds the
+/// rendered literals in placeholder order. The preview shows the executable
+/// form, keeps the raw form as the rebind base, and turns each literal back
+/// into the value a parameter box edits — feeding the rendered literal
+/// (`'admin'`) straight into `rebind_params` would quote it a second time.
+///
+/// Returns the model and the base `sql_base` must hold. The caller stores both
+/// through [`set_model_with_base`].
+pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String) {
+    let (dialect_name, _) = configured_dialect();
+    let raw = if entry.raw_sql.trim().is_empty() {
+        entry.sql.clone()
+    } else {
+        entry.raw_sql.clone()
+    };
+    let mut model = WorkbenchModel::new(&entry.sql, Vec::new(), &dialect_name);
+    model.raw = raw.clone();
+    model.kind = KIND_SQL.to_string();
+    model.confidence = match entry.confidence {
+        crate::core::log::Confidence::Exact => "exact",
+        crate::core::log::Confidence::Partial => "partial",
+        crate::core::log::Confidence::Unresolved => "unresolved",
+    }
+    .to_string();
+    model.params = entry
+        .params
+        .iter()
+        .map(|value| literal_value(value))
+        .collect();
+    model.parameters = model
+        .params
+        .iter()
+        .enumerate()
+        .map(|(index, value)| {
+            param_view(
+                &format!("param{}", index + 1),
+                None,
+                None,
+                &Value::String(value.clone()),
+                false,
+            )
+        })
+        .collect();
+    (model, raw)
+}
+
+/// Turns one rendered SQL literal back into the value a parameter box edits.
+///
+/// `LogEntry::params` holds SQL literals (`'admin'`, `1`, `NULL`,
+/// `DATE '2026-12-03'`), not the raw values the original plugin keeps. The
+/// parameter column and [`rebind_params`] both expect the raw value, so the
+/// quotes and the SQL type prefix are removed here; a value with no quotes is
+/// already raw.
+fn literal_value(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return String::new();
+    }
+    fn unquote(text: &str) -> Option<String> {
+        text.strip_prefix('\'')
+            .and_then(|text| text.strip_suffix('\''))
+            .map(|inner| inner.replace("''", "'"))
+    }
+    if let Some(inner) = unquote(trimmed) {
+        return inner;
+    }
+    for prefix in ["DATE ", "TIME ", "TIMESTAMP "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && let Some(inner) = unquote(rest.trim())
+        {
+            return inner;
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Hands a mapper document to the store as well as the model (lane L45).
@@ -1333,10 +1424,22 @@ pub fn format_handoff_sql() -> bool {
         return false;
     }
     let formatted = format_with_settings(&store.model.sql, found);
-    if formatted == store.model.sql {
+    // A log model keeps the placeholder form in `sql_base`; format it too, or
+    // the first parameter edit would replace the formatted statement with the
+    // raw one. Other models keep the two identical, so this is the same text
+    // formatted twice and changes nothing extra.
+    let formatted_base = if store.sql_base.trim().is_empty() {
+        String::new()
+    } else {
+        format_with_settings(&store.sql_base, found)
+    };
+    if formatted == store.model.sql && formatted_base == store.sql_base {
         return false;
     }
     store.model.sql = formatted;
+    if !store.sql_base.is_empty() {
+        store.sql_base = formatted_base;
+    }
     store.model.dialect = dialect_name;
     store.replace_input = true;
     true
@@ -1511,33 +1614,36 @@ pub fn preview_target() -> PreviewTarget {
 /// posted to it here, and the panel's state is pushed again as well so the
 /// fifth tab keeps showing the same statement.
 pub fn send_to_preview(line: usize, select_tab: bool) {
-    let statement = crate::views::log_panel::snapshot()
+    let entry = crate::views::log_panel::snapshot()
         .entries
         .into_iter()
         .find(|entry| entry.line_no == line)
-        .map(|entry| entry.sql)
-        .filter(|sql| !sql.is_empty());
-    if let Some(text) = statement {
-        let (dialect_name, _) = configured_dialect();
-        render_input_state(&text, "");
-        preview_store().model.dialect = dialect_name;
+        .filter(|entry| !entry.sql.trim().is_empty());
+    if let Some(entry) = entry {
+        let (model, base) = log_model(&entry);
+        set_model_with_base(model, &base);
         // A hand-off rewrites the input box, and it is what
         // `render.formatOnPreview` applies to (lane L34) — the same rule a
         // command handing a statement over gets.
         request_input_replace();
+        format_handoff_sql();
     }
-    if select_tab {
+    let target = preview_target();
+    if select_tab && target == PreviewTarget::Tab {
         request_tab();
     }
     // The target itself is asked, so the branch that names a channel lives
-    // here in one place instead of at each call site.
-    match preview_target() {
+    // here in one place instead of at each call site. A dialog hand-off never
+    // pushes the panel: that push would carry the same model into the
+    // independent preview tab and select it.
+    match target {
         PreviewTarget::Dialog => {
+            // A dialog hand-off leaves no tab selection behind.
+            note_page_tab();
             // Best effort: a dialog that is not open yet asks again with
             // `preview-ready` when its page loads, which is the same handshake
             // the standalone page has always used.
             let _ = push_dialog();
-            let _ = crate::views::log_panel::push_state();
         }
         // The payload rides the panel's `state` push right after this op.
         PreviewTarget::Tab => {}
@@ -3558,16 +3664,15 @@ mod tests {
     #[test]
     fn a_send_op_in_dialog_mode_posts_the_payload_to_the_dialog() {
         // Lane L42 + L48: the log list's hand-off resolves the row, and the
-        // dialog target posts the payload to its own view. The panel still gets
-        // its state push, so the fifth tab shows the same statement.
+        // dialog target posts the payload to its own view only. The panel is
+        // not pushed: its fifth tab stays independent of the dialog.
         let (host, _guard) = test_host();
         assert_eq!(preview_target(), PreviewTarget::Dialog);
         send_to_preview(999_999, true);
 
         let messages = host.view_messages();
-        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert_eq!(messages.len(), 1, "{messages:?}");
         assert_eq!(messages[0].0, DIALOG_VIEW_ID);
-        assert_eq!(messages[1].0, crate::views::log_panel::VIEW_ID);
         let value: Value = serde_json::from_str(&messages[0].1).expect("valid JSON");
         assert_eq!(value["op"], "preview-tab");
         assert!(
@@ -3620,7 +3725,8 @@ mod tests {
         // Lane L42: the log list hands a row over by line; the host resolves it
         // and renders it exactly as a typed statement would be. The panel's op
         // loop pushes the state right after, and the tab request rides it.
-        let (_host, _guard) = test_host();
+        let (host, _guard) = test_host();
+        host.set_setting("preview.presentation", "\"tab\"");
         note_page_tab();
         handle_preview_message(&json!({
             "op": "preview-send",
@@ -3653,19 +3759,21 @@ mod tests {
             .line_no;
         handle_preview_message(&json!({ "op": "preview-send", "line": line })).unwrap();
         let current = model();
+        let normalized = current
+            .sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_uppercase();
         assert!(
-            current.sql.to_uppercase().contains("SELECT ID FROM USER"),
+            normalized.contains("SELECT ID FROM USER"),
             "the row's statement is rendered: {}",
             current.sql
         );
-        // The log row's SQL is already restored, so it arrives with no `?`
-        // placeholders and the model carries no parameter list: the value is
-        // inlined in the statement, exactly as the row shows it.
-        assert!(
-            current.params.is_empty(),
-            "a restored statement has no placeholders: {:?}",
-            current.params
-        );
+        // The log row carries the restored statement and the raw parameter
+        // values side by side: the SQL shows the value inlined, and the
+        // parameter column keeps it for a rebind.
+        assert_eq!(current.params, vec!["7".to_string()]);
         assert!(
             current.sql.contains('7'),
             "the restored value is inlined: {}",
