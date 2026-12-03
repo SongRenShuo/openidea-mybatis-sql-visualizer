@@ -21,6 +21,11 @@ jar out of the IntelliJ repo and re-writes `agent/AGENT_VERSION`, and its
 `--check` mode verifies the bundled jar against that pin in CI. See
 [The agent jar pin](#the-agent-jar-pin).
 
+`scripts/check-agent-approval.sh` is the host-side complement: the pin above
+says which bytes we *intend* to ship, this one says whether the host actually
+*approved* the bytes sitting in your checkout. See
+[Host approval vs the repo pin](#host-approval-vs-the-repo-pin).
+
 ## The manifest API gate
 
 ```sh
@@ -103,6 +108,56 @@ actually lands), with `MPSV_INTELLIJ_REPO` overriding the repo root.
 CI runs `--check` in the `static` job: replacing the jar without re-pinning turns
 the gate red. Copy mode is never run in CI (the IntelliJ repo is not checked
 out there) and the jar itself is never re-committed by CI.
+
+## Host approval vs the repo pin
+
+Two digests guard the same jar, and **they are not interchangeable**:
+
+| | Owner | Algorithm | Where | Answers |
+| --- | --- | --- | --- | --- |
+| Repo pin (D-16) | this repo | **sha256** | `agent/AGENT_VERSION`, checked by `sync-agent-jar.sh --check` | "are the bytes in git the ones we meant to ship?" |
+| Host approval | the IDE | **blake3** | `%APPDATA%/ai.l0ng.openidea/plugins/grants.json`, `binaries["java.agent"].hash` | "did the user approve *these* bytes?" |
+
+Neither value can stand in for the other: same file, different hash, different
+question. Filling the host's `hash` with the sha256 from `AGENT_VERSION` (or
+hand-editing `grants.json` at all) just keeps failing to match.
+
+**After swapping `agent/mps-sql-agent.jar`, re-approve it in the host before
+running anything that needs the agent:** 设置 › 插件 › 已安装 › MyBatis SQL
+Visualizer › Permissions › **批准新的 jar** → 应用. It takes effect immediately,
+no IDE restart. Skip that step and the host silently drops `-javaagent` on
+every launch: the process starts, 17890 never listens, the panel stays empty,
+and the only trace is one line in the Run console —
+`The Java agent of plugin … was not added: … changed since it was approved; review`.
+It is a `System` output chunk, so it never reaches the host log either.
+
+```sh
+scripts/check-agent-approval.sh            # 已批准 / skip / 未重批
+scripts/check-agent-approval.sh --quiet    # only errors, or the ok line
+bash scripts/check-agent-approval.test.sh  # self-test, temp fixtures only
+```
+
+It reads `${OPENIDEA_GRANTS:-%APPDATA%/ai.l0ng.openidea/plugins/grants.json}`
+and looks for the `kind: "path"` grant whose `value` is this repo's root
+(backslashes, case and trailing slashes are normalised, so `F:\…` and `/f/…`
+compare equal). If that grant records no `java.agent`, or no grant matches at
+all — a marketplace install, a clean machine, CI — it skips with exit 0 instead
+of inventing a verdict.
+
+The verdict itself is a **mtime heuristic**, not a blake3 recomputation: a jar
+newer than `grants.json` means "swapped but not re-approved". The repo has no
+blake3 tool and does not grow one for this (see the plan's §四), so two known
+deviations are accepted — a swap and an approval inside the same second slips
+through, and a fresh `git clone`/`checkout` makes the jar look newer than an old
+`grants.json` and asks for one harmless, idempotent re-approval. Missing the
+problem is the failure mode that hurts: "starts up but captures nothing" is the
+hardest kind to diagnose.
+
+Exit codes: `0` approved or not applicable, `1` swapped-but-not-reapproved or a
+sha256 pin mismatch, `2` could not tell (no JSON-capable python, unreadable
+`grants.json`, jar recorded but absent), `64` bad arguments. It runs
+`sync-agent-jar.sh --check` last and fails with it, so one run reports both the
+host approval and the repo pin. `release-smoke.sh` calls it with `--quiet`.
 
 ## Two gates this repo does not own
 
