@@ -1,6 +1,6 @@
 # T8-3 上游提案：语言服务器只读方法白名单
 
-状态：已提交上游（[#7576](https://github.com/l0ng-ai/openidea/issues/7576)，2026-12-03），待 triage
+状态：已接受上游（[#7576](https://github.com/l0ng-ai/openidea/issues/7576)，2026-12-03，`planned`）
 目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 
@@ -221,3 +221,14 @@ optional = ["lsp.read:jdtls"]
    本提案只解决「能在命令/task 里查」。
 6. 服务器自有的只读方法（非 LSP 命名空间）是否也应纳入统一白名单？现状是老函数全放行，
    本提案不动它，避免行为变化。
+
+## 上游处置（2026-12-03）
+
+维护者接受方向并标记 `planned`，落地口径：
+
+- 新能力 `lsp.read:<server>`（中风险），与高风险的 `lsp:<server>` 分开；**持有 `lsp:<server>` 的插件也可以做只读调用**；
+- `language-servers` 增加 `read(project, server, method, params)`；
+- 方法用宿主固定白名单，且服务器必须声明对应 capability；
+- 只发给本项目已在运行的服务器，绝不代为启动；
+- 结果有条数和字节上限，支持取消；
+- 位置参数按 IDE 统一的坐标约定转换（本文的 `location` 用 UTF-16，落地时以宿主约定为准）。

@@ -1,6 +1,6 @@
-# T8-4：给 MCP 工具面一个「可见性」钩子（而不是只能拒调）
+# T8-4：MCP 工具可见性（上游改为独立导出 `mcp-tool-visibility`）
 
-状态：已提交上游（[#7574](https://github.com/l0ng-ai/openidea/issues/7574)，2026-12-03），待 triage
+状态：已接受上游（[#7574](https://github.com/l0ng-ai/openidea/issues/7574)，2026-12-03，`planned`）；形状改为独立导出 `mcp-tool-visibility`，见文末「上游处置」
 范围：OpenIDEA 插件 API 的 MCP 能力缺口。本文是「问题 / 现状证据 / 提议 / 影响面 / 兼容与降级 / 测试设计 / 开放问题」的完整提案，不含本仓实现代码。
 证据基线：上游 `main` 提交 `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20；`wit/mcp.wit` 的 package 为 `openidea:plugin@1.20.0`），行号于 2026-12-03 回读。
 
@@ -38,20 +38,22 @@ interface mcp-provider {
 
 ## 三、提议
 
-给 `mcp-provider` 增加一个**可选**的可见性查询，宿主在构建 `tools/list` 时调用它：
+新增一个**可选**导出 `mcp-tool-visibility`，宿主在构建 `tools/list` 时调用它（`mcp-provider` 是已发布导出，不改它）：
 
 ```wit
+/// Unchanged: the published export keeps only `call`.
 interface mcp-provider {
     use types.{error};
     use invocation.{invocation};
-    use types.{tool-visibility};
-
     call: func(tool: string, arguments: string, ctx: borrow<invocation>) -> result<string, error>;
+}
 
-    /// Optional: which of the declared tools this plugin currently exposes.
-    /// The host calls it per project window, right before building tools/list,
-    /// and caches the answer for the window's lifetime (invalidated on settings
-    /// change). A plugin that does not implement it keeps the static list.
+/// New optional export: which declared tools this plugin currently exposes.
+/// The host calls it per project window, right before building tools/list,
+/// and caches the answer for the window's lifetime.
+interface mcp-tool-visibility {
+    use types.{error};
+    use invocation.{invocation};
     exposed-tools: func(ctx: borrow<invocation>) -> result<list<tool-visibility>, error>;
 }
 
@@ -71,6 +73,7 @@ record tool-visibility {
 - **返回全量 + `exposed: bool`，而不是「只返回可见的那几个」。** 这样插件漏掉某个工具时表现是「按清单默认暴露」，不会因为一次返回不全就把工具静默弄丢。缺失键 = 遵循清单，这是 fail-safe 的方向。
 - **按窗口取，因为可见性可能跟项目走。** 例如「只在含 mapper XML 的工程里暴露渲染工具」。若按进程缓存会串味。
 - **可选实现。** 用 `option<func>` 或在 `types` 里加一个「未实现」的错误码都可以；前者对 WASM 组件模型更自然。
+- **失效时机：** 插件设置变化，或插件调用新增的 `mcp.tools-changed()` 时，宿主丢弃缓存并向已连接客户端发 `notifications/tools/list_changed`。
 
 替代方案（更小，但不够）：只在清单里加一个 `enabledByDefault = false`，让宿主读一个**全局**开关。够用在「总开关」这一种场景，但补不了「按工具」「按项目」，而且又引入一个插件读不到的状态。
 
@@ -80,7 +83,7 @@ record tool-visibility {
 | --- | --- |
 | 宿主 | 构建 `tools/list` 时要多一次跨边界调用，需要缓存（每窗口 + 设置变更失效），否则每次 list 都过一次 WASM |
 | 插件 | 新增一个可选导出；不实现时行为完全不变 |
-| 已发布 API | `mcp-provider` 是接口，加函数属于破坏性变更（组件模型下所有实现方都要补），因此需要 minor 升级并更新 `tests/api/released/` 快照 |
+| 已发布 API | 不动 `mcp-provider`；新增独立可选导出 `mcp-tool-visibility`，按「接口增长」规则升 minor，更新 `tests/api/released/` 快照 |
 | 权限/同意 UI | 无变化：可见性不是新能力，只是既有工具面的运行时过滤 |
 | 文档 | `plugins/README.md` 的 MCP 一节需要写清「清单是默认值，exposed-tools 是覆盖」 |
 
@@ -117,3 +120,14 @@ record tool-visibility {
 - 两者都**留审计痕迹**（含拒绝），便于用户自查「为什么 agent 一直报错」。
 
 这段口径写在 `src/mcp/mod.rs` 的模块文档与 `docs/LIMITS.md` 里，避免用户以为开关没生效。
+
+## 九、上游处置（2026-12-03）
+
+维护者接受方向并标记 `planned`，但形状改为独立导出：
+
+- `mcp-provider` 是已发布导出，1.x 不能往里加函数；可见性做成新的可选导出 `mcp-tool-visibility`，里面放 `exposed-tools`；
+- 宿主按项目窗口调用并缓存；插件设置变化或插件调用 `mcp.tools-changed()` 时失效，同时向已连接客户端发 `notifications/tools/list_changed`；
+- 不实现该导出维持现状；返回 Err 回退 manifest 全集并记一条警告；
+- 调用未暴露工具返回 `tool-not-exposed`。
+
+待确认（回帖草稿见 `submissions/20261203-replies.md`）：`mcp.tools-changed()` 与 `mcp-tool-visibility` 是否同批交付；`tool-visibility` 记录放 `types` 还是该接口内。

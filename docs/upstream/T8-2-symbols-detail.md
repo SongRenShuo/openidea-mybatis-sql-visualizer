@@ -1,6 +1,6 @@
 # T8-2 上游提案：暴露符号 `detail`（方法形参、字段类型、返回类型）
 
-状态：已提交上游（[#7575](https://github.com/l0ng-ai/openidea/issues/7575)，2026-12-03），待 triage
+状态：已接受方向，归入插件 API 2.0（[#7575](https://github.com/l0ng-ai/openidea/issues/7575)，2026-12-03，`planned`）
 目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 
@@ -223,3 +223,9 @@ interface symbol-details {
 5. 文档注释（Javadoc/KDoc）是否属于 detail？它可能很大，且涉及 64 KiB 上限，建议后置。
 6. 是否要为 detail 增加新的能力（如 `project.detail`）？本提案认为不需要，`project.read` 已覆盖
    读项目内容；若上游认为解析成本需要单独授权，可以再加。
+
+## 上游处置（2026-12-03）
+
+维护者确认：类型解析与成员查询已定在**异步的插件 API 2.0**（`plugins/README.md` 的 *Type resolution and member queries remain deferred to the asynchronous API 2.0*）。补类型文本、形参、返回类型需要改宿主索引的存储格式（`StoredSymbol` 现在只存 name / kind / container / range / bases）。本文的 `symbol-details` 形状（只给语法文本、用 `missing` / `reason` 说明缺什么）会作为 2.0 设计的输入。
+
+过渡期建议：用插件自己的 `document-indexer` 导出，解析一次 Java 后把结果写进宿主的关联索引，避免每次查询重新解析。本仓会按这条做 interim，等 2.0 到货再切到 `symbol-details`。

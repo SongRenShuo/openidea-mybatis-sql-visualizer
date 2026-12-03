@@ -1,20 +1,20 @@
 # 上游提案索引（T8）
 
-状态：已提交上游（2026-12-03）：T8-4 #7574、T8-2 #7575、T8-3 #7576、T8-1 #7577。
+状态：已提交并全部 `planned`（2026-12-03）：T8-4 #7574、T8-2 #7575（归 2.0）、T8-3 #7576、T8-1 #7577（能力名改为 `database.query`）。
 范围：OpenIDEA 插件 API 的四项能力缺口。每份都是「问题 / 现状证据 / 提议 / 影响面 / 兼容与降级 /
 测试设计 / 开放问题」的完整提案，不含本仓实现代码。
 
 | 编号 | 提案 | 核心主张 | 建议能力 | 风险 |
 | --- | --- | --- | --- | --- |
-| T8-1 | [`T8-1-database-execute.md`](T8-1-database-execute.md) | 给插件一条只读、逐次确认的 SQL 执行 / EXPLAIN 通道，而不是逼它自带 JDBC sidecar | `database.execute` | high，optional |
+| T8-1 | [`T8-1-database-execute.md`](T8-1-database-execute.md) | 给插件一条只读、逐次确认的 SQL 执行 / EXPLAIN 通道，而不是逼它自带 JDBC sidecar | `database.query`（原 `database.execute`） | high，optional |
 | T8-2 | [`T8-2-symbols-detail.md`](T8-2-symbols-detail.md) | 把宿主索引里已有的语法级 detail（字段类型、形参、返回类型、bases）暴露出来 | 无新能力（`project.read`） | 低 |
 | T8-3 | [`T8-3-lsp-readonly-whitelist.md`](T8-3-lsp-readonly-whitelist.md) | 只放行 LSP 只读方法白名单，不碰同步、生命周期与任何编辑 | `lsp.read:<server>` | medium，optional |
 | T8-4 | [`T8-4-mcp-tool-visibility.md`](T8-4-mcp-tool-visibility.md) | 让插件在运行时决定哪些 MCP 工具出现在 `tools/list`，而不是只能拒调 | 无新能力（扩 `mcp-provider`） | 低，optional 实现 |
 
-## 提交稿（已重基线，尚未发送）
+## 提交稿（2026-12-03 已全部发送）
 
 四份提案已按 `main` `304674d0`（2026-12-02 16:01:25Z，插件 API 1.20）重校全部 `文件:行号`，
-并按上游 `feature_request.yml` 起草了可直接粘贴的 issue 正文：
+并按上游 `feature_request.yml` 起草了 issue 正文（已按此提交）：
 
 | 编号 | 提交稿 | 建议顺序 |
 | --- | --- | --- |
@@ -23,7 +23,7 @@
 | T8-3 | [`submissions/20261203-T8-3-lsp-readonly-issue.md`](submissions/20261203-T8-3-lsp-readonly-issue.md) | 3（medium 风险） |
 | T8-1 | [`submissions/20261203-T8-1-database-execute-issue.md`](submissions/20261203-T8-1-database-execute-issue.md) | 4（high 风险，需产品决策） |
 
-已按上表顺序于 2026-12-03 全部提交，对应 issue：T8-4 [#7574](https://github.com/l0ng-ai/openidea/issues/7574)、T8-2 [#7575](https://github.com/l0ng-ai/openidea/issues/7575)、T8-3 [#7576](https://github.com/l0ng-ai/openidea/issues/7576)、T8-1 [#7577](https://github.com/l0ng-ai/openidea/issues/7577)。
+已按上表顺序于 2026-12-03 全部提交，对应 issue：T8-4 [#7574](https://github.com/l0ng-ai/openidea/issues/7574)、T8-2 [#7575](https://github.com/l0ng-ai/openidea/issues/7575)、T8-3 [#7576](https://github.com/l0ng-ai/openidea/issues/7576)、T8-1 [#7577](https://github.com/l0ng-ai/openidea/issues/7577)。维护者已全部标记 `planned`：T8-2 归入 API 2.0，其余排后续 minor；回复要点与待确认项见各文档「上游处置」与 `submissions/20261203-replies.md`。
 
 ## 缺陷报告（非 API 提案）
 
@@ -70,7 +70,7 @@
 
 1. 接口用新类型而不是改已发布的记录 / 变体。`types.error` 冻结（`plugins/README.md:3031-3039`），
    T8-1 因此单列 `query-error`；若上游坚持单一错误类型，文档里给了字符串码的等价方案。
-2. 能力名按「对象.动作」：`database.execute`、`lsp.read:<server>`；T8-2 复用 `project.read`。
+2. 能力名按「对象.动作」：`database.query`（上游定名，原文 `database.execute`）、`lsp.read:<server>`；T8-2 复用 `project.read`。
 3. 高风险能力一律 optional，拒绝时必须有可用降级；降级不得把「没结果」显示成「没问题」。
 4. 预算按平台既有档位设计：provider 50 ms / 500 ms、command 5 s、task 60 s、内存 256 MiB
    （`plugins/README.md:1506`、`:2649-2653`）。超预算的查询进 task，provider 只读缓存。

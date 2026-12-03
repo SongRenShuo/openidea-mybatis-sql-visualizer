@@ -1,6 +1,6 @@
-# T8-1 上游提案：`database.execute` / `database.explain`（只读 + 显式确认）
+# T8-1 上游提案：只读 `database-query`（能力名 `database.query`，原提案名 `database.execute` / `database.explain`）
 
-状态：已提交上游（[#7577](https://github.com/l0ng-ai/openidea/issues/7577)，2026-12-03），待 triage
+状态：已接受上游（[#7577](https://github.com/l0ng-ai/openidea/issues/7577)，2026-12-03，`planned`）；能力名改为 `database.query`，范围按上游收紧，差异见文末「上游处置」
 目标版本：1.20 之后的下一个 minor（接口草案按 `@1.21.0` 写，实际版本由上游排期决定）
 提出方：OpenIDEA 端口（openidea-mybatis-sql-visualizer），非上游仓库提交
 
@@ -61,7 +61,7 @@
 新增独立接口而不是往 `database` 里塞函数：把只读执行这组表面集中在一处，便于整体评审与用一个
 能力门把关；老版本组件不导入它就不受影响（接口增长规则见 `plugins/README.md:3543-3546`）。
 若上游坚持沿用现有命名，把 `execute` / `explain` 两个函数并入 `interface database` 也可行，
-能力名 `database.execute` 不变。
+能力名 `database.query` 不变。
 
 ```wit
 package openidea:plugin@1.21.0;
@@ -143,7 +143,7 @@ interface database-query {
     }
 
     /// Runs exactly one read-only statement on a plugin-owned source.
-    /// Requires `database.execute` and a trusted project.
+    /// Requires `database.query` and a trusted project.
     /// The host asks the user to confirm the statement before it runs.
     execute: func(project: borrow<project>, source: string, statement: string, options: execute-options)
         -> result<query-result, query-error>;
@@ -160,7 +160,7 @@ interface database-query {
 
 | `query-error` | 触发 | 对应 `types.error` |
 | --- | --- | --- |
-| `denied(cap)` | 未授予 `database.execute` / 项目未信任 | `denied(cap)` |
+| `denied(cap)` | 未授予 `database.query` / 项目未信任 | `denied(cap)` |
 | `not-found(id)` | 不是本插件的数据源、已删除 | `not-found(id)` |
 | `invalid(msg)` | 参数越界、SQL 为空、多语句、源未连接且不允许隐式连接 | `invalid(msg)` |
 | `rejected(class)` | 首 token 不是 SELECT/WITH，或上下文检查失败（select-into / locking / cte-write） | `invalid("sql.rejected:<class>")` |
@@ -240,7 +240,7 @@ interface database-query {
 | `crates/ide-plugin/src/wit_host.rs`、`runtime.rs` | 绑定、能力映射、`HostApi` 方法 |
 | `crates/ide-host/src/plugins/api.rs` | 实现：所有权、确认、只读判定、上限、脱敏 |
 | `crates/ide-db` | 只读事务辅助、结果裁剪（执行/EXPLAIN 主体已存在） |
-| `crates/ide-extension/src/capability.rs` + 同意 UI | 新能力 `database.execute`（高风险） |
+| `crates/ide-extension/src/capability.rs` + 同意 UI | 新能力 `database.query`（高风险） |
 | SDK `src/host.rs`、`src/types.rs`、mock `imp` | 公开包装与测试桩 |
 | `tests/api/released/` 快照、`tests/wit_coverage.rs` | 新版本快照与覆盖检查 |
 | `plugins/README.md` 能力表/API 表 | 风险等级、为什么需要、调用示例 |
@@ -251,10 +251,10 @@ interface database-query {
 engines.openidea = "^1.21"
 
 [capabilities]
-optional = ["database.execute"]
+optional = ["database.query"]
 ```
 
-`database.execute` 建议定为 high 风险：它能读到业务数据、能触发有副作用的数据库函数；只读判定与
+`database.query` 建议定为 high 风险：它能读到业务数据、能触发有副作用的数据库函数；只读判定与
 会话只读是防线，但不能证明所有方言上的函数都无副作用。它仍依赖已有的 `database.sources`（建源与
 写凭据），两个能力独立授权。设为 optional，拒绝时插件降级为纯分析
 （本仓现状：`sqlv_explain` 只格式化调用方给的计划，`docs/LIMITS.md:43-44`）。
@@ -264,7 +264,7 @@ optional = ["database.execute"]
 - 版本门：导入新函数的组件要求宿主实现对应 minor。旧 IDE 安装/`check` 会拒绝（`plugins/README.md:3548-3552`），
   不存在「函数缺失但能跑」的形态。因此本仓当前 1.19 基线上不能直接使用本提案；上游落地后需要一次
   基线升级决策。optional 只控制权限，不控制 API 可用性，两者要分开写进发行说明。
-- 权限被拒：`execute` / `explain` 返回 `denied("database.execute")`；插件回落到 sidecar（`process:java`）
+- 权限被拒：`execute` / `explain` 返回 `denied("database.query")`；插件回落到 sidecar（`process:java`）
   或纯分析模式，并在 UI 明示「未连库，仅静态分析」。
 - 连接不可用：`not-found`（源不存在）/ `invalid`（未连接且不允许隐式连接）/ `failed`（连接失败）；
   不产出计划，不把「没有结果」显示成「没有性能问题」。
@@ -301,3 +301,22 @@ Oracle 额外断言 `PLAN_TABLE` 清理后无残留；SQL Server 额外断言 `S
 5. 1.x 是同步调用、整体传值；未来 2.0 的流式结果是否应该另设接口，而不是给本接口加游标？
 6. 是否需要在 `database` 上新增 `set-read-only(project, id, bool)`，把插件自有源持久设为只读？
    这需要新函数（不能给已发布的 `data-source` 记录加字段），可以后置。
+
+## 上游处置（2026-12-03）
+
+维护者接受方向并标记 `planned`（[#7577](https://github.com/l0ng-ai/openidea/issues/7577)），落地时按下面口径调整：
+
+| 项 | 上游口径 | 与本文的差异 |
+| --- | --- | --- |
+| 能力名 | `database.query`（high，信任项目） | 本文原写 `database.execute`，已统一改为 `database.query` |
+| 接口 | 独立 `database-query`，不改已发布的 `database` | 一致 |
+| 数据源 | 只能操作插件自己 `upsert-source` 建的数据源，不能碰用户已有连接 | 本文已限定插件自有源；这条把「用户连接」也明确排除 |
+| 语句 | 只接受单条只读语句（SELECT / EXPLAIN / WITH 等），宿主按方言判定，在只读会话或事务里执行；判定不了一律拒绝 | 本文把 EXPLAIN 做成独立函数、由宿主拼文本；上游口径允许 `EXPLAIN` 作为语句 |
+| 确认 | 每次执行前弹窗（显示数据源和 SQL），可选「本次会话不再询问」 | 本文要求每次确认，不接受会话级豁免 |
+| 上限/取消 | 行数、字节、超时硬上限，支持取消 | 一致（具体数值待上游定） |
+
+实现前仍建议确认三点（回帖草稿见 `submissions/20261203-replies.md`）：
+
+1. **`EXPLAIN ANALYZE` 风险**：若 `execute` 接受调用方传入的 `EXPLAIN` 文本，`ANALYZE` 会真执行。建议宿主解析并拒绝 `ANALYZE`，或保留独立 `explain` 由宿主拼文本。
+2. **「本次会话不再询问」的绑定粒度**：建议绑定到 `(source, statement)`，或在确认框里明确「本会话内该插件可执行任意只读语句」。
+3. **只允许插件自有源**：确认是有意排除用户已有连接；本仓会把用户连接场景保留在 sidecar 降级路径。
