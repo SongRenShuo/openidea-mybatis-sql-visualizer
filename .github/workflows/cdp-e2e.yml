@@ -57,6 +57,22 @@ jobs:
         with:
           node-version: '22'
 
+      # The hosted image ships WebView2 157 while the dev machine runs 158, and
+      # on 157 the runtime drops `--remote-debugging-port` out of
+      # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: the browser's own command line
+      # carries every other argument but that one, 9222 has no listener and no
+      # DevToolsActivePort file appears. Same result on the release build and
+      # the nightly, so it is the runtime, not the app. Evergreen update is
+      # idempotent; the version list in the log says which one won.
+      - name: Update the WebView2 runtime
+        shell: pwsh
+        run: |
+          $stub = Join-Path $env:RUNNER_TEMP 'webview2setup.exe'
+          Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $stub
+          Start-Process $stub -ArgumentList '/silent', '/install' -Wait
+          Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -Directory |
+            Select-Object -ExpandProperty Name
+
       # Portable zip, not the NSIS installer: no silent-install flags to guess,
       # and the sha256 next to it is a real check. The exe is located by search
       # because the archive's internal layout is the IDE's business.
