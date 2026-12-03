@@ -53,15 +53,16 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
      tabindex="0"></div>
 
 <div class="pv-pane pv-preview">
-  <!-- The reference's meta row and toolbar share one line: meta left, nine
-       text actions right. -->
-  <div class="pv-toprow">
+  <!-- The reference's meta row and toolbar share one line: meta left (the
+       half that gives way), actions right (fixed width). Every segment is a
+       fixed label plus a value that owns the ellipsis budget. -->
+  <div class="pv-toprow" id="pvTopRow">
     <div class="pv-meta">
       <span class="pv-chip" id="pvDialectChip"></span>
-      <span class="pv-meta-item" id="pvKindWrap"><span class="pv-meta-label" id="pvKindLabel"></span><span id="pvKindValue"></span></span>
+      <span class="pv-meta-item pv-kind" id="pvKindWrap"><span class="pv-meta-label" id="pvKindLabel"></span><span class="pv-meta-value" id="pvKindValue"></span></span>
       <!-- The reference names the table; this render has no table metadata, so
            the segment stays hidden rather than guessing one from the SQL. -->
-      <span class="pv-meta-item" id="pvTableWrap" hidden><span class="pv-meta-label" id="pvTableLabel"></span><span id="pvTableValue"></span></span>
+      <span class="pv-meta-item pv-table" id="pvTableWrap" hidden><span class="pv-meta-label" id="pvTableLabel"></span><span class="pv-meta-value" id="pvTableValue"></span></span>
       <!-- Statement picker (lane L45): only a mapper render offers it. -->
       <span class="pv-statement-wrap" id="pvStatementWrap" hidden>
         <label class="muted" id="pvStatementLabel" for="pvStatement"></label>
@@ -698,6 +699,12 @@ export function mountPreview(root, deps) {
   // syncs the checkboxes instead of rebuilding the list under the cursor.
   let pvConditionsSig = null;
   let clipboardMissing = false;
+  // What the meta row's optional segments would show (W43):
+  // `applyNarrowLayout` owns whether each of them is drawn at all, so its
+  // decision cannot rest on the DOM it just changed.
+  let pvKindText = '';
+  let pvTableText = '';
+  let pvHasConfidence = false;
   // Degradation banner (L35b): the reasons the reader dismissed. A later render
   // with different reasons shows the strip again.
   let pvBannerDismissed = null;
@@ -1386,6 +1393,54 @@ export function mountPreview(root, deps) {
     setText(node('pvParamsHint'), labels.paramsHint);
   }
 
+  // Narrow top rows (W43) --------------------------------------------------
+  //
+  // Two thresholds, one mechanism: the classes below, plus the segments'
+  // `hidden` attributes. Not a container query — the degradation has to *hide*
+  // a segment with `hidden` (a 0-width box is what produced the `类型: 表…部`
+  // fragment), and a query cannot set an attribute. The measurement runs on
+  // every state push and, when the host has `ResizeObserver`, on every width
+  // change, so a resized dialog degrades in place without a re-render.
+  const PV_NARROW_META_PX = 760;   // P3: the type segment leaves the row
+  const PV_TINY_META_PX = 560;     // the confidence badge leaves as well
+  const PV_MINI_META_PX = 460;     // P2: the provenance leaves too
+  const PV_MICRO_META_PX = 380;    // P1: and so does the table name
+  const PV_COMPACT_BAR_PX = 640;   // Explain folds into "More"
+  const PV_WRAP_BAR_PX = 720;      // the action row may wrap rather than crop
+
+  function applyNarrowLayout() {
+    const row = node('pvTopRow');
+    if (!row) { return; }
+    const width = row.clientWidth;
+    // A detached / not-yet-laid-out row reports 0: keep the wide layout rather
+    // than hiding half the row on a guess.
+    const live = width > 0;
+    const narrowMeta = live && width < PV_NARROW_META_PX;
+    const tinyMeta = live && width < PV_TINY_META_PX;
+    const miniMeta = live && width < PV_MINI_META_PX;
+    const microMeta = live && width < PV_MICRO_META_PX;
+    const compactBar = live && width < PV_COMPACT_BAR_PX;
+    const wrapBar = live && width < PV_WRAP_BAR_PX;
+    row.classList.toggle('pv-narrow-meta', narrowMeta);
+    row.classList.toggle('pv-tiny-meta', tinyMeta);
+    row.classList.toggle('pv-mini-meta', miniMeta);
+    row.classList.toggle('pv-micro-meta', microMeta);
+    row.classList.toggle('pv-compact-bar', compactBar);
+    row.classList.toggle('pv-wrap-bar', wrapBar);
+    // A segment leaves by priority, whole: never squeezed to 0 (a 0-width box
+    // is exactly what cut the label and the value into `类型: 表…部`), and
+    // never with its label clipped, because a label does not shrink.
+    //   type (P3) < 760 → provenance (P2) < 460 → table (P1) < 380;
+    //   the confidence badge is not one of the reference's meta cells at all,
+    //   so it goes at 560, before the identities are touched.
+    const kindWrap = node('pvKindWrap');
+    if (kindWrap) { kindWrap.hidden = narrowMeta || !pvKindText; }
+    const tableWrap = node('pvTableWrap');
+    if (tableWrap) { tableWrap.hidden = microMeta || !pvTableText; }
+    const badge = node('pvConfidence');
+    if (badge) { badge.hidden = tinyMeta || !pvHasConfidence; }
+  }
+
   // Degradation banner (L35b): the reference's honesty strip.
   function applyBanner() {
     const banner = node('pvBanner');
@@ -1424,13 +1479,15 @@ export function mountPreview(root, deps) {
         : m.kind === 'wrapper' ? (labels.kindWrapper || L('kindWrapper'))
           : (m.kind || '');
     setText(node('pvKindValue'), kindText);
-    const kindWrap = node('pvKindWrap');
-    if (kindWrap) { kindWrap.hidden = !kindText; }
+    // The type segment's visibility is decided by `applyNarrowLayout` (it is
+    // also the first to leave a narrow row), so the text is kept for it.
+    pvKindText = kindText;
     // The table the render knows it touches (a wrapper's entity table). Every
     // other source leaves it empty and the segment hides, rather than guessing
     // a table out of the statement text.
     const table = m.table || '';
     setText(node('pvTableValue'), table);
+    pvTableText = table;
     const tableWrap = node('pvTableWrap');
     if (tableWrap) { tableWrap.hidden = !table; }
     // The source line (statement id / file) follows the reference's meta row.
@@ -1476,7 +1533,10 @@ export function mountPreview(root, deps) {
         ? m.confidence : '';
       badge.className = level ? 'pv-badge ' + level : 'pv-badge';
       badge.textContent = labels.confidenceLabel || '';
-      badge.hidden = !labels.confidenceLabel;
+      // `applyNarrowLayout` has the last word on visibility (the badge is the
+      // first segment a narrow row drops); it reads this flag.
+      pvHasConfidence = !!labels.confidenceLabel;
+      badge.hidden = !pvHasConfidence;
     }
 
     const params = m.params || [];
@@ -1527,6 +1587,7 @@ export function mountPreview(root, deps) {
     }
     applyBanner();
     applyStatementPicker();
+    applyNarrowLayout();
     updateCompactControl();
     updateModeControls();
   }
@@ -2006,8 +2067,23 @@ export function mountPreview(root, deps) {
     });
   }
 
+  // Narrow-width degradation (W43): the row's own width is the only input, so
+  // it is re-measured whenever it changes. `ResizeObserver` covers the mounted
+  // dialog, the panel tab and a splitter drag; the window listener is the
+  // fallback for a host whose WebView predates the observer (this page has no
+  // other resize path, and the standalone dialog's width only changes with the
+  // window).
+  const topRow = node('pvTopRow');
+  if (topRow && typeof ResizeObserver === 'function') {
+    const resizeObserver = new ResizeObserver(function () { applyNarrowLayout(); });
+    resizeObserver.observe(topRow);
+  } else if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', applyNarrowLayout);
+  }
+
   if (deps.labels) { applyLabels(); }
   applyInputHint();
+  applyNarrowLayout();
   updateFooter();
 
   return {
