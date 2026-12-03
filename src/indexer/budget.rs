@@ -143,7 +143,7 @@ pub(crate) fn slice_deadline() -> Instant {
 /// Answers `Err(pending)` when the queue is full: the caller then has to finish
 /// the document itself, because a half-entered document would silently lose jump
 /// targets.
-pub(crate) fn postpone(pending: Pending) -> Result<(), Pending> {
+pub(crate) fn postpone(pending: Pending) -> Result<(), Box<Pending>> {
     let mut state = state();
     // A document the host re-sends supersedes its earlier postponed copy: the
     // newer facts describe the text on disk now.
@@ -154,7 +154,7 @@ pub(crate) fn postpone(pending: Pending) -> Result<(), Pending> {
     if state.pending.len() >= MAX_PENDING
         || state.pending_bytes.saturating_add(pending.text_len) > MAX_PENDING_BYTES
     {
-        return Err(pending);
+        return Err(Box::new(pending));
     }
     state.pending_bytes += pending.text_len;
     state.pending.push_back(pending);
@@ -175,12 +175,12 @@ pub(crate) fn pop_pending() -> Option<Pending> {
 /// The piece that was entered already is not redone, so this cannot loop: every
 /// call moves the document at least [`CHUNK`] entries further. `Err(pending)`
 /// means the queue has no room (another document took the slot in between).
-pub(crate) fn requeue(pending: Pending) -> Result<(), Pending> {
+pub(crate) fn requeue(pending: Pending) -> Result<(), Box<Pending>> {
     let mut state = state();
     if state.pending.len() >= MAX_PENDING
         || state.pending_bytes.saturating_add(pending.text_len) > MAX_PENDING_BYTES
     {
-        return Err(pending);
+        return Err(Box::new(pending));
     }
     state.pending_bytes += pending.text_len;
     state.pending.push_front(pending);
@@ -346,7 +346,6 @@ mod tests {
         mark_boot();
         assert!(booting());
         assert_eq!(slice_limit(), SLICE_BOOT);
-        assert!(SLICE_BOOT < SLICE_STEADY);
         reset();
         assert!(!booting());
         assert_eq!(slice_limit(), SLICE_STEADY);

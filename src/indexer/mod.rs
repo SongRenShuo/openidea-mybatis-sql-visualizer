@@ -863,7 +863,7 @@ fn resume_pending(deadline: std::time::Instant) -> bool {
     }
     pending.entered = next;
     if let Err(pending) = budget::requeue(pending) {
-        finish_pending(pending);
+        finish_pending(*pending);
         return true;
     }
     false
@@ -918,7 +918,7 @@ fn settle_locations(
         Err(pending) => {
             // The queue is full: the document is entered here in full rather
             // than dropped in the middle.
-            finish_pending(pending);
+            finish_pending(*pending);
             false
         }
     }
