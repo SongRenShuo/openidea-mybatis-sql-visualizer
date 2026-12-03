@@ -3445,9 +3445,11 @@ mod tests {
             module.contains("id=\"pvSource\""),
             "the meta row carries the source"
         );
+        // W43: the cell is the render's provenance, painted by `paintSource`,
+        // and the path is not what it prints.
         assert!(
-            module.contains("source.textContent = m.source || '';"),
-            "the source is painted"
+            module.contains("function paintSource()"),
+            "the provenance cell has one painter"
         );
         assert!(
             module.contains("id=\"pvKindWrap\""),

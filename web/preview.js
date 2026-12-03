@@ -69,7 +69,13 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
         <select id="pvStatement" class="btn"></select>
       </span>
       <span class="pv-badge" id="pvConfidence" hidden></span>
-      <span class="pv-source muted" id="pvSource" hidden></span>
+      <!-- The provenance cell (W43). The reference's 来源 is the *source
+           language* (HQL（已转换）), which this build has no field for; what
+           belongs in a meta cell is still an identity, not a path. So: for a
+           SQL-log row, 类名#方法; for a render opened from the reader's own
+           file, nothing at all — the file is already open in front of them,
+           and the path stays in the tooltip / dataset for the share dialog. -->
+      <span class="pv-meta-item pv-source" id="pvSource" hidden><span class="pv-meta-label" id="pvSourceLabel"></span><span class="pv-meta-value" id="pvSourceValue"></span></span>
     </div>
     <div class="pv-toolbar" id="pvToolbar">
       <!-- Statement type (the reference shows it only when more than one
@@ -212,6 +218,12 @@ const PV_TEXT = {
     dialect: '方言:',
     kind: '类型:',
     table: '表:',
+    // The meta row's provenance cell: a log row's `类名#方法`. The reference's
+    // 来源 means the source *language* (`HQL（已转换）`); this build has no such
+    // field, so the cell reports what it can actually know — where the
+    // statement came from — and stays away for an editor render, whose path
+    // tells the reader nothing they cannot see.
+    origin: '出处:',
     kindSql: 'SQL',
     kindXml: 'Mapper XML',
     kindWrapper: 'Wrapper',
@@ -275,6 +287,7 @@ const PV_TEXT = {
     dialect: 'Dialect:',
     kind: 'Type:',
     table: 'Table:',
+    origin: 'Origin:',
     kindSql: 'SQL',
     kindXml: 'Mapper XML',
     kindWrapper: 'Wrapper',
@@ -699,11 +712,12 @@ export function mountPreview(root, deps) {
   // syncs the checkboxes instead of rebuilding the list under the cursor.
   let pvConditionsSig = null;
   let clipboardMissing = false;
-  // What the meta row's optional segments would show (W43):
+  // What the meta row's four optional segments would show (W43):
   // `applyNarrowLayout` owns whether each of them is drawn at all, so its
   // decision cannot rest on the DOM it just changed.
   let pvKindText = '';
   let pvTableText = '';
+  let pvSourceText = '';
   let pvHasConfidence = false;
   // Degradation banner (L35b): the reasons the reader dismissed. A later render
   // with different reasons shows the strip again.
@@ -1002,6 +1016,7 @@ export function mountPreview(root, deps) {
     // Meta labels: this module's own, in the host's language.
     setText(node('pvKindLabel'), L('kind'));
     setText(node('pvTableLabel'), L('table'));
+    setText(node('pvSourceLabel'), L('origin'));
     // Preset fold.
     setText(node('pvPresetSummary'), L('preset'));
     setText(node('pvPresetDefault'), L('presetDefault'));
@@ -1393,6 +1408,41 @@ export function mountPreview(root, deps) {
     setText(node('pvParamsHint'), labels.paramsHint);
   }
 
+  // The provenance cell (W43) ----------------------------------------------
+  //
+  // The reference's 来源 格 is the *source language* (`来源: HQL（已转换）`),
+  // and its file location never enters the meta row at all — `sourceLocation`
+  // only feeds the share dialog. This build has no source-language field, so
+  // the cell carries the one identity it can honestly state:
+  //
+  //   log row  → `类名#方法`, the reference log list's `basename:line`
+  //              equivalent (a row here has no file and no line, so neither is
+  //              invented);
+  //   editor   → nothing. The dialog is open on that very file, so an absolute
+  //              path is not information.
+  //
+  // `model.source` is untouched either way: the export header, the share
+  // dialog and the AI context still read it, and the full string stays in the
+  // cell's `title` / `dataset.full` for the share path.
+  function paintSource() {
+    const wrap = node('pvSource');
+    if (!wrap) { return; }
+    const m = preview.model || {};
+    const source = m.source || '';
+    // An older host pushes no `origin`: then no cell, exactly like an editor
+    // render (which is what a host without the field could only be).
+    const location = m.origin === 'log' ? (m.location || '') : '';
+    setText(node('pvSourceValue'), location);
+    pvSourceText = location;
+    wrap.dataset.full = source;
+    // The value ellipsizes; the tooltip carries both ends of the story — the
+    // identity in full and, when it differs, the path the render came from.
+    wrap.title = location && source && source !== location
+      ? location + '\n' + source
+      : (location || source);
+    wrap.hidden = !location;
+  }
+
   // Narrow top rows (W43) --------------------------------------------------
   //
   // Two thresholds, one mechanism: the classes below, plus the segments'
@@ -1437,6 +1487,8 @@ export function mountPreview(root, deps) {
     if (kindWrap) { kindWrap.hidden = narrowMeta || !pvKindText; }
     const tableWrap = node('pvTableWrap');
     if (tableWrap) { tableWrap.hidden = microMeta || !pvTableText; }
+    const source = node('pvSource');
+    if (source) { source.hidden = miniMeta || !pvSourceText; }
     const badge = node('pvConfidence');
     if (badge) { badge.hidden = tinyMeta || !pvHasConfidence; }
   }
@@ -1490,13 +1542,8 @@ export function mountPreview(root, deps) {
     pvTableText = table;
     const tableWrap = node('pvTableWrap');
     if (tableWrap) { tableWrap.hidden = !table; }
-    // The source line (statement id / file) follows the reference's meta row.
-    const source = node('pvSource');
-    if (source) {
-      source.textContent = m.source || '';
-      source.hidden = !m.source;
-      source.title = m.source || '';
-    }
+    // The provenance cell (W43): see `paintSource`.
+    paintSource();
     // Performance advice has its own row under the meta line.
     const perfRow = node('pvPerfRow');
     const advice = node('pvAdvice');
