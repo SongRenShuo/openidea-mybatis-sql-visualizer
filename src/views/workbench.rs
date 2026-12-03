@@ -5428,6 +5428,62 @@ mod tests {
         assert!(model.raw.contains("LambdaQueryWrapper"));
     }
 
+    /// The lane seam: the analyzer decides which `?` is a fuzzy comparison and
+    /// which side its `%` belongs to, the preview carries that side into the
+    /// parameter row, and typing a value writes the pattern — the reference's
+    /// `renderLike` + `renderParamValue` pair, end to end.
+    #[test]
+    fn a_like_parameter_backfills_on_the_side_the_chain_asked_for() {
+        let (_host, _guard) = test_host();
+        let columns = wrapper::EntityColumns::new("User", "user")
+            .with_column("id", "id", "bigint")
+            .with_column("username", "username", "varchar")
+            .with_column("email", "email", "varchar")
+            .with_column("password", "password", "varchar")
+            .with_column("remark", "remark", "varchar");
+        let chain = "new QueryWrapper<User>()\n\
+            .likeLeft(\"username\", keyword)\n\
+            .notLike(\"email\", \"test\")\n\
+            .notLikeRight(true, \"password\", \"123\")\n\
+            .notLikeLeft(\"remark\", \"tmp\")";
+        let rendered = wrapper_model(chain, &columns, false, "MySQL", &Default::default());
+        // The chain's own literals keep their `%` at render time; only `keyword`
+        // is a `?`, and both its name and its wildcard side come from the chain.
+        assert!(
+            rendered.sql.contains("email NOT LIKE '%test%'"),
+            "{}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("password NOT LIKE '123%'"),
+            "{}",
+            rendered.sql
+        );
+        assert!(
+            rendered.sql.contains("remark NOT LIKE '%tmp'"),
+            "{}",
+            rendered.sql
+        );
+        assert_eq!(rendered.params.len(), 1);
+        assert_eq!(rendered.parameters[0].name, "keyword");
+        assert_eq!(rendered.parameters[0].like_position, "left");
+        assert!(
+            !rendered.reason.contains("wrapper.param_value"),
+            "a fillable parameter is not a failed restoration: {}",
+            rendered.reason
+        );
+        // The box keeps the raw text; only the SQL carries the wildcard, so the
+        // next edit cannot accumulate `%` on top of `%`.
+        set_model(rendered);
+        send(json!({ "op": "preview-params", "values": ["abc"] }));
+        assert!(
+            model().sql.contains("username LIKE '%abc'"),
+            "{}",
+            model().sql
+        );
+        assert_eq!(model().params, vec!["abc".to_string()]);
+    }
+
     #[test]
     fn a_switched_off_wrapper_branch_leaves_the_sql_and_the_rows_behind() {
         let mut disabled = std::collections::BTreeSet::new();
