@@ -17,7 +17,7 @@
 | P4 捕获链 | 完成（固定端口） | agent ws 旁路（默认 TCP）、`websocket-ready` 消费、事件唤醒、日志文件路径 |
 | P5 sidecar 与执行 | 完成 | 引擎钉值 + sha256、stdio 真往返（204 ms）、Wrapper 文本解析、EXPLAIN 包装与结果模型、schema 缓存；**T5-5 已达成**：引擎自带 PostgreSQL（BSD-2）/ mssql-jdbc（MIT），在 PG16、PG17、SQL Server 2022 三库真跑只读 EXPLAIN（JSON/XML 计划），写语句结构化拒绝 |
 | P6 MCP | 完成 | 11 个 `sqlv_*` 工具 + 11 份 schema，全部 readOnly，`partial` 不冒充 `exact` |
-| P7 发行 | 完成（2026-12-03 正式版 `2026.12.3` 已双端发布；官方 PR 待真机验收） | `release.yml` 三作业全绿、sha256 三方一致（`33c2bdc0…`）；`docs/registry/` 与 `market/official-pr/` 已回填，PR 等用户真机验收通过后再提 |
+| P7 发行 | 完成（2026-12-03 正式版 `2026.12.3` 已双端发布；官方 PR 待真机验收） | `release.yml` 三作业全绿、sha256 三方一致（`f61d95b7…`）；`docs/registry/` 与 `market/official-pr/` 已回填，PR 等用户真机验收通过后再提 |
 | P8 上游提案 | 完成（2026-12-03 已提交并全部 `planned`） | `docs/upstream/T8-1~T8-4` 四份提案 + 索引；issue #7574（T8-4）/ #7575（T8-2，归 API 2.0）/ #7576（T8-3）/ #7577（T8-1，能力名改为 `database.query`）；待确认项见 `docs/upstream/submissions/20261203-replies.md` |
 | P9 等 1.18 的提前开发 | 完成 | 计划：`docs/开发计划/20261127-0010-等1.18期间的提前开发与升级切换-开发计划.md`；L41–L47 与版本无关，已落地；L48（弹窗切换）随上游 0.1.54 的 API 1.18 落地，见下 |
 | P11 平台跟进（1.19 / #6776 / #6828） | 完成（2026-11-30，随 OpenIDEA 0.1.56） | 计划：`docs/开发计划/20261129-1925-平台跟进与发版收口-开发计划.md`。A 批（SDK/floor 抬 1.19、`[capabilities.reasons]` 8 条、齿轮改 `open_settings`、权限被拒通知的「打开权限面板」按钮）与 B 批（`description.md` + `description.zh-CN.md`）、C 批（子页数组序）均已落地；宿主 0.1.56 实测含三个提交，`openidea.exe` 里 `description-file` / `capabilities.reasons` 均可见 |
