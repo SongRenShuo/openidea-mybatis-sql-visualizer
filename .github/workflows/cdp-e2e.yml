@@ -182,6 +182,33 @@ jobs:
           Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Select-Object -First 1 -ExpandProperty CommandLine | Write-Host
 
+          # Did the variable even reach a child process? Three shells, one
+          # reading each — if all three echo the value, inheritance is fine and
+          # WebView2 itself is refusing the flag.
+          Write-Host '--- env inheritance ---'
+          Write-Host "pwsh: [$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS]"
+          cmd /c "echo cmd: [%WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS%]"
+          node -e "console.log('node: [' + (process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS || '') + ']')"
+
+          # The runner is elevated; the dev box is not. Chromium refuses the
+          # debugging port for elevated processes, so launch once more under a
+          # basic-user token (`runas /trustlevel`) and see if 9222 appears.
+          Write-Host '--- attempt: basic-user token ---'
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 3
+          Start-Process 'runas.exe' -ArgumentList '/trustlevel:0x20000',
+            "`"$env:OPENIDEA_EXE`" `"$env:GITHUB_WORKSPACE`""
+          foreach ($i in 1..8) {
+            Start-Sleep -Seconds 5
+            try {
+              $r = Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2
+              Write-Host "basic-user attempt $i -> HTTP $($r.StatusCode)"; Write-Host $r.Content; break
+            } catch { Write-Host "basic-user attempt $i -> no CDP" }
+          }
+
       - name: Stop the IDE
         if: always()
         shell: pwsh
