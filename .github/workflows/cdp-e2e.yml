@@ -15,9 +15,22 @@ name: cdp-e2e
 # Scratch that rule and the two paths drift, which is the bug class this job
 # exists to catch.
 #
-# Manual for now. A first-run profile on a hosted runner is the unknown: if
-# OpenIDEA shows a login/onboarding wall, `--launch` will time out waiting for
-# the shell target and the report will say so instead of pretending.
+# ---------------------------------------------------------------------------
+# STATUS: blocked on GitHub-hosted runners (2026-12-03), so `workflow_dispatch`
+# only. The IDE starts, WebView2 starts, but `--remote-debugging-port` never
+# reaches the browser process: 9222 has no listener and no DevToolsActivePort
+# file appears. Ruled out, each with a reading in the run log:
+#   - app build        release 0.1.57 and nightly 20261202.2 behave the same
+#   - WebView2 runtime hosted image ships 157 (updated to 158 in-run), same
+#   - env inheritance  pwsh / cmd / node all read the variable; the browser's
+#                      own command line still lacks the flag
+#   - elevation        a `runas /trustlevel:0x20000` basic-user launch fails too
+# The same app + same runtime + same variable works on a normal Windows
+# desktop, so the remaining difference is the hosted runner's session/desktop
+# stack. To make this job real, point it at a self-hosted Windows runner:
+#   runs-on: [self-hosted, windows]
+# Until then the probe runs locally: `node scripts/cdp-e2e.mjs --launch --prepare`
+# ---------------------------------------------------------------------------
 
 on:
   workflow_dispatch:
@@ -28,7 +41,7 @@ on:
       ide-version:
         description: 'OpenIDEA release to drive, without the leading v'
         required: false
-        default: '0.1.57'
+        default: '0.1.57-nightly.20261202.2'
 
 permissions:
   contents: read
@@ -57,13 +70,9 @@ jobs:
         with:
           node-version: '22'
 
-      # The hosted image ships WebView2 157 while the dev machine runs 158, and
-      # on 157 the runtime drops `--remote-debugging-port` out of
-      # WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: the browser's own command line
-      # carries every other argument but that one, 9222 has no listener and no
-      # DevToolsActivePort file appears. Same result on the release build and
-      # the nightly, so it is the runtime, not the app. Evergreen update is
-      # idempotent; the version list in the log says which one won.
+      # The hosted image ships an older WebView2 than the dev box; keeping them
+      # equal removes one variable from a failure that has many. Idempotent, and
+      # the version list in the log says which one won.
       - name: Update the WebView2 runtime
         shell: pwsh
         run: |
@@ -82,7 +91,7 @@ jobs:
           IDE_VERSION: ${{ inputs.ide-version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = "OpenIDEA_$($env:IDE_VERSION)_windows_x64_portable.zip"
+          $zip = "OpenIDEA_" + $env:IDE_VERSION + "_windows_x64_portable.zip"
           $dir = Join-Path $env:RUNNER_TEMP 'ide'
           New-Item -ItemType Directory -Force -Path $dir | Out-Null
           gh release download "v$($env:IDE_VERSION)" -R l0ng-ai/openidea -p $zip -p "$zip.sha256" -D $dir
@@ -109,11 +118,8 @@ jobs:
           --project "${{ github.workspace }}"
           --out ".local/acceptance/ci/run-${{ github.run_id }}"
 
-      # The failure this job is most likely to hit is not the plugin — it is the
-      # hosted runner's desktop: WebView2 needs a window station to create its
-      # browser process, and a headless service session has none. These four
-      # readings separate "the IDE never started" from "the IDE started but
-      # WebView2 refused to" without another round trip.
+      # Four readings that separate "the IDE never started" from "the IDE
+      # started but its WebView2 would not take the flag".
       - name: Diagnose 9222
         if: failure()
         shell: pwsh
@@ -127,92 +133,24 @@ jobs:
           Get-NetTCPConnection -LocalPort 9222 -ErrorAction SilentlyContinue |
             Format-Table -AutoSize | Out-String | Write-Host
           Write-Host '--- webview2 runtime ---'
-          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
-          (Get-ItemProperty $key -ErrorAction SilentlyContinue).pv
+          Get-ChildItem 'C:\Program Files (x86)\Microsoft\EdgeWebView\Application' -Directory -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name | Write-Host
           Write-Host '--- DevToolsActivePort files ---'
           Get-ChildItem $env:LOCALAPPDATA, $env:APPDATA -Recurse -Filter DevToolsActivePort -ErrorAction SilentlyContinue |
             Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
-          Write-Host "--- this step runs in session $((Get-Process -Id $PID).SessionId) ---"
-          # The decisive reading: the loader copies this variable into the
-          # browser process's own command line. Present there + no listener
-          # means Chromium/WebView2 refused the port; absent means the
-          # variable never reached the loader.
-          Write-Host '--- openidea command line ---'
-          Get-CimInstance Win32_Process -Filter "Name='openidea.exe'" |
-            ForEach-Object { $_.ProcessId; $_.ParentProcessId; $_.CommandLine } | Write-Host
-          Write-Host '--- webview2 browser command lines ---'
-          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-            Select-Object -First 3 -ExpandProperty CommandLine | Write-Host
-          Write-Host '--- edge / webview2 policies ---'
-          Get-ChildItem 'HKLM:\SOFTWARE\Policies\Microsoft\Edge*' -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -ExpandProperty Name | Write-Host
-
-      # Bisect: our spawn passes the variable, so either it never reached the
-      # child or this WebView2 ignored it. Launch the same exe straight from
-      # PowerShell with the variable in the step env and see which one it is.
-      - name: Bisect the env plumbing
-        if: failure()
-        shell: pwsh
-        env:
-          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222'
-        run: |
-          Write-Host "step env: $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
-          Write-Host "exe: $env:OPENIDEA_EXE"
-          # WebView2 reuses one browser process per user-data-dir: if an earlier
-          # launch already started it without the flag, every later launch gets
-          # that browser back and the flag is ignored. Kill the IDE's browser
-          # processes (only those — Alma and other WebView2 apps keep theirs).
-          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-            Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-          Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 3
-          Start-Process $env:OPENIDEA_EXE -ArgumentList $env:GITHUB_WORKSPACE
-          foreach ($i in 1..10) {
-            Start-Sleep -Seconds 5
-            try {
-              $r = Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2
-              Write-Host "attempt $i -> HTTP $($r.StatusCode)"; Write-Host $r.Content; break
-            } catch { Write-Host "attempt $i -> no CDP" }
-          }
-          Write-Host '--- listeners after the bisect launch ---'
-          Get-NetTCPConnection -LocalPort 9222 -ErrorAction SilentlyContinue |
-            Format-Table -AutoSize | Out-String | Write-Host
-          Write-Host '--- browser cmdline after a clean launch ---'
+          Write-Host '--- browser command line (does it carry the flag?) ---'
           Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
             Select-Object -First 1 -ExpandProperty CommandLine | Write-Host
-
-          # Did the variable even reach a child process? Three shells, one
-          # reading each — if all three echo the value, inheritance is fine and
-          # WebView2 itself is refusing the flag.
-          Write-Host '--- env inheritance ---'
-          Write-Host "pwsh: [$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS]"
-          cmd /c "echo cmd: [%WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS%]"
-          node -e "console.log('node: [' + (process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS || '') + ']')"
-
-          # The runner is elevated; the dev box is not. Chromium refuses the
-          # debugging port for elevated processes, so launch once more under a
-          # basic-user token (`runas /trustlevel`) and see if 9222 appears.
-          Write-Host '--- attempt: basic-user token ---'
-          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
-            Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-          Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 3
-          Start-Process 'runas.exe' -ArgumentList '/trustlevel:0x20000',
-            "`"$env:OPENIDEA_EXE`" `"$env:GITHUB_WORKSPACE`""
-          foreach ($i in 1..8) {
-            Start-Sleep -Seconds 5
-            try {
-              $r = Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2
-              Write-Host "basic-user attempt $i -> HTTP $($r.StatusCode)"; Write-Host $r.Content; break
-            } catch { Write-Host "basic-user attempt $i -> no CDP" }
-          }
+          Write-Host "--- session $((Get-Process -Id $PID).SessionId) ---"
 
       - name: Stop the IDE
         if: always()
         shell: pwsh
-        run: Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
+        run: |
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+          Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         if: always()
