@@ -118,6 +118,31 @@ jobs:
             Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
           Write-Host "--- this step runs in session $((Get-Process -Id $PID).SessionId) ---"
 
+      # Bisect: our spawn passes the variable, so either it never reached the
+      # child or this WebView2 ignored it. Launch the same exe straight from
+      # PowerShell with the variable in the step env and see which one it is.
+      - name: Bisect the env plumbing
+        if: failure()
+        shell: pwsh
+        env:
+          WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9222'
+        run: |
+          Write-Host "step env: $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+          Write-Host "exe: $env:OPENIDEA_EXE"
+          Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 2
+          Start-Process $env:OPENIDEA_EXE -ArgumentList $env:GITHUB_WORKSPACE
+          foreach ($i in 1..10) {
+            Start-Sleep -Seconds 5
+            try {
+              $r = Invoke-WebRequest 'http://127.0.0.1:9222/json/version' -UseBasicParsing -TimeoutSec 2
+              Write-Host "attempt $i -> HTTP $($r.StatusCode)"; Write-Host $r.Content; break
+            } catch { Write-Host "attempt $i -> no CDP" }
+          }
+          Write-Host '--- listeners after the bisect launch ---'
+          Get-NetTCPConnection -LocalPort 9222 -ErrorAction SilentlyContinue |
+            Format-Table -AutoSize | Out-String | Write-Host
+
       - name: Stop the IDE
         if: always()
         shell: pwsh

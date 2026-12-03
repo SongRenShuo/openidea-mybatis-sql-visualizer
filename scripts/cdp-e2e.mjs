@@ -310,7 +310,10 @@ async function run() {
     browser = await waitForCdp(bootTimeout);
     check('cdp.version', true, browser.Browser);
   } catch (e) {
-    check('cdp.version', false, e.message);
+    // The switch is an environment variable read by the WebView2 loader, so a
+    // failure here is almost always "it never reached the child" — print it.
+    const flag = process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS || '(unset)';
+    check('cdp.version', false, `${e.message} · WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=${flag}`);
     return;
   }
 
