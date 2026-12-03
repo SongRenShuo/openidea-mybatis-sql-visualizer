@@ -48,6 +48,15 @@ thread_local! {
 // ---------------------------------------------------------------------------
 // Row actions: jump / focus / delete / block (lane L28)
 // ---------------------------------------------------------------------------
+/// Opens `file` at the 0-based `line` with no fallback: the host's own answer.
+///
+/// [`reveal`] wraps this with the clipboard/Output fallback the log list uses;
+/// the history jump (lane W49) calls it directly because it reports the refusal
+/// reason itself instead of the generic "cannot open" line.
+pub(super) fn try_open(file: &str, line: u32) -> Result<(), Error> {
+    host::open_location(file, line, 0)
+}
+
 /// Opens `file` at the 0-based `line`, falling back to a visible copy when the
 /// host refuses (a window-less call, a closed project).
 ///
@@ -55,7 +64,7 @@ thread_local! {
 /// files: the position still reaches the user, on the clipboard and in the
 /// Output channel.
 pub(super) fn reveal(file: &str, line: u32) -> Result<(), Error> {
-    match host::open_location(file, line, 0) {
+    match try_open(file, line) {
         Ok(()) => Ok(()),
         Err(_) => {
             let position = format!("{file}:{}", line + 1);

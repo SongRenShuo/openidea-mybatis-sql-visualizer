@@ -183,6 +183,26 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The file cannot be opened from here; the position is on the clipboard and in the Output channel.",
         "此处无法打开文件；位置已复制到剪贴板并输出到 Output 通道。",
     ),
+    // SQL history jump (lane W49): the two `history-jump-*` ops used to swallow
+    // every failure, so a click that could not open the target was invisible.
+    // Each miss now states itself in the Output channel; the three messages
+    // separate the three causes (no `class#method` on the line, the index has no
+    // unique target, the host refused to open the resolved location).
+    (
+        "view.logs.history.jump.no_source",
+        "Cannot jump: this log line names no class#method",
+        "无法跳转：这条日志没有类名#方法信息",
+    ),
+    (
+        "view.logs.history.jump.not_indexed",
+        "Cannot jump: the project index has no {target} (not indexed, or not in this project)",
+        "无法跳转：工程索引里找不到 {target}（可能未索引或不在当前工程）",
+    ),
+    (
+        "view.logs.history.jump.open_failed",
+        "Cannot jump: could not open {position} ({reason})",
+        "无法跳转：打开 {position} 失败（{reason}）",
+    ),
     // Toolbar actions and interactions (lane L26).
     (
         "view.logs.button.capture_start",
