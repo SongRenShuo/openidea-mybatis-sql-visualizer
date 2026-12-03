@@ -5,11 +5,8 @@ suggest = ["pom.xml", "build.gradle.kts"]
 # `songrenshuo.mybatis-sql-visualizer`。旧名那版 `2026.11.29` 的包内 id 是旧名（发行版与
 # tag 已从两端删除），而登记仓 CI 会下载包、跑 `check`、比对 id 与验签，所以不能再指向它。
 #
-# 2026-11-30：新 id 的包已发出两轮内测（现为 2026.11.30-beta.2，sha256 a98367d1…，双端一致）。
-# 它带 -beta 后缀，上架市场的版本必须去掉后缀，所以正式版 2026.11.30 发布后再
-# 取消注释、回填 package 与 sha256。
-#
-# [[versions]]
-# version = "2026.11.30"
-# package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.11.30/songrenshuo.mybatis-sql-visualizer-2026.11.30.oiplugin"
-# sha256 = "<正式版 CI 那一轮打印的值>"
+# 2026-12-03：正式版 `2026.12.3` 已发布（CI 构建、双端一致）。
+[[versions]]
+version = "2026.12.3"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin"
+sha256 = "33c2bdc0e925a29006cf09d21179a3489b9fb879e7795e3da252dfce511e1673"

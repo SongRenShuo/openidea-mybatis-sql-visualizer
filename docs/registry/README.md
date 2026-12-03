@@ -27,13 +27,11 @@
 
 ## 提 PR 的具体步骤
 
-**第一步已经完成**：新 id 的包已发过两轮内测（现为 `2026.11.30-beta.2`），双端字节一致
-（sha256 `a98367d1ff938236f1322e1f27fe0d8a8abe52879d1a993d788ed1238287830b`），
-包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
+**第一步已经完成**：正式版 `2026.12.3` 已发布（CI 构建），双端 sha256
+`33c2bdc0e925a29006cf09d21179a3489b9fb879e7795e3da252dfce511e1673` 一致，包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
 
-**仍不能提**，卡在第二件事：这一版带 `-beta` 后缀，而按
-`docs/规范/版本号规范-说明文档.md`「上架市场的版本必须去掉后缀」。登记要一个
-正式版本对一条 `[[versions]]`，所以等正式版 `2026.11.30` 发出来再走回填。
+**2026-12-03 已发正式版 `2026.12.3`**（版本号已去后缀）。下一步：用 CI 那轮的 sha256
+回填 `[[versions]]`，用户真机验收通过后再提 PR。
 
 为什么不能拿旧包凑：宿主与登记仓都要求「包内 id = 登记 id」：
 
@@ -50,10 +48,8 @@
 
 ### 解锁顺序（缺一不可）
 
-1. ~~**发一版按新 id 构建的包**~~ ✅ 2026-11-30 完成（`2026.11.30-beta.1` → `beta.2`）。
-   正式版 `2026.11.30` 仍按同一套流程发（改 `plugin.toml` + `Cargo.toml` 的 version →
-   提交推 master → `git tag <版本>` → 推 tag → `release.yml` 是唯一构建者）。确认包内
-   `plugin.toml` 的 `id` 已是 `songrenshuo.mybatis-sql-visualizer`：
+1. ~~**发一版按新 id 构建的包**~~ ✅ 2026-12-03 完成（正式版 `2026.12.3`，由 `release.yml` 构建）。
+   确认包内 `plugin.toml` 的 `id` 已是 `songrenshuo.mybatis-sql-visualizer`：
 
    ```sh
    unzip -p songrenshuo.mybatis-sql-visualizer-<版本>.oiplugin plugin.toml | head -1

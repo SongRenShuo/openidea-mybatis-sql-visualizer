@@ -24,8 +24,8 @@ suggest = ["pom.xml"]
 # 按版本号规范「上架市场的版本必须去掉后缀」，所以这一条不复用 beta 的哈希：
 # 正式版 `2026.11.30` 发出来之后再填，一个版本对一条登记。
 #
-# 2026-12-03：正式版 `2026.12.3` 发布后，用 CI 那一轮打印的 sha256 回填下面这条并取消注释。
-# [[versions]]
-# version = "2026.12.3"
-# package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin"
-# sha256 = "<正式版 CI 那一轮打印的值>"
+# 2026-12-03：正式版 `2026.12.3` 已由 release.yml 构建并双端发布；sha256 取 CI 打印值。
+[[versions]]
+version = "2026.12.3"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin"
+sha256 = "33c2bdc0e925a29006cf09d21179a3489b9fb879e7795e3da252dfce511e1673"

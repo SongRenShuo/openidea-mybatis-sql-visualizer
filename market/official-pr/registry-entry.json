@@ -1,13 +1,13 @@
 {
-  "_status": "blocked: 新 id 的包已发出（2026.11.30-beta.2，sha256 a98367d1ff938236f1322e1f27fe0d8a8abe52879d1a993d788ed1238287830b，双端一致，包内 id = songrenshuo.mybatis-sql-visualizer），但它带 -beta 后缀，上架市场的版本必须去掉后缀。等正式版 2026.11.30 发布后再填 download/digest；在此之前保持 null，登记仓 CI 会在 id/version/digest 三者任一不符时拒收。",
+  "_status": "ready: 2026.12.3 正式版已由 release.yml 构建并双端发布；download/digest 已回填，待用户真机验收后提 PR。",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
-  "version": "2026.11.30",
+  "version": "2026.12.3",
   "description": "Renders MyBatis mapper XML, annotation SQL, iBatis 2.x, MyBatis-Plus wrappers and SQL logs into executable SQL, and checks a statement before it reaches a database. Every result carries exact/partial/unresolved confidence; unresolved never produces SQL.",
   "authors": ["songrenshuo"],
   "publisher": "songrenshuo",
-  "download": null,
-  "digest": null,
+  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin",
+  "digest": "33c2bdc0e925a29006cf09d21179a3489b9fb879e7795e3da252dfce511e1673",
   "capabilities": [
     "project.read",
     "events",
@@ -18,9 +18,9 @@
     "net:127.0.0.1",
     "editor.read"
   ],
-  "engine": "^1.18",
+  "engine": "^1.19",
   "categories": ["tools"],
   "icon": null,
-  "homepage": "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer",
+  "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
   "notes": "Requires re-approving capabilities if the plugin was linked before this version: the manifest now declares events as required."
 }

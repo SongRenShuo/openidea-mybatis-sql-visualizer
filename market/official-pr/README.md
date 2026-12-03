@@ -5,20 +5,17 @@
 必须指向**已签名、已发布**的包 URL，并附该包的 sha256；注册表 CI 会下载包、校验 hash、
 跑 `openidea-plugin check` 并验签。
 
-**2026-11-26 用户决定：先自行验收，验收通过后再提 PR。** 在此之前不建 tag、不发 Release、
-不提 PR。本地已就绪：发布者密钥（仓库外）、签名包（sha256 `acdec26f…`，check 通过）、
-`upstream/` 两份 TOML（公钥与 sha256 已填，仅缺 package URL）。
+**2026-12-03 用户授权发正式版 `2026.12.3`；PR 仍等真机验收通过后再提。** 发布包由
+`release.yml` 构建，登记 TOML 待 CI 那轮的 sha256 回填；`upstream/` 两份 TOML 已就位。
 
 可直接使用的模板在 [`upstream/`](upstream/README.md)（两份 TOML 的精确形状）。
 
 ## 前置条件（缺一不可）
 
-1. **已发布的签名包**：新 id 的包已于 2026-11-30 发出（现为 `2026.11.30-beta.2`，双端字节一致，
-   sha256 `a98367d1…`，包内 `id = songrenshuo.mybatis-sql-visualizer`）。这一版带 `-beta`，
-   按版本号规范不能上架市场；等正式版 `2026.11.30` 发布后用它回填。
+1. **已发布的签名包**：正式版 `2026.12.3` 已于 2026-12-03 双端发布（CI 构建，sha256 `33c2bdc0…`，
+   包内 `id = songrenshuo.mybatis-sql-visualizer`）。`upstream/plugins/*.toml` 的 `[[versions]]` 已回填。
    **不要**再引用 2026.11.29 那份包——它的包内 id 是旧名 `mybatis-plus-`，而登记仓 CI 与宿主
-   都比对「包内 id = 登记 id」，一提交就红。该发行版与 tag 已于 2026-11-29 删除（两端都不再有
-   下载地址）。所以 `upstream/plugins/*.toml` 的 `[[versions]]` 仍注释着。
+   都比对「包内 id = 登记 id」，一提交就红。
 2. **发布者密钥已进索引**：`scripts/build-index.sh` 用 `MPSV_KEY_FILE` 生成 `market/index.json`，
    并把该索引托管到 HTTPS（Gitee Pages 或任意静态托管）。
 3. **仓库公开**：官方注册表只收开源插件；本仓为 Apache-2.0，`NOTICE` 已列 JSqlParser/ASM。
