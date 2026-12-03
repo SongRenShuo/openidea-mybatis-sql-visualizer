@@ -81,13 +81,29 @@ impl Clock {
 fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let mut clock = Clock::new();
     // Stage 1: the port (argument, then `capture.port`, then the default).
-    let setting = host::setting_number(bridge::PORT_SETTING).map(|value| value as i64);
-    let port = bridge::resolve_port(arg, setting)
-        .map_err(|error| CliError::new(error.key, error.detail))?;
+    let port = resolve_port(arg)?;
     clock.mark("settings");
     // Stage 2: the project handle.
     let project = common::project(ctx)?;
     clock.mark("project");
+    connect(&project, port, &mut clock)
+}
+
+/// The port, from the argument then `capture.port` then [`bridge::DEFAULT_PORT`].
+fn resolve_port(arg: Option<&str>) -> Result<u16, CliError> {
+    let setting = host::setting_number(bridge::PORT_SETTING).map(|value| value as i64);
+    bridge::resolve_port(arg, setting).map_err(|error| CliError::new(error.key, error.detail))
+}
+
+/// The chain after the port and the project handle: enhanced gate, first frame,
+/// subscription, probe, dial. **One** implementation, because
+/// [`auto_start_on_activate`] must start capture exactly the way the click does —
+/// a second copy is how the two drift apart.
+fn connect(
+    project: &openidea_plugin::Project,
+    port: u16,
+    clock: &mut Clock,
+) -> Result<String, CliError> {
     let url = bridge::capture_url(port);
     let mut out = String::new();
 
@@ -187,7 +203,7 @@ fn start(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         }
         bridge::Probe::Reachable => {}
     }
-    let dial = bridge::connect(&project, &url);
+    let dial = bridge::connect(project, &url);
     clock.mark("dial");
     match dial {
         Ok(socket) => {
@@ -297,6 +313,64 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
     common::emit(&out)?;
     let _ = crate::views::log_panel::push_state();
     Ok(None)
+}
+
+/// `log.autoCaptureOnStart`: the activation hook (lane W47).
+///
+/// Activation gets an [`openidea_plugin::Context`], not an [`Invocation`], so
+/// there is no project handle to hand the click's entry point;
+/// [`host::projects`] is the only way to one. From there the hook runs
+/// [`connect`] — the *same* chain `capture-start` runs — so "auto" and "click"
+/// cannot drift apart.
+///
+/// Every outcome is visible: the chain's own Output lines are emitted, and a
+/// failure it reports as an error is written to the Output tab **and** logged at
+/// WARN, because the complaint behind this lane was a switch that changed
+/// nothing and said nothing. Returns `true` only when capture actually started;
+/// off (the default) is silent, and that is the whole behaviour of "off".
+pub fn auto_start_on_activate() -> bool {
+    if !crate::settings::auto_capture_on_start() {
+        return false;
+    }
+    let mut clock = Clock::new();
+    let (project, port) = match (auto_project(), resolve_port(None)) {
+        (Ok(project), Ok(port)) => (project, port),
+        (Err(error), _) | (_, Err(error)) => return report_auto(&error),
+    };
+    clock.mark("settings");
+    match connect(&project, port, &mut clock) {
+        Ok(text) => {
+            let _ = common::emit(&text);
+            true
+        }
+        Err(error) => report_auto(&error),
+    }
+}
+
+/// The project an activation-time start belongs to.
+///
+/// The window's own project is not available here, so the first open project is
+/// used — the choice `views::workbench` already makes when it lists files. "No
+/// project open" is a failure with a reason, never a silent no-op.
+fn auto_project() -> Result<openidea_plugin::Project, CliError> {
+    host::projects()
+        .map_err(|error| CliError::new(common::KEY_NO_PROJECT, error.to_string()))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| CliError::new(common::KEY_NO_PROJECT, "no project is open in this window"))
+}
+
+/// Writes an activation-time failure where it can be read: the Output tab (the
+/// reason sits there for the first click to find) and one WARN line, since the
+/// host's own log keeps WARN and above. Returns `false`: nothing started.
+fn report_auto(error: &CliError) -> bool {
+    let line = format!(
+        "-- capture-start (auto): {} [{}]\n",
+        error.detail, error.key
+    );
+    let _ = common::emit(&line);
+    host::log(LogLevel::Warn, line.trim_end());
+    false
 }
 
 /// The localized "waiting for the target application" sentence.

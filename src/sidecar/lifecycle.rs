@@ -423,6 +423,9 @@ impl EngineProbe for HostProbe {
     }
 }
 
+/// The `engine.autoDownload` switch (default on).
+pub const AUTO_DOWNLOAD_SETTING: &str = "engine.autoDownload";
+
 /// Read the `engine.downloadUrl` setting (default empty ⇒ no download).
 fn download_url() -> Option<String> {
     host::setting_string("engine.downloadUrl")
@@ -431,9 +434,24 @@ fn download_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// The URL a fetch may use: [`download_url`], unless `engine.autoDownload` is
+/// off (lane W47).
+///
+/// Off has to reach the resolver as *no URL* rather than as a flag: the row's
+/// own text is "关闭后即使填了下载地址也不自动下载", and with no URL the
+/// resolver already answers [`DegradeReason::DownloadDisabled`], whose message
+/// says exactly that ("the engine jar is missing and automatic download is
+/// off"). One meaning, one code path.
+fn auto_download_url() -> Option<String> {
+    if !crate::settings::bool_setting(AUTO_DOWNLOAD_SETTING) {
+        return None;
+    }
+    download_url()
+}
+
 /// Resolve the engine jar for the running plugin (host-backed).
 pub fn resolve_engine_path(version: &str) -> Result<ResolvedEngine, DegradeReason> {
-    let url = download_url();
+    let url = auto_download_url();
     resolve_engine_path_with(&HostProbe, version, pinned_sha256_hex(), url.as_deref())
 }
 
@@ -891,6 +909,44 @@ mod tests {
             resolve_engine_path_with(&probe, "0.1.0", "aa", None),
             Err(DegradeReason::BinaryMissing)
         );
+    }
+
+    #[test]
+    fn the_auto_download_switch_gates_the_fetch_url() {
+        // `engine.autoDownload` (lane W47): the row's own text promises that a
+        // filled-in URL is not fetched while the switch is off. That promise
+        // reaches the resolver as "no URL", whose answer is already the
+        // `DownloadDisabled` degrade the user reads.
+        let host = MockHost::install();
+        host.set_setting("engine.downloadUrl", "https://x/e.jar");
+        assert_eq!(
+            auto_download_url().as_deref(),
+            Some("https://x/e.jar"),
+            "on by default, the declared default"
+        );
+        host.set_setting(AUTO_DOWNLOAD_SETTING, "false");
+        assert_eq!(
+            auto_download_url(),
+            None,
+            "off means the stored URL never reaches the resolver"
+        );
+        let probe = MapProbe {
+            dir: Some("/p".into()),
+            files: HashSet::new(),
+            download: Some(b"engine-bytes".to_vec()),
+        };
+        assert_eq!(
+            resolve_engine_path_with(&probe, "0.1.0", "aa", auto_download_url().as_deref()),
+            Err(DegradeReason::DownloadDisabled),
+            "no local jar and the fetch refused: plain-text mode, with the reason"
+        );
+        // Back on: the same probe and URL do fetch.
+        host.set_setting(AUTO_DOWNLOAD_SETTING, "true");
+        let expected = crate::sidecar::sha256_hex(b"engine-bytes");
+        let resolved =
+            resolve_engine_path_with(&probe, "0.1.0", &expected, auto_download_url().as_deref())
+                .expect("the download succeeds once the switch is on");
+        assert_eq!(resolved.source, EnginePathSource::Downloaded);
     }
 
     // ---- host-backed start degrades cleanly in the mock (no jar, no url) ----

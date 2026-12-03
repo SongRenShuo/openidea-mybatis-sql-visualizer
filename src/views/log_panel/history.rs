@@ -27,7 +27,12 @@ use super::{
 // project, so every key is prefixed with a hash of the project root — the
 // reference keeps one history directory per project.
 const HISTORY_BASE: &str = "history";
-/// Keep at most this many history files (the oldest are dropped).
+/// The storage budget: at most this many history files (the oldest are dropped).
+///
+/// `log.autoSaveMaxFiles` chooses the retention **inside** this budget — the
+/// settings page and the manifest's `storage` reason both promise "at most 10
+/// files", so a stored 30 (the row's default) means "no tighter than the
+/// budget", not "raise it".
 const HISTORY_MAX_FILES: usize = 10;
 /// A snapshot larger than this is not stored; the panel keeps working.
 const HISTORY_MAX_BYTES: usize = 512 * 1024;
@@ -193,15 +198,22 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
 /// Saves the current buffer as a history file (the reference's auto-saver).
 ///
 /// The snapshot is stored in plugin storage under this project's key prefix,
-/// deduped by a content hash, and pruned to [`HISTORY_MAX_FILES`]. Called after
-/// `capture-open-log` and whenever the history tab is listed, so a session is
-/// not lost when the panel closes.
+/// deduped by a content hash, and pruned to the retention limit below. Called
+/// after `capture-open-log` and whenever the history tab is listed, so a session
+/// is not lost when the panel closes.
 pub fn history_capture(ctx: &Invocation, name: &str) {
     set_history_scope(ctx);
     let _ = save_history(Some(name));
 }
 
 fn save_history(source_name: Option<&str>) -> Option<String> {
+    // `log.autoSaveEnabled` (lane W47): off means nothing is written. This is the
+    // one choke point every auto-save goes through (`capture-open-log`, listing
+    // the tab, refreshing it), so one gate covers all three — the switch used to
+    // be absent here and the three paths saved regardless.
+    if !crate::settings::auto_save_enabled() {
+        return None;
+    }
     let (text, count) = {
         let mut state = store();
         ensure_parsed(&mut state);
@@ -233,10 +245,11 @@ fn save_history(source_name: Option<&str>) -> Option<String> {
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(0)
         + 1;
-    let stamp = format_stamp(now_ms() as i64);
+    let now = now_ms() as i64;
+    let stamp = format_stamp(now);
     let name = match source_name {
         Some(name) if !name.trim().is_empty() => format!("{}.log", name.trim()),
-        _ => format!("sql-log-{stamp}.log"),
+        _ => auto_save_name(now),
     };
     let snapshot = HistorySnapshot {
         name,
@@ -259,12 +272,85 @@ fn save_history(source_name: Option<&str>) -> Option<String> {
 
 fn prune_history() {
     let prefix = history_prefix();
+    let keep = retention_limit();
     let mut keys = host::storage::keys(&prefix).unwrap_or_default();
     keys.sort();
-    while keys.len() > HISTORY_MAX_FILES {
+    while keys.len() > keep {
         let oldest = keys.remove(0);
         host::storage::delete(&oldest).ok();
     }
+}
+
+/// `log.autoSaveMaxFiles` inside the [`HISTORY_MAX_FILES`] budget.
+///
+/// The stored number is honoured downwards and folded into the budget upwards:
+/// a snapshot is up to 512 KB, and the manifest tells the user "at most 10
+/// files". A blank/0/negative row keeps one file — "save history but keep
+/// nothing" is not a state the tab can show.
+fn retention_limit() -> usize {
+    (crate::settings::auto_save_max_files() as usize).clamp(1, HISTORY_MAX_FILES)
+}
+
+/// The snapshot's name for an auto-saved buffer: `log.autoSaveFileNamePattern`
+/// with its `$…$` date tokens expanded, or the built-in name when the row is
+/// blank or expands to nothing.
+fn auto_save_name(ms: i64) -> String {
+    let expanded = expand_name_pattern(&crate::settings::auto_save_file_name_pattern(), ms);
+    if expanded.is_empty() {
+        format!("sql-log-{}.log", format_stamp(ms))
+    } else {
+        expanded
+    }
+}
+
+/// Expands the pattern's `$…$` groups: `$yyyy-MM-dd$` → `2026-12-03`,
+/// `$yyyyMMdd-HHmmss$` → `20261203-171000`.
+///
+/// Tokens are `yyyy`, `MM`, `dd`, `HH`, `mm` and `ss`; anything else inside a
+/// `$…$` group is left as the user wrote it, and an unclosed `$` is kept verbatim
+/// rather than swallowing the rest of the name. The result is a **name**, not a
+/// path: separators and control characters become `-`, because the snapshot
+/// lives in plugin storage, not in a directory.
+fn expand_name_pattern(pattern: &str, ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let mut out = String::new();
+    let mut rest = pattern;
+    while let Some(start) = rest.find('$') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('$') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let token = &after[..end];
+        out.push_str(
+            &token
+                .replace("yyyy", &format!("{year:04}"))
+                .replace("MM", &format!("{month:02}"))
+                .replace("dd", &format!("{day:02}"))
+                .replace("HH", &format!("{hour:02}"))
+                .replace("mm", &format!("{minute:02}"))
+                .replace("ss", &format!("{second:02}")),
+        );
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn text_hash(text: &str) -> u64 {
@@ -642,9 +728,26 @@ mod tests {
         MIXED_LOG, handle_panel_message, state_of, test_host,
     };
 
+    /// `log.autoSaveEnabled` is off by default (lane W47): the tests below are
+    /// about the tab's behaviour, so they switch the auto-saver on first.
+    fn auto_save_on(host: &openidea_plugin::mock::MockHost) {
+        host.set_setting("log.autoSaveEnabled", "true");
+    }
+
+    /// The `history.files` names the page is showing.
+    fn listed_names(host: &openidea_plugin::mock::MockHost) -> Vec<String> {
+        state_of(host)["tabs"]["history"]["files"]
+            .as_array()
+            .expect("the files level")
+            .iter()
+            .filter_map(|file| file["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
     #[test]
     fn history_lists_saved_files_then_statements_and_filters_both_levels() {
         let (host, _guard) = test_host();
+        auto_save_on(&host);
         set_log_text(MIXED_LOG);
 
         // Listing saves the buffer and shows the file level.
@@ -654,10 +757,13 @@ mod tests {
         let files = tab["files"].as_array().unwrap();
         assert_eq!(files.len(), 1, "{tab}");
         assert_eq!(files[0]["count"], json!(3), "three parsed statements");
+        // Where the name comes from is the Auto save page's business
+        // (`auto_save_file_name_pattern_names_the_snapshot`); here it only has
+        // to exist.
         assert!(
             files[0]["name"]
                 .as_str()
-                .is_some_and(|name| name.ends_with(".log"))
+                .is_some_and(|name| !name.is_empty())
         );
         let id = files[0]["id"].as_str().unwrap().to_string();
 
@@ -703,6 +809,7 @@ mod tests {
     #[test]
     fn history_saves_each_buffer_once_and_filters_file_names() {
         let (host, _guard) = test_host();
+        auto_save_on(&host);
         set_log_text(MIXED_LOG);
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
         assert_eq!(
@@ -737,6 +844,7 @@ mod tests {
     #[test]
     fn history_actions_open_preview_copy_and_toggle_quick_preview() {
         let (host, _guard) = test_host();
+        auto_save_on(&host);
         // The reference's history double-click opens `SqlPreviewDialog`, not
         // the preview tab; the tab stays independent.
         set_log_text(MIXED_LOG);
@@ -793,5 +901,156 @@ mod tests {
         let tab = state_of(&host)["tabs"]["history"].clone();
         assert_eq!(tab["preview"], false);
         assert_eq!(tab["previewLine"], Value::Null);
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane W47: the Auto save rows
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn auto_save_switch_decides_whether_a_snapshot_is_written() {
+        // Off is the default the SQL Log page declares. Before lane W47 listing
+        // the tab saved no matter what the row said, which is why turning it off
+        // changed nothing observable.
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        assert!(
+            listed_names(&host).is_empty(),
+            "off writes nothing: {:?}",
+            listed_names(&host)
+        );
+        assert_eq!(state_of(&host)["tabs"]["history"]["total"], json!(0));
+
+        // On: the same listing now leaves one snapshot behind.
+        auto_save_on(&host);
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        assert_eq!(
+            listed_names(&host).len(),
+            1,
+            "on saves the buffer: {:?}",
+            listed_names(&host)
+        );
+
+        // And back off: refreshing the tab does not add a second file, even
+        // though the buffer changed (the gate sits in front of every save).
+        host.set_setting("log.autoSaveEnabled", "false");
+        set_log_text("Preparing: SELECT 1 FROM dual\nParameters: \n");
+        handle_panel_message(&host, "{\"op\":\"history-refresh\"}").unwrap();
+        assert_eq!(
+            listed_names(&host).len(),
+            1,
+            "off again, so the new buffer is not saved: {:?}",
+            listed_names(&host)
+        );
+    }
+
+    #[test]
+    fn auto_save_max_files_trims_the_history_list() {
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        // One snapshot per distinct buffer; three buffers, retention 2.
+        for sql in [
+            "SELECT 1 FROM dual",
+            "SELECT 2 FROM dual",
+            "SELECT 3 FROM dual",
+        ] {
+            set_log_text(&format!("Preparing: {sql}\nParameters: \n"));
+            handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        }
+        assert_eq!(listed_names(&host).len(), 3, "below the default retention");
+        host.set_setting("log.autoSaveMaxFiles", "2");
+        set_log_text("Preparing: SELECT 4 FROM dual\nParameters: \n");
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        assert_eq!(
+            listed_names(&host).len(),
+            2,
+            "the row decides how many are kept"
+        );
+        // 0 keeps one: a tab that can show nothing is not a state the page has.
+        host.set_setting("log.autoSaveMaxFiles", "0");
+        set_log_text("Preparing: SELECT 5 FROM dual\nParameters: \n");
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        assert_eq!(retention_limit(), 1);
+        assert_eq!(listed_names(&host).len(), 1);
+    }
+
+    #[test]
+    fn auto_save_file_name_pattern_names_the_snapshot() {
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        set_log_text(MIXED_LOG);
+        // The declared default, with its `$yyyy-MM-dd$` token expanded.
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        let names = listed_names(&host);
+        assert_eq!(names.len(), 1, "{names:?}");
+        let name = &names[0];
+        assert!(
+            name.starts_with("sql-history-") && name.ends_with(".sql"),
+            "the default pattern's shape: {name}"
+        );
+        assert!(
+            name.trim_start_matches("sql-history-")
+                .trim_end_matches(".sql")
+                .split('-')
+                .all(|part| part.len() == 2 || part.len() == 4),
+            "the date tokens were expanded: {name}"
+        );
+
+        // A different pattern names the next snapshot differently. String
+        // settings are stored as JSON (quotes included), and the pattern is
+        // assembled from pieces so its `$…$` tokens stay readable here.
+        let custom = ["snap-", "$", "yyyy", "$", "-", "$", "MM", "$", ".log"].concat();
+        host.set_setting("log.autoSaveFileNamePattern", &format!("\"{custom}\""));
+        set_log_text("Preparing: SELECT 7 FROM dual\nParameters: \n");
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        let names = listed_names(&host);
+        let newest = names.first().expect("the new snapshot");
+        assert!(
+            newest.starts_with("snap-") && newest.ends_with(".log"),
+            "the row's own pattern: {newest} (all: {names:?})"
+        );
+        assert_eq!(
+            newest
+                .trim_start_matches("snap-")
+                .trim_end_matches(".log")
+                .len(),
+            7,
+            "yyyy-MM is 7 characters: {newest}"
+        );
+
+        // A blank pattern is not a nameless snapshot: the built-in name returns.
+        host.set_setting("log.autoSaveFileNamePattern", "\"\"");
+        set_log_text("Preparing: SELECT 8 FROM dual\nParameters: \n");
+        handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
+        assert!(
+            listed_names(&host)
+                .iter()
+                .any(|name| name.starts_with("sql-log-")),
+            "{:?}",
+            listed_names(&host)
+        );
+    }
+
+    #[test]
+    fn the_name_pattern_expands_date_tokens_and_stays_a_file_name() {
+        // 2024-05-06 07:08:09 UTC, a stamp whose parts are all distinct so a
+        // swapped token shows up as a wrong digit.
+        let ms = 1_714_979_289_000;
+        let parts = |pattern: &str| expand_name_pattern(pattern, ms);
+        assert_eq!(
+            parts("sql-history-$yyyy-MM-dd$.sql"),
+            "sql-history-2024-05-06.sql"
+        );
+        assert_eq!(parts("$yyyyMMdd-HHmmss$.log"), "20240506-070809.log");
+        assert_eq!(parts("plain.sql"), "plain.sql", "no token, no change");
+        assert_eq!(parts("a$b$c"), "abc", "an unknown token stays as written");
+        assert_eq!(parts("tail$"), "tail$", "an unclosed `$` is not swallowed");
+        assert_eq!(
+            parts("$yyyy$/$MM$/x.sql"),
+            "2024-05-x.sql",
+            "the name is not a path: separators become `-`"
+        );
+        assert_eq!(parts(""), "");
     }
 }

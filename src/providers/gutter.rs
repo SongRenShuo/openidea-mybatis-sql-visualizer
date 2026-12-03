@@ -1255,9 +1255,14 @@ public class WrapperFullCoverageServiceImpl {
     fn providers_gutter_timing_writes_nothing_when_the_switch_is_off() {
         // The switch is off by default: the disabled path must not call
         // `host::log` at all, so no `[mpsv-timing]` line appears.
+        //
+        // Version 2, not 1: the memo key is `(path, version, len)` and the
+        // "miss then hit" test below uses 1. Sharing the key made the two tests
+        // race — whichever ran second saw `memo=hit` on its first call and the
+        // lane's gate failed intermittently (also on the pre-lane tree).
         let host = openidea_plugin::mock::MockHost::install();
         let mut main = crate::Main;
-        let actions = main.gutter_actions(&timing_doc(1));
+        let actions = main.gutter_actions(&timing_doc(2));
         assert!(!actions.is_empty(), "the fixture produces icons");
         assert!(
             host.logs()
