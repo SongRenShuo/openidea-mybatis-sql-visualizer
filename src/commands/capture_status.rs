@@ -37,6 +37,11 @@ fn status_text(stats: &bridge::Stats) -> String {
             "-- url: {}",
             stats.url.as_deref().unwrap_or("(unknown)")
         );
+        // P17: the process actually attached. An agent whose hello carries no
+        // pid prints no line at all — never `-- pid: -`.
+        if let Some(pid) = stats.agent_pid {
+            let _ = writeln!(out, "-- pid: {pid}");
+        }
         let _ = writeln!(
             out,
             "-- frames: {} (events {}), bad: {}, dropped: {}, queued: {}",
@@ -103,5 +108,28 @@ mod tests {
         assert!(text.contains(&format!("socket {socket}")), "{text}");
         assert!(text.contains("frames: 0"), "{text}");
         assert!(text.contains("last error: none"), "{text}");
+        // No hello yet: no pid line at all, not `-- pid: -`.
+        assert!(!text.contains("-- pid:"), "{text}");
+    }
+
+    /// P17: the pid the agent announced in its hello is the one diagnostic the
+    /// panel could not state — "connected" alone cannot tell which JVM is on the
+    /// port.
+    #[test]
+    fn commands_capture_status_names_the_attached_agent_pid() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let _guard = test_guard();
+        let project = host.invocation().project().expect("project");
+        let socket = bridge::connect(&project, "wss://127.0.0.1:17891/mpsv").expect("connect");
+        let hello =
+            crate::capture::ws::encode_envelope(crate::capture::ws::CMD_HELLO, "{\"pid\":4321}");
+        host.push_websocket_message(socket, hello.as_bytes())
+            .expect("push the hello frame");
+        bridge::poll(1_000).expect("poll");
+
+        run(&host.invocation(), None).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains("-- pid: 4321"), "{text}");
     }
 }

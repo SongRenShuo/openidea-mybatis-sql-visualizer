@@ -298,6 +298,10 @@ struct Session {
     last_error: Option<String>,
     /// The agent's newest self-report (heartbeat body); `None` until one arrives.
     health: Option<crate::capture::ws::AgentHealth>,
+    /// The pid the socket's `HELLO` announced; `None` until one arrives, when
+    /// that hello carried no pid, and once the socket closed. Identity, not
+    /// counters — which is why it is not part of `health`.
+    agent_pid: Option<u32>,
     refresh: RefreshState,
 }
 
@@ -331,6 +335,9 @@ pub struct Stats {
     pub dropped: u64,
     pub queued: usize,
     pub last_error: Option<String>,
+    /// The pid the agent announced in its `HELLO`; `None` when no session is
+    /// open, it closed, or that agent's hello carried no pid.
+    pub agent_pid: Option<u32>,
 }
 
 impl Stats {
@@ -346,6 +353,7 @@ impl Stats {
             dropped: session.consumer.rejected(),
             queued: session.consumer.queued(),
             last_error: session.last_error.clone(),
+            agent_pid: session.agent_pid,
         }
     }
 }
@@ -371,6 +379,9 @@ pub struct PollReport {
     pub refresh: bool,
     /// The agent's newest self-report, when a heartbeat came in this batch.
     pub health: Option<crate::capture::ws::AgentHealth>,
+    /// The pid the session's `HELLO` announced, as of this poll (`None` before
+    /// one arrives and once the socket closed).
+    pub agent_pid: Option<u32>,
 }
 
 impl Stats {
@@ -414,6 +425,9 @@ pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
         bad_frames: 0,
         last_error: None,
         health: None,
+        // A new socket is a new agent process: the previous session's pid must
+        // never be inherited by a reconnect.
+        agent_pid: None,
         refresh: RefreshState::new(refresh_policy()),
         consumer,
     };
@@ -617,6 +631,9 @@ pub fn disconnect() -> Result<Stats, BridgeError> {
         stats.last_error = session.last_error.clone();
     }
     stats.connected = false;
+    // The session is gone, so no process is attached to name any more.
+    session.agent_pid = None;
+    stats.agent_pid = None;
     Ok(stats)
 }
 
@@ -675,9 +692,15 @@ fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, Bri
         Ok(outcome) => outcome,
         Err(error) => {
             session.last_error = Some(error.to_string());
+            // A failed drain means the socket is gone: the pid it announced
+            // must not survive into the next session's display.
+            session.agent_pid = None;
             return Err(BridgeError::Ws(error));
         }
     };
+    // The consumer already forgets the pid once the socket closes, so this copy
+    // clears with it instead of keeping the last value it saw.
+    session.agent_pid = outcome.agent_pid;
 
     let bad_delta = outcome.bad_frames.saturating_sub(session.bad_frames);
     session.bad_frames = outcome.bad_frames;
@@ -720,6 +743,7 @@ fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, Bri
         appended: text.len(),
         refresh,
         health,
+        agent_pid: session.agent_pid,
     })
 }
 
@@ -738,6 +762,16 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
 /// reported, which is different from an agent that reports zero woven classes.
 pub fn agent_health() -> Option<crate::capture::ws::AgentHealth> {
     slot().as_ref().and_then(|session| session.health)
+}
+
+/// The pid the attached agent announced in its `HELLO`, if any.
+///
+/// `None` when no session is open, when it closed, or when the hello carried no
+/// pid (an older agent): the panel then states no pid at all rather than
+/// inventing a placeholder. Read it for display only — the pid is identity, not
+/// a liveness check.
+pub fn agent_pid() -> Option<u32> {
+    slot().as_ref().and_then(|session| session.agent_pid)
 }
 
 /// `websocket-ready` handler; never panics and never blocks. A stale event
@@ -1268,6 +1302,81 @@ mod tests {
         assert!(report.closed);
         assert!(!Stats::current().connected);
         assert!(Stats::current().last_error.is_some());
+    }
+
+    // -- agent pid (P17) ---------------------------------------------------
+
+    /// The hello the agent sends on attach, in the exact envelope shape.
+    fn hello_frame(pid: u32) -> Vec<u8> {
+        crate::capture::ws::encode_envelope(
+            crate::capture::ws::CMD_HELLO,
+            &format!("{{\"pid\":{pid}}}"),
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn the_hello_pid_reaches_the_stats_and_dies_with_the_session() {
+        let host = install();
+        let _guard = guard();
+        let socket = connect(&project(&host), &test_url(17896)).expect("connect");
+        // Before the hello there is no pid to show — and no placeholder either.
+        assert_eq!(agent_pid(), None);
+        assert_eq!(Stats::current().agent_pid, None);
+
+        host.push_websocket_message(socket, &hello_frame(4242))
+            .unwrap();
+        let report = poll_inner(1_000, &mut |_| {}).expect("poll");
+        assert_eq!(report.agent_pid, Some(4242));
+        assert_eq!(agent_pid(), Some(4242));
+        assert_eq!(Stats::current().agent_pid, Some(4242));
+
+        // A pid belongs to one socket: stopping capture drops it, and the stats
+        // `capture-stop` prints do not claim a process is still attached.
+        let closed = disconnect().expect("disconnect");
+        assert_eq!(closed.agent_pid, None);
+        assert_eq!(agent_pid(), None);
+        assert_eq!(Stats::current().agent_pid, None);
+    }
+
+    #[test]
+    fn a_reconnect_starts_without_the_previous_pid() {
+        let host = install();
+        let _guard = guard();
+        let first = connect(&project(&host), &test_url(17897)).expect("connect");
+        host.push_websocket_message(first, &hello_frame(111))
+            .unwrap();
+        poll_inner(1_000, &mut |_| {}).expect("poll");
+        assert_eq!(agent_pid(), Some(111));
+        disconnect().expect("disconnect");
+
+        // The second session has not said hello yet: the old pid must not leak
+        // into it, or the panel would name a process that is already gone.
+        let second = connect(&project(&host), &test_url(17898)).expect("connect");
+        assert_eq!(agent_pid(), None);
+        host.push_websocket_message(second, &hello_frame(222))
+            .unwrap();
+        let report = poll_inner(1_100, &mut |_| {}).expect("poll");
+        assert_eq!(report.agent_pid, Some(222));
+        assert_eq!(agent_pid(), Some(222));
+    }
+
+    #[test]
+    fn a_hello_without_a_pid_leaves_the_status_silent() {
+        let host = install();
+        let _guard = guard();
+        let socket = connect(&project(&host), &test_url(17899)).expect("connect");
+        // An older agent's hello: a body with nothing usable in it.
+        let frame = crate::capture::ws::encode_envelope(crate::capture::ws::CMD_HELLO, "{}");
+        host.push_websocket_message(socket, frame.as_bytes())
+            .unwrap();
+        let report = poll_inner(1_000, &mut |_| {}).expect("poll");
+        assert_eq!(report.agent_pid, None);
+        assert_eq!(agent_pid(), None);
+        // Still a control frame, not a bad one: the frame count includes it.
+        assert_eq!(report.controls, 1);
+        assert_eq!(report.bad_frames, 0);
+        assert_eq!(Stats::current().frames, 1);
     }
 
     // -- throttle state machine -------------------------------------------

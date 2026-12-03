@@ -2267,6 +2267,12 @@
           right = L.followOff || '';
         } else if (s.agent_connected) {
           right = (L.statusAgentEventsPrefix || '') + ' ' + (s.agent_events || 0);
+          // P17: the pid the agent announced in its HELLO, so the bar names the
+          // process actually attached. Numbers only — the value is coerced, so
+          // nothing from the wire can be read as markup. No pid (an older agent,
+          // or no hello yet) adds nothing: no `pid -` placeholder.
+          var agentPid = Number(s.agent_pid);
+          if (agentPid > 0) { right += ' · pid ' + agentPid; }
         } else {
           right = L.statusAgentOff || '';
         }

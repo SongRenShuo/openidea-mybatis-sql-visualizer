@@ -15,7 +15,10 @@
 //!   "duration_ms":…,"source":…,"error":…}` is accepted too, for producers that
 //!   emit the projection directly;
 //! - control frames (`cmd` 2 heartbeat, 4 hello, 5 config ack) carry no SQL and
-//!   are reported as controls, never as events.
+//!   are reported as controls, never as events. Two of them say something about
+//!   the agent itself, so their bodies are read: the heartbeat's counters
+//!   ([`AgentHealth`]) and the hello's pid (identity — which process on this
+//!   machine is actually attached).
 //!
 //! Bounds (all explicit, never "pretend it was sent"):
 //!
@@ -191,7 +194,19 @@ pub struct CaptureEvent {
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameDecode {
     Event(CaptureEvent),
-    /// A non-event frame (`cmd` heartbeat/hello/config ack). Not a SQL event.
+    /// The agent's `HELLO`: identity, not counters.
+    ///
+    /// The body is read for the pid so the panel can name the process actually
+    /// attached (the reference plugin shows it, and without it "enhanced
+    /// capture is on" cannot be told from "a different JVM is on that port").
+    /// `pid` stays `None` when the body carries no usable number — an older
+    /// agent, a foreign producer, or a value that is not a `u32` — and the
+    /// frame is still a control frame, never [`FrameDecode::Bad`]: a missing
+    /// pid is not a malformed frame.
+    Hello {
+        pid: Option<u32>,
+    },
+    /// A non-event frame (`cmd` heartbeat/config ack). Not a SQL event.
     Control {
         cmd: i64,
     },
@@ -296,6 +311,11 @@ pub fn decode_frame(frame: &str) -> FrameDecode {
         }
     };
     if let Some(cmd) = object.get("cmd").and_then(Value::as_i64) {
+        if cmd == CMD_HELLO {
+            return FrameDecode::Hello {
+                pid: hello_pid(object.get("body")),
+            };
+        }
         if cmd != CMD_EVENT {
             return FrameDecode::Control { cmd };
         }
@@ -308,6 +328,30 @@ pub fn decode_frame(frame: &str) -> FrameDecode {
         };
     }
     decode_canonical(&value)
+}
+
+/// The pid out of a `HELLO` body, in either shape the wire allows.
+///
+/// The envelope embeds the body as a JSON **string** (`{"cmd":4,"body":
+/// "{\"pid\":1234}"}`), but a producer that emits the projection directly may
+/// put the object itself in `body`. Both are read; anything else — a missing
+/// body, a body that is not JSON, a body that is not an object, a `pid` that is
+/// not a non-negative integer fitting `u32` — is `None`. Nothing here fails the
+/// frame: an older agent's hello simply carries no pid.
+fn hello_pid(body: Option<&Value>) -> Option<u32> {
+    let body = body?;
+    let parsed;
+    let object = match body {
+        Value::String(text) => {
+            parsed = serde_json::from_str::<Value>(text).ok()?;
+            parsed.as_object()?
+        }
+        other => other.as_object()?,
+    };
+    // `as_u64` rejects negatives, fractions and strings; `try_from` rejects
+    // anything above `u32::MAX` (a pid is a 32-bit value on every platform we
+    // run on, and a larger number is not one).
+    u32::try_from(object.get("pid")?.as_u64()?).ok()
 }
 
 /// Builds the agent envelope `{"cmd":…,"body":…}` used for control frames the
@@ -760,6 +804,10 @@ pub struct PollOutcome {
     pub closed: bool,
     /// The newest `HEARTBEAT` body in this batch, when the agent sent one.
     pub health: Option<AgentHealth>,
+    /// The pid this socket announced in its `HELLO`, as of the end of this
+    /// poll: `None` before one arrives, when it carried no pid, and once the
+    /// socket is closed (a pid names one process on one socket).
+    pub agent_pid: Option<u32>,
 }
 
 /// Thin wrapper over one `host::WebSocket` plus the pure policy above.
@@ -769,6 +817,11 @@ pub struct WsConsumer {
     queue: FrameQueue,
     bad_frames: u64,
     closed: bool,
+    /// The pid the current socket announced in its `HELLO`; `None` until one
+    /// arrives, when it carried no pid, and after the socket closed. One socket
+    /// is one agent process, so a reconnect (a new `WsConsumer`) starts empty
+    /// and cannot inherit the previous session's pid.
+    agent_pid: Option<u32>,
     /// Frames traced to the IDE log so far. The host forwards inbound frames to
     /// plugins only as **binary** messages (`crates/ide-host/src/plugins/
     /// websocket.rs`: `Message::Text` falls through to `_ => {}`), so a peer
@@ -797,6 +850,7 @@ impl WsConsumer {
             queue: FrameQueue::new(),
             bad_frames: 0,
             closed: false,
+            agent_pid: None,
             traced: 0,
         })
     }
@@ -824,6 +878,10 @@ impl WsConsumer {
         }
         let label = match decoded {
             FrameDecode::Event(_) => "event".to_owned(),
+            FrameDecode::Hello { pid } => match pid {
+                Some(pid) => format!("hello (pid {pid})"),
+                None => "hello (no pid)".to_owned(),
+            },
             FrameDecode::Control { cmd } => format!("cmd {cmd}"),
             FrameDecode::Bad { reason } => format!("bad: {reason}"),
         };
@@ -859,6 +917,9 @@ impl WsConsumer {
                     // connection is gone. Keeping the session "open" would leave
                     // the panel's tick polling a dead socket twice a second.
                     self.closed = true;
+                    // The pid belonged to that socket: forget it here so a
+                    // reader cannot name a process that is no longer attached.
+                    self.agent_pid = None;
                     return Err(WsError::from(error));
                 }
             };
@@ -868,6 +929,9 @@ impl WsConsumer {
             }
             if batch.closed {
                 self.closed = true;
+                // Same reason as the drain error above: a closed socket has no
+                // attached process to name.
+                self.agent_pid = None;
                 break;
             }
             if !full || self.queue.len() >= MAX_QUEUED_FRAMES {
@@ -887,6 +951,15 @@ impl WsConsumer {
                     self.trace_frame(&decoded, frame.len());
                     match decoded {
                         FrameDecode::Event(event) => outcome.events.push(event),
+                        FrameDecode::Hello { pid } => {
+                            // The latest hello on this socket wins: a `None`
+                            // here is an honest "this agent does not say", not
+                            // a reason to keep an older number alive.
+                            self.agent_pid = pid;
+                            // Still a control frame: the counters that count
+                            // frames must not lose it.
+                            outcome.controls.push(CMD_HELLO);
+                        }
                         FrameDecode::Control { cmd } => {
                             // The heartbeat carries the agent's own counters, which is
                             // the only way to tell "hooks never fired" from "the
@@ -921,6 +994,7 @@ impl WsConsumer {
         outcome.rejected = self.queue.rejected();
         outcome.queued = self.queue.len();
         outcome.closed = self.closed;
+        outcome.agent_pid = self.agent_pid();
         Ok(outcome)
     }
 
@@ -943,11 +1017,21 @@ impl WsConsumer {
 
     pub fn close(&mut self) -> Result<(), WsError> {
         self.closed = true;
+        self.agent_pid = None;
         self.socket.close().map_err(WsError::from)
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    /// The pid this socket announced in its `HELLO`.
+    ///
+    /// `None` before one arrives, when the hello carried no usable pid, and
+    /// once the socket is closed — a pid names one process on one socket, so a
+    /// closed socket must never keep showing the last one it saw.
+    pub fn agent_pid(&self) -> Option<u32> {
+        if self.closed { None } else { self.agent_pid }
     }
 
     pub fn queued(&self) -> usize {
@@ -1031,16 +1115,69 @@ mod tests {
             FrameDecode::Control { cmd: CMD_HEARTBEAT }
         );
         assert_eq!(
-            decode_frame(&json!({"cmd": CMD_HELLO, "body": "{\"pid\":1}"}).to_string()),
-            FrameDecode::Control { cmd: CMD_HELLO }
-        );
-        assert_eq!(
             decode_frame(
                 &json!({"cmd": CMD_CONFIG_ACK, "body": "{\"disabled\":false}"}).to_string()
             ),
             FrameDecode::Control {
                 cmd: CMD_CONFIG_ACK
             }
+        );
+    }
+
+    /// The hello is the one frame that says *which process* is attached, so its
+    /// body is read instead of dropped. The envelope carries the body as a JSON
+    /// string; a producer that emits the projection directly may send the
+    /// object itself.
+    #[test]
+    fn the_hello_pid_is_read_from_both_body_shapes() {
+        assert_eq!(
+            decode_frame(&json!({"cmd": CMD_HELLO, "body": "{\"pid\":1}"}).to_string()),
+            FrameDecode::Hello { pid: Some(1) }
+        );
+        assert_eq!(
+            decode_frame(&json!({"cmd": CMD_HELLO, "body": {"pid": 4242}}).to_string()),
+            FrameDecode::Hello { pid: Some(4242) }
+        );
+        // A real pid from a real agent envelope round-trips through the same
+        // encoder the plugin uses for CONFIG.
+        assert_eq!(
+            decode_frame(&encode_envelope(CMD_HELLO, "{\"pid\":65535}")),
+            FrameDecode::Hello { pid: Some(65535) }
+        );
+    }
+
+    /// A hello without a usable pid is still a hello: an older agent, a foreign
+    /// producer and a malformed value must not be counted as a bad frame, or the
+    /// panel would report a healthy socket as a broken one.
+    #[test]
+    fn a_hello_without_a_usable_pid_is_not_a_bad_frame() {
+        for body in [
+            json!({}),
+            json!("{}"),
+            json!("not json"),
+            json!({"pid": -1}),
+            json!({"pid": "1234"}),
+            json!({"pid": 1.5}),
+            // 2^32: a number, but not a pid on any platform we run on.
+            json!({"pid": 4_294_967_296u64}),
+            json!([1, 2]),
+        ] {
+            let frame = json!({"cmd": CMD_HELLO, "body": body}).to_string();
+            assert_eq!(
+                decode_frame(&frame),
+                FrameDecode::Hello { pid: None },
+                "body {frame}"
+            );
+        }
+        // No body at all, and a hello whose pid sits outside the body.
+        assert_eq!(
+            decode_frame(&json!({"cmd": CMD_HELLO}).to_string()),
+            FrameDecode::Hello { pid: None }
+        );
+        assert_eq!(
+            decode_frame(&json!({"cmd": CMD_HELLO, "pid": 7}).to_string()),
+            FrameDecode::Hello { pid: None },
+            "the pid is read from the body, the way the agent writes it"
         );
     }
 

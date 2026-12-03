@@ -438,6 +438,14 @@ fn build_state() -> Value {
             "console_lines": console_lines,
             "agent_connected": stats.connected,
             "agent_events": stats.events,
+            // P17: the pid the agent announced in its `HELLO`. `null` before one
+            // arrives (and for an agent whose hello carries no pid), so the page
+            // states no pid instead of a placeholder. Identity only — the
+            // heartbeat counters below stay the diagnosis.
+            "agent_pid": match stats.agent_pid {
+                Some(pid) => json!(pid),
+                None => Value::Null,
+            },
             "paused": paused,
             "follow": follow,
             // Non-null while a refused capture start waits for the target
@@ -3123,6 +3131,48 @@ mod tests {
             plugin.render("no-such-view", None, &host.invocation()),
             Err(Error::NotFound(_))
         ));
+    }
+
+    // P17: the status carries the pid the agent announced in its hello, so the
+    // bar can name the process actually attached. `agent_health` keeps its own
+    // heartbeat meaning: a hello is identity, not counters.
+    #[test]
+    fn the_status_carries_the_agent_pid_without_touching_the_health() {
+        let (host, _guard) = test_host();
+        // A dial needs the loopback network capability, which the panel's own
+        // tests never ask for.
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["agent_pid"],
+            Value::Null,
+            "no session, no pid — and no placeholder"
+        );
+
+        let project = host.invocation().project().expect("project");
+        let socket = crate::capture::bridge::connect(&project, "wss://127.0.0.1:17900/mpsv")
+            .expect("connect");
+        let hello =
+            crate::capture::ws::encode_envelope(crate::capture::ws::CMD_HELLO, "{\"pid\":4321}");
+        host.push_websocket_message(socket, hello.as_bytes())
+            .expect("push the hello frame");
+        crate::capture::bridge::poll(1_000).expect("poll");
+
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["status"]["agent_pid"], json!(4321));
+        assert_eq!(state["status"]["agent_connected"], json!(true));
+        assert_eq!(
+            state["status"]["agent_health"],
+            Value::Null,
+            "a hello must not be read as a heartbeat"
+        );
+
+        // The page appends the pid only while connected and only as a number;
+        // without one it adds nothing at all.
+        assert!(PAGE.contains("var agentPid = Number(s.agent_pid);"));
+        assert!(PAGE.contains("if (agentPid > 0) { right += ' · pid ' + agentPid; }"));
     }
 
     // Lane W10 / B-14: the diagnosis segment. An empty list with a live socket
