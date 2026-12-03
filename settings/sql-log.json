@@ -28,49 +28,6 @@
       "default": false,
       "description": "打开后插件激活时按 capture-start 的同一条链路自动开始捕获；连不上 agent 时把原因写进 Output 与宿主日志。关闭（默认）时保持不动。"
     },
-    "log.autoOpenOnCapture": {
-      "type": "boolean",
-      "title": "发现 SQL 时自动打开日志窗口",
-      "group": "MyBatis core",
-      "default": true,
-      "description": "本版未实现自动展开工具窗：面板不会因捕获到 SQL 而自己弹出或置前，改动不生效。"
-    },
-    "log.autoOpenYield": {
-      "type": "boolean",
-      "title": "自动展开时让位给正在使用的面板",
-      "group": "MyBatis core",
-      "default": true,
-      "description": "本版未实现自动展开，因此也没有让位逻辑；改动不生效。"
-    },
-    "log.stopOnWindowClose": {
-      "type": "boolean",
-      "title": "关闭工具窗口时停止监听",
-      "group": "MyBatis core",
-      "default": false,
-      "description": "本版未实现：关闭工具窗不会停止捕获，捕获只由 capture-stop 命令结束，改动不生效。"
-    },
-    "log.timestampEnabled": {
-      "type": "boolean",
-      "title": "列表显示捕获时间戳",
-      "group": "MyBatis core",
-      "default": true,
-      "description": "本版未实现该开关：列表行首时间恒显示，隐藏需要面板渲染侧改造。"
-    },
-    "log.timestampFormat": {
-      "type": "string",
-      "title": "时间戳格式",
-      "group": "MyBatis core",
-      "default": "yyyy-MM-dd HH:mm:ss",
-      "description": "本版时间格式固定为 yyyy-MM-dd HH:mm:ss（本地时区，可用「时间戳时区偏移」纠正），不读该格式串。"
-    },
-    "log.timestampSource": {
-      "type": "string",
-      "title": "时间来源",
-      "group": "MyBatis core",
-      "enum": ["log", "capture"],
-      "default": "log",
-      "description": "本版恒按 log 口径：取日志行解析出的原始时间，解析不到时回退捕获时刻；capture 档没有实现。"
-    },
     "log.filterKeywords": {
       "type": "string",
       "title": "过滤包含关键字的 SQL",
@@ -124,20 +81,6 @@
       "group": "MyBatis core",
       "default": true,
       "description": "关闭后列表行首不再显示耗时段。"
-    },
-    "log.showMethodName": {
-      "type": "boolean",
-      "title": "在来源位置后显示类名与方法名（类名#方法名）",
-      "group": "MyBatis core",
-      "default": false,
-      "description": "本版未实现：来源位置只显示文件名，类名#方法名由 agent 侧的调用点信息提供，当前捕获通道不采集。"
-    },
-    "log.dataSourceBadgeDetail": {
-      "type": "boolean",
-      "title": "数据源角标显示完整上下文（库名@主机:端口）",
-      "group": "MyBatis core",
-      "default": false,
-      "description": "本版未实现：日志解析拿不到数据源上下文，角标只显示语句类型。"
     },
     "log.dedupe": {
       "type": "boolean",
@@ -266,26 +209,12 @@
       "default": true,
       "description": "识别 Executing prepared SQL statement [...] 一族日志。"
     },
-    "log.shardingSphereEnabled": {
-      "type": "boolean",
-      "title": "启用 ShardingSphere 日志捕获",
-      "group": "ORM capture",
-      "default": true,
-      "description": "本版未实现 ShardingSphere 双段日志解析：开启也不会解析该格式的日志。"
-    },
     "log.autoSaveEnabled": {
       "type": "boolean",
       "title": "自动保存历史 SQL",
       "group": "Auto save",
       "default": false,
       "description": "打开后捕获到的日志与打开的日志文件会存成 SQL 历史快照（插件自己的 storage，不写工程目录）；关闭（默认）时历史页签不产生快照。"
-    },
-    "log.autoSavePath": {
-      "type": "string",
-      "title": "保存目录",
-      "group": "Auto save",
-      "default": "",
-      "description": "本版不写这个目录：历史快照存在插件自己的 storage（没有目录语义），而写用户目录要在安装时按绝对路径声明 fs.write 授权，本仓按定案不申请（见 docs/registration/C-preview.md）；改动不生效。"
     },
     "log.autoSaveFileNamePattern": {
       "type": "string",
@@ -301,13 +230,6 @@
       "default": 30,
       "minimum": 0,
       "description": "历史快照保留数量。storage 预算是 10 个（每个 ≤512KB），所以填 30（默认）等于「不收紧」，填 3 只留最近 3 个。"
-    },
-    "log.autoInjectInterceptor": {
-      "type": "boolean",
-      "title": "自动注入源码捕获拦截器（推荐使用增强捕获）",
-      "group": "Source capture",
-      "default": false,
-      "description": "本版不改写工程源码（原版亦已删掉该功能并留了防回归测试）：没有拦截器注入链，来源位置由导航索引与日志解析提供。"
     },
     "log.enhancedCapture": {
       "type": "boolean",
@@ -330,28 +252,106 @@
       "default": false,
       "description": "开启后面板行与 render-log 输出里的手机号、身份证号、邮箱一律打码为 ***；与「采集时脱敏」「MCP 输出脱敏」共用一个开关口径。"
     },
+    "log.autoOpenOnCapture": {
+      "type": "boolean",
+      "title": "发现 SQL 时自动打开日志窗口（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现自动展开工具窗：面板不会因捕获到 SQL 而自己弹出或置前，改动不生效。此项可保存但不生效。"
+    },
+    "log.autoOpenYield": {
+      "type": "boolean",
+      "title": "自动展开时让位给正在使用的面板（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现自动展开，因此也没有让位逻辑；改动不生效。此项可保存但不生效。"
+    },
+    "log.stopOnWindowClose": {
+      "type": "boolean",
+      "title": "关闭工具窗口时停止监听（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现：关闭工具窗不会停止捕获，捕获只由 capture-stop 命令结束，改动不生效。此项可保存但不生效。"
+    },
+    "log.timestampEnabled": {
+      "type": "boolean",
+      "title": "列表显示捕获时间戳（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现该开关：列表行首时间恒显示，隐藏需要面板渲染侧改造。此项可保存但不生效。"
+    },
+    "log.timestampFormat": {
+      "type": "string",
+      "title": "时间戳格式（本版不可用）",
+      "group": "未实现（本版）",
+      "default": "yyyy-MM-dd HH:mm:ss",
+      "description": "本版不可用：本版时间格式固定为 yyyy-MM-dd HH:mm:ss（本地时区，可用「时间戳时区偏移」纠正），不读该格式串。此项可保存但不生效。"
+    },
+    "log.timestampSource": {
+      "type": "string",
+      "title": "时间来源（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["log", "capture"],
+      "default": "log",
+      "description": "本版不可用：本版恒按 log 口径：取日志行解析出的原始时间，解析不到时回退捕获时刻；capture 档没有实现。此项可保存但不生效。"
+    },
+    "log.showMethodName": {
+      "type": "boolean",
+      "title": "在来源位置后显示类名与方法名（类名#方法名）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现：来源位置只显示文件名，类名#方法名由 agent 侧的调用点信息提供，当前捕获通道不采集。此项可保存但不生效。"
+    },
+    "log.dataSourceBadgeDetail": {
+      "type": "boolean",
+      "title": "数据源角标显示完整上下文（库名@主机:端口）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现：日志解析拿不到数据源上下文，角标只显示语句类型。此项可保存但不生效。"
+    },
+    "log.shardingSphereEnabled": {
+      "type": "boolean",
+      "title": "启用 ShardingSphere 日志捕获（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 ShardingSphere 双段日志解析：开启也不会解析该格式的日志。此项可保存但不生效。"
+    },
+    "log.autoSavePath": {
+      "type": "string",
+      "title": "保存目录（本版不可用）",
+      "group": "未实现（本版）",
+      "default": "",
+      "description": "本版不可用：本版不写这个目录：历史快照存在插件自己的 storage（没有目录语义），而写用户目录要在安装时按绝对路径声明 fs.write 授权，本仓按定案不申请（见 docs/registration/C-preview.md）；改动不生效。此项可保存但不生效。"
+    },
+    "log.autoInjectInterceptor": {
+      "type": "boolean",
+      "title": "自动注入源码捕获拦截器（推荐使用增强捕获）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版不改写工程源码（原版亦已删掉该功能并留了防回归测试）：没有拦截器注入链，来源位置由导航索引与日志解析提供。此项可保存但不生效。"
+    },
     "log.stackMaxFrames": {
       "type": "integer",
-      "title": "调用栈快照帧数（12~64）",
-      "group": "Source capture",
+      "title": "调用栈快照帧数（12~64）（本版不可用）",
+      "group": "未实现（本版）",
       "default": 24,
       "minimum": 12,
       "maximum": 64,
-      "description": "本版捕获通道不采集调用栈：帧数由 agent 的 stackFrames 参数（plugin.toml contributes.javaAgents）决定，插件侧不读该项。"
+      "description": "本版不可用：本版捕获通道不采集调用栈：帧数由 agent 的 stackFrames 参数（plugin.toml contributes.javaAgents）决定，插件侧不读该项。此项可保存但不生效。"
     },
     "log.sourceFrameSkipPrefixes": {
       "type": "string",
-      "title": "源码捕获帧过滤前缀（一行一个）",
-      "group": "Source capture",
+      "title": "源码捕获帧过滤前缀（一行一个）（本版不可用）",
+      "group": "未实现（本版）",
       "default": "",
-      "description": "本版捕获通道不采集调用栈，没有帧可过滤；改动不生效。"
+      "description": "本版不可用：本版捕获通道不采集调用栈，没有帧可过滤；改动不生效。此项可保存但不生效。"
     },
     "log.sourceFrameBizJarPrefixes": {
       "type": "string",
-      "title": "JAR 业务帧包名前缀（一行一个）",
-      "group": "Source capture",
+      "title": "JAR 业务帧包名前缀（一行一个）（本版不可用）",
+      "group": "未实现（本版）",
       "default": "",
-      "description": "本版捕获通道不采集调用栈，没有帧可分类；改动不生效。"
+      "description": "本版不可用：本版捕获通道不采集调用栈，没有帧可分类；改动不生效。此项可保存但不生效。"
     }
   }
 }

@@ -30,33 +30,33 @@
     },
     "table.ignoredFields": {
       "type": "string",
-      "title": "忽略字段名",
-      "group": "Table Mapping",
+      "title": "忽略字段名（本版不可用）",
+      "group": "未实现（本版）",
       "default": "",
-      "description": "从 SQL 中排除的实体字段名（SELECT 展开/补全/参数对照均不含）；多个用 ; 分隔。仅存储，尚未接线。"
+      "description": "本版不可用：从 SQL 中排除的实体字段名（SELECT 展开/补全/参数对照均不含）；多个用 ; 分隔。仅存储，尚未接线。此项可保存但不生效。"
     },
     "table.inferenceStrategy": {
       "type": "string",
-      "title": "表名推断策略",
-      "group": "Table Mapping",
+      "title": "表名推断策略（本版不可用）",
+      "group": "未实现（本版）",
       "enum": ["snake", "camel"],
       "default": "snake",
-      "description": "无 @TableName 时实体类名→表名的推断方式（显式 @TableName 不受影响）。仅存储，尚未接线：本仓实体表名推断固定为驼峰转下划线。"
+      "description": "本版不可用：无 @TableName 时实体类名→表名的推断方式（显式 @TableName 不受影响）。仅存储，尚未接线：本仓实体表名推断固定为驼峰转下划线。此项可保存但不生效。"
     },
     "table.columnCalibration": {
       "type": "boolean",
-      "title": "按数据源校正列名",
-      "group": "Table Mapping",
+      "title": "按数据源校正列名（本版不可用）",
+      "group": "未实现（本版）",
       "default": true,
-      "description": "实体字段名与库真实列名不一致时（如字段 orderID 而列为 order_id），用数据源的真实列集合纠正预览 SQL 的列名；只在能唯一确定是哪一列时改写。仅存储，尚未接线：本仓尚未实现该校正。"
+      "description": "本版不可用：实体字段名与库真实列名不一致时（如字段 orderID 而列为 order_id），用数据源的真实列集合纠正预览 SQL 的列名；只在能唯一确定是哪一列时改写。仅存储，尚未接线：本仓尚未实现该校正。此项可保存但不生效。"
     },
     "preview.embeddedColumnNaming": {
       "type": "string",
-      "title": "嵌入列命名",
-      "group": "Table Mapping",
+      "title": "嵌入列命名（本版不可用）",
+      "group": "未实现（本版）",
       "enum": ["auto", "none", "component_path"],
       "default": "auto",
-      "description": "@Embedded/@Embeddable 字段展平成列名的方式。auto = 跟随工程里的 Hibernate 命名配置（判不出按无前缀）；none = 无前缀（JPA 默认，qty.baseQty 对应 base_qty）；component_path = 组件路径前缀（qty.baseQty 对应 qty_base_qty）。仅存储，尚未接线：本仓尚未实现嵌入列展平。"
+      "description": "本版不可用：@Embedded/@Embeddable 字段展平成列名的方式。auto = 跟随工程里的 Hibernate 命名配置（判不出按无前缀）；none = 无前缀（JPA 默认，qty.baseQty 对应 base_qty）；component_path = 组件路径前缀（qty.baseQty 对应 qty_base_qty）。仅存储，尚未接线：本仓尚未实现嵌入列展平。此项可保存但不生效。"
     }
   }
 }
