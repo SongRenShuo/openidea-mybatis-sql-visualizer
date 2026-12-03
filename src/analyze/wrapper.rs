@@ -525,22 +525,43 @@ pub struct WrapperOutput {
 /// `false`-prefixed condition stays in `chain.conditions` for the page's list,
 /// but it is filtered out before this walk, so it contributes no parameter.
 pub fn param_sources(nodes: &[CondNode]) -> Vec<String> {
+    param_entries(nodes)
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect()
+}
+
+/// Every `?` the tree renders, paired with the wildcard side its value needs —
+/// the source [`param_sources`] collects plus the [`LikeSide`] carried next to
+/// it, in the same SQL order, so callers can build `params` and
+/// [`WrapperOutput::param_hints`] from one walk.
+///
+/// Only a leaf's own runtime value knows its side: `likeLeft(col, x)` renders
+/// `?` and the reader's `x` must be backfilled as `%x`. A `?` inside a
+/// sub-select is the sub-render's business (its own conditions decided the
+/// side), so it contributes no hint here.
+pub fn param_entries(nodes: &[CondNode]) -> Vec<(String, Option<LikeSide>)> {
     let mut out = Vec::new();
     for node in nodes {
         match node {
             CondNode::Leaf(condition) => {
+                let hint = LikeSide::of(condition.op);
                 for value in &condition.values {
                     match value {
-                        Value::Param(source) => out.push(source.clone()),
+                        Value::Param(source) => out.push((source.clone(), hint)),
                         // The `?`s inside a rendered sub-select stand for the
                         // sources the sub-render collected, already in SQL
-                        // order (the tree order is the statement order).
-                        Value::SubQuery(_, params) => out.extend(params.iter().cloned()),
+                        // order (the tree order is the statement order). Their
+                        // wildcard side is not guessed: the sub-select's own
+                        // conditions already decided it.
+                        Value::SubQuery(_, params) => {
+                            out.extend(params.iter().map(|source| (source.clone(), None)));
+                        }
                         _ => {}
                     }
                 }
             }
-            CondNode::Group { inner, .. } => out.extend(param_sources(inner)),
+            CondNode::Group { inner, .. } => out.extend(param_entries(inner)),
         }
     }
     out
@@ -939,12 +960,16 @@ fn render_inner(
     // The parameter order follows the statement: SET (`t.col = ?`) precedes
     // WHERE, and HAVING comes after the conditions.
     let mut params = Vec::new();
-    // Built alongside `params`, one entry per `?` in the same order (empty for
-    // now: lane A fills it from the condition tree).
-    let param_hints: Vec<Option<LikeSide>> = Vec::new();
+    // Built alongside `params`, one entry per `?` in the same order: the
+    // wildcard side the reader's value must be wrapped with when the `?` stands
+    // for a fuzzy comparison. Only the condition tree can know a side; every
+    // other `?` (SET, injected WHERE, HAVING, `around`, LIMIT, UNION, `last`)
+    // gets `None`, so the two lists stay the same length by construction.
+    let mut param_hints: Vec<Option<LikeSide>> = Vec::new();
     for value in &chain.set_params {
         if let Value::Param(source) = value {
             params.push(source.clone());
+            param_hints.push(None);
         }
     }
     // The `setUpdateEntity` approximation and `set(col, ?)`-style entries
@@ -956,9 +981,14 @@ fn render_inner(
         } = item
         {
             params.push(source.clone());
+            param_hints.push(None);
         }
     }
-    params.extend(param_sources(&effective.conditions));
+    // The one stretch that carries hints: the leaves' own runtime values, in
+    // tree order, each with the wildcard side of its operator.
+    let entries = param_entries(&effective.conditions);
+    params.extend(entries.iter().map(|(source, _)| source.clone()));
+    param_hints.extend(entries.iter().map(|(_, hint)| *hint));
     // The injected WHERE condition trails every user condition, so its `?`
     // comes after theirs.
     params.extend(injection.params.iter().cloned());
@@ -981,6 +1011,22 @@ fn render_inner(
         params.extend(union.params.iter().cloned());
     }
     params.extend(chain.last_params.iter().cloned());
+    // The fragment `?`s added above are never fuzzy: pad the hints to the
+    // parameter count instead of tracking each `extend` separately. Padding
+    // must never truncate — a hint with no `?` to sit behind would mean the two
+    // walks diverged, so the shorter side is checked first.
+    debug_assert!(
+        param_hints.len() <= params.len(),
+        "param_hints ({}) outran params ({})",
+        param_hints.len(),
+        params.len()
+    );
+    param_hints.resize(params.len(), None);
+    debug_assert_eq!(
+        param_hints.len(),
+        params.len(),
+        "param_hints must stay parallel to params"
+    );
     ctx.notes.extend(injection.notes.iter().cloned());
     WrapperOutput {
         confidence,
@@ -4705,6 +4751,18 @@ mod tests {
             .with_column("createdAt", "created_at", "timestamp")
     }
 
+    /// The parameter-hint cases work on string columns only, so every value is
+    /// a value the operator accepts and the wildcard side is the only thing
+    /// under test.
+    fn hint_cols() -> EntityColumns {
+        EntityColumns::new("User", "sys_user")
+            .with_column("id", "id", "varchar")
+            .with_column("username", "username", "varchar")
+            .with_column("email", "email", "varchar")
+            .with_column("password", "password", "varchar")
+            .with_column("remark", "remark", "varchar")
+    }
+
     fn mysql() -> &'static Dialect {
         dialect::by_name("MySQL").expect("MySQL dialect")
     }
@@ -6431,6 +6489,112 @@ mod tests {
                 ("status".to_string(), Some(FlagKind::AlwaysTrue)),
                 ("name".to_string(), None),
             ]
+        );
+        // A skipped branch contributes a hint position neither: the remaining
+        // `?` is an equality, so it carries no wildcard side.
+        assert_eq!(out.param_hints, vec![None], "hints={:?}", out.param_hints);
+    }
+
+    /// The operator → wildcard side mapping the preview uses to backfill a
+    /// typed value: `%v` for `likeLeft`, `v%` for `likeRight`, `%v%` for the
+    /// plain form, and no hint at all for an equality.
+    #[test]
+    fn like_side_maps_every_fuzzy_operator() {
+        let cases: &[(&str, Option<LikeSide>)] = &[
+            (
+                r#"new QueryWrapper<User>().likeLeft("username", keyword)"#,
+                Some(LikeSide::Left),
+            ),
+            (
+                r#"new QueryWrapper<User>().notLikeLeft("username", keyword)"#,
+                Some(LikeSide::Left),
+            ),
+            (
+                r#"new QueryWrapper<User>().like("username", keyword)"#,
+                Some(LikeSide::Anywhere),
+            ),
+            (
+                r#"new QueryWrapper<User>().notLike("username", keyword)"#,
+                Some(LikeSide::Anywhere),
+            ),
+            (
+                r#"new QueryWrapper<User>().likeRight("username", keyword)"#,
+                Some(LikeSide::Right),
+            ),
+            (
+                r#"new QueryWrapper<User>().notLikeRight("username", keyword)"#,
+                Some(LikeSide::Right),
+            ),
+            (r#"new QueryWrapper<User>().eq("username", keyword)"#, None),
+        ];
+        for (src, expected) in cases {
+            let out = render(src, &hint_cols(), mysql());
+            assert_eq!(
+                out.params,
+                vec!["keyword".to_string()],
+                "src={src}\nparams={:?}",
+                out.params
+            );
+            assert_eq!(
+                out.param_hints,
+                vec![*expected],
+                "src={src}\nhints={:?}",
+                out.param_hints
+            );
+        }
+    }
+
+    /// The demo chain: only the runtime value becomes a `?` (the literal
+    /// patterns render their `%` into the SQL), so `params` and `param_hints`
+    /// each hold exactly one entry — and they line up.
+    #[test]
+    fn a_like_chain_carries_one_hint_per_parameter() {
+        let out = render(
+            "new QueryWrapper<User>()\n\
+             .likeLeft(\"username\", keyword)\n\
+             .notLike(\"email\", \"test\")\n\
+             .notLikeRight(true, \"password\", \"123\")\n\
+             .notLikeLeft(\"remark\", \"tmp\")",
+            &hint_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some(
+                "SELECT * FROM sys_user WHERE username LIKE ? AND email NOT LIKE '%test%' \
+                 AND password NOT LIKE '123%' AND remark NOT LIKE '%tmp'"
+            ),
+            "{:?}",
+            out.sql
+        );
+        assert_eq!(out.params, vec!["keyword".to_string()], "{out:?}");
+        assert_eq!(
+            out.param_hints,
+            vec![Some(LikeSide::Left)],
+            "hints={:?}",
+            out.param_hints
+        );
+    }
+
+    /// Hints follow the parameters' order, not the operators' kind: an `eq`
+    /// before a `like` must give `[None, Some(Anywhere)]`.
+    #[test]
+    fn a_mixed_chain_keeps_the_hint_order_of_its_parameters() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(User::getStatus, statusVar).like(User::getName, nameVar)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.params,
+            vec!["statusVar".to_string(), "nameVar".to_string()],
+            "{out:?}"
+        );
+        assert_eq!(
+            out.param_hints,
+            vec![None, Some(LikeSide::Anywhere)],
+            "hints={:?}",
+            out.param_hints
         );
     }
 
