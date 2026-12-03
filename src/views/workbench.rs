@@ -167,6 +167,11 @@ pub struct ParamView {
     /// mark it as simulated rather than written in the statement.
     #[serde(default)]
     pub injected: bool,
+    /// The wildcard side a `LIKE` value is backfilled with (`left` / `right` /
+    /// `anywhere`), the reference's `ParamHint.likePosition`. Empty for every
+    /// parameter that is not a fuzzy comparison.
+    #[serde(default)]
+    pub like_position: String,
 }
 
 /// One dynamic-condition switch (C07).
@@ -695,9 +700,12 @@ pub(crate) fn apply_parameters(model: &mut WorkbenchModel, detailed: &DetailedRe
 /// render is then `partial`). `disabled` holds the condition ids the reader
 /// switched off, so the page's checkboxes and the SQL always agree.
 ///
-/// The chain's parameter sources name the rows (`#username`), but their values
-/// are runtime expressions this build cannot evaluate: the boxes start empty and
-/// typing a value re-binds it into the `?`, exactly like a mapper render.
+/// The chain's parameter sources name the rows (`username`: the page prefixes
+/// the `#` itself, like it does for a mapper's `#{}`), but their values are
+/// runtime expressions this build cannot evaluate: the boxes start empty and
+/// typing a value re-binds it into the `?`, exactly like a mapper render. A
+/// fuzzy operator also hands the row its wildcard side, so a `likeLeft` value
+/// renders as `'%v'` instead of `'v'`.
 pub fn wrapper_model(
     text: &str,
     columns: &wrapper::EntityColumns,
@@ -714,7 +722,15 @@ pub fn wrapper_model(
     model.raw = text.to_string();
     model.confidence = confidence_str(out.confidence).to_string();
     model.table = render.chain.table.clone().unwrap_or_default();
-    model.reason = reason_lines(out).join("\n");
+    // A runtime value is a `?` waiting for the reader, not a failed
+    // restoration: the reference lists the row in its parameter column and
+    // says nothing about it in the reason banner, so the note is dropped here
+    // (the confidence stays `partial` — the SQL really is not final).
+    model.reason = reason_lines(out)
+        .into_iter()
+        .filter(|line| !line.starts_with("[wrapper.param_value]"))
+        .collect::<Vec<String>>()
+        .join("\n");
     model.conditions = wrapper_conditions(&render.chain, dialect, disabled);
     if out.confidence == Confidence::Unresolved {
         // `unresolved` never carries SQL, and no placeholder exists to name.
@@ -727,8 +743,11 @@ pub fn wrapper_model(
         model.parameters = render
             .params
             .iter()
-            .map(|source| ParamView {
-                name: format!("#{source}"),
+            .enumerate()
+            .map(|(index, source)| ParamView {
+                // `name` is the `#{}` property itself: the page draws `#name`,
+                // so a `#` here would show up doubled (`##username`).
+                name: source.clone(),
                 // A wrapper value is a runtime expression: the type is unknown
                 // until the reader types something, so no hint is shown.
                 kind: "unknown".to_string(),
@@ -737,6 +756,17 @@ pub fn wrapper_model(
                 value: String::new(),
                 warning: String::new(),
                 injected: false,
+                // The wildcard side this `?` needs, when the operator is fuzzy.
+                // The hint list is parallel to `params` but may be shorter (a
+                // build that does not analyse `likeLeft` yet), so a missing
+                // entry is "not a fuzzy value", never a panic.
+                like_position: render
+                    .param_hints
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|side| side.as_str().to_string())
+                    .unwrap_or_default(),
             })
             .collect();
     }
@@ -888,6 +918,10 @@ fn param_view(
             .unwrap_or_default(),
         value: text,
         injected,
+        // A mapper `#{}` carries no wildcard hint: only a wrapper's fuzzy
+        // operator says the value still needs its `%` (`wrapper_model` fills
+        // this in from the render's `param_hints`).
+        like_position: String::new(),
     }
 }
 
@@ -2618,7 +2652,9 @@ fn values_of(message: &Value) -> Vec<String> {
 /// number / boolean / `null` stays bare, everything else is single-quoted with
 /// `'` doubled — and `core::log`'s placeholder scanner substitutes them in
 /// order (the same scanner the log panel's restoration uses, so quoting is
-/// never applied twice). The raw values stay in `params` for further edits.
+/// never applied twice). A parameter whose row carries a wildcard side becomes
+/// a `LIKE` pattern instead ([`param_literal_like`]). The raw values stay in
+/// `params` for further edits.
 fn rebind_params(values: Vec<String>) {
     let current = model();
     if values.is_empty() || current.sql.trim().is_empty() {
@@ -2636,7 +2672,21 @@ fn rebind_params(values: Vec<String>) {
         base
     };
     let had_placeholders = base.contains('?');
-    let literals: Vec<String> = values.iter().map(|value| param_literal(value)).collect();
+    // A row the wrapper render marked as a fuzzy comparison is backfilled as a
+    // pattern (`abc` → `'%abc'`); every other row is a plain literal. A row
+    // with no metadata (a bare `?`, or more values than rows) is plain too.
+    // Only the literal changes: the box keeps what the reader typed (see the
+    // `params` write below), so a second edit does not stack `%`.
+    let literals: Vec<String> = values
+        .iter()
+        .enumerate()
+        .map(|(index, value)| match current.parameters.get(index) {
+            Some(param) if !param.like_position.is_empty() => {
+                param_literal_like(value, &param.like_position)
+            }
+            _ => param_literal(value),
+        })
+        .collect();
     let rebound = crate::core::log::restore_rendered(&base, &literals);
     let mut next = current;
     next.sql = rebound;
@@ -2696,6 +2746,69 @@ fn param_literal(value: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// One user-typed value as a `LIKE` pattern literal — the reference's
+/// `renderParamValue` with a `ParamHint.likePosition` attached.
+///
+/// The reader types the bare value (`abc`) and the wildcard is added here, on
+/// the side the chain's operator asked for: `left` → `'%abc'`, `right` →
+/// `'abc%'`, `anywhere` → `'%abc%'`. The rules apply in this order:
+///
+/// 1. an empty (or blank) box keeps its `?`. A `'%%'` would be a different
+///    query — it matches every row — while the placeholder is exactly what
+///    "not typed yet" means;
+/// 2. a value that is already wrapped in one matching pair of `'…'` / `"…"`
+///    is unwrapped first (the reference's `PreQuotedLiteral`), so pasting
+///    `'abc'` gives `'%abc'` and not `'%'''abc'''%'`;
+/// 3. `'` is doubled like in every other literal (rule 3 runs on the
+///    unwrapped text, so the outer quotes are not escaped as data);
+/// 4. the pattern is always single-quoted.
+///
+/// An empty or unknown `side` means "not a fuzzy comparison" and falls back to
+/// [`param_literal`]; the caller decides that case, this function never guesses
+/// a side.
+fn param_literal_like(value: &str, side: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return "?".to_string();
+    }
+    let inner = strip_quote_pair(trimmed);
+    if inner.trim().is_empty() {
+        // A pre-quoted empty pair (`''`) is still "nothing typed": the same
+        // `'%%'` that rule 1 refuses to produce.
+        return "?".to_string();
+    }
+    let mut escaped = String::with_capacity(inner.len() + 2);
+    for ch in inner.chars() {
+        if ch == '\'' {
+            escaped.push_str("''");
+        } else {
+            escaped.push(ch);
+        }
+    }
+    let pattern = match side {
+        "left" => format!("%{escaped}"),
+        "right" => format!("{escaped}%"),
+        "anywhere" => format!("%{escaped}%"),
+        _ => return param_literal(trimmed),
+    };
+    format!("'{pattern}'")
+}
+
+/// The text inside one matching pair of `'…'` / `"…"` quotes, or `text`
+/// unchanged.
+///
+/// Only a pair wrapping the whole string counts (`'abc'`); a quote that appears
+/// on one side only (`'abc`) or in the middle (`a'b`) is data and stays.
+fn strip_quote_pair(text: &str) -> &str {
+    for quote in ['\'', '"'] {
+        if text.len() >= 2 && text.starts_with(quote) && text.ends_with(quote) {
+            // Both ends are one ASCII byte, so the slice is on char boundaries.
+            return &text[1..text.len() - 1];
+        }
+    }
+    text
 }
 
 /// `true` for a decimal number (optional sign, at most one dot, at least one
@@ -4527,6 +4640,60 @@ mod tests {
         assert_eq!(tab["status"]["text"], t("view.workbench.status.rebound"));
     }
 
+    /// A wrapper model the way `wrapper_model` builds one: the SQL keeps its
+    /// `?`, the row names the runtime expression and carries the wildcard side.
+    fn like_model(side: &str) -> WorkbenchModel {
+        let mut model = WorkbenchModel::new(
+            "SELECT * FROM `user` WHERE username LIKE ?",
+            Vec::new(),
+            "MySQL",
+        );
+        model.kind = KIND_WRAPPER.to_string();
+        model.confidence = "partial".to_string();
+        model.params = vec![String::new()];
+        model.parameters = vec![ParamView {
+            name: "keyword".to_string(),
+            kind: "unknown".to_string(),
+            kind_source: "none".to_string(),
+            placeholder: String::new(),
+            value: String::new(),
+            warning: String::new(),
+            injected: false,
+            like_position: side.to_string(),
+        }];
+        model
+    }
+
+    #[test]
+    fn a_like_row_backfills_its_wildcard_into_the_sql_only() {
+        let (_host, _guard) = test_host();
+        set_model(like_model("left"));
+        send(json!({"op": "preview-params", "values": ["abc"]}));
+        assert!(
+            model().sql.contains("username LIKE '%abc'"),
+            "{}",
+            model().sql
+        );
+        // The box keeps what the reader typed: only the SQL wears the `%`.
+        let after = model();
+        assert_eq!(after.params, vec!["abc".to_string()]);
+        assert_eq!(after.parameters[0].value, "abc");
+        // The rebind still starts from the render's own `?` form, so a second
+        // edit replaces the pattern instead of stacking `%` on it.
+        send(json!({"op": "preview-params", "values": ["abcd"]}));
+        assert!(
+            model().sql.contains("username LIKE '%abcd'"),
+            "{}",
+            model().sql
+        );
+        assert!(!model().sql.contains("%%"), "{}", model().sql);
+        assert!(!model().sql.contains('?'), "{}", model().sql);
+        // An emptied box goes back to the placeholder, never to `'%%'`.
+        send(json!({"op": "preview-params", "values": [""]}));
+        assert!(model().sql.contains("username LIKE ?"), "{}", model().sql);
+        assert!(!model().sql.contains("'%%'"), "{}", model().sql);
+    }
+
     #[test]
     fn parameter_literals_quote_only_strings() {
         assert_eq!(param_literal("1"), "1");
@@ -4542,6 +4709,30 @@ mod tests {
         assert!(!is_number("1.2.3"));
         assert!(!is_number("12a"));
         assert!(is_number("0"));
+    }
+
+    #[test]
+    fn like_literals_put_the_wildcard_on_the_side_the_chain_asked_for() {
+        // `likeLeft` / `likeRight` / `like`: the reader types the bare value and
+        // the `%` is added on the side the operator names.
+        assert_eq!(param_literal_like("abc", "left"), "'%abc'");
+        assert_eq!(param_literal_like("abc", "right"), "'abc%'");
+        assert_eq!(param_literal_like("abc", "anywhere"), "'%abc%'");
+        // A quote inside the value is doubled, wildcard and all.
+        assert_eq!(param_literal_like("abc'", "left"), "'%abc'''");
+        // A pasted, already-quoted value loses its outer pair first, so the
+        // quotes are not escaped as data (`'%'''abc'''%'`).
+        assert_eq!(param_literal_like("'abc'", "left"), "'%abc'");
+        assert_eq!(param_literal_like("\"abc\"", "anywhere"), "'%abc%'");
+        // An empty box keeps its `?`: `'%%'` would match every row.
+        assert_eq!(param_literal_like("", "left"), "?");
+        assert_eq!(param_literal_like("   ", "anywhere"), "?");
+        // A pre-quoted empty pair is still "nothing typed".
+        assert_eq!(param_literal_like("''", "right"), "?");
+        // No side, or one this build does not know, is a plain literal: the
+        // caller decides when a row is fuzzy.
+        assert_eq!(param_literal_like("abc", ""), "'abc'");
+        assert_eq!(param_literal_like("abc", "diagonal"), "'abc'");
     }
 
     #[test]
@@ -5039,6 +5230,7 @@ mod tests {
             value: "1".to_string(),
             warning: String::new(),
             injected: false,
+            like_position: String::new(),
         }];
         model.conditions = vec![ConditionView {
             id: "0.1".to_string(),
@@ -5191,10 +5383,13 @@ mod tests {
         assert_eq!(model.kind, KIND_WRAPPER);
         assert_eq!(model.table, "user");
         // A value bound from a runtime expression is not something the text can
-        // know: the render is `partial` and says which key it is.
+        // know: the render stays `partial`.
         assert_eq!(model.confidence, "partial");
+        // But "the reader has not typed it yet" is not a failed restoration:
+        // the row is in the parameter column, so the banner says nothing about
+        // it (the reference's `renderParamValue` treats it the same way).
         assert!(
-            model.reason.contains("wrapper.param_value"),
+            !model.reason.contains("wrapper.param_value"),
             "{}",
             model.reason
         );
@@ -5203,9 +5398,19 @@ mod tests {
         assert!(model.sql.contains("`user`"), "{}", model.sql);
         // One row per `?`, named after the runtime expression the chain binds.
         assert_eq!(model.params.len(), model.sql.matches('?').count());
+        // The row carries the `#{}` property, not a rendered label: the page
+        // prefixes the `#` itself, so a `#` here would show up doubled.
         assert!(
-            model.parameters.iter().any(|row| row.name == "#username"),
+            model.parameters.iter().any(|row| row.name == "username"),
             "{:?}",
+            model.parameters
+        );
+        assert!(
+            model
+                .parameters
+                .iter()
+                .all(|row| !row.name.contains('#') && row.like_position.is_empty()),
+            "an `eq` row is neither a label nor a fuzzy value: {:?}",
             model.parameters
         );
         assert!(
