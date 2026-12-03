@@ -1125,6 +1125,41 @@ mod tests {
     }
 
     #[test]
+    fn open_line_hands_the_rows_logger_over_as_the_provenance_cell() {
+        // W43: the dialog's meta row shows `类名#方法` for a log row — the
+        // reference log list's `basename:line`, minus the line these entries do
+        // not carry. The row's `source` stays empty (it never had one), and the
+        // path an editor render would carry is not invented here.
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        let line = snapshot()
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql())
+            .unwrap()
+            .line_no;
+        handle_panel_message(&host, &format!("{{\"op\":\"open-line\",\"line\":{line}}}")).unwrap();
+        let posted = host
+            .view_messages()
+            .iter()
+            .find(|(view, _)| view == crate::views::workbench::DIALOG_VIEW_ID)
+            .map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .expect("the dialog receives its payload");
+        let model = &posted["tab"]["model"];
+        assert_eq!(model["origin"].as_str(), Some("log"), "{model}");
+        assert_eq!(
+            model["location"].as_str(),
+            Some("UserMapper#selectById"),
+            "{model}"
+        );
+        assert_eq!(
+            model["source"].as_str(),
+            Some(""),
+            "a log row carries no path: {model}"
+        );
+    }
+
+    #[test]
     fn open_line_message_opens_the_preview_dialog() {
         // Lane L48: with the default setting the row opens the modal dialog
         // instead of pulling the tool window forward — the statement is posted

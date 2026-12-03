@@ -1404,6 +1404,11 @@ mod tests {
             assert_eq!(state["selectTab"], "preview");
             let model = model_of(&state);
             assert_eq!(model["source"], "com.example.UserMapper.touch");
+            // W43: an editor render reports its origin but no provenance cell —
+            // the reader has that file open, so the path is not shown on the
+            // meta row (it stays in `source` for the export and the share path).
+            assert_eq!(model["origin"], "editor");
+            assert_eq!(model["location"], "");
             assert_eq!(model["confidence"], "exact");
             assert_eq!(model["kind"], "xml");
             assert!(model["sql"].as_str().is_some_and(|sql| {

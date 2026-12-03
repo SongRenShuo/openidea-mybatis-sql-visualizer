@@ -63,12 +63,6 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       <!-- The reference names the table; this render has no table metadata, so
            the segment stays hidden rather than guessing one from the SQL. -->
       <span class="pv-meta-item pv-table" id="pvTableWrap" hidden><span class="pv-meta-label" id="pvTableLabel"></span><span class="pv-meta-value" id="pvTableValue"></span></span>
-      <!-- Statement picker (lane L45): only a mapper render offers it. -->
-      <span class="pv-statement-wrap" id="pvStatementWrap" hidden>
-        <label class="muted" id="pvStatementLabel" for="pvStatement"></label>
-        <select id="pvStatement" class="btn"></select>
-      </span>
-      <span class="pv-badge" id="pvConfidence" hidden></span>
       <!-- The provenance cell (W43). The reference's 来源 is the *source
            language* (HQL（已转换）), which this build has no field for; what
            belongs in a meta cell is still an identity, not a path. So: for a
@@ -76,6 +70,12 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
            file, nothing at all — the file is already open in front of them,
            and the path stays in the tooltip / dataset for the share dialog. -->
       <span class="pv-meta-item pv-source" id="pvSource" hidden><span class="pv-meta-label" id="pvSourceLabel"></span><span class="pv-meta-value" id="pvSourceValue"></span></span>
+      <!-- Statement picker (lane L45): only a mapper render offers it. -->
+      <span class="pv-statement-wrap" id="pvStatementWrap" hidden>
+        <label class="muted" id="pvStatementLabel" for="pvStatement"></label>
+        <select id="pvStatement" class="btn"></select>
+      </span>
+      <span class="pv-badge" id="pvConfidence" hidden></span>
     </div>
     <div class="pv-toolbar" id="pvToolbar">
       <!-- Statement type (the reference shows it only when more than one
@@ -1457,7 +1457,7 @@ export function mountPreview(root, deps) {
 
   // Narrow top rows (W43) --------------------------------------------------
   //
-  // Two thresholds, one mechanism: the classes below, plus the segments'
+  // Four bands, one mechanism: the classes below, plus the segments'
   // `hidden` attributes. Not a container query — the degradation has to *hide*
   // a segment with `hidden` (a 0-width box is what produced the `类型: 表…部`
   // fragment), and a query cannot set an attribute. The measurement runs on

@@ -3277,6 +3277,50 @@ mod tests {
     }
 
     #[test]
+    fn a_log_rows_provenance_is_its_logger_and_a_hand_set_model_has_none() {
+        // W43: the meta row's 出处 cell is an identity, not a path. A SQL-log
+        // row states `类名#方法` (the reference's log list prints
+        // `basename:line` because its rows carry a file and a line; these rows
+        // carry neither, so neither is invented). `model.source` keeps its
+        // original meaning for the MCP output and the export header.
+        let (_host, _guard) = test_host();
+        let parsed = crate::core::log::parse_with_sources(
+            crate::views::log_panel::test_support::SOURCED_LOG,
+            &crate::core::log::ParseOptions::default(),
+        );
+        let entry = parsed
+            .analysis
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql())
+            .expect("a statement");
+        let source = parsed
+            .sources
+            .source(entry.line_no)
+            .expect("the row states a logger");
+        let (model, base) = log_model(entry, Some(source));
+        assert_eq!(model.origin, ORIGIN_LOG);
+        assert_eq!(model.location, "UserMapper#selectById");
+        assert_eq!(model.source, "", "a log row never had a source label");
+        set_model_with_base(model, &base);
+        let state = tab();
+        assert_eq!(state["model"]["origin"], "log");
+        assert_eq!(state["model"]["location"], "UserMapper#selectById");
+        // A row that stated no logger gets no cell: `location` stays empty,
+        // which is the page's cue to hide the segment rather than print a
+        // guessed name.
+        let (bare, _) = log_model(entry, None);
+        assert_eq!(bare.origin, ORIGIN_LOG);
+        assert!(bare.location.is_empty());
+        // An editor render keeps its label in `source` and reports no cell.
+        set_model(sample());
+        let state = tab();
+        assert_eq!(state["model"]["source"], "UserMapper.xml#findById");
+        assert_eq!(state["model"]["origin"], "");
+        assert_eq!(state["model"]["location"], "");
+    }
+
+    #[test]
     fn the_preview_page_wears_the_reference_layout() {
         // The preview half follows the IntelliJ edition's `SqlPreviewPanel`:
         // the meta row (dialect / type / table / source) with the nine text
@@ -3492,6 +3536,75 @@ mod tests {
         assert!(
             module.contains("id=\"pvTableWrap\""),
             "the meta row keeps the table slot"
+        );
+        // W43: the path is not what the cell prints, and the identity it does
+        // print comes with the full string on the node for the share dialog.
+        assert!(
+            !module.contains("source.textContent = m.source || '';"),
+            "the path is no longer painted into the meta row"
+        );
+        assert!(
+            module.contains("const location = m.origin === 'log' ? (m.location || '') : '';"),
+            "only a log row shows a cell"
+        );
+        assert!(
+            module.contains("setText(node('pvSourceLabel'), L('origin'));"),
+            "the cell is labelled 出处"
+        );
+        assert!(
+            module.contains("wrap.dataset.full = source;"),
+            "the path stays on the node for the share dialog"
+        );
+        // W43: every segment is a fixed label plus a value that owns the
+        // ellipsis budget, so a label can never be cut.
+        for value in [
+            "class=\"pv-meta-value\" id=\"pvKindValue\"",
+            "class=\"pv-meta-value\" id=\"pvTableValue\"",
+            "class=\"pv-meta-value\" id=\"pvSourceValue\"",
+        ] {
+            assert!(module.contains(value), "missing the value box: {value}");
+        }
+        assert!(
+            css.contains(".pv-root .pv-meta .pv-meta-label {"),
+            "the label has its own rule"
+        );
+        assert!(
+            css.contains(".pv-root .pv-meta .pv-meta-value {"),
+            "the value owns the ellipsis"
+        );
+        assert!(
+            css.contains(".pv-root .pv-toprow {") && css.contains("flex: 0 0 auto;"),
+            "the toolbar keeps its width and the meta row gives way"
+        );
+        // W43: the narrow-width degradation. The type segment leaves the row
+        // whole (an attribute, not a 0-width box), the provenance is the only
+        // segment allowed a long value, and the action row folds instead of
+        // cropping — one measuring function, four thresholds.
+        assert!(
+            module.contains("applyNarrowLayout"),
+            "the row measures itself"
+        );
+        for threshold in [
+            "const PV_NARROW_META_PX = 760;",
+            "const PV_TINY_META_PX = 560;",
+            "const PV_MINI_META_PX = 460;",
+            "const PV_MICRO_META_PX = 380;",
+            "const PV_COMPACT_BAR_PX = 640;",
+            "const PV_WRAP_BAR_PX = 720;",
+        ] {
+            assert!(module.contains(threshold), "missing band: {threshold}");
+        }
+        assert!(
+            module.contains("kindWrap.hidden = narrowMeta || !pvKindText;"),
+            "the type segment leaves the row whole"
+        );
+        assert!(
+            module.contains("if (topRow && typeof ResizeObserver === 'function')"),
+            "a resized row degrades in place"
+        );
+        assert!(
+            css.contains(".pv-root .pv-toprow.pv-compact-bar #pvExplain { display: none; }"),
+            "Explain folds away below the narrow action row"
         );
         // The input hint is guidance for an empty box only, as in the
         // reference's standalone workbench.
