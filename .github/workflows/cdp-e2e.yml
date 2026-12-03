@@ -1,0 +1,97 @@
+name: cdp-e2e
+
+# Acceptance that the unit gate structurally cannot do.
+#
+# `cargo test` and the web contract checks each side of the host/plugin seam
+# honestly: Rust handlers exist, DOM ids exist, `post({op})` names match. What
+# they never see is the seam itself — a capability that was never granted (the
+# plugin is skipped *silently*), a package page that never gets a state push
+# (empty page, no error), a `#statusRight` that renders but carries the wrong
+# story. Those only show up in a running IDE, and the running IDE's webviews
+# are reachable over WebView2's DevTools protocol.
+#
+# So this job is deliberately NOT a second build path: it downloads the wasm
+# the Linux gate already produced and drives a real Windows IDE with it.
+# Scratch that rule and the two paths drift, which is the bug class this job
+# exists to catch.
+#
+# Manual for now. A first-run profile on a hosted runner is the unknown: if
+# OpenIDEA shows a login/onboarding wall, `--launch` will time out waiting for
+# the shell target and the report will say so instead of pretending.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gate-run-id:
+        description: 'gate run id that produced the plugin-wasm artifact (Actions → gate → a green run)'
+        required: true
+      ide-version:
+        description: 'OpenIDEA release to drive, without the leading v'
+        required: false
+        default: '0.1.57'
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cdp-e2e
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: real IDE (CDP)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: plugin-wasm
+          path: .
+          run-id: ${{ inputs.gate-run-id }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      # Portable zip, not the NSIS installer: no silent-install flags to guess,
+      # and the sha256 next to it is a real check. The exe is located by search
+      # because the archive's internal layout is the IDE's business.
+      - name: Fetch portable IDE
+        shell: pwsh
+        env:
+          IDE_VERSION: ${{ inputs.ide-version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "OpenIDEA_$($env:IDE_VERSION)_windows_x64_portable.zip"
+          $dir = Join-Path $env:RUNNER_TEMP 'ide'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          gh release download "v$($env:IDE_VERSION)" -R l0ng-ai/openidea -p $zip -p "$zip.sha256" -D $dir
+          $want = (Get-Content (Join-Path $dir "$zip.sha256") | Select-Object -First 1).Split()[0]
+          $got = (Get-FileHash (Join-Path $dir $zip) -Algorithm SHA256).Hash.ToLower()
+          if ($want.ToLower() -ne $got) { throw "sha256 mismatch for ${zip}: $want != $got" }
+          Expand-Archive (Join-Path $dir $zip) -DestinationPath (Join-Path $dir 'app') -Force
+          $exe = Get-ChildItem (Join-Path $dir 'app') -Recurse -Filter openidea.exe | Select-Object -First 1
+          if (-not $exe) { throw "openidea.exe not found inside $zip" }
+          "OPENIDEA_EXE=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "IDE: $($exe.FullName)"
+
+      # `--prepare` writes the two JSON files a fresh profile lacks: links.json
+      # (which folder to load) and grants.json (capability decisions). Their
+      # absence is the silent-skip case, so they are seeded before launch.
+      - name: Drive the IDE
+        run: >
+          node scripts/cdp-e2e.mjs
+          --launch --prepare
+          --project "${{ github.workspace }}"
+          --out ".local/acceptance/ci/run-${{ github.run_id }}"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cdp-evidence
+          path: .local/acceptance/ci/
+          if-no-files-found: warn
