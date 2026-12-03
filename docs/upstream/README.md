@@ -30,6 +30,7 @@
 | 文件 | 问题 | 上游落点 | 状态 |
 | --- | --- | --- | --- |
 | [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已修复**：[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)（`closed / completed`），实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于 `ac88059`（2026-11-30）。**已在 `v0.1.57-nightly.20261202.2` 验证**（2026-12-03 实测 21,636 → 20,000），正式版待 `v0.1.57`；行为见该文件文末「上游处置」与「真机复验」 |
+| [`submissions/20261203-truncation-title-issue.md`](submissions/20261203-truncation-title-issue.md) | 导航截断时通知标题仍写「索引未完成」，与正文「仅覆盖 N/M」矛盾 | `src/features/plugins/navigation.ts:46`、`:59` | 已提交 [#7635](https://github.com/l0ng-ai/openidea/issues/7635)（2026-12-03，open） |
 | [`issue-java-agent-reason.md`](issue-java-agent-reason.md) | 派生能力 `java.agent` 无法写 `[capabilities.reasons]`（`manifest.rs:396` 只收 required/optional），Permissions 页这一项只有宿主通用说明，插件补不了 | `ide-extension/src/manifest.rs:396`（归属校验）、`:434`（禁止 java.agent 进列表）、`ide-host/src/plugins/java_agents.rs` 的 `Decl` 无描述字段 | **已修复 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（`closed / completed`）：PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101) 合并于 `8ac194c`（2026-11-30，方案 A——reasons 接受贡献点派生的能力，不需要新 API 档位）。**尚未进发行版**（`v0.1.56` 早于合入）；本仓补说明的步骤与文案见计划文档 §五 |
 
 ## 已提交并被上游采纳
