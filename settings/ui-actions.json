@@ -184,6 +184,13 @@
       "enum": ["auto", "zh", "en"],
       "default": "auto",
       "description": "本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。"
+    },
+    "debug.timing": {
+      "type": "boolean",
+      "title": "调试：provider 计时日志",
+      "group": "Advanced",
+      "default": false,
+      "description": "只写日志、不改行为、默认关闭。开启后在 gutter 提供器、文档索引与插件启动时各写一行 [mpsv-timing] 计时日志，用于判断冷启动时 provider 是「进入被推迟」还是「执行完但结果被丢」。"
     }
   }
 }

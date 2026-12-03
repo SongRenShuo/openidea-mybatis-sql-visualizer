@@ -570,6 +570,18 @@ fn java_edges(facts: &JavaFacts) -> Edges {
 
 impl DocumentIndexer for crate::Main {
     fn index(&mut self, doc: &Document) -> Edges {
+        // Debug timing (`debug.timing`, off by default): the switch is read and
+        // the clock started first, so the disabled path formats nothing and
+        // writes nothing. When on, one `kind=index` line records this call's
+        // duration — the "index window" a slow provider call can be lined up
+        // against. `files` is 1 because the host hands one document per call.
+        let timing = crate::providers::debug::enabled();
+        let start = if timing {
+            Some(std::time::Instant::now())
+        } else {
+            None
+        };
+
         // The index is background work with its own budget (2 MiB, 16 files a
         // batch): it stays on so Go to Declaration keeps working when the
         // interactive providers are switched off.
@@ -599,6 +611,12 @@ impl DocumentIndexer for crate::Main {
             || crate::providers::nav::local_markers()
         {
             edges.markers.clear();
+        }
+        if let Some(start) = start {
+            crate::providers::debug::log(&format!(
+                "kind=index files=1 ms={:.2}",
+                start.elapsed().as_secs_f64() * 1000.0,
+            ));
         }
         edges
     }
@@ -912,5 +930,60 @@ public interface UserMapper {
         assert_eq!(index_stats().java_skipped, 1);
         clear_indexes();
         assert_eq!(index_stats(), IndexStats::default());
+    }
+
+    // Debug timing (`debug.timing`) -------------------------------------
+
+    fn timing_document() -> Document {
+        Document {
+            path: "/p/src/main/java/com/acme/TimingProbe.java".into(),
+            text: JAVA.into(),
+            symbols: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn document_indexer_timing_writes_nothing_when_the_switch_is_off() {
+        let _guard = crate::views::test_state_lock();
+        let host = openidea_plugin::mock::MockHost::install();
+        clear_indexes();
+        let _ = DocumentIndexer::index(&mut crate::Main, &timing_document());
+        assert!(
+            host.logs()
+                .iter()
+                .all(|(_, message)| !message.contains("[mpsv-timing]")),
+            "the switch defaults off, so the indexer writes no timing line"
+        );
+        clear_indexes();
+    }
+
+    #[test]
+    fn document_indexer_timing_writes_one_line_when_the_switch_is_on() {
+        let _guard = crate::views::test_state_lock();
+        let host = openidea_plugin::mock::MockHost::install();
+        host.set_setting(crate::providers::debug::TIMING_SETTING, "true");
+        clear_indexes();
+        let _ = DocumentIndexer::index(&mut crate::Main, &timing_document());
+        let lines: Vec<String> = host
+            .logs()
+            .into_iter()
+            .filter(|(level, message)| {
+                *level == openidea_plugin::LogLevel::Info
+                    && message.starts_with("[mpsv-timing] kind=index")
+            })
+            .map(|(_, message)| message)
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("files=1"), "{}", lines[0]);
+        assert!(
+            lines[0]
+                .split(" ms=")
+                .nth(1)
+                .map(|text| text.parse::<f64>().is_ok())
+                == Some(true),
+            "the ms field is a number: {}",
+            lines[0]
+        );
+        clear_indexes();
     }
 }

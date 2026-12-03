@@ -24,6 +24,7 @@
 //! lane fills once it has real metadata. Until then no inlay hint is produced
 //! and no column is reported unknown.
 
+pub mod debug;
 pub mod diag;
 pub mod gutter;
 pub mod hover;

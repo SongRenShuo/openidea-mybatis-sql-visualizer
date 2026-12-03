@@ -258,6 +258,8 @@
   "总开关：关闭后左侧不再出现预览与跳转图标（宿主图与本地绘制都不画），预览命令与右键入口不受影响。": "Master switch: turning it off removes every preview and navigation icon from the gutter, whether the host drew it or this plugin did. The preview commands and the context menu keep working.",
   "本地绘制跳转图标（不等对端索引）": "Draw navigation icons locally (do not wait for the other side's index)",
   "用本机索引直接画出跳转图标，不等宿主图索引完成；关闭后回退到宿主导航图，大工程要等数十秒才出现。": "Draws navigation icons straight from the local index instead of waiting for the host's navigation graph to finish. Turning it off falls back to that graph, which takes tens of seconds on a large project before any icon appears.",
+  "调试：provider 计时日志": "Debug: provider timing log",
+  "只写日志、不改行为、默认关闭。开启后在 gutter 提供器、文档索引与插件启动时各写一行 [mpsv-timing] 计时日志，用于判断冷启动时 provider 是「进入被推迟」还是「执行完但结果被丢」。": "Writes log lines only, changes no behaviour, off by default. When on, the gutter provider, the document indexer and plugin startup each write one [mpsv-timing] timing line, so a cold-start log shows whether a provider call starts late or finishes but its result is dropped.",
   "mapper XML 语句": "mapper XML statements",
   "在 mapper XML 语句行显示预览图标（已接线：关闭后该来源不再产出图标）。": "Shows a preview icon on mapper XML statement lines. Wired: turning it off stops this source from producing icons.",
   "注解 SQL（@Select 族）": "Annotation SQL (@Select family)",
