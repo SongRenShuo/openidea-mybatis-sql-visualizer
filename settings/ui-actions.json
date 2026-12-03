@@ -28,54 +28,12 @@
       "default": true,
       "description": "在 @Select/@Insert/@Update/@Delete 注解行显示预览图标（已接线：关闭后该来源不再产出图标）。"
     },
-    "ui.gutter.jpaHql": {
-      "type": "boolean",
-      "title": "JPA / HQL 族",
-      "group": "Gutter",
-      "default": true,
-      "description": "本版未实现 JPA/HQL 预览：没有该来源的图标通道，改动不生效。"
-    },
-    "ui.gutter.jdbc": {
-      "type": "boolean",
-      "title": "JdbcTemplate 字符串 SQL",
-      "group": "Gutter",
-      "default": true,
-      "description": "本版未实现 JdbcTemplate 字符串 SQL 预览：没有该来源的图标通道，改动不生效。"
-    },
-    "ui.gutter.inlineFallback": {
-      "type": "boolean",
-      "title": "通用 XML 内嵌兜底",
-      "group": "Gutter",
-      "default": true,
-      "description": "本版未实现通用 XML 内嵌 SQL 预览：没有该来源的图标通道，改动不生效。"
-    },
     "ui.gutter.wrapperChain": {
       "type": "boolean",
       "title": "Wrapper 链 / 方法名字符串 SQL",
       "group": "Gutter",
       "default": true,
       "description": "在 Wrapper 链根（声明行与内联 new 行）显示预览图标（已接线：关闭后该来源不再产出图标）。"
-    },
-    "ui.mapperNavYield": {
-      "type": "boolean",
-      "title": "与同类 MyBatis 导航插件共存时让出 XML 与 Mapper 跳转图标",
-      "group": "Gutter",
-      "default": true,
-      "description": "本版未实现同类插件探测：无法判断 MyBatisCodeHelperPro / MyBatisX 是否启用，跳转图标恒定显示，改动不生效。"
-    },
-    "ui.xmlInlineSql": {
-      "type": "boolean",
-      "title": "识别通用 XML 内嵌 SQL（叶子标签文本/CDATA）",
-      "group": "XML support",
-      "default": true,
-      "description": "本版未实现通用 XML 内嵌 SQL 识别：只认 mapper XML 与 iBatis 结构，任意叶子标签文本不产出图标。"
-    },
-    "ui.ibatisXml": {
-      "type": "boolean",
-      "title": "预览 iBatis 2.x sqlMap 语句",
-      "group": "XML support",
-      "default": true,
-      "description": "本版未实现 iBatis 2.x 编辑器预览：渲染器认得 sqlMap，编辑器侧没有图标与跳转，改动不生效。"
     },
     "injections.enabled": {
       "type": "boolean",
@@ -97,29 +55,6 @@
       "group": "XML support",
       "default": true,
       "description": "从 mapper 接口方法跳到对应 SQL 语句，反之亦然；改动后需重启 IDE。"
-    },
-    "ui.consolePrepMode": {
-      "type": "string",
-      "title": "执行控制台",
-      "group": "Editor",
-      "enum": ["lazy", "lazy_silent", "eager"],
-      "default": "lazy",
-      "description": "本版未实现执行控制台准备阶段：预览直接读编辑器里的 SQL，没有控制台预热，改动不生效。"
-    },
-    "ui.pagesXmlSourceMode": {
-      "type": "string",
-      "title": "自研框架数据源语言（HQL/SQL）",
-      "group": "Editor",
-      "enum": ["auto", "sql", "hql"],
-      "default": "auto",
-      "description": "本版未实现 <pages> 自研框架数据源解析：没有该解析链，改动不生效。"
-    },
-    "ui.joinDiagramNative": {
-      "type": "boolean",
-      "title": "使用 IDE 原生图框架渲染 JOIN 图",
-      "group": "Editor",
-      "default": true,
-      "description": "本版未实现 JOIN 图：没有图视图可渲染，改动不生效。"
     },
     "inlay.enabled": {
       "type": "boolean",
@@ -156,41 +91,106 @@
       "default": true,
       "description": "报告与所选方言不匹配的标识符引号（例如 MySQL 里用了双引号）。"
     },
-    "ui.onboardingAnchorTip": {
-      "type": "boolean",
-      "title": "首次检测到可预览的 SQL 代码时显示一次性引导通知",
-      "group": "Onboarding",
-      "default": true,
-      "description": "本版未实现首次可预览引导通知：没有该通知，改动不生效。"
-    },
-    "ui.dialectTip": {
-      "type": "boolean",
-      "title": "SQL 方言无法确定时显示一次性提示",
-      "group": "Onboarding",
-      "default": true,
-      "description": "本版未实现方言未确定提示：没有该提示，改动不生效。"
-    },
-    "ui.firstCaptureGuide": {
-      "type": "boolean",
-      "title": "首次捕获 SQL 时显示一次性提示",
-      "group": "Onboarding",
-      "default": true,
-      "description": "本版未实现首次捕获引导：没有该提示，改动不生效。"
-    },
-    "ui.language": {
-      "type": "string",
-      "title": "界面语言",
-      "group": "Language",
-      "enum": ["auto", "zh", "en"],
-      "default": "auto",
-      "description": "本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。"
-    },
     "debug.timing": {
       "type": "boolean",
       "title": "调试：provider 计时日志",
       "group": "Advanced",
       "default": false,
       "description": "只写日志、不改行为、默认关闭。开启后在 gutter 提供器、文档索引与插件启动时各写一行 [mpsv-timing] 计时日志，用于判断冷启动时 provider 是「进入被推迟」还是「执行完但结果被丢」。"
+    },
+    "ui.gutter.jpaHql": {
+      "type": "boolean",
+      "title": "JPA / HQL 族（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 JPA/HQL 预览：没有该来源的图标通道，改动不生效。此项可保存但不生效。"
+    },
+    "ui.gutter.jdbc": {
+      "type": "boolean",
+      "title": "JdbcTemplate 字符串 SQL（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 JdbcTemplate 字符串 SQL 预览：没有该来源的图标通道，改动不生效。此项可保存但不生效。"
+    },
+    "ui.gutter.inlineFallback": {
+      "type": "boolean",
+      "title": "通用 XML 内嵌兜底（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现通用 XML 内嵌 SQL 预览：没有该来源的图标通道，改动不生效。此项可保存但不生效。"
+    },
+    "ui.mapperNavYield": {
+      "type": "boolean",
+      "title": "与同类 MyBatis 导航插件共存时让出 XML 与 Mapper 跳转图标（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现同类插件探测：无法判断 MyBatisCodeHelperPro / MyBatisX 是否启用，跳转图标恒定显示，改动不生效。此项可保存但不生效。"
+    },
+    "ui.xmlInlineSql": {
+      "type": "boolean",
+      "title": "识别通用 XML 内嵌 SQL（叶子标签文本/CDATA）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现通用 XML 内嵌 SQL 识别：只认 mapper XML 与 iBatis 结构，任意叶子标签文本不产出图标。此项可保存但不生效。"
+    },
+    "ui.ibatisXml": {
+      "type": "boolean",
+      "title": "预览 iBatis 2.x sqlMap 语句（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 iBatis 2.x 编辑器预览：渲染器认得 sqlMap，编辑器侧没有图标与跳转，改动不生效。此项可保存但不生效。"
+    },
+    "ui.consolePrepMode": {
+      "type": "string",
+      "title": "执行控制台（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["lazy", "lazy_silent", "eager"],
+      "default": "lazy",
+      "description": "本版不可用：本版未实现执行控制台准备阶段：预览直接读编辑器里的 SQL，没有控制台预热，改动不生效。此项可保存但不生效。"
+    },
+    "ui.pagesXmlSourceMode": {
+      "type": "string",
+      "title": "自研框架数据源语言（HQL/SQL）（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["auto", "sql", "hql"],
+      "default": "auto",
+      "description": "本版不可用：本版未实现 <pages> 自研框架数据源解析：没有该解析链，改动不生效。此项可保存但不生效。"
+    },
+    "ui.joinDiagramNative": {
+      "type": "boolean",
+      "title": "使用 IDE 原生图框架渲染 JOIN 图（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 JOIN 图：没有图视图可渲染，改动不生效。此项可保存但不生效。"
+    },
+    "ui.onboardingAnchorTip": {
+      "type": "boolean",
+      "title": "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现首次可预览引导通知：没有该通知，改动不生效。此项可保存但不生效。"
+    },
+    "ui.dialectTip": {
+      "type": "boolean",
+      "title": "SQL 方言无法确定时显示一次性提示（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现方言未确定提示：没有该提示，改动不生效。此项可保存但不生效。"
+    },
+    "ui.firstCaptureGuide": {
+      "type": "boolean",
+      "title": "首次捕获 SQL 时显示一次性提示（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现首次捕获引导：没有该提示，改动不生效。此项可保存但不生效。"
+    },
+    "ui.language": {
+      "type": "string",
+      "title": "界面语言（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["auto", "zh", "en"],
+      "default": "auto",
+      "description": "本版不可用：本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。此项可保存但不生效。"
     }
   }
 }

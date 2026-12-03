@@ -14,17 +14,6 @@
       "default": true,
       "description": "关闭后即使填了下载地址也不自动下载：本地没有引擎 jar 时直接降级为纯文本并给出原因。"
     },
-    "engine.degradePolicy": {
-      "type": "string",
-      "title": "引擎不可用时的处理",
-      "group": "Engine",
-      "enum": [
-        "text-only",
-        "prompt"
-      ],
-      "default": "text-only",
-      "description": "本版只有 text-only 一档：引擎不可用时降级为纯文本，原因写进 Output 与 MCP 结果。prompt 档（弹「去下载/去授权」对话框）平台没有对应控件，未实现。"
-    },
     "engine.startupTimeoutMs": {
       "type": "integer",
       "title": "引擎启动超时（毫秒）",
@@ -43,13 +32,6 @@
       "maximum": 600000,
       "description": "引擎单次请求的等待上限，毫秒（范围 500–600000）。读取点与限制同「引擎启动超时」。"
     },
-    "engine.javaPath": {
-      "type": "string",
-      "title": "Java 可执行文件",
-      "group": "Engine",
-      "default": "",
-      "description": "本版未读取该项：引擎固定用宿主授权的 java 启动（process:java 能力），自定义可执行文件需要为它单独授权 process:<路径>，本版没有这条链路。"
-    },
     "engine.maxRestarts": {
       "type": "integer",
       "title": "降级前的引擎重启次数",
@@ -58,6 +40,24 @@
       "minimum": 0,
       "maximum": 20,
       "description": "引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。"
+    },
+    "engine.degradePolicy": {
+      "type": "string",
+      "title": "引擎不可用时的处理（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": [
+        "text-only",
+        "prompt"
+      ],
+      "default": "text-only",
+      "description": "本版不可用：本版只有 text-only 一档：引擎不可用时降级为纯文本，原因写进 Output 与 MCP 结果。prompt 档（弹「去下载/去授权」对话框）平台没有对应控件，未实现。此项可保存但不生效。"
+    },
+    "engine.javaPath": {
+      "type": "string",
+      "title": "Java 可执行文件（本版不可用）",
+      "group": "未实现（本版）",
+      "default": "",
+      "description": "本版不可用：本版未读取该项：引擎固定用宿主授权的 java 启动（process:java 能力），自定义可执行文件需要为它单独授权 process:<路径>，本版没有这条链路。此项可保存但不生效。"
     }
   }
 }

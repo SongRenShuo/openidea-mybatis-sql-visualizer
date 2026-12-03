@@ -1,13 +1,5 @@
 {
   "properties": {
-    "dialect.mode": {
-      "type": "string",
-      "title": "方言模式",
-      "group": "Dialect",
-      "enum": ["auto", "manual"],
-      "default": "auto",
-      "description": "auto = 交给推断，manual = 固定用下方「数据库方言」。本版没有数据源可推断（无 JDBC URL、无库连接），auto 与 manual 结果相同，恒用「数据库方言」。"
-    },
     "dialect.default": {
       "type": "string",
       "title": "数据库方言",
@@ -31,59 +23,6 @@
       ],
       "default": "MySQL",
       "description": "预览、检查、导航与诊断共用的唯一方言来源（原版的「智能推断」哨兵项本版没有对应实现）。"
-    },
-    "dialect.quoteIdentifiers": {
-      "type": "string",
-      "title": "标识符加引号",
-      "group": "Dialect",
-      "enum": ["auto", "always", "never"],
-      "default": "auto",
-      "description": "本版未实现：标识符引号由渲染器按所选方言固定策略决定（不读该项），改动不会去掉或加上引号。"
-    },
-    "preview.replaceParams": {
-      "type": "boolean",
-      "title": "将 ? 占位符替换为实际参数值（可静态求值的变量）",
-      "group": "Preview",
-      "default": true,
-      "description": "本版未实现该档位：预览始终按「能静态求值就替换」输出，关闭本项不会把参数还原回 ?。"
-    },
-    "preview.emptyParamFill": {
-      "type": "string",
-      "title": "空参数填充策略",
-      "group": "Preview",
-      "enum": ["placeholder", "null", "empty_string"],
-      "default": "placeholder",
-      "description": "本版未实现该档位：参数缺失时恒按占位符（?）处理，不会改写成 NULL 或 ''。"
-    },
-    "preview.verticalPairAnnotation": {
-      "type": "boolean",
-      "title": "竖向排列时值行尾显示列名标注（-- 列名 配对注释）",
-      "group": "Preview",
-      "default": true,
-      "description": "本版未实现配对注释：预览的参数区不追加「-- 列名」标注，改动不生效。"
-    },
-    "preview.autoFoldEnabled": {
-      "type": "boolean",
-      "title": "SQL 预览字段较多时自动折叠",
-      "group": "Preview",
-      "default": false,
-      "description": "本版未实现长列清单折叠：预览按格式化器的换行输出，不把列清单收成「… N 列」。"
-    },
-    "preview.autoFoldThreshold": {
-      "type": "integer",
-      "title": "自动折叠字段数阈值",
-      "group": "Preview",
-      "default": 10,
-      "minimum": 1,
-      "maximum": 1000,
-      "description": "本版未实现长列清单折叠，因此该阈值也没有读取点；改动不生效。"
-    },
-    "preview.literalParamRecovery": {
-      "type": "boolean",
-      "title": "日志 SQL 无 ? 占位符时，把字符串字面量识别为可编辑参数",
-      "group": "Preview",
-      "default": true,
-      "description": "本版未实现字面量参数化：日志还原出的 SQL 里字面量保持原样，不能拆成可编辑参数。"
     },
     "preview.presentation": {
       "type": "string",
@@ -135,40 +74,12 @@
       "default": "1",
       "description": "UPDATE SET 追加租户列时的字面量默认值（默认 1；对齐 MP 多租户运行时语义）。"
     },
-    "preview.injectTenantOnInsert": {
-      "type": "boolean",
-      "title": "INSERT 时追加租户列（需同时开启租户注入）",
-      "group": "MyBatis Plus",
-      "default": true,
-      "description": "本版未实现 INSERT 追加租户列：租户注入只作用于 SELECT/UPDATE/DELETE，INSERT 路径没有接入，改动不生效。"
-    },
-    "preview.dataPermissionHint": {
-      "type": "boolean",
-      "title": "显示 DataPermissionInterceptor 运行时差异提示",
-      "group": "MyBatis Plus",
-      "default": false,
-      "description": "本版未实现数据权限提示：预览的告警区不会出现「运行时会动态追加条件」的提示。"
-    },
-    "preview.dataPermissionCondition": {
-      "type": "string",
-      "title": "数据权限模拟条件",
-      "group": "MyBatis Plus",
-      "default": "",
-      "description": "本版未实现数据权限模拟：填写的 WHERE 片段不会追加到预览 SQL 末尾。"
-    },
     "preview.paginationSim": {
       "type": "boolean",
       "title": "模拟分页拦截器（COUNT 查询预览）",
       "group": "MyBatis Plus",
       "default": false,
       "description": "开启后，带 Page/IPage 参数的语句在预览里追加分页尾巴（LIMIT ?, ?）。分页 COUNT 查询本版还没产出，见下一项；默认关闭。"
-    },
-    "preview.paginationCount": {
-      "type": "boolean",
-      "title": "附分页 COUNT 查询预览",
-      "group": "MyBatis Plus",
-      "default": true,
-      "description": "本版未实现分页 COUNT：分页模拟只追加 LIMIT，不生成 COUNT 语句，改动不生效。"
     },
     "preview.logicDeleteColumn": {
       "type": "string",
@@ -193,58 +104,6 @@
       "minimum": 1,
       "description": "本仓特有：预览期没有 Page 对象可读，页码与每页条数为设置项。"
     },
-    "preview.jdbcPreview": {
-      "type": "boolean",
-      "title": "启用 JdbcTemplate SQL 字符串预览",
-      "group": "Advanced",
-      "default": true,
-      "description": "本版未实现 JdbcTemplate 字符串 SQL 预览：SQL 以字符串实参写出时没有预览图标，改动不生效。"
-    },
-    "preview.explainStructured": {
-      "type": "boolean",
-      "title": "预览面板内结构化渲染 EXPLAIN（默认关闭：走原生控制台）",
-      "group": "Advanced",
-      "default": false,
-      "description": "本版未实现面板内 EXPLAIN 渲染：执行计划在原生数据库控制台里看，预览面板不出计划树。"
-    },
-    "preview.explainRetention": {
-      "type": "boolean",
-      "title": "跨会话保留原始 EXPLAIN 计划（默认关闭）",
-      "group": "Advanced",
-      "default": false,
-      "description": "本版未实现 EXPLAIN 计划保留：预览不采集也不保存计划，改动不生效。"
-    },
-    "preview.executionTimeoutSeconds": {
-      "type": "integer",
-      "title": "执行超时（秒，0=不限）",
-      "group": "Advanced",
-      "default": 30,
-      "minimum": 0,
-      "maximum": 3600,
-      "description": "本版未实现语句执行：插件不执行 SQL（执行计划走宿主的数据库控制台），没有超时可用在驱动层。"
-    },
-    "codegen.reverseWrapperFormat": {
-      "type": "string",
-      "title": "SQL 转代码默认 Wrapper 形态",
-      "group": "Code generation",
-      "enum": ["auto", "query", "lambda", "wrappers", "mpj_lambda"],
-      "default": "auto",
-      "description": "本版只输出 Lambda 链：日志面板的 SQL→Java 页签恒生成 LambdaQueryWrapper，其余形态没有生成器，改动不生效。"
-    },
-    "codegen.manualEntitySelection": {
-      "type": "boolean",
-      "title": "自动推断失败时允许手动选择实体类",
-      "group": "Code generation",
-      "default": true,
-      "description": "本版没有实体推断：SQL→Java 页签要求手填实体类名，没有可失败的自动推断，改动不生效。"
-    },
-    "codegen.libraryEntitySweep": {
-      "type": "boolean",
-      "title": "后台扫描依赖库以反查实体",
-      "group": "Code generation",
-      "default": true,
-      "description": "本版未实现依赖库扫描：没有按表名反查实体的后台任务，改动不生效。"
-    },
     "render.paramsSeparator": {
       "type": "string",
       "title": "参数分隔符",
@@ -259,13 +118,6 @@
       "enum": ["upper", "lower"],
       "default": "upper",
       "description": "格式化输出时 SQL 关键字的大小写。只有大写与小写两档：渲染器会规范化关键字，无法保留原文大小写；标识符与字面量不受影响。"
-    },
-    "render.dateFormat": {
-      "type": "string",
-      "title": "日期格式",
-      "group": "Rendering",
-      "default": "yyyy-MM-dd HH:mm:ss",
-      "description": "本版未实现该格式串：参数里的日期时间按日志/驱动给出的原样输出，改动不生效。"
     },
     "render.showConfidence": {
       "type": "boolean",
@@ -299,13 +151,161 @@
       "maximum": 100000,
       "description": "列表里一条语句最多显示多少字符（默认 180，超出以「…」收尾）。完整语句仍保留在存储里，复制与导出不受影响。"
     },
+    "dialect.mode": {
+      "type": "string",
+      "title": "方言模式（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["auto", "manual"],
+      "default": "auto",
+      "description": "本版不可用：auto = 交给推断，manual = 固定用下方「数据库方言」。本版没有数据源可推断（无 JDBC URL、无库连接），auto 与 manual 结果相同，恒用「数据库方言」。此项可保存但不生效。"
+    },
+    "dialect.quoteIdentifiers": {
+      "type": "string",
+      "title": "标识符加引号（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["auto", "always", "never"],
+      "default": "auto",
+      "description": "本版不可用：本版未实现：标识符引号由渲染器按所选方言固定策略决定（不读该项），改动不会去掉或加上引号。此项可保存但不生效。"
+    },
+    "preview.replaceParams": {
+      "type": "boolean",
+      "title": "将 ? 占位符替换为实际参数值（可静态求值的变量）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现该档位：预览始终按「能静态求值就替换」输出，关闭本项不会把参数还原回 ?。此项可保存但不生效。"
+    },
+    "preview.emptyParamFill": {
+      "type": "string",
+      "title": "空参数填充策略（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["placeholder", "null", "empty_string"],
+      "default": "placeholder",
+      "description": "本版不可用：本版未实现该档位：参数缺失时恒按占位符（?）处理，不会改写成 NULL 或 ''。此项可保存但不生效。"
+    },
+    "preview.verticalPairAnnotation": {
+      "type": "boolean",
+      "title": "竖向排列时值行尾显示列名标注（-- 列名 配对注释）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现配对注释：预览的参数区不追加「-- 列名」标注，改动不生效。此项可保存但不生效。"
+    },
+    "preview.autoFoldEnabled": {
+      "type": "boolean",
+      "title": "SQL 预览字段较多时自动折叠（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现长列清单折叠：预览按格式化器的换行输出，不把列清单收成「… N 列」。此项可保存但不生效。"
+    },
+    "preview.autoFoldThreshold": {
+      "type": "integer",
+      "title": "自动折叠字段数阈值（本版不可用）",
+      "group": "未实现（本版）",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "本版不可用：本版未实现长列清单折叠，因此该阈值也没有读取点；改动不生效。此项可保存但不生效。"
+    },
+    "preview.literalParamRecovery": {
+      "type": "boolean",
+      "title": "日志 SQL 无 ? 占位符时，把字符串字面量识别为可编辑参数（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现字面量参数化：日志还原出的 SQL 里字面量保持原样，不能拆成可编辑参数。此项可保存但不生效。"
+    },
+    "preview.injectTenantOnInsert": {
+      "type": "boolean",
+      "title": "INSERT 时追加租户列（需同时开启租户注入）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 INSERT 追加租户列：租户注入只作用于 SELECT/UPDATE/DELETE，INSERT 路径没有接入，改动不生效。此项可保存但不生效。"
+    },
+    "preview.dataPermissionHint": {
+      "type": "boolean",
+      "title": "显示 DataPermissionInterceptor 运行时差异提示（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现数据权限提示：预览的告警区不会出现「运行时会动态追加条件」的提示。此项可保存但不生效。"
+    },
+    "preview.dataPermissionCondition": {
+      "type": "string",
+      "title": "数据权限模拟条件（本版不可用）",
+      "group": "未实现（本版）",
+      "default": "",
+      "description": "本版不可用：本版未实现数据权限模拟：填写的 WHERE 片段不会追加到预览 SQL 末尾。此项可保存但不生效。"
+    },
+    "preview.paginationCount": {
+      "type": "boolean",
+      "title": "附分页 COUNT 查询预览（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现分页 COUNT：分页模拟只追加 LIMIT，不生成 COUNT 语句，改动不生效。此项可保存但不生效。"
+    },
+    "preview.jdbcPreview": {
+      "type": "boolean",
+      "title": "启用 JdbcTemplate SQL 字符串预览（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现 JdbcTemplate 字符串 SQL 预览：SQL 以字符串实参写出时没有预览图标，改动不生效。此项可保存但不生效。"
+    },
+    "preview.explainStructured": {
+      "type": "boolean",
+      "title": "预览面板内结构化渲染 EXPLAIN（默认关闭：走原生控制台）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现面板内 EXPLAIN 渲染：执行计划在原生数据库控制台里看，预览面板不出计划树。此项可保存但不生效。"
+    },
+    "preview.explainRetention": {
+      "type": "boolean",
+      "title": "跨会话保留原始 EXPLAIN 计划（默认关闭）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": false,
+      "description": "本版不可用：本版未实现 EXPLAIN 计划保留：预览不采集也不保存计划，改动不生效。此项可保存但不生效。"
+    },
+    "preview.executionTimeoutSeconds": {
+      "type": "integer",
+      "title": "执行超时（秒，0=不限）（本版不可用）",
+      "group": "未实现（本版）",
+      "default": 30,
+      "minimum": 0,
+      "maximum": 3600,
+      "description": "本版不可用：本版未实现语句执行：插件不执行 SQL（执行计划走宿主的数据库控制台），没有超时可用在驱动层。此项可保存但不生效。"
+    },
+    "codegen.reverseWrapperFormat": {
+      "type": "string",
+      "title": "SQL 转代码默认 Wrapper 形态（本版不可用）",
+      "group": "未实现（本版）",
+      "enum": ["auto", "query", "lambda", "wrappers", "mpj_lambda"],
+      "default": "auto",
+      "description": "本版不可用：本版只输出 Lambda 链：日志面板的 SQL→Java 页签恒生成 LambdaQueryWrapper，其余形态没有生成器，改动不生效。此项可保存但不生效。"
+    },
+    "codegen.manualEntitySelection": {
+      "type": "boolean",
+      "title": "自动推断失败时允许手动选择实体类（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版没有实体推断：SQL→Java 页签要求手填实体类名，没有可失败的自动推断，改动不生效。此项可保存但不生效。"
+    },
+    "codegen.libraryEntitySweep": {
+      "type": "boolean",
+      "title": "后台扫描依赖库以反查实体（本版不可用）",
+      "group": "未实现（本版）",
+      "default": true,
+      "description": "本版不可用：本版未实现依赖库扫描：没有按表名反查实体的后台任务，改动不生效。此项可保存但不生效。"
+    },
+    "render.dateFormat": {
+      "type": "string",
+      "title": "日期格式（本版不可用）",
+      "group": "未实现（本版）",
+      "default": "yyyy-MM-dd HH:mm:ss",
+      "description": "本版不可用：本版未实现该格式串：参数里的日期时间按日志/驱动给出的原样输出，改动不生效。此项可保存但不生效。"
+    },
     "render.exportFormat": {
       "type": "string",
-      "title": "导出格式",
-      "group": "Rendering",
+      "title": "导出格式（本版不可用）",
+      "group": "未实现（本版）",
       "enum": ["sql", "json"],
       "default": "sql",
-      "description": "本版导出恒为 SQL 文本：JSON 导出没有实现，选 json 也不会改变导出内容。"
+      "description": "本版不可用：本版导出恒为 SQL 文本：JSON 导出没有实现，选 json 也不会改变导出内容。此项可保存但不生效。"
     }
   }
 }

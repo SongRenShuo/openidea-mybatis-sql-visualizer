@@ -33,18 +33,24 @@ pub const DIALECTS: &[&str] = &[
 ];
 
 /// Groups share a heading on the generated page, in this order.
+///
+/// The last group holds the C-tier keys of the audit in §4.3 of
+/// `docs/开发计划/20261203-1710-T-设置项假接线清账-开发计划.md` — the rows this
+/// build has no channel for. The host's `SettingSchema` has no `disabled` /
+/// `readOnly` flag (`crates/ide-host/src/plugins/ui_points.rs`), so the page
+/// cannot grey them out; they sit in one group at the end whose heading and
+/// titles say "本版不可用" instead. A group with no key left is dropped from
+/// this list, which is why `Onboarding`, `Language`, `Code generation`,
+/// `Shortcuts` and `About` are gone.
 pub const GROUPS: &[&str] = &[
     "Gutter",
     "XML support",
     "Editor",
-    "Onboarding",
-    "Language",
     "Preview",
     "Dialect",
     "Rendering",
     "MyBatis Plus",
     "Advanced",
-    "Code generation",
     "Table Mapping",
     "MyBatis core",
     "List display",
@@ -52,10 +58,9 @@ pub const GROUPS: &[&str] = &[
     "ORM capture",
     "Auto save",
     "Source capture",
-    "Shortcuts",
     "MCP",
-    "About",
     "Engine",
+    "未实现（本版）",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,48 +137,48 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // every open, so a change applies to the next preview without a restart.
     SettingDef {
         key: "preview.replaceParams",
-        title: "将 ? 占位符替换为实际参数值（可静态求值的变量）",
-        group: "Preview",
+        title: "将 ? 占位符替换为实际参数值（可静态求值的变量）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.emptyParamFill",
-        title: "空参数填充策略",
-        group: "Preview",
+        title: "空参数填充策略（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["placeholder", "null", "empty_string"]),
         default: DefaultValue::Str("placeholder"),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.verticalPairAnnotation",
-        title: "竖向排列时值行尾显示列名标注（-- 列名 配对注释）",
-        group: "Preview",
+        title: "竖向排列时值行尾显示列名标注（-- 列名 配对注释）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.autoFoldEnabled",
-        title: "SQL 预览字段较多时自动折叠",
-        group: "Preview",
+        title: "SQL 预览字段较多时自动折叠（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.autoFoldThreshold",
-        title: "自动折叠字段数阈值",
-        group: "Preview",
+        title: "自动折叠字段数阈值（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Integer,
         default: DefaultValue::Int(10),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.literalParamRecovery",
-        title: "日志 SQL 无 ? 占位符时，把字符串字面量识别为可编辑参数",
-        group: "Preview",
+        title: "日志 SQL 无 ? 占位符时，把字符串字面量识别为可编辑参数（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -251,24 +256,24 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "preview.injectTenantOnInsert",
-        title: "INSERT 时追加租户列（需同时开启租户注入）",
-        group: "MyBatis Plus",
+        title: "INSERT 时追加租户列（需同时开启租户注入）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.dataPermissionHint",
-        title: "显示 DataPermissionInterceptor 运行时差异提示",
-        group: "MyBatis Plus",
+        title: "显示 DataPermissionInterceptor 运行时差异提示（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.dataPermissionCondition",
-        title: "数据权限模拟条件",
-        group: "MyBatis Plus",
+        title: "数据权限模拟条件（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -283,8 +288,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "preview.paginationCount",
-        title: "附分页 COUNT 查询预览",
-        group: "MyBatis Plus",
+        title: "附分页 COUNT 查询预览（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -316,8 +321,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // Dialect -------------------------------------------------------------
     SettingDef {
         key: "dialect.mode",
-        title: "方言模式",
-        group: "Dialect",
+        title: "方言模式（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "manual"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
@@ -332,8 +337,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "dialect.quoteIdentifiers",
-        title: "标识符加引号",
-        group: "Dialect",
+        title: "标识符加引号（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "always", "never"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
@@ -346,32 +351,32 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // page, where the reference puts it.
     SettingDef {
         key: "preview.jdbcPreview",
-        title: "启用 JdbcTemplate SQL 字符串预览",
-        group: "Advanced",
+        title: "启用 JdbcTemplate SQL 字符串预览（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.explainStructured",
-        title: "预览面板内结构化渲染 EXPLAIN（默认关闭：走原生控制台）",
-        group: "Advanced",
+        title: "预览面板内结构化渲染 EXPLAIN（默认关闭：走原生控制台）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.explainRetention",
-        title: "跨会话保留原始 EXPLAIN 计划（默认关闭）",
-        group: "Advanced",
+        title: "跨会话保留原始 EXPLAIN 计划（默认关闭）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.executionTimeoutSeconds",
-        title: "执行超时（秒，0=不限）",
-        group: "Advanced",
+        title: "执行超时（秒，0=不限）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Integer,
         default: DefaultValue::Int(30),
         needs_restart: false,
@@ -393,24 +398,24 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // command, so these three are stored, not wired.
     SettingDef {
         key: "codegen.reverseWrapperFormat",
-        title: "SQL 转代码默认 Wrapper 形态",
-        group: "Code generation",
+        title: "SQL 转代码默认 Wrapper 形态（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "query", "lambda", "wrappers", "mpj_lambda"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
     },
     SettingDef {
         key: "codegen.manualEntitySelection",
-        title: "自动推断失败时允许手动选择实体类",
-        group: "Code generation",
+        title: "自动推断失败时允许手动选择实体类（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "codegen.libraryEntitySweep",
-        title: "后台扫描依赖库以反查实体",
-        group: "Code generation",
+        title: "后台扫描依赖库以反查实体（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -455,32 +460,32 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "table.ignoredFields",
-        title: "忽略字段名",
-        group: "Table Mapping",
+        title: "忽略字段名（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "table.inferenceStrategy",
-        title: "表名推断策略",
-        group: "Table Mapping",
+        title: "表名推断策略（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["snake", "camel"]),
         default: DefaultValue::Str("snake"),
         needs_restart: false,
     },
     SettingDef {
         key: "table.columnCalibration",
-        title: "按数据源校正列名",
-        group: "Table Mapping",
+        title: "按数据源校正列名（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "preview.embeddedColumnNaming",
-        title: "嵌入列命名",
-        group: "Table Mapping",
+        title: "嵌入列命名（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "none", "component_path"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
@@ -531,48 +536,48 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.autoOpenOnCapture",
-        title: "发现 SQL 时自动打开日志窗口",
-        group: "MyBatis core",
+        title: "发现 SQL 时自动打开日志窗口（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "log.autoOpenYield",
-        title: "自动展开时让位给正在使用的面板",
-        group: "MyBatis core",
+        title: "自动展开时让位给正在使用的面板（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "log.stopOnWindowClose",
-        title: "关闭工具窗口时停止监听",
-        group: "MyBatis core",
+        title: "关闭工具窗口时停止监听（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampEnabled",
-        title: "列表显示捕获时间戳",
-        group: "MyBatis core",
+        title: "列表显示捕获时间戳（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampFormat",
-        title: "时间戳格式",
-        group: "MyBatis core",
+        title: "时间戳格式（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str("yyyy-MM-dd HH:mm:ss"),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampSource",
-        title: "时间来源",
-        group: "MyBatis core",
+        title: "时间来源（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["log", "capture"]),
         default: DefaultValue::Str("log"),
         needs_restart: false,
@@ -635,16 +640,16 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.showMethodName",
-        title: "在来源位置后显示类名与方法名（类名#方法名）",
-        group: "MyBatis core",
+        title: "在来源位置后显示类名与方法名（类名#方法名）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
         key: "log.dataSourceBadgeDetail",
-        title: "数据源角标显示完整上下文（库名@主机:端口）",
-        group: "MyBatis core",
+        title: "数据源角标显示完整上下文（库名@主机:端口）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
@@ -787,8 +792,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.shardingSphereEnabled",
-        title: "启用 ShardingSphere 日志捕获",
-        group: "ORM capture",
+        title: "启用 ShardingSphere 日志捕获（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -803,8 +808,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.autoSavePath",
-        title: "保存目录",
-        group: "Auto save",
+        title: "保存目录（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -827,8 +832,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.autoInjectInterceptor",
-        title: "自动注入源码捕获拦截器（推荐使用增强捕获）",
-        group: "Source capture",
+        title: "自动注入源码捕获拦截器（推荐使用增强捕获）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
         needs_restart: false,
@@ -862,24 +867,24 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.stackMaxFrames",
-        title: "调用栈快照帧数（12~64）",
-        group: "Source capture",
+        title: "调用栈快照帧数（12~64）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Integer,
         default: DefaultValue::Int(24),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameSkipPrefixes",
-        title: "源码捕获帧过滤前缀（一行一个）",
-        group: "Source capture",
+        title: "源码捕获帧过滤前缀（一行一个）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameBizJarPrefixes",
-        title: "JAR 业务帧包名前缀（一行一个）",
-        group: "Source capture",
+        title: "JAR 业务帧包名前缀（一行一个）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -903,8 +908,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "render.dateFormat",
-        title: "日期格式",
-        group: "Rendering",
+        title: "日期格式（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str("yyyy-MM-dd HH:mm:ss"),
         needs_restart: false,
@@ -943,8 +948,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "render.exportFormat",
-        title: "导出格式",
-        group: "Rendering",
+        title: "导出格式（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["sql", "json"]),
         default: DefaultValue::Str("sql"),
         needs_restart: false,
@@ -1058,24 +1063,24 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "ui.gutter.jpaHql",
-        title: "JPA / HQL 族",
-        group: "Gutter",
+        title: "JPA / HQL 族（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
     },
     SettingDef {
         key: "ui.gutter.jdbc",
-        title: "JdbcTemplate 字符串 SQL",
-        group: "Gutter",
+        title: "JdbcTemplate 字符串 SQL（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
     },
     SettingDef {
         key: "ui.gutter.inlineFallback",
-        title: "通用 XML 内嵌兜底",
-        group: "Gutter",
+        title: "通用 XML 内嵌兜底（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
@@ -1090,80 +1095,80 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "ui.mapperNavYield",
-        title: "与同类 MyBatis 导航插件共存时让出 XML 与 Mapper 跳转图标",
-        group: "Gutter",
+        title: "与同类 MyBatis 导航插件共存时让出 XML 与 Mapper 跳转图标（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
     },
     SettingDef {
         key: "ui.xmlInlineSql",
-        title: "识别通用 XML 内嵌 SQL（叶子标签文本/CDATA）",
-        group: "XML support",
+        title: "识别通用 XML 内嵌 SQL（叶子标签文本/CDATA）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
     },
     SettingDef {
         key: "ui.ibatisXml",
-        title: "预览 iBatis 2.x sqlMap 语句",
-        group: "XML support",
+        title: "预览 iBatis 2.x sqlMap 语句（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: true,
     },
     SettingDef {
         key: "ui.consolePrepMode",
-        title: "执行控制台",
-        group: "Editor",
+        title: "执行控制台（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["lazy", "lazy_silent", "eager"]),
         default: DefaultValue::Str("lazy"),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.pagesXmlSourceMode",
-        title: "自研框架数据源语言（HQL/SQL）",
-        group: "Editor",
+        title: "自研框架数据源语言（HQL/SQL）（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "sql", "hql"]),
         default: DefaultValue::Str("auto"),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.joinDiagramNative",
-        title: "使用 IDE 原生图框架渲染 JOIN 图",
-        group: "Editor",
+        title: "使用 IDE 原生图框架渲染 JOIN 图（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.onboardingAnchorTip",
-        title: "首次检测到可预览的 SQL 代码时显示一次性引导通知",
-        group: "Onboarding",
+        title: "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.dialectTip",
-        title: "SQL 方言无法确定时显示一次性提示",
-        group: "Onboarding",
+        title: "SQL 方言无法确定时显示一次性提示（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.firstCaptureGuide",
-        title: "首次捕获 SQL 时显示一次性提示",
-        group: "Onboarding",
+        title: "首次捕获 SQL 时显示一次性提示（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.language",
-        title: "界面语言",
-        group: "Language",
+        title: "界面语言（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["auto", "zh", "en"]),
         default: DefaultValue::Str("auto"),
         needs_restart: true,
@@ -1177,40 +1182,40 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // these rows carry the reference's default keys as read-only text.
     SettingDef {
         key: "shortcuts.preview",
-        title: "预览 SQL 快捷键",
-        group: "Shortcuts",
+        title: "预览 SQL 快捷键（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str("Alt+Shift+Q"),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.sqlToJava",
-        title: "SQL→Java 快捷键",
-        group: "Shortcuts",
+        title: "SQL→Java 快捷键（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str("Alt+Shift+J"),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.explain",
-        title: "EXPLAIN 快捷键",
-        group: "Shortcuts",
+        title: "EXPLAIN 快捷键（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.count",
-        title: "COUNT 快捷键",
-        group: "Shortcuts",
+        title: "COUNT 快捷键（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.sample",
-        title: "抽样 10 行 快捷键",
-        group: "Shortcuts",
+        title: "抽样 10 行 快捷键（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -1254,8 +1259,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // commands, not settings.
     SettingDef {
         key: "about.buildNumber",
-        title: "内部构建号 (MPV-Build)",
-        group: "About",
+        title: "内部构建号 (MPV-Build)（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(
             "2026.12.3-beta.1 · engine 0.1.0 · sha256 b9af1046713a62971e868c2a554d135db602201e0fbc01d51a24dd16446c1b2e",
@@ -1281,8 +1286,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "engine.degradePolicy",
-        title: "引擎不可用时的处理",
-        group: "Engine",
+        title: "引擎不可用时的处理（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Enum(&["text-only", "prompt"]),
         default: DefaultValue::Str("text-only"),
         needs_restart: false,
@@ -1305,8 +1310,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "engine.javaPath",
-        title: "Java 可执行文件",
-        group: "Engine",
+        title: "Java 可执行文件（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -1748,13 +1753,18 @@ mod tests {
     use openidea_plugin::mock::MockHost;
     use serde_json::Value;
 
-    /// The eight settings pages as `(file stem, parsed schema)`, in manifest
+    /// The eight settings pages as `(file stem, schema text)`, in manifest
     /// order.
     ///
     /// This is the only place the tests name a page: which page a key lives on
     /// is answered by looking the key up in these eight documents, so nobody
-    /// has to maintain a 138-row key → file table by hand.
-    fn pages() -> Vec<(&'static str, Value)> {
+    /// has to maintain a 138-row key → file table by hand. The text is kept as
+    /// well as the parsed value because the *order* of the rows is a fact of
+    /// the document: the host reads the file with `ordered_properties`
+    /// (`crates/ide-host/src/plugins/ui_points.rs`), while this crate's
+    /// `serde_json` sorts object keys, so a parsed map cannot answer "which row
+    /// comes first".
+    fn page_texts() -> [(&'static str, &'static str); 8] {
         [
             ("ui-actions", include_str!("../settings/ui-actions.json")),
             ("shortcuts", include_str!("../settings/shortcuts.json")),
@@ -1768,13 +1778,29 @@ mod tests {
             ("about", include_str!("../settings/about.json")),
             ("engine", include_str!("../settings/engine.json")),
         ]
-        .into_iter()
-        .map(|(name, text)| {
-            let page: Value = serde_json::from_str(text)
-                .unwrap_or_else(|err| panic!("settings/{name}.json is not valid JSON: {err}"));
-            (name, page)
-        })
-        .collect()
+    }
+
+    /// [`page_texts`] parsed into `(file stem, schema)`.
+    fn pages() -> Vec<(&'static str, Value)> {
+        page_texts()
+            .into_iter()
+            .map(|(name, text)| {
+                let page: Value = serde_json::from_str(text)
+                    .unwrap_or_else(|err| panic!("settings/{name}.json is not valid JSON: {err}"));
+                (name, page)
+            })
+            .collect()
+    }
+
+    /// The property keys of `text`, in the order the file declares them.
+    fn declared_order(text: &str) -> Vec<String> {
+        text.lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("    \"")?;
+                let (key, after) = rest.split_once("\": {")?;
+                after.trim().is_empty().then(|| key.to_string())
+            })
+            .collect()
     }
 
     /// Every declared property, with the page it was declared on.
@@ -2293,6 +2319,91 @@ mod tests {
         for key in properties.keys() {
             assert!(definition(key).is_some(), "{key} is not in DEFINITIONS");
         }
+    }
+
+    /// The group the C-tier keys of the 2026-12-03 audit live in.
+    const UNAVAILABLE_GROUP: &str = "未实现（本版）";
+    /// The title suffix every one of those rows carries.
+    const UNAVAILABLE_SUFFIX: &str = "（本版不可用）";
+    /// How many keys the audit measured as "no consumer in this build"
+    /// (§4.3 of `docs/开发计划/20261203-1710-T-设置项假接线清账-开发计划.md`):
+    /// 138 keys = 73 wired + 5 wired by that lane + these 60.
+    const UNAVAILABLE_COUNT: usize = 60;
+
+    #[test]
+    fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
+        // The host's `SettingSchema` has no `disabled`/`readOnly` flag
+        // (`crates/ide-host/src/plugins/ui_points.rs`), so a key this build
+        // cannot honour looks exactly like a working one unless the page says
+        // otherwise. Three facts have to hold together, and each one alone is
+        // easy to lose in a later edit:
+        //
+        // 1. the row says it in its title and its description;
+        // 2. it sits in `未实现（本版）`, the last group of the page;
+        // 3. every such row is at the end of its page's `properties`, so the
+        //    unusable rows never interleave with the working ones.
+        assert_eq!(
+            GROUPS.last().copied(),
+            Some(UNAVAILABLE_GROUP),
+            "the unavailable group is the last heading on the page"
+        );
+        let mut unavailable = 0usize;
+        for (page, text) in page_texts() {
+            let schema: Value = serde_json::from_str(text).expect("parsed above");
+            let properties = schema["properties"].as_object().expect("properties");
+            let mut seen_unavailable = false;
+            // `declared_order`, not the parsed map: this crate's `serde_json`
+            // sorts keys, the host keeps the file's order.
+            for key in declared_order(text) {
+                let property = properties
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("{key} is in settings/{page}.json but not parsed"));
+                let group = property.get("group").and_then(Value::as_str);
+                let title = property
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .expect("title");
+                let description = property
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .expect("description");
+                if group == Some(UNAVAILABLE_GROUP) {
+                    unavailable += 1;
+                    seen_unavailable = true;
+                    assert!(
+                        title.ends_with(UNAVAILABLE_SUFFIX),
+                        "title of {key} (settings/{page}.json) misses {UNAVAILABLE_SUFFIX}: {title}"
+                    );
+                    assert!(
+                        description.starts_with("本版不可用："),
+                        "description of {key} (settings/{page}.json) does not open with 本版不可用："
+                    );
+                    assert!(
+                        description.ends_with("。此项可保存但不生效。"),
+                        "description of {key} (settings/{page}.json) does not end with the effect line"
+                    );
+                    let def = definition(&key).unwrap_or_else(|| panic!("{key} is not declared"));
+                    assert_eq!(
+                        def.group, UNAVAILABLE_GROUP,
+                        "group of {key} in DEFINITIONS"
+                    );
+                    assert_eq!(def.title, title, "title of {key} in DEFINITIONS");
+                } else {
+                    assert!(
+                        !seen_unavailable,
+                        "{key} (settings/{page}.json) follows an unavailable row: the group has to sit at the end of the page"
+                    );
+                    assert!(
+                        !title.ends_with(UNAVAILABLE_SUFFIX),
+                        "{key} says it is unavailable but sits in {group:?}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            unavailable, UNAVAILABLE_COUNT,
+            "the audit measured {UNAVAILABLE_COUNT} keys with no consumer"
+        );
     }
 
     // -----------------------------------------------------------------------
