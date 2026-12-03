@@ -13,6 +13,8 @@
 | 文件 | 用途 | 说明 |
 | --- | --- | --- |
 | `songrenshuo.key` | 发布者 Ed25519 私钥（`openidea-plugin keygen` 生成），发版时 `openidea-plugin pack --key .local/songrenshuo.key --publisher songrenshuo` 签名 | **拿到它的人就能以 songrenshuo 的身份发布插件**——绝不入库、绝不经聊天工具明文传输；换密钥时用 `endorse` 为新密钥背书 |
+| `audit_settings.py` | 设置项「读点」审计：扫 `settings/*.json` 的每个键，剔除 schema 自身、`src/settings.rs` 的 `DEFINITIONS` 定义表与测试模块后，列出 A（有读点）/ 待定档两栏；`python .local/audit_settings.py [--json out.json]` | 车道 W47 的台账就是它跑出来的（口径见 `docs/开发计划/20261203-1710-T-设置项假接线清账-开发计划.md` §四）。**脚本按红线不入库**：它的结论进文档，代码留在本机 |
+| `audit-settings-wiring.mjs` | 同一件事的第二口径（node，无依赖）：`node .local/audit-settings-wiring.mjs [--rev <提交>] [--json]`。`--rev` 读历史提交，用来取「改之前」基线；口径比 python 版宽一档（跨行实参、包装函数、键别名都算读点），两者读数一致才算台账成立 | W47 的独立复核：`--rev 6e329d9` 得 73 接线 / 65 无读点，实施后 78 / 60，差集正好是 5 个 B 档键（见计划 §5.2） |
 
 发布者公钥（公开信息，登记仓 `publishers/songrenshuo.toml` 的 `keys` 与本表同步维护）：
 

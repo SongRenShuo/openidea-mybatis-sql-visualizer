@@ -1687,6 +1687,44 @@ pub fn indent_width() -> usize {
     integer_setting("render.indentWidth").clamp(1, 8) as usize
 }
 
+// ---------------------------------------------------------------------------
+// SQL Log: capture on start, the auto-saver (lane W47)
+// ---------------------------------------------------------------------------
+//
+// These five were "stored, never read": the keys sat in [`DEFINITIONS`], on the
+// SQL Log page and in the known-key list, but no code consumed them, so turning
+// one on changed nothing. Lane W47 gives each a single reader here so the
+// consumer never repeats a key string or a default.
+
+/// `log.autoCaptureOnStart`: start capture when the plugin activates.
+///
+/// Read by [`crate::commands::capture_start::auto_start_on_activate`], which
+/// runs the same chain the `capture-start` click runs.
+pub fn auto_capture_on_start() -> bool {
+    bool_setting("log.autoCaptureOnStart")
+}
+
+/// `log.autoSaveEnabled`: whether a snapshot is written to the SQL history.
+///
+/// Read by `views::log_panel::history`, which every auto-save goes through.
+pub fn auto_save_enabled() -> bool {
+    bool_setting("log.autoSaveEnabled")
+}
+
+/// `log.autoSaveFileNamePattern`: the snapshot's name, `$yyyy-MM-dd$` tokens and
+/// all. A blank value means "use the built-in `sql-log-<stamp>.log`".
+pub fn auto_save_file_name_pattern() -> String {
+    string_setting("log.autoSaveFileNamePattern")
+}
+
+/// `log.autoSaveMaxFiles`: how many snapshots are kept.
+///
+/// Returned as stored (negative folded to 0); the caller owns the ceiling,
+/// because that ceiling is a storage budget, not a setting.
+pub fn auto_save_max_files() -> u64 {
+    integer_setting("log.autoSaveMaxFiles").max(0) as u64
+}
+
 /// Formats `sql` the way the settings page asks: `render.sqlCase` for the
 /// keyword case, `render.indentWidth` for the indent step.
 ///

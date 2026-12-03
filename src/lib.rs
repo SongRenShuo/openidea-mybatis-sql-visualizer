@@ -44,6 +44,12 @@ impl Plugin for Main {
     /// cold-start gutter plan): the process's unix epoch in ms, the reference
     /// point for "how long after startup did a provider request enter". Off (the
     /// default) it writes nothing and formats nothing.
+    ///
+    /// Also the one place `log.autoCaptureOnStart` is honoured (lane W47): the
+    /// SQL Log row says "start listening when the project starts", and activation
+    /// is that moment. The hook runs the same chain the `capture-start` click
+    /// runs and reports its outcome in the Output tab and at WARN, so an
+    /// auto-start that cannot dial says why instead of looking idle.
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
@@ -51,6 +57,7 @@ impl Plugin for Main {
                 crate::providers::debug::epoch_ms()
             ));
         }
+        crate::commands::capture_start::auto_start_on_activate();
         Ok(())
     }
 
@@ -166,8 +173,90 @@ mod tests {
     }
 
     #[test]
+    fn auto_capture_starts_at_activation_only_when_the_switch_is_on() {
+        // `log.autoCaptureOnStart` (lane W47): the SQL Log row that says "start
+        // listening when the project starts". Off is the declared default and
+        // must stay completely quiet; on must reach the same chain the
+        // capture-start click reaches — here that chain is observable as the
+        // waiting state a refused dial records, plus its Output line.
+        // The probe needs the loopback grant: without it the chain takes the
+        // `denied` branch, which is a different outcome from "nothing listening".
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let context = openidea_plugin::Context::default();
+        let mut plugin = Main;
+
+        // Off (the default): no dial, no Output line, no waiting state.
+        {
+            let _guard = crate::capture::bridge::test_guard();
+            openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+            assert!(
+                crate::capture::bridge::waiting().is_none(),
+                "the switch is off: nothing may dial"
+            );
+            let text = channel_text(&host);
+            assert!(text.is_empty(), "off writes nothing, got {text:?}");
+        }
+
+        // On: activation starts the capture chain. The sandbox has no listening
+        // socket, so the chain's own "waiting for the application" state is what
+        // proves it ran — the same state a click would leave behind.
+        {
+            host.set_setting("log.autoCaptureOnStart", "true");
+            let _guard = crate::capture::bridge::test_guard();
+            openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+            let waiting = crate::capture::bridge::waiting().expect("the refused dial waits");
+            assert_eq!(waiting.port, crate::capture::bridge::DEFAULT_PORT);
+            let text = channel_text(&host);
+            assert!(
+                text.contains(crate::capture::bridge::KEY_WAITING),
+                "the reason is in the Output tab: {text}"
+            );
+            assert!(text.contains("-- capture-start"), "{text}");
+        }
+
+        // On, but with no project open: the hook has no handle to dial for, and
+        // lane W47's rule is that this is never silent — the reason lands in the
+        // Output tab and in the host log (WARN, which is what the host keeps).
+        {
+            let host = MockHost::install();
+            host.set_project_root(None);
+            host.set_setting("log.autoCaptureOnStart", "true");
+            let _guard = crate::capture::bridge::test_guard();
+            openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+            let text = channel_text(&host);
+            assert!(text.contains("-- capture-start (auto)"), "{text}");
+            assert!(text.contains(commands::common::KEY_NO_PROJECT), "{text}");
+            assert!(
+                host.logs().iter().any(|(level, message)| {
+                    *level == openidea_plugin::LogLevel::Warn
+                        && message.contains("-- capture-start (auto)")
+                }),
+                "the host log carries the same reason: {:?}",
+                host.logs()
+            );
+            assert!(crate::capture::bridge::waiting().is_none());
+        }
+    }
+
+    /// The plugin's Output channel text, or empty when nothing was written.
+    fn channel_text(host: &MockHost) -> String {
+        host.output()
+            .get(commands::CHANNEL)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    #[test]
     fn boot_timing_line_is_written_only_when_the_switch_is_on() {
         let host = MockHost::install();
+        // Activation reaches the log panel through `auto_start_on_activate`
+        // (lane W47): with `log.autoCaptureOnStart` on it pushes the panel state,
+        // which touches the process-wide row store. The timing switch is off
+        // here, so nothing is pushed today — but the lock is what keeps this
+        // test correct if that ever changes, and it is what makes "摘掉自动监听的
+        // 接线" show up as exactly one red (the switch's own case) instead of two.
+        let _guard = crate::capture::bridge::test_guard();
         let context = openidea_plugin::Context::default();
         let mut plugin = Main;
         // Off (the default): activating writes no timing line.

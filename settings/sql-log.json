@@ -26,7 +26,7 @@
       "title": "项目启动时自动开始监听",
       "group": "MyBatis core",
       "default": false,
-      "description": "本版未实现自动开捕：捕获由 capture-start / capture-stop 命令显式开关，没有工程启动钩子，改动不生效。"
+      "description": "打开后插件激活时按 capture-start 的同一条链路自动开始捕获；连不上 agent 时把原因写进 Output 与宿主日志。关闭（默认）时保持不动。"
     },
     "log.autoOpenOnCapture": {
       "type": "boolean",
@@ -278,21 +278,21 @@
       "title": "自动保存历史 SQL",
       "group": "Auto save",
       "default": false,
-      "description": "本版未实现日志自动落盘：历史快照由 SQL 历史页签存进插件自己的 storage，不写工程目录，改动不生效。"
+      "description": "打开后捕获到的日志与打开的日志文件会存成 SQL 历史快照（插件自己的 storage，不写工程目录）；关闭（默认）时历史页签不产生快照。"
     },
     "log.autoSavePath": {
       "type": "string",
       "title": "保存目录",
       "group": "Auto save",
       "default": "",
-      "description": "本版未实现日志自动落盘，该目录没有被写入方；改动不生效。"
+      "description": "本版不写这个目录：历史快照存在插件自己的 storage（没有目录语义），而写用户目录要在安装时按绝对路径声明 fs.write 授权，本仓按定案不申请（见 docs/registration/C-preview.md）；改动不生效。"
     },
     "log.autoSaveFileNamePattern": {
       "type": "string",
       "title": "文件名模板",
       "group": "Auto save",
       "default": "sql-history-$yyyy-MM-dd$.sql",
-      "description": "本版未实现日志自动落盘，该模板没有被使用；改动不生效。"
+      "description": "历史快照的显示名，支持 $yyyy$ / $MM$ / $dd$ / $HH$ / $mm$ / $ss$ 占位符（默认值就用了一个）；留空或展开为空时退回内置的 sql-log-<时间戳>.log。"
     },
     "log.autoSaveMaxFiles": {
       "type": "integer",
@@ -300,7 +300,7 @@
       "group": "Auto save",
       "default": 30,
       "minimum": 0,
-      "description": "本版未实现日志自动落盘，没有文件可清理；改动不生效。"
+      "description": "历史快照保留数量。storage 预算是 10 个（每个 ≤512KB），所以填 30（默认）等于「不收紧」，填 3 只留最近 3 个。"
     },
     "log.autoInjectInterceptor": {
       "type": "boolean",
