@@ -417,9 +417,25 @@ async function processRunning() {
 }
 
 async function killIde() {
-  if (!(await processRunning())) return;
+  // WebView2 keeps one browser process per user-data-dir and hands it back to
+  // every later environment: a browser started without
+  // `--remote-debugging-port` makes the port unreachable for every subsequent
+  // launch, which reads exactly like "the flag does not work". So the IDE's
+  // browser processes die with the IDE. Scoped by user-data-dir, because
+  // msedgewebview2.exe is also what Alma and other Tauri apps run on.
+  spawn('powershell', ['-NoProfile', '-Command',
+    "Get-CimInstance Win32_Process -Filter \"Name='msedgewebview2.exe'\" | " +
+    "Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } | " +
+    'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }',
+  ], { stdio: 'ignore' });
+
+  if (!(await processRunning())) {
+    await sleep(600);
+    return;
+  }
   spawn('taskkill', ['/F', '/IM', 'openidea.exe'], { stdio: 'ignore' });
   await until(async () => !(await processRunning()), { timeout: 20_000, interval: 500, label: 'openidea.exe to exit' });
+  await sleep(800);
 }
 
 async function launchIde() {

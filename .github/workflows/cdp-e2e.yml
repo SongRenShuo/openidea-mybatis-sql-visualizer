@@ -142,8 +142,15 @@ jobs:
         run: |
           Write-Host "step env: $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
           Write-Host "exe: $env:OPENIDEA_EXE"
+          # WebView2 reuses one browser process per user-data-dir: if an earlier
+          # launch already started it without the flag, every later launch gets
+          # that browser back and the flag is ignored. Kill the IDE's browser
+          # processes (only those — Alma and other WebView2 apps keep theirs).
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Where-Object { $_.CommandLine -like '*ai.l0ng.openidea*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
           Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 2
+          Start-Sleep -Seconds 3
           Start-Process $env:OPENIDEA_EXE -ArgumentList $env:GITHUB_WORKSPACE
           foreach ($i in 1..10) {
             Start-Sleep -Seconds 5
@@ -155,6 +162,9 @@ jobs:
           Write-Host '--- listeners after the bisect launch ---'
           Get-NetTCPConnection -LocalPort 9222 -ErrorAction SilentlyContinue |
             Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host '--- browser cmdline after a clean launch ---'
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Select-Object -First 1 -ExpandProperty CommandLine | Write-Host
 
       - name: Stop the IDE
         if: always()
