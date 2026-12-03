@@ -21,7 +21,7 @@
       "default": 5000,
       "minimum": 500,
       "maximum": 600000,
-      "description": "引擎冷启动（spawn + 握手）的预算，毫秒（范围 500–600000）。读取点是 sidecar::lifecycle；引擎链目前还没有生产调用方（计划 D-01），接上后此值立即生效。"
+      "description": "引擎启动（spawn + 握手）的预算，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的启动超时；超时即降级为纯文本并写明原因。"
     },
     "engine.requestTimeoutMs": {
       "type": "integer",
@@ -30,16 +30,7 @@
       "default": 30000,
       "minimum": 500,
       "maximum": 600000,
-      "description": "引擎单次请求的等待上限，毫秒（范围 500–600000）。读取点与限制同「引擎启动超时」。"
-    },
-    "engine.maxRestarts": {
-      "type": "integer",
-      "title": "降级前的引擎重启次数",
-      "group": "Engine",
-      "default": 3,
-      "minimum": 0,
-      "maximum": 20,
-      "description": "引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。"
+      "description": "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。"
     },
     "engine.degradePolicy": {
       "type": "string",
@@ -58,6 +49,15 @@
       "group": "未实现（本版）",
       "default": "",
       "description": "本版不可用：本版未读取该项：引擎固定用宿主授权的 java 启动（process:java 能力），自定义可执行文件需要为它单独授权 process:<路径>，本版没有这条链路。此项可保存但不生效。"
+    },
+    "engine.maxRestarts": {
+      "type": "integer",
+      "title": "降级前的引擎重启次数（本版不可用）",
+      "group": "未实现（本版）",
+      "default": 3,
+      "minimum": 0,
+      "maximum": 20,
+      "description": "本版不可用：引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。此项可保存但不生效。"
     }
   }
 }

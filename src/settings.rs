@@ -1318,8 +1318,8 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "engine.maxRestarts",
-        title: "降级前的引擎重启次数",
-        group: "Engine",
+        title: "降级前的引擎重启次数（本版不可用）",
+        group: "未实现（本版）",
         kind: Kind::Integer,
         default: DefaultValue::Int(3),
         needs_restart: false,
@@ -2328,7 +2328,7 @@ mod tests {
     /// How many keys the audit measured as "no consumer in this build"
     /// (§4.3 of `docs/开发计划/20261203-1710-T-设置项假接线清账-开发计划.md`):
     /// 138 keys = 73 wired + 5 wired by that lane + these 60.
-    const UNAVAILABLE_COUNT: usize = 60;
+    const UNAVAILABLE_COUNT: usize = 61;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
