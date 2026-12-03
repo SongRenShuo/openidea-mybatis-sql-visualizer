@@ -52,9 +52,11 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 
 ### 运行期：捕获与日志
 
-- **增强捕获**：Java agent 挂到 Application / Spring Boot / JAR Application 运行配置上，经回环 WebSocket 采集真实执行；拒绝 `process:java` 或 `net:127.0.0.1` 时降级为日志文件路径，功能不消失。
+- **增强捕获**：Java agent 挂到 Application / Spring Boot / JAR Application 运行配置上，经回环 WebSocket 采集真实执行，状态行显示事件数与已挂载的 agent pid；拒绝 `process:java` 或 `net:127.0.0.1` 时降级为日志文件路径，功能不消失。
 - **四族日志还原**：MyBatis（`Preparing:` / `Parameters:`）、iBatis、Hibernate（`Hibernate:` + binding parameter）、JdbcTemplate（`Executing prepared SQL statement`），按线程分桶还原并发日志。
 - **工具窗五页签**：SQL 日志、日志转 SQL、SQL 转 Java、历史（快照存插件自有 storage）、SQL 预览。慢查询阈值、同结构聚类、去重与屏蔽规则可在设置里调。
+
+![增强捕获：启动应用后点「捕捉」，真实执行的 SQL 实时进列表，状态行显示已挂载的 pid](assets/demo/log-capture.gif)
 
 ![日志转 SQL：粘一段控制台日志，还原出带真实参数的语句](assets/demo/log-to-sql.gif)
 

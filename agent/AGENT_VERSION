@@ -1,20 +1,15 @@
-2026.11.27
-9e609893ab318d1af498d12906b2a71679e738c19736e19107f52b30f31856db
-# agent/mps-sql-agent.jar 的钉值（D-16）。第 1 行起是**值**，第 3 行起是注释（`#` 开头的行
-# 一律跳过，空行同样跳过）：第 1 行版本、第 2 行 sha256，其余是给人看的说明。
+2026.12.3
+f862225f29124b83af494d03ed30b73d2346f17ef83e4a241b10c5b75f4fd5b1
+# agent/mps-sql-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。
+# 第 1 行起是值：第 1 行版本（入包日，YYYY.M.D）、第 2 行 sha256；其余 `#` 行是说明。
+# 校验：scripts/sync-agent-jar.sh --check（CI 的 static job 同跑），不符即红。
 #
-# 版本行是这份 jar 的入包日（YYYY.M.D，与本仓 plugin.toml / Cargo.toml 的版本号同制）。
+# 为什么钉：agent jar 是入库的二进制（plugin.toml 的 javaAgents 指向它），cargo 从不读它、
+# openidea-plugin check 只校清单，换掉字节而不重钉时没有任何门禁会察觉。
+#
 # agent jar 自身没有 Implementation-Version（MANIFEST 只有 Premain-Class / Agent-Class /
-# Can-Redefine-Classes / Can-Retransform-Classes），所以只能按同步日落版本；要更细的来源
-# 就去看 IntelliJ 仓的构建提交。
+# Can-Redefine-Classes / Can-Retransform-Classes），所以版本行只能按同步日打；要追来源，看
+# 下面这行的源路径与 IntelliJ 仓的构建提交。
 #
-# sha256 行必须与仓库里 agent/mps-sql-agent.jar 的字节逐字相等：
-#   scripts/sync-agent-jar.sh --check     # 本地
-#   bash scripts/sync-agent-jar.sh --check # CI（build.yml 的 static job）
-# 不符即红，因为 agent jar 是**入库的二进制**——没有别的门禁会注意到它被换掉却没重钉。
-#
-# 待主仓发版后同步：主仓 HEAD 的构建产物
-# （sub-projects/sql-visualizer-agent/build/dist/mps-sql-agent.jar，2026-12-01 17:00 构建）
-# 已是 d3ad689f5b9e16e564878d81fb3f4e2b543fb1f925c2824ef864d12fe89c421f，与本仓入包的这份
-# 不是同一字节（字节数相同，内容不同）。按 D-16 纪律不再手工 cp：下次发版前跑一次
-# `scripts/sync-agent-jar.sh` 复制 + 重钉 sha256 与日期，然后删掉本条注释。
+# 本次同步：F:\code\Java\Gitee\SongRenShuo\mybatis-plus-sql-visualizer\.worktrees\p17-agent-hello-binary\sub-projects\sql-visualizer-agent\build\dist\mps-sql-agent.jar
+#             409670 字节，2026-12-03T03:28:23Z
