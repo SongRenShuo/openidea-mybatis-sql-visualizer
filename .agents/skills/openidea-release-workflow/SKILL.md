@@ -1,6 +1,6 @@
 ---
 name: openidea-release-workflow
-description: OpenIDEA 插件（plugin.toml + Rust/wasm）双通道发行作业法——本地自验不打包，tag 驱动 CI 成为唯一构建者，CI 出包后双端上传并做三方 sha256 回读，最后回填登记条目。当用户说「发版」「发行正式版」「打个版本」「更新发行说明」「回填登记 sha256」「Gitee 镜像失败」时使用。覆盖版本号日期制、CHANGELOG 段名、tag 形态、单一构建者约束、Gitee token 权限、三方校验与回填的完整 SOP。
+description: OpenIDEA 插件（plugin.toml + Rust/wasm）双通道发行作业法——本地自验不打包，tag 驱动 CI 成为唯一构建者，CI 出包后双端上传并做三方 sha256 回读，最后回填登记条目。当用户说「发版」「发行正式版」「打个版本」「更新发行说明」「回填登记 sha256」「Gitee 镜像失败」「发版前真机验收」时使用。覆盖版本号日期制、CHANGELOG 段名、tag 形态、单一构建者约束、Gitee token 权限、三方校验与回填、以及发版前那条 CDP 真机验收的完整 SOP。
 ---
 
 # OpenIDEA 插件双通道发行
@@ -63,7 +63,17 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 4. `git tag -l <版本>` 为空（已存在会被 `release.yml` 拒绝或需要强推）。
 5. 本地自验全绿：`bash scripts/release-smoke.sh`（加 `--fast` 跳过全量测试）。它跑
    `fmt` → 版本号门禁 → 清单门禁 → 全量 `cargo test` → `build` → `check`，**不产出包**。
-6. `openidea-plugin check .` 回显的版本号正确。
+6. **真机验收**：`node scripts/cdp-e2e.mjs --launch --prepare`，**退出码 0 才算过**。
+   它会杀掉正在跑的 IDE、带 `--remote-debugging-port=9222` 重启、补齐
+   `%APPDATA%\ai.l0ng.openidea\plugins\` 的 `links.json` 与 `grants.json`（缺授权是**静默不加载**），
+   然后断言七项：CDP 可达 → 主壳 → 包页 target → `window.openidea` 桥 → `#statusRight` + 5 个页签 →
+   切一次页签 → 截图。证据落 `.local/acceptance/ci/<stamp>/`，失败时多一份宿主日志尾。
+   它是唯一能看到「接缝」的一步：单测与 web 契约各测一侧，**能力没授权**和**包页收不到 state 推送**
+   这两类事只有跑起来的 IDE 能暴露，而且表现为「静默」——页面空着、日志不报错。
+   注意它验的是**本工作树**（`dist/plugin.wasm` + `web/`），不是已安装的包；跑完
+   `links.json` 按需还原成 `{"paths": []}`，否则下次启动仍从工作树加载。
+   托管 CI 跑不了这一步（原因与六轮排查见 `docs/验收文档/20261203-2300-CDP真机验收探针与CI结论.md`）。
+7. `openidea-plugin check .` 回显的版本号正确。
 
 ## 3 CHANGELOG 与 change-notes
 
@@ -270,6 +280,8 @@ curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/ma
 | **`gh release create` 接受无 v tag** | 实测通过（2026-11-29 首轮） |
 | **跨午夜 / 用户指定日期** | 版本号该填哪天是用户决定，别自己猜；用户说了日期就按用户的（§2） |
 | **索引条目不会自动跟包** | 索引跟**已发布的包**走，不跟清单走。发了新 id 或新版本，`market/index.json` 不会自己变，必须按 §7 手改并做端到端验证 |
+| **托管 CI 跑不了 CDP 验收** | GitHub `windows-latest` 上 IDE 与 WebView2 都起来了，但浏览器进程的命令行里**没有** `--remote-debugging-port`：9222 无监听、无 `DevToolsActivePort`。已逐条排除 App 构建（正式版/nightly）、运行时版本（157→158）、变量继承（pwsh/cmd/node 三层都读到值）、管理员权限（`runas /trustlevel:0x20000` 同样失败）。要 CI 化只能换自托管 runner；否则就是 §2 第 6 步在本地跑 |
+| **节流类测试别用进程全局状态** | 命令的错误路径都会走 `common::fail` → 通知节流。节流槽若是全局的，并行测试会互相改写签名，gate 上表现为偶发 `left: 2 / right: 1`（2026-12-03 一次 664 通过 1 失败，本地不复现）。测试期按线程隔离，别靠加锁补救 |
 
 ## 9 Gitee API 速查
 
@@ -310,4 +322,5 @@ curl -s -X DELETE "$API/releases/<id>?access_token=${TOKEN}"
 - 不擅自 push tag / 发 Release / 提登记 PR——需用户明确授权。
 - 不改已发布版本的 tag（下载地址依赖它）；只有**未发布**的试验版可撤。
 - 不在本地打包（§0）。
+- 不在托管 CI 里跑 CDP 验收（§8）：本地一条命令的事，别为它养一个永远红的工作流。
 - 不把 `engine/ENGINE_VERSION` 绑到本仓版本号——那是引擎 jar 自己的版本，归 IntelliJ 仓管。
