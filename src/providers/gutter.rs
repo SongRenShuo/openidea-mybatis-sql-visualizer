@@ -1141,4 +1141,73 @@ interface M {
             "{after:?}"
         );
     }
+
+    // The wrapper icon on the demo's `listByLikeFamily` (W44) -----------
+
+    /// The shape the bug report showed: a Javadoc whose text contains braces
+    /// (`{@code #keyword}`), an `@Override` line, and a chain split across
+    /// statements (`QueryWrapper<User> w = new QueryWrapper<>()` then
+    /// `w.likeLeft(...)…` then `mapper.selectList(w)`).
+    ///
+    /// The chain root is the declaration line — the line the reader sees the
+    /// `new QueryWrapper<>()` on — and it is the only line that carries a
+    /// wrapper icon. `@Override` is not a statement annotation, so the
+    /// suppression rule must not eat the chain icon that follows it.
+    const LIKE_FAMILY: &str = r#"package a;
+
+public class WrapperFullCoverageServiceImpl {
+
+    /**
+     * like family — the parameter row is {@code #keyword} (likeLeft fills {@code '%value'}).
+     */
+    @Override
+    public List<User> listByLikeFamily(String keyword) {
+        QueryWrapper<User> wrapper = new QueryWrapper<>();
+        wrapper.likeLeft("username", keyword);
+        wrapper.notLike("email", "test");
+        wrapper.notLikeRight(true, "password", "123");
+        wrapper.notLikeLeft("remark", "tmp");
+        return userMapper.selectList(wrapper);
+    }
+}
+"#;
+
+    #[test]
+    fn providers_gutter_paints_the_like_family_chain_root_and_nothing_on_override() {
+        let host = openidea_plugin::mock::MockHost::install();
+        preview_only(&host);
+        let actions = java_actions(
+            "/project/WrapperFullCoverageServiceImpl.java",
+            LIKE_FAMILY,
+            &tips(),
+        );
+        assert_eq!(actions.len(), 1, "one chain root, one icon: {actions:?}");
+        let action = &actions[0];
+        assert_eq!(action.tooltip, "Preview the Wrapper");
+        assert_eq!(action.command, COMMAND);
+        assert_eq!(action.icon.as_deref(), Some(ICON));
+        // The declaration line: line 9 in the fixture above, 0-based, which is
+        // the line the `new QueryWrapper<>()` sits on in the editor.
+        assert_eq!(action.line, 9, "{actions:?}");
+        let offset = LIKE_FAMILY
+            .find("QueryWrapper<User> wrapper")
+            .expect("the declaration is in the fixture");
+        assert_eq!(LIKE_FAMILY[..offset].matches('\n').count(), 9);
+        assert_eq!(
+            action.argument.as_deref(),
+            Some(format!("/project/WrapperFullCoverageServiceImpl.java@{offset}").as_str())
+        );
+        // And nothing lands on the `@Override` line: it is not a statement
+        // annotation, and a second icon there would be a different statement.
+        let override_line = LIKE_FAMILY
+            .find("@Override")
+            .map(|at| LIKE_FAMILY[..at].matches('\n').count())
+            .expect("@Override is in the fixture");
+        assert!(
+            actions
+                .iter()
+                .all(|action| action.line != override_line as u32),
+            "{actions:?}"
+        );
+    }
 }
