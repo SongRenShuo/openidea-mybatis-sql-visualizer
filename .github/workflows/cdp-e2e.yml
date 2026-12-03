@@ -117,6 +117,19 @@ jobs:
           Get-ChildItem $env:LOCALAPPDATA, $env:APPDATA -Recurse -Filter DevToolsActivePort -ErrorAction SilentlyContinue |
             Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
           Write-Host "--- this step runs in session $((Get-Process -Id $PID).SessionId) ---"
+          # The decisive reading: the loader copies this variable into the
+          # browser process's own command line. Present there + no listener
+          # means Chromium/WebView2 refused the port; absent means the
+          # variable never reached the loader.
+          Write-Host '--- openidea command line ---'
+          Get-CimInstance Win32_Process -Filter "Name='openidea.exe'" |
+            ForEach-Object { $_.ProcessId; $_.ParentProcessId; $_.CommandLine } | Write-Host
+          Write-Host '--- webview2 browser command lines ---'
+          Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+            Select-Object -First 3 -ExpandProperty CommandLine | Write-Host
+          Write-Host '--- edge / webview2 policies ---'
+          Get-ChildItem 'HKLM:\SOFTWARE\Policies\Microsoft\Edge*' -Recurse -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty Name | Write-Host
 
       # Bisect: our spawn passes the variable, so either it never reached the
       # child or this WebView2 ignored it. Launch the same exe straight from
