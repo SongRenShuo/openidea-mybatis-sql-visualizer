@@ -64,6 +64,16 @@ pub fn local_markers() -> bool {
     super::setting_on(LOCAL_MARKERS_SETTING)
 }
 
+/// True when mapper↔XML navigation is on at all (`nav.enabled`, default on).
+///
+/// The document indexer reads it while indexing: with navigation off there is
+/// nothing for the host's graph to draw or to jump to, so it publishes no
+/// markers and the indexer only does the work the host still needs
+/// (`definition` answers nothing either, see [`Providers::definition`]).
+pub fn enabled() -> bool {
+    super::setting_on(SETTING)
+}
+
 /// The identity of one parse.
 ///
 /// `version` is the host's document version, so an edit invalidates the entry;

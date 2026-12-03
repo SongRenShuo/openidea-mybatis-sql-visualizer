@@ -46,6 +46,16 @@ fn report(stats: &indexer::IndexStats) -> String {
             stats.micros as f64 / 1000.0 / stats.documents as f64
         }
     );
+    if stats.deferred_documents > 0 {
+        // S3 of the cold-start plan: the indexer gives way to the editor's
+        // providers, so a document's locations can arrive in pieces across
+        // several host calls. `pending` is what is still waiting.
+        let _ = writeln!(
+            out,
+            "-- pacing: {} documents sliced across calls, {} completed, {} waiting",
+            stats.deferred_documents, stats.resumed_documents, stats.pending_documents
+        );
+    }
     if stats.java_skipped + stats.xml_skipped > 0 {
         let _ = writeln!(
             out,

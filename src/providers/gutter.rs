@@ -1262,6 +1262,9 @@ public class WrapperFullCoverageServiceImpl {
         // lane's gate failed intermittently (also on the pre-lane tree).
         let host = openidea_plugin::mock::MockHost::install();
         let mut main = crate::Main;
+        // A version of its own: the memo is process-wide and the sibling test
+        // below uses version 1, so sharing it would make either test see the
+        // other one's `memo=hit` (the key has no timing switch in it).
         let actions = main.gutter_actions(&timing_doc(2));
         assert!(!actions.is_empty(), "the fixture produces icons");
         assert!(
