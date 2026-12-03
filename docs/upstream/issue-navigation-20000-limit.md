@@ -1,9 +1,9 @@
 # Issue 草稿：插件导航在 20,000 文件时整体失败
 
-状态：**已修复**——[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940) 已关闭为
+状态：**已修复并在预发布验证**——[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940) 已关闭为
 `closed / completed`，实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于
-`ac88059`（2026-11-30）。**尚未进发行版**：最新 release `v0.1.56` 发布于合入前半小时
-（09:41 对 10:11），修复在其后 23 个提交里。行为变化见文末「上游处置」
+`ac88059`（2026-11-30）。`v0.1.57-nightly.20261202.2`（2026-12-02 18:55Z）已含该修复，
+2026-12-03 真机实测通过；正式版仍待 `v0.1.57`。行为变化见文末「上游处置」与「真机复验」
 证据基线：checkout `dfea6d2c1`（main），运行版本 0.1.55（`v0.1.55` 是报告时最新 release）
 模板：`.github/ISSUE_TEMPLATE/bug_report.yml`（Bug report）
 
@@ -166,3 +166,15 @@ issue 关闭为 `completed`。逐条对照：
 - 逐文件预算未动：`navigation.rs` 的 `MAX_FILES = 20_000`（整图文件数，超了报 `navigation file limit reached`）、
   `MAX_EDGES = 4096`（单文件边数）照旧逐档校验；整图 **200,000 关联**上限也还是硬闸（`navigation association limit reached`，
   超了整图不更新）。本次修复只解开了「发现阶段因文件数超限整份拒绝」这一道，关联上限不变。
+
+## 真机复验（2026-12-03，`v0.1.57-nightly.20261202.2`）
+
+- 工程：`mybatis-plus-sql-visualizer-demo`；匹配文件 **21,636**（已排除范围外与 git-ignored）。
+- 结果：不再整份拒绝；导航图覆盖前 **20,000** 个，弹一次警告：
+  「插件导航仅覆盖 mybatis-plus-sql-visualizer-demo 中 21,636 个文件里的 20,000 个；可排除文件夹以缩小范围」。
+- 代码核对：`crates/ide-host/src/plugins/index_ops.rs` 的 `MAX_NAVIGATION_FILES = 20_000` 与
+  `first_in_scope()` 先过滤再 `truncate`；`src/features/plugins/navigation.ts:51-60` 的 `reportTruncated()`
+  生成上述整句，同一轮只弹一次。
+- 仍存在的两点（非本缺陷）：
+  1. 硬上限仍是 20,000，余下 1,636 个文件不覆盖；提示已给出「排除文件夹」的收窄办法。
+  2. 截断路径的**标题**仍是「插件导航索引未完成」，与正文「仅覆盖 N/M」矛盾；建议上游把截断与错误分成两个标题。

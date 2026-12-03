@@ -29,7 +29,7 @@
 
 | 文件 | 问题 | 上游落点 | 状态 |
 | --- | --- | --- | --- |
-| [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已修复**：[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)（`closed / completed`），实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于 `ac88059`（2026-11-30）。**尚未进发行版**（`v0.1.56` 早于合入），装上含它的版本后行为见该文件文末「上游处置」 |
+| [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) | 工程 `xml`+`java` 超 20,000 个时插件导航整份被拒，提示不说工程名与命中数；`files_with_extensions` 漏 `!ignored` 过滤；错误正文被逐词词典译成中英混排 | `ide-host/plugins/index_ops.rs:30`、`ide-index/src/lib.rs:262`、`platform/locales/text/zh.json:5174` | **已修复**：[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940)（`closed / completed`），实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于 `ac88059`（2026-11-30）。**已在 `v0.1.57-nightly.20261202.2` 验证**（2026-12-03 实测 21,636 → 20,000），正式版待 `v0.1.57`；行为见该文件文末「上游处置」与「真机复验」 |
 | [`issue-java-agent-reason.md`](issue-java-agent-reason.md) | 派生能力 `java.agent` 无法写 `[capabilities.reasons]`（`manifest.rs:396` 只收 required/optional），Permissions 页这一项只有宿主通用说明，插件补不了 | `ide-extension/src/manifest.rs:396`（归属校验）、`:434`（禁止 java.agent 进列表）、`ide-host/src/plugins/java_agents.rs` 的 `Decl` 无描述字段 | **已修复 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（`closed / completed`）：PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101) 合并于 `8ac194c`（2026-11-30，方案 A——reasons 接受贡献点派生的能力，不需要新 API 档位）。**尚未进发行版**（`v0.1.56` 早于合入）；本仓补说明的步骤与文案见计划文档 §五 |
 
 ## 已提交并被上游采纳
@@ -37,7 +37,7 @@
 | 编号 | 提案 | 上游状态 | 落地版本 |
 | --- | --- | --- | --- |
 | #6012 | 插件模态／非模态浮层窗口（本仓 2026-11-26 提交） | issue `closed / completed`；实现 PR #6178（dialogs）、#6046（overlays）均已合并 | **API 1.18，尚未发布**（最新发布 `v0.1.53` 只到 1.17）。到货验证见 [`../调研报告/20261126-2330-OpenIDEA插件弹窗能力到货验证-调研报告.md`](../调研报告/20261126-2330-OpenIDEA插件弹窗能力到货验证-调研报告.md) |
-| #6940 | 插件导航 20,000 文件整份拒绝、计数含 git-ignored、提示中英混排（本仓 2026-11-30 提交的缺陷报告） | issue `closed / completed`；实现 PR #6958 合并于 `ac88059`，三档建议全部采纳 | **未发布**：`v0.1.56` 发布于合入前半小时（09:41 对 10:11），修复在其后 23 个提交里；逐条对照见 [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) 的「上游处置」 |
+| #6940 | 插件导航 20,000 文件整份拒绝、计数含 git-ignored、提示中英混排（本仓 2026-11-30 提交的缺陷报告） | issue `closed / completed`；实现 PR #6958 合并于 `ac88059`，三档建议全部采纳 | **已在 nightly 验证**：`v0.1.57-nightly.20261202.2`（2026-12-02 18:55Z）含该修复，2026-12-03 实测 21,636 → 20,000；正式版待 `v0.1.57`。逐条对照见 [`issue-navigation-20000-limit.md`](issue-navigation-20000-limit.md) 的「上游处置」与「真机复验」 |
 
 ## 证据基线
 
