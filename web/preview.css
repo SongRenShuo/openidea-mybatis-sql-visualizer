@@ -119,23 +119,52 @@ body.pv-root { margin: 0; }
 
 /* ---- meta row + toolbar --------------------------------------------- */
 /* The reference puts the meta line and the toolbar on one row (meta left,
-   actions right); the performance advice gets the next line, right-aligned. */
+   actions right); the performance advice gets the next line, right-aligned.
+   The split matters: the toolbar keeps its intrinsic width (`flex: 0 0 auto`)
+   and the meta row is the only half that gives way (`flex: 1 1 auto`), so no
+   action can ever be cropped off the right edge. */
 .pv-root .pv-toprow {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px;
   padding: 4px 8px 2px 8px;
 }
 .pv-root .pv-meta {
   display: flex; align-items: center; gap: 8px; flex-wrap: nowrap;
-  min-width: 0; overflow: hidden; font-size: 12px;
+  flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 12px;
 }
-.pv-root .pv-meta > * {
-  min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+/* One segment is a fixed label plus a value that owns the ellipsis budget.
+   Splitting the two is what removes the `类型: 表…` fragment: the label used to
+   sit in the same ellipsis box as the value, so it was cut first and the value
+   was cut twice. */
+.pv-root .pv-meta > .pv-meta-item {
+  display: inline-flex; align-items: baseline;
+  flex: 0 1 auto; min-width: 0; overflow: hidden;
+  white-space: nowrap;
 }
-.pv-root .pv-meta .pv-chip { flex: 0 0 auto; }
-.pv-root .pv-meta .pv-meta-item { flex: 0 1 auto; }
-.pv-root .pv-meta .pv-meta-label { color: var(--openidea-fg-muted); margin-right: 4px; }
-.pv-root .pv-meta .pv-source { flex: 0 1 auto; font-size: 11px; }
+/* A segment the state hides takes no room at all: the elements that carry it
+   are the ones setting `display`, so the UA `[hidden]` rule needs restating. */
+.pv-root .pv-meta > [hidden] { display: none; }
+.pv-root .pv-meta .pv-meta-label {
+  flex: 0 0 auto; color: var(--openidea-fg-muted); margin-right: 4px;
+  white-space: nowrap;
+}
+.pv-root .pv-meta .pv-meta-value {
+  flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+/* Width priorities (W43). The dialect chip never compresses (P0); the table
+   name is capped at 18ch, which every real one fits inside (P1); the type
+   segment leaves the row outright below 760 px (P3, `hidden` — never a
+   0-width box, which is what produced the fragment); the provenance is the
+   one segment with a long value and is the only one that gives way (P2), so
+   the segments above it keep their natural width instead of being squeezed
+   into their labels. */
+.pv-root .pv-meta > .pv-chip { flex: 0 0 auto; }
+.pv-root .pv-meta > .pv-badge { flex: 0 0 auto; }
+.pv-root .pv-meta > .pv-kind,
+.pv-root .pv-meta > .pv-table { flex: 0 0 auto; }
+.pv-root .pv-meta > .pv-table { max-width: 18ch; }
+.pv-root .pv-meta > .pv-source { flex: 0 1 auto; max-width: 34ch; font-size: 11px; }
+.pv-root .pv-meta > .pv-source .pv-meta-label { font-size: 12px; }
 .pv-root .pv-chip {
   padding: 0 6px; border: 1px solid var(--openidea-border);
   border-radius: 3px; white-space: nowrap;
@@ -158,8 +187,32 @@ body.pv-root { margin: 0; }
 .pv-root #pvStatement[disabled] { opacity: 0.6; }
 .pv-root .pv-toolbar {
   display: flex; align-items: center; gap: 2px; flex-wrap: nowrap;
-  justify-content: flex-end;
+  justify-content: flex-end; flex: 0 0 auto;
 }
+/* The display switches are icon buttons: the label is the tooltip and the
+   accessible name, never a caption that eats the row (the reference's
+   ActionToolbar in icon mode, as the input half already does). */
+.pv-root .pv-toolbar .btn.pv-btn-icon {
+  padding: 1px 3px; min-width: 22px; min-height: 22px;
+  justify-content: center;
+}
+.pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }
+/* The switch group | action group split: a 1 px rule, as the reference's
+   toolbar separators. */
+.pv-root .pv-toolbar-group {
+  display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+}
+.pv-root .pv-toolbar-sep {
+  flex: 0 0 auto; width: 1px; align-self: stretch; min-height: 16px;
+  margin: 0 3px; background: var(--openidea-border); opacity: 0.6;
+}
+/* Narrow top rows (W43). `applyNarrowLayout` flips the classes and the hidden
+   segments' attributes; nothing is re-ordered and no button is ever cropped —
+   the fold takes the action over instead. */
+.pv-root .pv-toprow.pv-wrap-bar .pv-toolbar { flex-wrap: wrap; }
+.pv-root .pv-toprow.pv-compact-bar #pvExplain { display: none; }
+.pv-root #pvMoreExplain { display: none; }
+.pv-root .pv-toprow.pv-compact-bar #pvMoreExplain { display: block; }
 /* Performance suggestions (the reference's `perfRow`): a full-width line under
    the meta row, 11 px, one line with an ellipsis. */
 .pv-root .pv-perf {
@@ -200,6 +253,12 @@ body.pv-root { margin: 0; }
 .pv-root .pv-banner[hidden] { display: none; }
 .pv-root .pv-banner-text {
   flex: 1 1 auto; min-width: 0; white-space: pre-wrap; word-break: break-word;
+}
+/* The error text's Copy lives on this row, not in the display toolbar: it is
+   part of the warning, and a button that appears and disappears in the action
+   row dragged every other action along with it. */
+.pv-root .pv-banner .btn {
+  flex: 0 0 auto; font-size: 11px; padding: 0 6px; min-height: 18px;
 }
 .pv-root .pv-banner-close {
   flex: 0 0 auto; padding: 0 4px; background: transparent; border: none;

@@ -624,7 +624,11 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
         && let Some(entry) = entry_of_line(line)
         && !entry.sql.trim().is_empty()
     {
-        let (model, base) = crate::views::workbench::log_model(&entry);
+        // W43: the row's logger (`类名#方法`) is what the preview's 出处 cell
+        // shows. The entry itself carries no file and no line number, so
+        // neither is invented — a row without a logger simply gets no cell.
+        let source = crate::views::log_panel::source_ref(line);
+        let (model, base) = crate::views::workbench::log_model(&entry, source.as_ref());
         crate::commands::open_workbench::open_dialog_model(model, &base)?;
     }
     Ok(())
@@ -1118,6 +1122,41 @@ mod tests {
             "the raw form stays the rebind base"
         );
         assert_eq!(model["confidence"].as_str(), Some("exact"));
+    }
+
+    #[test]
+    fn open_line_hands_the_rows_logger_over_as_the_provenance_cell() {
+        // W43: the dialog's meta row shows `类名#方法` for a log row — the
+        // reference log list's `basename:line`, minus the line these entries do
+        // not carry. The row's `source` stays empty (it never had one), and the
+        // path an editor render would carry is not invented here.
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        let line = snapshot()
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql())
+            .unwrap()
+            .line_no;
+        handle_panel_message(&host, &format!("{{\"op\":\"open-line\",\"line\":{line}}}")).unwrap();
+        let posted = host
+            .view_messages()
+            .iter()
+            .find(|(view, _)| view == crate::views::workbench::DIALOG_VIEW_ID)
+            .map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .expect("the dialog receives its payload");
+        let model = &posted["tab"]["model"];
+        assert_eq!(model["origin"].as_str(), Some("log"), "{model}");
+        assert_eq!(
+            model["location"].as_str(),
+            Some("UserMapper#selectById"),
+            "{model}"
+        );
+        assert_eq!(
+            model["source"].as_str(),
+            Some(""),
+            "a log row carries no path: {model}"
+        );
     }
 
     #[test]

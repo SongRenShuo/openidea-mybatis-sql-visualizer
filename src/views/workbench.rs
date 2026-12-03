@@ -47,6 +47,17 @@ pub const KIND_XML: &str = "xml";
 /// The input is a MyBatis-Plus wrapper chain and is rendered into SQL.
 pub const KIND_WRAPPER: &str = "wrapper";
 
+/// Where a render was opened from: a SQL-log row (`model.origin`). Only this
+/// origin puts an identity in the meta row — the log row is the one place the
+/// reader does not already stand in the file the statement came from.
+pub const ORIGIN_LOG: &str = "log";
+/// Where a render was opened from: the reader's own source file (a wrapper
+/// chain, an annotation, a mapper document, a picked file). The meta row shows
+/// no path for it: the dialog is opened on that very file, so its absolute path
+/// carries no information (the IntelliJ edition hands `sourceLocation` to the
+/// share dialog only).
+pub const ORIGIN_EDITOR: &str = "editor";
+
 /// The schema-declared setting the dialect comes from (`settings.schema.json`).
 const DIALECT_SETTING: &str = "dialect.default";
 /// The key `commands::common` still reads; kept as a second source so a value
@@ -90,8 +101,20 @@ pub struct WorkbenchModel {
     #[serde(default)]
     pub confidence: String,
     /// Where the statement came from (mapper path, statement id), for the header.
+    ///
+    /// Kept verbatim (MCP output and the cases assert this exact value). The
+    /// meta row no longer prints it — see [`Self::location`].
     #[serde(default)]
     pub source: String,
+    /// Where this render was opened from: `log` / `editor`, empty for a render
+    /// the page itself asked for. Only `log` gets a provenance cell.
+    #[serde(default)]
+    pub origin: String,
+    /// The provenance identity the meta row shows: `类名#方法` for a SQL-log
+    /// row, empty for an editor render (the reader is already in that file, so
+    /// its path is not an identity worth a cell).
+    #[serde(default)]
+    pub location: String,
     /// The text the user typed or loaded, verbatim (the "原文" tab).
     #[serde(default)]
     pub raw: String,
@@ -228,6 +251,8 @@ impl Default for WorkbenchModel {
             dialect: FALLBACK_DIALECT.to_string(),
             confidence: String::new(),
             source: String::new(),
+            origin: String::new(),
+            location: String::new(),
             raw: String::new(),
             columns: Vec::new(),
             kind: String::new(),
@@ -1265,7 +1290,15 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
 ///
 /// Returns the model and the base `sql_base` must hold. The caller stores both
 /// through [`set_model_with_base`].
-pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String) {
+///
+/// `source` is the row's logger-derived provenance, when the row stated one
+/// (`views::log_panel::source_ref`): the meta row's 出处 cell shows
+/// `类名#方法` and nothing more — the log entry carries no file and no line, so
+/// neither is invented here.
+pub fn log_model(
+    entry: &crate::core::log::LogEntry,
+    source: Option<&crate::core::log::SourceRef>,
+) -> (WorkbenchModel, String) {
     let (dialect_name, _) = configured_dialect();
     let raw = if entry.raw_sql.trim().is_empty() {
         entry.sql.clone()
@@ -1275,6 +1308,9 @@ pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String)
     let mut model = WorkbenchModel::new(&entry.sql, Vec::new(), &dialect_name);
     model.raw = raw.clone();
     model.kind = KIND_SQL.to_string();
+    // W43: a log row's identity is its logger, not a path.
+    model.origin = ORIGIN_LOG.to_string();
+    model.location = source.map(log_location).unwrap_or_default();
     model.confidence = match entry.confidence {
         crate::core::log::Confidence::Exact => "exact",
         crate::core::log::Confidence::Partial => "partial",
@@ -1301,6 +1337,22 @@ pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String)
         })
         .collect();
     (model, raw)
+}
+
+/// `类名#方法` — the log row's provenance as the meta row shows it.
+///
+/// The short class name is the one the reference's log list prints
+/// (`basename:line` there, because its rows carry `sourceFile` / `sourceLine`).
+/// This build's rows carry only the logger, so the identity stops at the
+/// method: a missing half is dropped rather than printed as `Foo#` or `#bar`,
+/// and a row that stated no logger yields nothing at all.
+fn log_location(source: &crate::core::log::SourceRef) -> String {
+    match (source.class_simple.is_empty(), source.method.is_empty()) {
+        (false, false) => format!("{}#{}", source.class_simple, source.method),
+        (false, true) => source.class_simple.clone(),
+        (true, false) => source.method.clone(),
+        (true, true) => String::new(),
+    }
 }
 
 /// Turns one rendered SQL literal back into the value a parameter box edits.
@@ -1533,6 +1585,14 @@ pub fn preview_tab() -> Value {
             "dialect": &dialect_name,
             "confidence": &confidence,
             "source": &current.source,
+            // W43: the meta row's provenance cell. `origin` says whether the
+            // render came from a log row or from the reader's own file, and
+            // `location` is what a log row's cell prints (`类名#方法`). The
+            // page shows the cell only for `log`; `source` (the path or the
+            // statement id) stays on the model for the export header, the
+            // share dialog and the tooltip.
+            "origin": &current.origin,
+            "location": &current.location,
             "kind": &current.kind,
             // The table a wrapper render knows it touches; every other source
             // leaves this empty and the page hides the segment instead of
@@ -1654,7 +1714,11 @@ pub fn send_to_preview(line: usize, select_tab: bool) {
         .find(|entry| entry.line_no == line)
         .filter(|entry| !entry.sql.trim().is_empty());
     if let Some(entry) = entry {
-        let (model, base) = log_model(&entry);
+        // W43: the meta row's 出处 cell is the row's logger, so the panel's
+        // provenance is read for this line; a row that stated none shows no
+        // cell rather than a guessed one.
+        let source = crate::views::log_panel::source_ref(line);
+        let (model, base) = log_model(&entry, source.as_ref());
         set_model_with_base(model, &base);
         // A hand-off rewrites the input box, and it is what
         // `render.formatOnPreview` applies to (lane L34) — the same rule a
@@ -2169,6 +2233,9 @@ fn apply_conditions(message: &Value) {
     // the switches changed.
     next.statements = current.statements;
     next.source = current.source;
+    // W43: the provenance belongs to the statement, not to its switches.
+    next.origin = current.origin;
+    next.location = current.location;
     next.statement = current.statement;
     let status = status_for(&next);
     set_model(next);
@@ -2219,6 +2286,8 @@ fn apply_wrapper_conditions(message: &Value, context: WrapperContext) {
     next.dialect = dialect_name;
     // The source label describes the chain, not the switches.
     next.source = current.source;
+    next.origin = current.origin;
+    next.location = current.location;
     let status = status_for(&next);
     set_model(next);
     set_wrapper_context(Some(context));
@@ -2261,6 +2330,10 @@ fn select_statement_state(id: &str) {
     // `statement` both follow the choice.
     next.statements = current.statements;
     next.source = id.to_string();
+    // W43: a different statement of the same document keeps the document's
+    // provenance; only the id the source label carries changes.
+    next.origin = current.origin;
+    next.location = current.location;
     next.statement = id.to_string();
     let status = status_for(&next);
     let effective = condition_switches(&next);
@@ -2920,6 +2993,9 @@ fn load_file_state() -> Result<(), Error> {
     let mut next = render_input(&text, kind_from_path(&path), &dialect_name);
     next.dialect = dialect_name;
     next.source = path.clone();
+    // W43: a picked project file is an editor source — the reader already has
+    // the path in front of them, so the meta row shows no path cell.
+    next.origin = ORIGIN_EDITOR.to_string();
     // Lane L45: a loaded mapper file keeps its document for the statement
     // picker; a loaded .sql file has nothing to switch between.
     let mapper = (next.kind == KIND_XML).then(|| text.clone());
@@ -3314,6 +3390,50 @@ mod tests {
     }
 
     #[test]
+    fn a_log_rows_provenance_is_its_logger_and_a_hand_set_model_has_none() {
+        // W43: the meta row's 出处 cell is an identity, not a path. A SQL-log
+        // row states `类名#方法` (the reference's log list prints
+        // `basename:line` because its rows carry a file and a line; these rows
+        // carry neither, so neither is invented). `model.source` keeps its
+        // original meaning for the MCP output and the export header.
+        let (_host, _guard) = test_host();
+        let parsed = crate::core::log::parse_with_sources(
+            crate::views::log_panel::test_support::SOURCED_LOG,
+            &crate::core::log::ParseOptions::default(),
+        );
+        let entry = parsed
+            .analysis
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql())
+            .expect("a statement");
+        let source = parsed
+            .sources
+            .source(entry.line_no)
+            .expect("the row states a logger");
+        let (model, base) = log_model(entry, Some(source));
+        assert_eq!(model.origin, ORIGIN_LOG);
+        assert_eq!(model.location, "UserMapper#selectById");
+        assert_eq!(model.source, "", "a log row never had a source label");
+        set_model_with_base(model, &base);
+        let state = tab();
+        assert_eq!(state["model"]["origin"], "log");
+        assert_eq!(state["model"]["location"], "UserMapper#selectById");
+        // A row that stated no logger gets no cell: `location` stays empty,
+        // which is the page's cue to hide the segment rather than print a
+        // guessed name.
+        let (bare, _) = log_model(entry, None);
+        assert_eq!(bare.origin, ORIGIN_LOG);
+        assert!(bare.location.is_empty());
+        // An editor render keeps its label in `source` and reports no cell.
+        set_model(sample());
+        let state = tab();
+        assert_eq!(state["model"]["source"], "UserMapper.xml#findById");
+        assert_eq!(state["model"]["origin"], "");
+        assert_eq!(state["model"]["location"], "");
+    }
+
+    #[test]
     fn the_preview_page_wears_the_reference_layout() {
         // The preview half follows the IntelliJ edition's `SqlPreviewPanel`:
         // the meta row (dialect / type / table / source) with the nine text
@@ -3350,7 +3470,6 @@ mod tests {
         // Toolbar order: the reference's nine entries, all text buttons.
         let order = [
             "id=\"pvStmtType\"",
-            "id=\"pvCopyError\"",
             "id=\"pvMode\"",
             "id=\"pvFormatPreview\"",
             "id=\"pvKeywordWrap\"",
@@ -3370,16 +3489,51 @@ mod tests {
         // The compact toggle names the mode a click switches to; the three display
         // buttons select the reference's four modes.
         assert!(
-            module.contains("id=\"pvMode\" class=\"btn pv-btn-text\""),
-            "the compact toggle is a text button"
+            module.contains("id=\"pvMode\" class=\"btn pv-btn-icon\""),
+            "the compact toggle is an icon button"
         );
         assert!(
-            module.contains("id=\"pvKeywordWrap\" class=\"btn pv-btn-text\""),
+            module.contains("id=\"pvKeywordWrap\" class=\"btn pv-btn-icon\""),
             "keyword wrap is in the toolbar"
         );
         assert!(
-            module.contains("id=\"pvVertical\" class=\"btn pv-btn-text\""),
+            module.contains("id=\"pvVertical\" class=\"btn pv-btn-icon\""),
             "vertical is in the toolbar"
+        );
+        assert!(
+            module.contains("id=\"pvFormatPreview\" class=\"btn pv-btn-icon\""),
+            "format is in the same switch group"
+        );
+        assert!(
+            module.contains("class=\"pv-toolbar-sep\""),
+            "the switch group is separated from the actions"
+        );
+        assert!(
+            css.contains(
+                ".pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }"
+            ),
+            "an icon switch hides its label and keeps the tooltip"
+        );
+        // W43: the error text's Copy sits on the warning strip, not in the
+        // action row.
+        assert!(
+            !module.contains("id=\"pvCopyError\" class=\"btn\" type=\"button\""),
+            "the copy-error entry left the action row"
+        );
+        assert!(
+            module.contains("id=\"pvCopyError\" class=\"btn pv-btn-text\""),
+            "it lives on the strip now"
+        );
+        // W43: below 640 px Explain folds into "More" instead of being cropped.
+        assert!(
+            module.contains("id=\"pvMoreExplain\" class=\"pv-more-item\""),
+            "the folded Explain entry exists"
+        );
+        assert!(
+            module.contains(
+                "on('pvMoreExplain', function () { closeMore(); post({ op: 'preview-explain' }); });"
+            ),
+            "the folded entry posts the same op"
         );
         assert!(
             module.contains("on('pvMode', function () { toggleCompact(); });"),
@@ -3482,9 +3636,11 @@ mod tests {
             module.contains("id=\"pvSource\""),
             "the meta row carries the source"
         );
+        // W43: the cell is the render's provenance, painted by `paintSource`,
+        // and the path is not what it prints.
         assert!(
-            module.contains("source.textContent = m.source || '';"),
-            "the source is painted"
+            module.contains("function paintSource()"),
+            "the provenance cell has one painter"
         );
         assert!(
             module.contains("id=\"pvKindWrap\""),
@@ -3493,6 +3649,75 @@ mod tests {
         assert!(
             module.contains("id=\"pvTableWrap\""),
             "the meta row keeps the table slot"
+        );
+        // W43: the path is not what the cell prints, and the identity it does
+        // print comes with the full string on the node for the share dialog.
+        assert!(
+            !module.contains("source.textContent = m.source || '';"),
+            "the path is no longer painted into the meta row"
+        );
+        assert!(
+            module.contains("const location = m.origin === 'log' ? (m.location || '') : '';"),
+            "only a log row shows a cell"
+        );
+        assert!(
+            module.contains("setText(node('pvSourceLabel'), L('origin'));"),
+            "the cell is labelled 出处"
+        );
+        assert!(
+            module.contains("wrap.dataset.full = source;"),
+            "the path stays on the node for the share dialog"
+        );
+        // W43: every segment is a fixed label plus a value that owns the
+        // ellipsis budget, so a label can never be cut.
+        for value in [
+            "class=\"pv-meta-value\" id=\"pvKindValue\"",
+            "class=\"pv-meta-value\" id=\"pvTableValue\"",
+            "class=\"pv-meta-value\" id=\"pvSourceValue\"",
+        ] {
+            assert!(module.contains(value), "missing the value box: {value}");
+        }
+        assert!(
+            css.contains(".pv-root .pv-meta .pv-meta-label {"),
+            "the label has its own rule"
+        );
+        assert!(
+            css.contains(".pv-root .pv-meta .pv-meta-value {"),
+            "the value owns the ellipsis"
+        );
+        assert!(
+            css.contains(".pv-root .pv-toprow {") && css.contains("flex: 0 0 auto;"),
+            "the toolbar keeps its width and the meta row gives way"
+        );
+        // W43: the narrow-width degradation. The type segment leaves the row
+        // whole (an attribute, not a 0-width box), the provenance is the only
+        // segment allowed a long value, and the action row folds instead of
+        // cropping — one measuring function, four thresholds.
+        assert!(
+            module.contains("applyNarrowLayout"),
+            "the row measures itself"
+        );
+        for threshold in [
+            "const PV_NARROW_META_PX = 760;",
+            "const PV_TINY_META_PX = 560;",
+            "const PV_MINI_META_PX = 460;",
+            "const PV_MICRO_META_PX = 380;",
+            "const PV_COMPACT_BAR_PX = 640;",
+            "const PV_WRAP_BAR_PX = 720;",
+        ] {
+            assert!(module.contains(threshold), "missing band: {threshold}");
+        }
+        assert!(
+            module.contains("kindWrap.hidden = narrowMeta || !pvKindText;"),
+            "the type segment leaves the row whole"
+        );
+        assert!(
+            module.contains("if (topRow && typeof ResizeObserver === 'function')"),
+            "a resized row degrades in place"
+        );
+        assert!(
+            css.contains(".pv-root .pv-toprow.pv-compact-bar #pvExplain { display: none; }"),
+            "Explain folds away below the narrow action row"
         );
         // The input hint is guidance for an empty box only, as in the
         // reference's standalone workbench.

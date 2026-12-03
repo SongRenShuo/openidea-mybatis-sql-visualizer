@@ -1006,6 +1006,19 @@ pub(super) fn message_line(message: &Value) -> Option<usize> {
 // Small utilities
 // ---------------------------------------------------------------------------
 
+/// The logger-derived provenance of one log row (lane W43).
+///
+/// The preview's 出处 cell prints `类名#方法`, and that pair lives in the
+/// panel's parsed sources rather than in the row's [`crate::core::log::LogEntry`].
+/// The workbench asks here instead of re-parsing the buffer, and a row that
+/// stated no logger answers `None` (the cell then stays hidden rather than
+/// showing a guessed name).
+pub(crate) fn source_ref(line_no: usize) -> Option<crate::core::log::SourceRef> {
+    let mut state = state::store();
+    state::ensure_parsed(&mut state);
+    state.sources.source(line_no).cloned()
+}
+
 /// `now` in milliseconds since the Unix epoch (WASI clocks on wasm).
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
