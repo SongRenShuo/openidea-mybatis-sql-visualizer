@@ -9,6 +9,8 @@
 //! `crate::core`.
 
 use std::fmt::Write as _;
+// Only the production throttle needs a mutex; tests keep theirs per thread.
+#[cfg(not(test))]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -239,7 +241,25 @@ const NOTICE_THROTTLE: Duration = Duration::from_secs(60);
 
 /// The last notification this process raised: `(key\0detail, when)`. The Output
 /// line is written every time; only the box is throttled.
+#[cfg(not(test))]
 static LAST_NOTICE: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+// The same slot, per thread, for tests. It cannot be a doc comment: rustdoc
+// does not document macro invocations.
+//
+// Every `#[test]` runs on its own thread, and every command shell reports a
+// failure as a side effect of *any* error path — `check_sql` and
+// `generate_crud` reach `fail` from their missing-argument and bad-input
+// cases. With one process-wide slot, such a parallel test replaced this
+// thread's signature, so a repeated `report()` looked like a first sighting
+// and raised a second box. That is exactly how
+// `a_missing_argument_is_a_warning_and_the_same_failure_stays_quiet` failed on
+// CI (`left: 2, right: 1`) while passing locally. The plugin runs on a single
+// wasm thread, so production behaviour is unchanged.
+#[cfg(test)]
+std::thread_local! {
+    static LAST_NOTICE: std::cell::RefCell<Option<(String, Instant)>> = const { std::cell::RefCell::new(None) };
+}
 
 /// The notification's headline, in the reader's language.
 ///
@@ -273,39 +293,41 @@ fn failure_level(key: &str) -> NotificationLevel {
 fn first_notice(key: &str, detail: &str) -> bool {
     let signature = format!("{key}\u{0}{detail}");
     let now = Instant::now();
-    let mut last = LAST_NOTICE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((previous, at)) = last.as_ref()
-        && *previous == signature
-        && now.duration_since(*at) < NOTICE_THROTTLE
+
+    #[cfg(test)]
+    return LAST_NOTICE.with(|cell| {
+        let mut last = cell.borrow_mut();
+        if let Some((previous, at)) = last.as_ref()
+            && *previous == signature
+            && now.duration_since(*at) < NOTICE_THROTTLE
+        {
+            return false;
+        }
+        *last = Some((signature, now));
+        true
+    });
+
+    #[cfg(not(test))]
     {
-        return false;
+        let mut last = LAST_NOTICE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((previous, at)) = last.as_ref()
+            && *previous == signature
+            && now.duration_since(*at) < NOTICE_THROTTLE
+        {
+            return false;
+        }
+        *last = Some((signature, now));
+        true
     }
-    *last = Some((signature, now));
-    true
 }
 
-/// Clears the throttle so one test's box does not silence the next one's.
+/// Clears this thread's throttle so one test's box does not silence the next
+/// one's.
 #[cfg(test)]
 pub(crate) fn reset_notices() {
-    *LAST_NOTICE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-}
-
-/// Serialises the tests that read [`LAST_NOTICE`].
-///
-/// Not [`crate::views::test_state_lock`]: `tests/l11_commands.rs` compiles this
-/// file into its own binary through `#[path]`, where the view layer does not
-/// exist. A crate-local lock keeps those binaries compiling and still orders
-/// the tests inside each process.
-#[cfg(test)]
-pub(crate) fn test_notice_lock() -> std::sync::MutexGuard<'static, ()> {
-    static NOTICE_TEST_LOCK: Mutex<()> = Mutex::new(());
-    NOTICE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    LAST_NOTICE.with(|cell| *cell.borrow_mut() = None);
 }
 
 /// [`report`] for a [`CliError`] produced by an argument helper. A refusal of an
@@ -532,7 +554,6 @@ mod tests {
 
     #[test]
     fn report_raises_a_notification_and_keeps_the_output_line() {
-        let _guard = test_notice_lock();
         let host = MockHost::install();
         reset_notices();
         let err = report(KEY_FILE_UNREADABLE, "/project/a.sql: gone").unwrap_err();
@@ -553,7 +574,6 @@ mod tests {
 
     #[test]
     fn a_refused_capability_offers_the_permissions_page() {
-        let _guard = test_notice_lock();
         let host = MockHost::install();
         reset_notices();
         let err = fail(
@@ -599,7 +619,6 @@ mod tests {
 
     #[test]
     fn a_missing_argument_is_a_warning_and_the_same_failure_stays_quiet() {
-        let _guard = test_notice_lock();
         let host = MockHost::install();
         reset_notices();
         let _ = report(KEY_MISSING_ARG, "usage: x");
@@ -609,6 +628,31 @@ mod tests {
         assert_eq!(boxes.len(), 1, "the same failure does not stack");
         assert_eq!(boxes[0].level, NotificationLevel::Warning);
         assert_eq!(boxes[0].title, t("cmd.arg.title"));
+    }
+
+    /// The CI failure this guards, in miniature: another thread reporting a
+    /// *different* failure must not make this thread's repeated one look new.
+    /// With a single process-wide slot the third `report` below raises a second
+    /// box, which is the `left: 2, right: 1` seen on the gate.
+    #[test]
+    fn another_threads_failure_does_not_reopen_this_ones_notice() {
+        let host = MockHost::install();
+        reset_notices();
+        let _ = report(KEY_MISSING_ARG, "usage: x");
+
+        std::thread::spawn(|| {
+            let _host = MockHost::install();
+            let _ = report(KEY_FILE_UNREADABLE, "/project/a.sql: gone");
+        })
+        .join()
+        .unwrap();
+
+        let _ = report(KEY_MISSING_ARG, "usage: x");
+        assert_eq!(
+            host.notifications().len(),
+            1,
+            "another thread's failure must not stack this one's box"
+        );
     }
 
     #[test]

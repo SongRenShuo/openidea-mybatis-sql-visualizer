@@ -51,6 +51,20 @@ curl http://127.0.0.1:9222/json/list
 - 中文 Windows 控制台是 GBK：脚本输出中文一律 `PYTHONIOENCODING=utf-8`，否则 `UnicodeEncodeError` 打断整段。
 - 端口 9222 只在带环境变量启动的那一次存在；IDE 重启后要重新带变量启动。
 
+## 1.6 一条命令的冒烟（发版前必跑）
+
+上面的手工步骤已经脚本化：`scripts/cdp-e2e.mjs`（零依赖，Node 22 内置 fetch/WebSocket）。
+
+```bash
+node scripts/cdp-e2e.mjs --launch --prepare   # 杀 IDE、带 9222 重启、补 links/grants、跑断言
+node scripts/cdp-e2e.mjs                       # 已开着 9222 时直接连
+```
+
+- 退出码即结论；证据在 `.local/acceptance/ci/<stamp>/`（`report.md` / `report.json` / `shell.png`，失败多一份宿主日志尾）。
+- 七项：CDP 可达 → 主壳 → 包页 target → **host bridge**（`window.openidea.postMessage`，没有它的页面会画出来但是死的）→ 挂载态（`#statusRight` + 5 个页签）→ 切页签 → 截图。
+- 两个坑写在脚本注释里：别用 `Target.createTarget` 开包页（不注入桥）；页面是推 state，点完要轮询。
+- 托管 CI（GitHub `windows-latest`）跑不通：WebView2 不接受 `--remote-debugging-port`，浏览器进程命令行里看不到这条参数。已排除 App 构建、运行时版本、变量继承、权限令牌；要 CI 化只能上自托管 runner。详见 `docs/验收文档/20261203-2300-CDP真机验收探针与CI结论.md`。
+
 ## 2 夹具先行
 
 在测试项目里准备**能判定**的输入，每条对应一个可写进文档的预期：

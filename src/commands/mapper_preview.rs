@@ -226,7 +226,6 @@ mod tests {
     #[test]
     fn commands_mapper_preview_reports_a_method_with_no_sql_instead_of_rendering() {
         let _guard = crate::indexer::test_index_lock();
-        let _notice = common::test_notice_lock();
         let host = MockHost::install();
         common::reset_notices();
         indexer::clear_indexes();
@@ -253,7 +252,6 @@ mod tests {
 
     #[test]
     fn commands_mapper_preview_rejects_an_argument_it_cannot_read() {
-        let _guard = common::test_notice_lock();
         let host = MockHost::install();
         common::reset_notices();
         let err = run(&host.invocation(), None).unwrap_err();

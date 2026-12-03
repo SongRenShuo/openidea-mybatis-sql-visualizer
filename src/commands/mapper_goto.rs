@@ -363,7 +363,6 @@ mod tests {
     #[test]
     fn commands_mapper_goto_reports_an_unindexed_counterpart_instead_of_silence() {
         let _guard = crate::views::test_state_lock();
-        let _notice = common::test_notice_lock();
         let host = MockHost::install();
         common::reset_notices();
         indexer::clear_indexes();
@@ -408,7 +407,6 @@ mod tests {
     #[test]
     fn commands_mapper_goto_repeats_the_box_only_once_within_the_throttle() {
         let _guard = crate::views::test_state_lock();
-        let _notice = common::test_notice_lock();
         let host = MockHost::install();
         common::reset_notices();
         indexer::clear_indexes();
@@ -437,7 +435,6 @@ mod tests {
     #[test]
     fn commands_mapper_goto_rejects_an_argument_it_cannot_read() {
         let _guard = crate::views::test_state_lock();
-        let _notice = common::test_notice_lock();
         let host = MockHost::install();
         common::reset_notices();
         let err = run(&host.invocation(), None).unwrap_err();
