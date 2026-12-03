@@ -29,4 +29,4 @@ suggest = ["pom.xml"]
 [[versions]]
 version = "2026.12.3"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin"
-sha256 = "365f14d1fdbbb892511ee6bf18ded3a0ecb1ab285088240f5a1afde473466139"
+sha256 = "146edb6181e100cf7017dde652bb313d8376724582e100bd768835347e1e0d43"
