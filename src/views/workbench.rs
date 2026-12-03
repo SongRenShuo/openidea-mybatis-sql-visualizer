@@ -3313,7 +3313,6 @@ mod tests {
         // Toolbar order: the reference's nine entries, all text buttons.
         let order = [
             "id=\"pvStmtType\"",
-            "id=\"pvCopyError\"",
             "id=\"pvMode\"",
             "id=\"pvFormatPreview\"",
             "id=\"pvKeywordWrap\"",
@@ -3333,16 +3332,51 @@ mod tests {
         // The compact toggle names the mode a click switches to; the three display
         // buttons select the reference's four modes.
         assert!(
-            module.contains("id=\"pvMode\" class=\"btn pv-btn-text\""),
-            "the compact toggle is a text button"
+            module.contains("id=\"pvMode\" class=\"btn pv-btn-icon\""),
+            "the compact toggle is an icon button"
         );
         assert!(
-            module.contains("id=\"pvKeywordWrap\" class=\"btn pv-btn-text\""),
+            module.contains("id=\"pvKeywordWrap\" class=\"btn pv-btn-icon\""),
             "keyword wrap is in the toolbar"
         );
         assert!(
-            module.contains("id=\"pvVertical\" class=\"btn pv-btn-text\""),
+            module.contains("id=\"pvVertical\" class=\"btn pv-btn-icon\""),
             "vertical is in the toolbar"
+        );
+        assert!(
+            module.contains("id=\"pvFormatPreview\" class=\"btn pv-btn-icon\""),
+            "format is in the same switch group"
+        );
+        assert!(
+            module.contains("class=\"pv-toolbar-sep\""),
+            "the switch group is separated from the actions"
+        );
+        assert!(
+            css.contains(
+                ".pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }"
+            ),
+            "an icon switch hides its label and keeps the tooltip"
+        );
+        // W43: the error text's Copy sits on the warning strip, not in the
+        // action row.
+        assert!(
+            !module.contains("id=\"pvCopyError\" class=\"btn\" type=\"button\""),
+            "the copy-error entry left the action row"
+        );
+        assert!(
+            module.contains("id=\"pvCopyError\" class=\"btn pv-btn-text\""),
+            "it lives on the strip now"
+        );
+        // W43: below 640 px Explain folds into "More" instead of being cropped.
+        assert!(
+            module.contains("id=\"pvMoreExplain\" class=\"pv-more-item\""),
+            "the folded Explain entry exists"
+        );
+        assert!(
+            module.contains(
+                "on('pvMoreExplain', function () { closeMore(); post({ op: 'preview-explain' }); });"
+            ),
+            "the folded entry posts the same op"
         );
         assert!(
             module.contains("on('pvMode', function () { toggleCompact(); });"),

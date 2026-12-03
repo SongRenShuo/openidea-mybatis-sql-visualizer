@@ -189,10 +189,30 @@ body.pv-root { margin: 0; }
   display: flex; align-items: center; gap: 2px; flex-wrap: nowrap;
   justify-content: flex-end; flex: 0 0 auto;
 }
+/* The display switches are icon buttons: the label is the tooltip and the
+   accessible name, never a caption that eats the row (the reference's
+   ActionToolbar in icon mode, as the input half already does). */
+.pv-root .pv-toolbar .btn.pv-btn-icon {
+  padding: 1px 3px; min-width: 22px; min-height: 22px;
+  justify-content: center;
+}
+.pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }
+/* The switch group | action group split: a 1 px rule, as the reference's
+   toolbar separators. */
+.pv-root .pv-toolbar-group {
+  display: inline-flex; align-items: center; gap: 2px; flex: 0 0 auto;
+}
+.pv-root .pv-toolbar-sep {
+  flex: 0 0 auto; width: 1px; align-self: stretch; min-height: 16px;
+  margin: 0 3px; background: var(--openidea-border); opacity: 0.6;
+}
 /* Narrow top rows (W43). `applyNarrowLayout` flips the classes and the hidden
    segments' attributes; nothing is re-ordered and no button is ever cropped —
    the fold takes the action over instead. */
 .pv-root .pv-toprow.pv-wrap-bar .pv-toolbar { flex-wrap: wrap; }
+.pv-root .pv-toprow.pv-compact-bar #pvExplain { display: none; }
+.pv-root #pvMoreExplain { display: none; }
+.pv-root .pv-toprow.pv-compact-bar #pvMoreExplain { display: block; }
 /* Performance suggestions (the reference's `perfRow`): a full-width line under
    the meta row, 11 px, one line with an ellipsis. */
 .pv-root .pv-perf {
@@ -233,6 +253,12 @@ body.pv-root { margin: 0; }
 .pv-root .pv-banner[hidden] { display: none; }
 .pv-root .pv-banner-text {
   flex: 1 1 auto; min-width: 0; white-space: pre-wrap; word-break: break-word;
+}
+/* The error text's Copy lives on this row, not in the display toolbar: it is
+   part of the warning, and a button that appears and disappears in the action
+   row dragged every other action along with it. */
+.pv-root .pv-banner .btn {
+  flex: 0 0 auto; font-size: 11px; padding: 0 6px; min-height: 18px;
 }
 .pv-root .pv-banner-close {
   flex: 0 0 auto; padding: 0 4px; background: transparent; border: none;

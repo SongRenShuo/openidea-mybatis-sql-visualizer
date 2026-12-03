@@ -81,15 +81,18 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       <!-- Statement type (the reference shows it only when more than one
            consumption form exists); kept hidden when there is nothing to
            switch, never faked. -->
-      <button id="pvStmtType" class="btn" type="button" hidden><span data-btnlabel></span></button>
-      <!-- Error text (the reference shows it only for a render with an error). -->
-      <button id="pvCopyError" class="btn" type="button" hidden><span data-btnlabel></span></button>
-      <!-- Compact / multi-line: one toggle whose label names the mode a click
-           switches to (the reference's modeButton). -->
-      <button id="pvMode" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
-      <button id="pvFormatPreview" class="btn pv-btn-text" type="button"><span data-btnlabel></span></button>
-      <button id="pvKeywordWrap" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
-      <button id="pvVertical" class="btn pv-btn-text" type="button" aria-pressed="false"><span data-btnlabel></span></button>
+      <button id="pvStmtType" class="btn pv-btn-text" type="button" hidden><span data-btnlabel></span></button>
+      <!-- The display switches: four icon buttons, their labels in the
+           title / aria-label attributes (the reference's icon toolbar, and the
+           same rule the input half already follows). Compact / multi-line is
+           one toggle whose label names the mode a click switches to. -->
+      <span class="pv-toolbar-group" role="group" id="pvDisplayGroup">
+        <button id="pvMode" class="btn pv-btn-icon" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" stroke="currentColor" stroke-width="1.2"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></svg><span data-btnlabel></span></button>
+        <button id="pvFormatPreview" class="btn pv-btn-icon" type="button"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><rect x="2" y="12" width="12" height="1" rx="0.5" fill="currentColor"/><rect x="6" y="6" width="8" height="1" rx="0.5" fill="currentColor"/><rect x="6" y="9" width="8" height="1" rx="0.5" fill="currentColor"/><rect x="2" y="3" width="12" height="1" rx="0.5" fill="currentColor"/><path d="M2.8 6.1C2.64849 5.98637 2.44579 5.96809 2.27639 6.05279C2.107 6.13749 2 6.31062 2 6.5V9.5C2 9.68939 2.107 9.86252 2.27639 9.94722C2.44579 10.0319 2.64849 10.0136 2.8 9.9L4.8 8.4C4.9259 8.30558 5 8.15738 5 8C5 7.84262 4.9259 7.69443 4.8 7.6L2.8 6.1Z" fill="currentColor"/></svg><span data-btnlabel></span></button>
+        <button id="pvKeywordWrap" class="btn pv-btn-icon" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" stroke="currentColor" stroke-width="1.2"><path d="M2.5 3.5h11M2.5 12.5h11"/><path d="M2.5 8h8.5a2 2 0 0 0 0-4H8"/><path d="M9.6 2.2 11.8 4 9.6 5.8"/></svg><span data-btnlabel></span></button>
+        <button id="pvVertical" class="btn pv-btn-icon" type="button" aria-pressed="false"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="3" width="11" height="4" rx="1"/><rect x="2.5" y="9" width="11" height="4" rx="1"/></svg><span data-btnlabel></span></button>
+      </span>
+      <span class="pv-toolbar-sep" aria-hidden="true"></span>
       <!-- Explain (B-02): the explain command's report — read-only gate,
            engine probe, what a plan still needs — written to the Output
            channel, with the outcome restated in the status line. It enables
@@ -100,6 +103,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
         <button id="pvMore" class="btn" type="button" aria-haspopup="true"
                 aria-expanded="false"><span data-btnlabel></span></button>
         <div class="pv-more-menu" id="pvMoreMenu" role="menu" hidden>
+          <!-- Below 640 px the action row folds Explain in here instead of
+               cropping it: one action, one entry, never a cut button. -->
+          <button id="pvMoreExplain" class="pv-more-item" type="button" role="menuitem"></button>
           <!-- B-01: seven low-frequency actions, every one of them wired. The
                four the old fold kept disabled are gone rather than dead:
                rollback needs table/primary-key metadata the panel never has
@@ -123,9 +129,12 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
   </div>
   <!-- Performance suggestions: one 11 px line under the meta row. -->
   <div class="pv-perf" id="pvPerfRow" hidden><span id="pvAdvice"></span></div>
-  <!-- Degradation banner: the reference's honesty strip. -->
+  <!-- Degradation banner: the reference's honesty strip, with the error text's
+       Copy on its right — the reference keeps that action on the main row only
+       because it has no such strip. -->
   <div class="pv-banner" id="pvBanner" role="status" hidden>
     <span class="pv-banner-text" id="pvBannerText"></span>
+    <button id="pvCopyError" class="btn pv-btn-text" type="button" hidden><span data-btnlabel></span></button>
     <button class="pv-banner-close" id="pvBannerClose" type="button"></button>
   </div>
   <div class="pv-cols">
@@ -1048,6 +1057,9 @@ export function mountPreview(root, deps) {
     // carries a "why it cannot work" tooltip any more — each label states what
     // the click does.
     const moreItems = [
+      // Only rendered below 640 px (see `applyNarrowLayout`): the same action
+      // as the toolbar's Explain, folded instead of cropped.
+      ['pvMoreExplain', labels.explain || L('explain'), labels.explainNote || L('explainNote')],
       ['pvImportParams', labels.importClipboard || L('moreImportParams'), ''],
       ['pvDiff', labels.diff || L('moreDiff'), labels.diffNote || ''],
       ['pvShare', labels.share || L('moreShare'), labels.shareNote || ''],
@@ -1499,12 +1511,18 @@ export function mountPreview(root, deps) {
     if (!banner) { return; }
     const m = preview.model || {};
     const labels = preview.labels || {};
-    if (!m.degraded) {
-      banner.hidden = true;
-      pvBannerDismissed = null;
-      return;
-    }
     const reason = m.reason || '';
+    if (!m.degraded) {
+      // W43: the error text's Copy lives on this row now, so a `partial` render
+      // that carries reasons keeps the strip — otherwise the action would
+      // vanish for exactly the renders that still have something to say. A
+      // render with no reasons at all hides it, as before.
+      if (!reason.trim()) {
+        banner.hidden = true;
+        pvBannerDismissed = null;
+        return;
+      }
+    }
     if (pvBannerDismissed === reason) { banner.hidden = true; return; }
     const text = node('pvBannerText');
     if (text) {
@@ -1570,9 +1588,12 @@ export function mountPreview(root, deps) {
     const shareButton = node('pvShare');
     if (shareButton) { shareButton.disabled = !m.sql; }
     // Explain needs a statement to explain; with an empty render it stays
-    // disabled instead of reporting a refusal it cannot produce.
+    // disabled instead of reporting a refusal it cannot produce. Its folded
+    // twin (the narrow row's "More" entry) follows the same rule.
     const explainButton = node('pvExplain');
     if (explainButton) { explainButton.disabled = !m.sql; }
+    const moreExplain = node('pvMoreExplain');
+    if (moreExplain) { moreExplain.disabled = !m.sql; }
 
     const badge = node('pvConfidence');
     if (badge) {
@@ -1809,6 +1830,9 @@ export function mountPreview(root, deps) {
   });
   on('pvCancel', closeDialog);
   on('pvCopyError', function () { closeMore(); post({ op: 'preview-copy-error' }); });
+  // Explain, second home (W43): below 640 px the action row folds it into
+  // "More" rather than cropping it. Same op, same disabled rule.
+  on('pvMoreExplain', function () { closeMore(); post({ op: 'preview-explain' }); });
   on('pvExport', function () { closeMore(); exportSql(); });
   // Diff / Share (lane L44): both close the fold first, so the menu never sits
   // over the diff tab the host opens.
