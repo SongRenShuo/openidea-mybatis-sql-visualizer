@@ -82,12 +82,46 @@ jobs:
       # `--prepare` writes the two JSON files a fresh profile lacks: links.json
       # (which folder to load) and grants.json (capability decisions). Their
       # absence is the silent-skip case, so they are seeded before launch.
+      #
+      # `--keep` leaves the IDE alive when the probe fails: a killed process
+      # cannot be asked why 9222 never answered. The cleanup step below still
+      # runs, so nothing is left behind on a green run either.
       - name: Drive the IDE
         run: >
           node scripts/cdp-e2e.mjs
-          --launch --prepare
+          --launch --prepare --keep
           --project "${{ github.workspace }}"
           --out ".local/acceptance/ci/run-${{ github.run_id }}"
+
+      # The failure this job is most likely to hit is not the plugin — it is the
+      # hosted runner's desktop: WebView2 needs a window station to create its
+      # browser process, and a headless service session has none. These four
+      # readings separate "the IDE never started" from "the IDE started but
+      # WebView2 refused to" without another round trip.
+      - name: Diagnose 9222
+        if: failure()
+        shell: pwsh
+        run: |
+          Write-Host '--- processes ---'
+          Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.ProcessName -match 'openidea|msedgewebview2' } |
+            Select-Object ProcessName, Id, SessionId, MainWindowTitle |
+            Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host '--- listener on 9222 ---'
+          Get-NetTCPConnection -LocalPort 9222 -ErrorAction SilentlyContinue |
+            Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host '--- webview2 runtime ---'
+          $key = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+          (Get-ItemProperty $key -ErrorAction SilentlyContinue).pv
+          Write-Host '--- DevToolsActivePort files ---'
+          Get-ChildItem $env:LOCALAPPDATA, $env:APPDATA -Recurse -Filter DevToolsActivePort -ErrorAction SilentlyContinue |
+            Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
+          Write-Host "--- this step runs in session $((Get-Process -Id $PID).SessionId) ---"
+
+      - name: Stop the IDE
+        if: always()
+        shell: pwsh
+        run: Stop-Process -Name openidea -Force -ErrorAction SilentlyContinue
 
       - uses: actions/upload-artifact@v4
         if: always()
