@@ -1,6 +1,6 @@
 ---
 name: openidea-release-workflow
-description: OpenIDEA 插件（plugin.toml + Rust/wasm）双通道发行作业法——本地自验不打包，tag 驱动 CI 成为唯一构建者，CI 出包后双端上传并做三方 sha256 回读，最后回填登记条目。当用户说「发版」「发行正式版」「打个版本」「更新发行说明」「回填登记 sha256」「Gitee 镜像失败」「发版前真机验收」时使用。覆盖版本号日期制、CHANGELOG 段名、tag 形态、单一构建者约束、Gitee token 权限、三方校验与回填、以及发版前那条 CDP 真机验收的完整 SOP。
+description: OpenIDEA 插件（plugin.toml + Rust/wasm）双通道发行作业法——本地自验不打包，tag 驱动 CI 成为唯一构建者，CI 出包后双端上传并做三方 sha256 回读，最后回填登记条目。当用户说「发版」「发行正式版」「打个版本」「更新发行说明」「回填登记 sha256」「Gitee 镜像失败」「发版前真机验收」时使用。覆盖版本号日期制、CHANGELOG 段名、tag 形态、单一构建者约束、Gitee token 权限、三方校验与回填、以及那条**默认跳过、只有用户点名才跑**的 CDP 真机验收 SOP（它要杀 IDE 重启，不能当默认步骤）。
 ---
 
 # OpenIDEA 插件双通道发行
@@ -63,8 +63,12 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 4. `git tag -l <版本>` 为空（已存在会被 `release.yml` 拒绝或需要强推）。
 5. 本地自验全绿：`bash scripts/release-smoke.sh`（加 `--fast` 跳过全量测试）。它跑
    `fmt` → 版本号门禁 → 清单门禁 → 全量 `cargo test` → `build` → `check`，**不产出包**。
-6. **真机验收**：`node scripts/cdp-e2e.mjs --launch --prepare`，**退出码 0 才算过**。
-   它会杀掉正在跑的 IDE、带 `--remote-debugging-port=9222` 重启、补齐
+6. **真机验收（默认跳过，用户点名才跑）**：`node scripts/cdp-e2e.mjs --launch --prepare`，**退出码 0 才算过**。
+   > **这一条不是默认步骤。** 它会**杀掉正在运行的 OpenIDEA 再重启**，用户此刻正在用 IDE 就等于被
+   > 打断工作。只有用户明确说出「真机验收」「跑一下 cdp」「验一下面板」这类话时才执行；
+   > 用户只说了「发版」时，把它跳过去，也不要追问要不要跑。
+
+   它会带 `--remote-debugging-port=9222` 重启、补齐
    `%APPDATA%\ai.l0ng.openidea\plugins\` 的 `links.json` 与 `grants.json`（缺授权是**静默不加载**），
    然后断言七项：CDP 可达 → 主壳 → 包页 target → `window.openidea` 桥 → `#statusRight` + 5 个页签 →
    切一次页签 → 截图。证据落 `.local/acceptance/ci/<stamp>/`，失败时多一份宿主日志尾。
@@ -323,4 +327,5 @@ curl -s -X DELETE "$API/releases/<id>?access_token=${TOKEN}"
 - 不改已发布版本的 tag（下载地址依赖它）；只有**未发布**的试验版可撤。
 - 不在本地打包（§0）。
 - 不在托管 CI 里跑 CDP 验收（§8）：本地一条命令的事，别为它养一个永远红的工作流。
+- 不默认跑真机验收（§2 第 6 步）：它会杀 IDE 重启，只在用户点名时做，别自作主张。
 - 不把 `engine/ENGINE_VERSION` 绑到本仓版本号——那是引擎 jar 自己的版本，归 IntelliJ 仓管。
