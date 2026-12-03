@@ -47,6 +47,17 @@ pub const KIND_XML: &str = "xml";
 /// The input is a MyBatis-Plus wrapper chain and is rendered into SQL.
 pub const KIND_WRAPPER: &str = "wrapper";
 
+/// Where a render was opened from: a SQL-log row (`model.origin`). Only this
+/// origin puts an identity in the meta row — the log row is the one place the
+/// reader does not already stand in the file the statement came from.
+pub const ORIGIN_LOG: &str = "log";
+/// Where a render was opened from: the reader's own source file (a wrapper
+/// chain, an annotation, a mapper document, a picked file). The meta row shows
+/// no path for it: the dialog is opened on that very file, so its absolute path
+/// carries no information (the IntelliJ edition hands `sourceLocation` to the
+/// share dialog only).
+pub const ORIGIN_EDITOR: &str = "editor";
+
 /// The schema-declared setting the dialect comes from (`settings.schema.json`).
 const DIALECT_SETTING: &str = "dialect.default";
 /// The key `commands::common` still reads; kept as a second source so a value
@@ -90,8 +101,20 @@ pub struct WorkbenchModel {
     #[serde(default)]
     pub confidence: String,
     /// Where the statement came from (mapper path, statement id), for the header.
+    ///
+    /// Kept verbatim (MCP output and the cases assert this exact value). The
+    /// meta row no longer prints it — see [`Self::location`].
     #[serde(default)]
     pub source: String,
+    /// Where this render was opened from: `log` / `editor`, empty for a render
+    /// the page itself asked for. Only `log` gets a provenance cell.
+    #[serde(default)]
+    pub origin: String,
+    /// The provenance identity the meta row shows: `类名#方法` for a SQL-log
+    /// row, empty for an editor render (the reader is already in that file, so
+    /// its path is not an identity worth a cell).
+    #[serde(default)]
+    pub location: String,
     /// The text the user typed or loaded, verbatim (the "原文" tab).
     #[serde(default)]
     pub raw: String,
@@ -223,6 +246,8 @@ impl Default for WorkbenchModel {
             dialect: FALLBACK_DIALECT.to_string(),
             confidence: String::new(),
             source: String::new(),
+            origin: String::new(),
+            location: String::new(),
             raw: String::new(),
             columns: Vec::new(),
             kind: String::new(),
@@ -1231,7 +1256,15 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
 ///
 /// Returns the model and the base `sql_base` must hold. The caller stores both
 /// through [`set_model_with_base`].
-pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String) {
+///
+/// `source` is the row's logger-derived provenance, when the row stated one
+/// (`views::log_panel::source_ref`): the meta row's 出处 cell shows
+/// `类名#方法` and nothing more — the log entry carries no file and no line, so
+/// neither is invented here.
+pub fn log_model(
+    entry: &crate::core::log::LogEntry,
+    source: Option<&crate::core::log::SourceRef>,
+) -> (WorkbenchModel, String) {
     let (dialect_name, _) = configured_dialect();
     let raw = if entry.raw_sql.trim().is_empty() {
         entry.sql.clone()
@@ -1241,6 +1274,9 @@ pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String)
     let mut model = WorkbenchModel::new(&entry.sql, Vec::new(), &dialect_name);
     model.raw = raw.clone();
     model.kind = KIND_SQL.to_string();
+    // W43: a log row's identity is its logger, not a path.
+    model.origin = ORIGIN_LOG.to_string();
+    model.location = source.map(log_location).unwrap_or_default();
     model.confidence = match entry.confidence {
         crate::core::log::Confidence::Exact => "exact",
         crate::core::log::Confidence::Partial => "partial",
@@ -1267,6 +1303,22 @@ pub fn log_model(entry: &crate::core::log::LogEntry) -> (WorkbenchModel, String)
         })
         .collect();
     (model, raw)
+}
+
+/// `类名#方法` — the log row's provenance as the meta row shows it.
+///
+/// The short class name is the one the reference's log list prints
+/// (`basename:line` there, because its rows carry `sourceFile` / `sourceLine`).
+/// This build's rows carry only the logger, so the identity stops at the
+/// method: a missing half is dropped rather than printed as `Foo#` or `#bar`,
+/// and a row that stated no logger yields nothing at all.
+fn log_location(source: &crate::core::log::SourceRef) -> String {
+    match (source.class_simple.is_empty(), source.method.is_empty()) {
+        (false, false) => format!("{}#{}", source.class_simple, source.method),
+        (false, true) => source.class_simple.clone(),
+        (true, false) => source.method.clone(),
+        (true, true) => String::new(),
+    }
 }
 
 /// Turns one rendered SQL literal back into the value a parameter box edits.
@@ -1499,6 +1551,14 @@ pub fn preview_tab() -> Value {
             "dialect": &dialect_name,
             "confidence": &confidence,
             "source": &current.source,
+            // W43: the meta row's provenance cell. `origin` says whether the
+            // render came from a log row or from the reader's own file, and
+            // `location` is what a log row's cell prints (`类名#方法`). The
+            // page shows the cell only for `log`; `source` (the path or the
+            // statement id) stays on the model for the export header, the
+            // share dialog and the tooltip.
+            "origin": &current.origin,
+            "location": &current.location,
             "kind": &current.kind,
             // The table a wrapper render knows it touches; every other source
             // leaves this empty and the page hides the segment instead of
@@ -1620,7 +1680,11 @@ pub fn send_to_preview(line: usize, select_tab: bool) {
         .find(|entry| entry.line_no == line)
         .filter(|entry| !entry.sql.trim().is_empty());
     if let Some(entry) = entry {
-        let (model, base) = log_model(&entry);
+        // W43: the meta row's 出处 cell is the row's logger, so the panel's
+        // provenance is read for this line; a row that stated none shows no
+        // cell rather than a guessed one.
+        let source = crate::views::log_panel::source_ref(line);
+        let (model, base) = log_model(&entry, source.as_ref());
         set_model_with_base(model, &base);
         // A hand-off rewrites the input box, and it is what
         // `render.formatOnPreview` applies to (lane L34) — the same rule a
@@ -2135,6 +2199,9 @@ fn apply_conditions(message: &Value) {
     // the switches changed.
     next.statements = current.statements;
     next.source = current.source;
+    // W43: the provenance belongs to the statement, not to its switches.
+    next.origin = current.origin;
+    next.location = current.location;
     next.statement = current.statement;
     let status = status_for(&next);
     set_model(next);
@@ -2185,6 +2252,8 @@ fn apply_wrapper_conditions(message: &Value, context: WrapperContext) {
     next.dialect = dialect_name;
     // The source label describes the chain, not the switches.
     next.source = current.source;
+    next.origin = current.origin;
+    next.location = current.location;
     let status = status_for(&next);
     set_model(next);
     set_wrapper_context(Some(context));
@@ -2227,6 +2296,10 @@ fn select_statement_state(id: &str) {
     // `statement` both follow the choice.
     next.statements = current.statements;
     next.source = id.to_string();
+    // W43: a different statement of the same document keeps the document's
+    // provenance; only the id the source label carries changes.
+    next.origin = current.origin;
+    next.location = current.location;
     next.statement = id.to_string();
     let status = status_for(&next);
     let effective = condition_switches(&next);
@@ -2807,6 +2880,9 @@ fn load_file_state() -> Result<(), Error> {
     let mut next = render_input(&text, kind_from_path(&path), &dialect_name);
     next.dialect = dialect_name;
     next.source = path.clone();
+    // W43: a picked project file is an editor source — the reader already has
+    // the path in front of them, so the meta row shows no path cell.
+    next.origin = ORIGIN_EDITOR.to_string();
     // Lane L45: a loaded mapper file keeps its document for the statement
     // picker; a loaded .sql file has nothing to switch between.
     let mapper = (next.kind == KIND_XML).then(|| text.clone());

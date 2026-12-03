@@ -1004,6 +1004,9 @@ fn mapper_model(
     let mut model = workbench::render_input(out.sql.trim_end(), workbench::KIND_SQL, dialect);
     model.kind = workbench::KIND_XML.to_string();
     model.source = first_id.clone();
+    // W43: the statement was read out of a file the reader is standing in, so
+    // the meta row shows no path cell; `source` keeps the statement id.
+    model.origin = workbench::ORIGIN_EDITOR.to_string();
     model.statement = first_id.clone();
     // Lane L45: the picker's options, computed from the whole file even when
     // one statement was named explicitly. An explicit bare id (`path#findById`)
@@ -1206,6 +1209,9 @@ fn wrapper_model(
                 &std::collections::BTreeSet::new(),
             );
             model.source = label.to_string();
+            // W43: a wrapper chain lives in a file the reader has open, so the
+            // provenance is `editor` and the meta row prints no path.
+            model.origin = workbench::ORIGIN_EDITOR.to_string();
             let context = workbench::WrapperContext {
                 text: text.to_string(),
                 columns: columns.as_ref().clone(),
@@ -1276,6 +1282,11 @@ fn output_model(
     let mut model = workbench::render_input(sql, workbench::KIND_SQL, dialect);
     model.kind = workbench::KIND_SQL.to_string();
     model.source = source.to_string();
+    // W43: every render that comes through here was opened from the reader's
+    // own file (a mapper document, an annotation, a wrapper chain), so the meta
+    // row shows no path cell — `source` stays for the export header, the share
+    // dialog and the tooltip.
+    model.origin = workbench::ORIGIN_EDITOR.to_string();
     model.raw = raw.to_string();
     model.confidence = confidence_str(out.confidence).to_string();
     if unresolved {

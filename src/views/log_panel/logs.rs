@@ -624,7 +624,11 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
         && let Some(entry) = entry_of_line(line)
         && !entry.sql.trim().is_empty()
     {
-        let (model, base) = crate::views::workbench::log_model(&entry);
+        // W43: the row's logger (`类名#方法`) is what the preview's 出处 cell
+        // shows. The entry itself carries no file and no line number, so
+        // neither is invented — a row without a logger simply gets no cell.
+        let source = crate::views::log_panel::source_ref(line);
+        let (model, base) = crate::views::workbench::log_model(&entry, source.as_ref());
         crate::commands::open_workbench::open_dialog_model(model, &base)?;
     }
     Ok(())
