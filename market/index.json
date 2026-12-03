@@ -996,7 +996,7 @@
       ],
       "publisher": "songrenshuo",
       "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin",
-      "digest": "e31040027ee3cf692f13edb823be388c411b252ded6c6a9436e008d8ba6c7d8a",
+      "digest": "aca6932ef6fb5491f33b0b9996ff7d6260666712bae7eefa33aa87202048af82",
       "capabilities": [
         "project.read",
         "events",
