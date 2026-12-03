@@ -11,10 +11,12 @@ use openidea_plugin::{Error, Invocation, host};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::commands::common;
 use crate::core::log::{LogAnalysis, LogSources, SourceRef, parse_with_sources};
+use crate::i18n::t;
 use crate::indexer;
 
-use super::logs::reveal;
+use super::logs::try_open;
 use super::state::{ensure_parsed, parse_options, store};
 use super::{
     civil_from_days, format_epoch_ms, message_line, now_ms, push_state, sql_display_chars,
@@ -558,23 +560,90 @@ fn history_entry(line: usize) -> Option<HistoryEntry> {
         .cloned()
 }
 
-fn reveal_java_source(source: &SourceRef) -> Result<(), Error> {
+/// Why a `history-jump-*` op could not open its target.
+///
+/// The three arms are the three ways the jump used to silently do nothing; each
+/// reaches the user through [`report_miss`].
+enum JumpMiss {
+    /// The log line states no `class#method` to look up.
+    NoSource,
+    /// The line states a source, but the index holds no unique target for it.
+    NotIndexed(String),
+    /// The target resolved, but the host refused to open the location.
+    OpenFailed {
+        file: String,
+        line: u32,
+        reason: String,
+    },
+}
+
+/// States a failed jump in the Output channel, so the click is never a no-op.
+///
+/// Appended, never cleared (like `-- suppress:`): the line lands under whatever
+/// the capture diagnostics wrote, and losing those would hide why a stream is
+/// empty. The Output tab is revealed because this is the only feedback the
+/// action has. The shape matches the capture diagnostics' `-- … [KEY]` lines.
+fn report_miss(miss: JumpMiss) -> Result<(), Error> {
+    let (body, key) = match miss {
+        JumpMiss::NoSource => {
+            let key = "view.logs.history.jump.no_source";
+            (t(key), key)
+        }
+        JumpMiss::NotIndexed(target) => {
+            let key = "view.logs.history.jump.not_indexed";
+            (t(key).replace("{target}", &target), key)
+        }
+        JumpMiss::OpenFailed { file, line, reason } => {
+            let key = "view.logs.history.jump.open_failed";
+            let position = format!("{file}:{}", line + 1);
+            (
+                t(key)
+                    .replace("{position}", &position)
+                    .replace("{reason}", &reason),
+                key,
+            )
+        }
+    };
+    host::output_append(common::CHANNEL, &format!("-- {body} [{key}]\n"))?;
+    let _ = host::output_reveal(common::CHANNEL);
+    Ok(())
+}
+
+/// Opens the entry's Java method. `None` means it opened; `Some(miss)` says why
+/// it did not (the old code returned `Ok(())` and swallowed every miss).
+fn reveal_java_source(source: &SourceRef) -> Option<JumpMiss> {
     let location = indexer::java_methods()
         .lookup_source_unique(source)
         .map(|location| (location.file.clone(), location.line));
-    match location {
-        Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
-    }
+    reveal_at(location, source.key())
 }
 
-fn reveal_xml_source(source: &SourceRef) -> Result<(), Error> {
+/// Opens the entry's mapper XML statement (see [`reveal_java_source`]).
+fn reveal_xml_source(source: &SourceRef) -> Option<JumpMiss> {
     let location = indexer::xml_statements()
         .lookup_unique(&source.class_name, &source.method)
         .map(|location| (location.file.clone(), location.line));
-    match location {
-        Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
+    reveal_at(location, source.key())
+}
+
+/// Opens a resolved `(file, 0-based line)`; `None` is a miss the index cannot
+/// place. Shared by the Java and XML sides so the two cannot drift.
+fn reveal_at(location: Option<(String, u32)>, target: String) -> Option<JumpMiss> {
+    let Some((file, line)) = location else {
+        return Some(JumpMiss::NotIndexed(target));
+    };
+    match try_open(&file, line) {
+        Ok(()) => None,
+        Err(error) => {
+            // Keep `reveal`'s "position still reaches you" promise even though
+            // this path reports the reason instead of the generic line.
+            let _ = host::copy_to_clipboard(&format!("{file}:{}", line + 1));
+            Some(JumpMiss::OpenFailed {
+                file,
+                line,
+                reason: error.to_string(),
+            })
+        }
     }
 }
 // ---------------------------------------------------------------------------
@@ -677,24 +746,32 @@ pub(super) fn copy(message: &Value) -> Result<(), Error> {
     Ok(())
 }
 
-/// `history-jump-java`: opens the entry's Java method.
+/// `history-jump-java`: opens the entry's Java method and states any miss.
 pub(super) fn jump_java(message: &Value) -> Result<(), Error> {
-    if let Some(line) = message_line(message)
-        && let Some(source) = history_entry(line).and_then(|entry| entry.source)
-    {
-        reveal_java_source(&source)?;
+    let Some(entry) = message_line(message).and_then(history_entry) else {
+        return Ok(());
+    };
+    let Some(source) = entry.source else {
+        return report_miss(JumpMiss::NoSource);
+    };
+    match reveal_java_source(&source) {
+        Some(miss) => report_miss(miss),
+        None => Ok(()),
     }
-    Ok(())
 }
 
-/// `history-jump-xml`: opens the entry's mapper XML statement.
+/// `history-jump-xml`: opens the entry's mapper XML statement and states any miss.
 pub(super) fn jump_xml(message: &Value) -> Result<(), Error> {
-    if let Some(line) = message_line(message)
-        && let Some(source) = history_entry(line).and_then(|entry| entry.source)
-    {
-        reveal_xml_source(&source)?;
+    let Some(entry) = message_line(message).and_then(history_entry) else {
+        return Ok(());
+    };
+    let Some(source) = entry.source else {
+        return report_miss(JumpMiss::NoSource);
+    };
+    match reveal_xml_source(&source) {
+        Some(miss) => report_miss(miss),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// `history-preview`: shows one entry in the quick preview.
@@ -725,7 +802,8 @@ mod tests {
     use super::*;
     use crate::views::log_panel::set_log_text;
     use crate::views::log_panel::test_support::{
-        MIXED_LOG, handle_panel_message, state_of, test_host,
+        MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML, handle_panel_message, state_of,
+        test_host,
     };
 
     /// `log.autoSaveEnabled` is off by default (lane W47): the tests below are
@@ -1052,5 +1130,196 @@ mod tests {
             "the name is not a path: separators become `-`"
         );
         assert_eq!(parts(""), "");
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane W49: `history-jump-java` / `history-jump-xml`
+    // -----------------------------------------------------------------------
+    // Both ops leaned on `reveal_*_source`, which returned `Ok(())` for a line
+    // with no source and for an unknown index entry alike: the click was
+    // invisible on a real IDE. These pin the two directions per op — the jump
+    // really opens the target, and a miss really says something the user sees.
+
+    const MAPPER_JAVA: &str = "/project/src/main/java/com/example/myapp/mapper/UserMapper.java";
+    const MAPPER_XML: &str = "/project/src/main/resources/mapper/UserMapper.xml";
+
+    /// The Output channel text — the only surface a failed jump has.
+    fn output_of(host: &openidea_plugin::mock::MockHost) -> String {
+        host.output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Saves the current buffer as one snapshot (the auto-saver must be on),
+    /// opens it at the entries level, and returns the line of the first
+    /// statement whose SQL contains `needle`.
+    fn open_snapshot_entry(host: &openidea_plugin::mock::MockHost, needle: &str) -> u64 {
+        handle_panel_message(host, "{\"op\":\"history-list\"}").unwrap();
+        let id = state_of(host)["tabs"]["history"]["files"][0]["id"]
+            .as_str()
+            .expect("the saved snapshot")
+            .to_string();
+        handle_panel_message(
+            host,
+            &format!("{{\"op\":\"history-open-file\",\"id\":\"{id}\"}}"),
+        )
+        .unwrap();
+        state_of(host)["tabs"]["history"]["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .find(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains(needle))
+            })
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("an entry with that statement")
+    }
+
+    #[test]
+    fn history_jump_java_opens_the_unique_method_at_its_line() {
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        crate::indexer::index_source(MAPPER_JAVA, USER_MAPPER_JAVA);
+        set_log_text(SOURCED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-java\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(MAPPER_JAVA.to_string(), 3, 0)],
+            "0-based line 3 is selectById"
+        );
+        assert!(
+            !output_of(&host).contains("无法跳转"),
+            "a successful jump stays silent: {}",
+            output_of(&host)
+        );
+    }
+
+    #[test]
+    fn history_jump_java_reports_a_line_without_a_source() {
+        // `MIXED_LOG` names no `class#method`, so there is nothing to look up;
+        // this used to do nothing at all.
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        auto_save_on(&host);
+        set_log_text(MIXED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-java\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        let out = output_of(&host);
+        assert!(
+            out.contains("无法跳转：这条日志没有类名#方法信息"),
+            "the miss is stated: {out}"
+        );
+        assert!(out.contains("view.logs.history.jump.no_source"), "{out}");
+        assert!(host.opened_locations().is_empty(), "nothing to open");
+    }
+
+    #[test]
+    fn history_jump_java_reports_a_source_the_index_does_not_hold() {
+        // The line names `UserMapper#selectById`, but nothing is indexed for it.
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        auto_save_on(&host);
+        set_log_text(SOURCED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-java\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        let out = output_of(&host);
+        assert!(out.contains("无法跳转"), "{out}");
+        assert!(out.contains("工程索引里找不到"), "{out}");
+        assert!(
+            out.contains("UserMapper#selectById"),
+            "the logger's class is named: {out}"
+        );
+        assert!(out.contains("view.logs.history.jump.not_indexed"), "{out}");
+        assert!(host.opened_locations().is_empty());
+    }
+
+    #[test]
+    fn history_jump_xml_opens_the_unique_mapper_statement() {
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        crate::indexer::index_source(MAPPER_XML, USER_MAPPER_XML);
+        set_log_text(SOURCED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-xml\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(MAPPER_XML.to_string(), 1, 0)],
+            "0-based line 1 is the select tag"
+        );
+        assert!(
+            !output_of(&host).contains("无法跳转"),
+            "a successful jump stays silent: {}",
+            output_of(&host)
+        );
+    }
+
+    #[test]
+    fn history_jump_xml_reports_a_line_without_a_source() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        auto_save_on(&host);
+        set_log_text(MIXED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-xml\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        let out = output_of(&host);
+        assert!(
+            out.contains("无法跳转：这条日志没有类名#方法信息"),
+            "the miss is stated: {out}"
+        );
+        assert!(out.contains("view.logs.history.jump.no_source"), "{out}");
+        assert!(host.opened_locations().is_empty());
+    }
+
+    #[test]
+    fn history_jump_xml_reports_a_source_the_index_does_not_hold() {
+        // Only the Java side is indexed: the XML jump has nothing to open, and
+        // it says so instead of returning `Ok(())`.
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        auto_save_on(&host);
+        crate::indexer::index_source(
+            "/project/src/main/java/com/example/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        set_log_text(SOURCED_LOG);
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-xml\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        let out = output_of(&host);
+        assert!(out.contains("无法跳转"), "{out}");
+        assert!(out.contains("工程索引里找不到"), "{out}");
+        assert!(
+            out.contains("UserMapper#selectById"),
+            "the logger's class is named: {out}"
+        );
+        assert!(out.contains("view.logs.history.jump.not_indexed"), "{out}");
+        assert!(host.opened_locations().is_empty());
     }
 }
