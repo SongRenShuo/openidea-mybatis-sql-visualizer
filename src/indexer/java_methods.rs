@@ -235,39 +235,93 @@ impl JavaMethodIndex {
     /// Only valid when [`facts_cover_file`] says those facts describe everything
     /// the file declares; otherwise the caller keeps [`Self::add_file`], whose
     /// recursive scan also reaches nested types and enum bodies.
+    ///
+    /// Answers how many locations it entered.
     pub fn add_facts(&mut self, facts: &JavaFacts, text_len: usize) -> usize {
-        let path = facts.path.as_str();
-        if !path.to_ascii_lowercase().ends_with(".java") || excluded_path(path) {
-            self.skipped += 1;
-            return 0;
-        }
-        if !self.within_budget(path, text_len) {
-            self.skipped += 1;
-            return 0;
-        }
-        if self.files.contains_key(path) {
-            self.remove_file(path);
-        }
+        self.add_facts_slice(facts, text_len, 0, usize::MAX).1
+    }
 
+    /// Enters up to `limit` of `facts`' method locations, starting at method
+    /// index `from`, and answers `(the index to continue from, how many were
+    /// entered)`.
+    ///
+    /// `from == 0` replaces what the path contributed before, exactly like
+    /// [`Self::add_facts`]; a later slice appends to that same file slot. A
+    /// method-dense document (a generated example class declares a thousand
+    /// methods) is then entered in bounded pieces across several index calls
+    /// instead of one long pass — the only way to keep a single
+    /// `documentIndexers` call off the thread long enough for a gutter request
+    /// to be answered inside the host's 50 ms soft budget (see
+    /// [`super::budget`]).
+    ///
+    /// `next >= facts.methods.len()` means the document is complete.
+    pub fn add_facts_slice(
+        &mut self,
+        facts: &JavaFacts,
+        text_len: usize,
+        from: usize,
+        limit: usize,
+    ) -> (usize, usize) {
+        let total = facts.methods.len();
+        let path = facts.path.as_str();
+        if from == 0 {
+            if !path.to_ascii_lowercase().ends_with(".java") || excluded_path(path) {
+                self.skipped += 1;
+                return (total, 0);
+            }
+            if !self.within_budget(path, text_len) {
+                self.skipped += 1;
+                return (total, 0);
+            }
+            if self.files.contains_key(path) {
+                self.remove_file(path);
+            }
+        } else if !self.files.contains_key(path) {
+            // A continuation has nothing to append to: the file slot went away
+            // between calls (the index was cleared), and re-registering here
+            // would reset what the first slice recorded.
+            return (total, 0);
+        }
         let Some(fqn) = facts.fqn.as_deref() else {
-            self.store(path, text_len, Vec::new(), Vec::new(), Vec::new());
-            return 0;
+            if from == 0 {
+                self.store(path, text_len, Vec::new(), Vec::new(), Vec::new());
+            }
+            return (total, 0);
         };
         let simple = facts
             .type_name
             .as_ref()
             .map(|name| name.name.as_str())
             .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn));
-        let (line, character) = facts
-            .type_name
-            .as_ref()
-            .map(|name| (name.range.start.line, name.range.start.character))
-            .unwrap_or((0, 0));
-        let locations: Vec<JavaMethodLocation> = facts
-            .methods
-            .iter()
-            .filter(|method| method.name.name != simple)
-            .map(|method| JavaMethodLocation {
+        if from == 0 {
+            // The type itself is one location, and it is what the XML namespace
+            // and the class row jump to: it goes in with the first slice so a
+            // document is navigable before its methods are.
+            let (line, character) = facts
+                .type_name
+                .as_ref()
+                .map(|name| (name.range.start.line, name.range.start.character))
+                .unwrap_or((0, 0));
+            let declared = vec![(simple.to_owned(), fqn.to_owned())];
+            let class_locations = vec![JavaClassLocation {
+                file: path.to_owned(),
+                fqn: fqn.to_owned(),
+                class_simple: simple.to_owned(),
+                line,
+                character,
+            }];
+            self.store(path, text_len, Vec::new(), declared, class_locations);
+        }
+        let mut locations = Vec::new();
+        let mut at = from.min(total);
+        while at < total && locations.len() < limit {
+            let method = &facts.methods[at];
+            at += 1;
+            if method.name.name == simple {
+                // The constructor is the type's own location, already entered.
+                continue;
+            }
+            locations.push(JavaMethodLocation {
                 file: path.to_owned(),
                 fqn: fqn.to_owned(),
                 class_simple: simple.to_owned(),
@@ -275,17 +329,28 @@ impl JavaMethodIndex {
                 line: method.name.range.start.line,
                 character: method.name.range.start.character,
                 arity: method.params.len(),
-            })
-            .collect();
-        let declared = vec![(simple.to_owned(), fqn.to_owned())];
-        let class_locations = vec![JavaClassLocation {
-            file: path.to_owned(),
-            fqn: fqn.to_owned(),
-            class_simple: simple.to_owned(),
-            line,
-            character,
-        }];
-        self.store(path, text_len, locations, declared, class_locations)
+            });
+        }
+        let entered = locations.len();
+        self.append_locations(path, locations);
+        (at, entered)
+    }
+
+    /// Appends method slots to a file [`Self::store`] already registered.
+    fn append_locations(&mut self, path: &str, locations: Vec<JavaMethodLocation>) {
+        let Some(mut slot) = self.files.remove(path) else {
+            return;
+        };
+        for location in locations {
+            let index = self.methods.len();
+            self.by_method
+                .entry(location.method.clone())
+                .or_default()
+                .push(index);
+            self.methods.push(Some(location));
+            slot.methods.push(index);
+        }
+        self.files.insert(path.to_owned(), slot);
     }
 
     /// The per-file limits `add_file` / `add_facts` share.

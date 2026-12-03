@@ -49,6 +49,14 @@ pub fn run(arguments: &str) -> String {
                 "slowest_document_ms": (stats.slowest_micros as f64 / 100.0).round() / 10.0,
                 "average_document_ms": (average * 100.0).round() / 100.0,
             },
+            // S3 of the cold-start plan: a document's locations can be entered
+            // in pieces across several index calls so no single call holds the
+            // thread long enough to starve a gutter request.
+            "pacing": {
+                "deferred_documents": stats.deferred_documents,
+                "resumed_documents": stats.resumed_documents,
+                "pending_documents": stats.pending_documents,
+            },
         }),
     )
 }

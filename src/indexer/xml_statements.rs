@@ -95,12 +95,8 @@ impl XmlStatementIndex {
     /// Re-adding the same path replaces that file's statements. A file that
     /// declares no `<mapper namespace>` contributes nothing.
     pub fn add_file(&mut self, path: &str, text: &str) -> usize {
-        if !self.accepts(path) {
-            self.skipped += 1;
-            return 0;
-        }
         let facts = index_xml(path, text);
-        self.insert_facts(&facts)
+        self.add_facts(&facts)
     }
 
     /// Indexes facts already parsed for the document graph, so one document
@@ -110,39 +106,61 @@ impl XmlStatementIndex {
     /// skipped, a new file over the cap is refused, and a known path is
     /// replaced.
     pub fn add_facts(&mut self, facts: &XmlFacts) -> usize {
-        if !self.accepts(&facts.path) {
-            self.skipped += 1;
-            return 0;
-        }
-        self.insert_facts(facts)
+        self.add_facts_slice(facts, 0, usize::MAX).1
     }
 
-    /// The path and capacity gates `add_file` / `add_facts` share.
-    fn accepts(&self, path: &str) -> bool {
-        if !path.to_ascii_lowercase().ends_with(".xml") || excluded_path(path) {
-            return false;
-        }
-        self.files.contains_key(path) || self.files.len() < MAX_FILES
-    }
-
-    /// Stores one document's statements, replacing an earlier version of the
-    /// same path.
-    fn insert_facts(&mut self, facts: &XmlFacts) -> usize {
+    /// Enters up to `limit` of `facts`' statements, starting at statement index
+    /// `from`, and answers `(the index to continue from, how many were
+    /// entered)`.
+    ///
+    /// `from == 0` replaces what the path contributed before, exactly like
+    /// [`Self::add_facts`]; a later slice appends to the same file slot, so a
+    /// mapper XML with thousands of statements is entered in bounded pieces
+    /// across several index calls instead of one long pass (see
+    /// [`super::budget`]).
+    pub fn add_facts_slice(
+        &mut self,
+        facts: &XmlFacts,
+        from: usize,
+        limit: usize,
+    ) -> (usize, usize) {
+        let total = facts.statements.len();
         let path = facts.path.as_str();
-        if self.files.contains_key(path) {
-            self.remove_file(path);
+        if from == 0 {
+            if !self.accepts(path) {
+                self.skipped += 1;
+                return (total, 0);
+            }
+            if self.files.contains_key(path) {
+                self.remove_file(path);
+            }
+            let Some(namespace) = facts.namespace.as_ref().map(|named| named.name.clone()) else {
+                self.files.insert(path.to_owned(), Vec::new());
+                return (total, 0);
+            };
+            let recorded = self.namespaces.entry(namespace).or_default();
+            if !recorded.iter().any(|known| known == path) {
+                recorded.push(path.to_owned());
+            }
+            // The file is registered before its statements so an interface's
+            // jump to its mapper XML works while the slices are still running.
+            self.files.entry(path.to_owned()).or_default();
+        } else if !self.files.contains_key(path) {
+            // The file slot went away (the index was cleared) between calls:
+            // re-registering would reset what the first slice recorded.
+            return (total, 0);
         }
         let Some(namespace) = facts.namespace.as_ref().map(|named| named.name.clone()) else {
-            self.files.insert(path.to_owned(), Vec::new());
-            return 0;
+            return (total, 0);
         };
-        let recorded = self.namespaces.entry(namespace.clone()).or_default();
-        if !recorded.iter().any(|known| known == path) {
-            recorded.push(path.to_owned());
-        }
         let mut slots = Vec::new();
-        for statement in &facts.statements {
-            let Some(id) = &statement.id else { continue };
+        let mut at = from.min(total);
+        while at < total && slots.len() < limit {
+            let Some(id) = &facts.statements[at].id else {
+                at += 1;
+                continue;
+            };
+            at += 1;
             let slot = self.statements.len();
             self.by_id.entry(id.name.clone()).or_default().push(slot);
             self.statements.push(Some(XmlStatementLocation {
@@ -154,9 +172,19 @@ impl XmlStatementIndex {
             }));
             slots.push(slot);
         }
-        let added = slots.len();
-        self.files.insert(path.to_owned(), slots);
-        added
+        let entered = slots.len();
+        if let Some(known) = self.files.get_mut(path) {
+            known.extend(slots);
+        }
+        (at, entered)
+    }
+
+    /// The path and capacity gates `add_file` / `add_facts` share.
+    fn accepts(&self, path: &str) -> bool {
+        if !path.to_ascii_lowercase().ends_with(".xml") || excluded_path(path) {
+            return false;
+        }
+        self.files.contains_key(path) || self.files.len() < MAX_FILES
     }
 
     /// Drops one file's statements. Returns how many were removed.
