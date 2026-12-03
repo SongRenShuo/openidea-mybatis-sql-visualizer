@@ -3,7 +3,7 @@
   "publishers": [
     {
       "id": "songrenshuo",
-      "name": "SongRenShuo",
+      "name": "MyBatis SQL Visualizer",
       "keys": [
         {
           "key": "8drSIdqiKMSfYJ/LXpCgRAMXtvdB+cDg95qJ8xGFIzg=",
@@ -976,26 +976,28 @@
     {
       "id": "songrenshuo.mybatis-sql-visualizer",
       "name": "MyBatis SQL Visualizer",
-      "version": "2026.12.3-beta.1",
-      "description": "写代码时不启动应用：mapper XML、注解 SQL、iBatis sqlMap、MyBatis-Plus / MPJ 的 Wrapper 链直接还原成数据库真正会收到的那条 SQL，参数自动回填；Mapper 接口与 XML 语句双向跳转，语句行悬停即预览。运行后，SQL 日志页签用 Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测。每条结果先过方言、无界写、性能与回滚检查；判不出来标 unresolved 并给原因，绝不猜。五个页签、12 个只读 MCP 工具。权限缺失时相应功能降级并在界面说明：增强捕获需 java.agent 与 127.0.0.1，拒绝时可用「日志转 SQL」粘贴还原。",
+      "version": "2026.12.3",
+      "description": "Write code without starting the app and still see the exact SQL the database will receive.\n\n- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in\n- Jump between a Mapper interface and its XML statements; hover a statement line to preview it\n- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection\n- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed\n- Five tabs and 12 read-only MCP tools\n\nWhen a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the \"log to SQL\" paste path working.\n",
+      "descriptionLocales": {
+        "zh-CN": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。\n\n- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数\n- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览\n- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测\n- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜\n- 五个页签、12 个只读 MCP 工具\n\n某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。\n"
+      },
       "authors": [
         "songrenshuo"
       ],
       "publisher": "songrenshuo",
-      "download": "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3-beta.1/songrenshuo.mybatis-sql-visualizer-2026.12.3-beta.1.oiplugin",
-      "digest": "a766ae94b18d2c0c5e472632af385326acb68d267e3685c56a7fdcc0b5ed31e2",
+      "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin",
+      "digest": "01bb9c8067dc36cc86c80b3f0f0c9e48f10cbd026f9283693bbb60044d289b9e",
       "capabilities": [
         "project.read",
         "events",
         "storage",
-        "java.agent",
         "clipboard",
         "clipboard.read",
         "process:java",
         "net:127.0.0.1",
         "editor.read"
       ],
-      "engine": "^1.18, ^1.18",
+      "engine": "^1.19, ^1.19",
       "categories": [
         "tools"
       ],
@@ -1004,7 +1006,7 @@
         "dark": null
       },
       "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-      "notes": "2026.12.3-beta.1 — 内测版：装了 beta.2 的用户会收到升级提示\n2026.12.3-beta.1 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件\n2026.12.3-beta.1 — 插件详情页改用 Markdown 长描述（分段与列表），中英各一份\n2026.12.3-beta.1 — 授权对话框与设置页每个能力下方显示本插件自写的用途说明与拒绝后的降级方式\n2026.12.3-beta.1 — 权限被拒的通知多「打开权限面板」按钮，直达本插件的 Permissions 列表\n2026.12.3-beta.1 — 修复实体继承父类时 Wrapper 条件整条丢掉；父类源码不在工程索引时如实说明\n2026.12.3-beta.1 — 修复未写注解时驼峰转列名规则：URLPath → u_r_l_path、userID → user_i_d\n2026.12.3-beta.1 — 日志面板齿轮直开 SQL 日志设置页；本版要求 OpenIDEA 0.1.56 或更新",
+      "notes": "2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件\n2026.12.3 — 插件详情页改用 Markdown 长描述（分段与列表），中英各一份\n2026.12.3 — 授权对话框与设置页的每个能力下方显示本插件自写的用途说明与拒绝后的降级方式\n2026.12.3 — 权限被拒的通知多了「打开权限面板」按钮，直达本插件的 Permissions 列表\n2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉的问题；父类源码不在工程索引时如实说明\n2026.12.3 — 修复未写 @TableField/@TableName 时驼峰转列名的规则：URLPath 转 u_r_l_path、userID 转 user_i_d\n2026.12.3 — 日志面板齿轮直接打开 SQL 日志设置页；本版要求 OpenIDEA 0.1.56 或更新\n2026.12.3 — 正式版：上架插件市场；此前内测版用户照常升级",
       "downloads": null,
       "featured": false,
       "suggest": []

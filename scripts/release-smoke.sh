@@ -55,7 +55,9 @@ cat <<'CHECKLIST'
 1. 改 plugin.toml 与 Cargo.toml 的 version（YYYY.M.D，两处必须一致）
 2. CHANGELOG.md 的段名改成同一天，例如 `## [2026.11.29]`
 3. 提交并推 master
-4. git tag <版本号>（**不带 v 前缀**）→ git push github <版本号>
+4. git tag <版本号>（**不带 v 前缀**）→ git push github <版本号> **并且**
+   git push origin <版本号>（Gitee 也要有同名 tag；只推 GitHub 时 release.yml 的
+   Gitee 镜像作业会拿 tag 名当 target_commitish，Gitee 上没有这个 tag 就 400）
 5. release.yml 自动 build + 签名 + 双端上传；等它绿
 6. 从 GitHub Release 或 Gitee 发行版下载附件安装走查：
    - 五个页签各开一遍
