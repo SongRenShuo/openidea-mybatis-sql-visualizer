@@ -685,13 +685,41 @@
     }
     .dockedstatus { flex: 1 1 auto; min-width: 0; }
     #dockedRestore { flex: 0 0 auto; }
-    .dockedsql {
-      flex: 1 1 auto; min-height: 0; width: 100%; box-sizing: border-box;
-      margin: 0; padding: 6px 8px; resize: none; border: 0;
-      color: var(--openidea-fg); background: transparent;
+    /* The docked SQL is drawn on two stacked layers: a read-only `<pre>` holding
+       the shared lexer's `sqlv-*` spans, and the editable `<textarea>` above it
+       with transparent text, its own caret and its own selection. A textarea can
+       only hold plain text, so without this the pane was the one place in the
+       panel that showed raw SQL while the list rows were coloured.
+       Both layers carry the *same* font, padding, line height and
+       `white-space: pre`: that is what makes the two copies of the text land on
+       the same pixels, and it is why copying the textarea's scroll offsets onto
+       the pre keeps a long statement aligned. */
+    .dockedsql-wrap {
+      position: relative; flex: 1 1 auto; min-height: 0; width: 100%;
+    }
+    .dockedsql, .dockedsql-view {
+      position: absolute; top: 0; right: 0; bottom: 0; left: 0;
+      box-sizing: border-box; margin: 0; padding: 6px 8px; border: 0;
       font: var(--openidea-font-size, 13px)/1.5 var(--openidea-font-mono, monospace);
       white-space: pre; overflow: auto;
     }
+    /* The highlighter layer never receives pointer events: a click has to reach
+       the textarea underneath, or the caret cannot be placed. Only the textarea
+       draws scrollbars — the view silently follows its offsets. */
+    .dockedsql-view {
+      pointer-events: none; background: transparent; color: var(--openidea-fg);
+      scrollbar-width: none;
+    }
+    .dockedsql-view::-webkit-scrollbar { width: 0; height: 0; }
+    /* The textarea is the editing surface only: its glyphs are transparent (the
+       pre's are the visible ones) while the caret keeps the normal ink. The
+       selected run is repainted opaque on top of the pre, in the normal
+       foreground, so a selection stays readable instead of turning into a block. */
+    .dockedsql {
+      resize: none; color: transparent; caret-color: var(--openidea-fg);
+      background: transparent;
+    }
+    .dockedsql::selection { background: var(--openidea-bg-selected); color: var(--openidea-fg); }
 
     [hidden] { display: none !important; }
   </style>
@@ -888,7 +916,15 @@
       <span id="dockedStatus" class="dockedstatus"></span>
       <button id="dockedRestore" class="linkbtn" type="button" hidden></button>
     </div>
-    <textarea id="dockedSql" class="dockedsql" spellcheck="false" wrap="off"></textarea>
+    <!-- Two layers, one text (see `.dockedsql-wrap` in the stylesheet): the
+         `<pre>` carries the coloured spans the shared lexer writes, the textarea
+         carries the editing, the caret and the selection. The pre is
+         `aria-hidden` — the textarea is the accessible control and holds the same
+         text, so a screen reader reads the statement once. -->
+    <div class="dockedsql-wrap">
+      <pre id="dockedSqlView" class="dockedsql-view" aria-hidden="true"></pre>
+      <textarea id="dockedSql" class="dockedsql" spellcheck="false" wrap="off"></textarea>
+    </div>
   </div>
 
   <!-- B-14: `statusWhy` is the diagnosis segment — "why is the list empty"
@@ -2025,9 +2061,35 @@
         setText($('dockedStatus'), text);
       }
 
+      /* Copy the textarea's scroll offsets onto the highlighter layer. The two
+         layers scroll on their own — the view has no scrollbar of its own — so
+         without this a long statement would drift apart the moment either one
+         is scrolled. Called after every repaint as well, because an edit can
+         change the extent the offset means. */
+      function syncDockedScroll() {
+        var area = $('dockedSql');
+        var view = $('dockedSqlView');
+        view.scrollTop = area.scrollTop;
+        view.scrollLeft = area.scrollLeft;
+      }
+
+      /* The one place that paints the docked SQL. The textarea keeps the text
+         (it is the editing layer, and the pinned check reads it), the `<pre>`
+         behind it gets the same text as `sqlv-*` spans from the shared lexer.
+         Writing through this function is what keeps the two layers from ever
+         disagreeing — including the empty state, where both are cleared so no
+         colour is left behind from the previously selected row. */
+      function paintDockedSql(text) {
+        var area = $('dockedSql');
+        if (area.value !== text) { area.value = text; }
+        // The lexer writes spans built from `textContent`, so SQL text can never
+        // become markup — the same guarantee the list rows rely on.
+        highlightInto($('dockedSqlView'), text);
+        syncDockedScroll();
+      }
+
       function refreshDockedPreview() {
         if (!dockedOpen) { return; }
-        var area = $('dockedSql');
         // Pinned: the user's edits win until they ask to follow again. The
         // reference makes exactly this check before touching the document.
         if (dockedPinned) {
@@ -2038,7 +2100,7 @@
         var none = L.dockedEmpty || '';
         if (selectedLine == null) {
           dockedOriginal = null;
-          area.value = '';
+          paintDockedSql('');
           setDockedStatus(none);
           $('dockedRestore').hidden = true;
           return;
@@ -2046,13 +2108,13 @@
         var sql = dockedSqlFor(selectedLine);
         if (sql == null) {
           dockedOriginal = null;
-          area.value = '';
+          paintDockedSql('');
           setDockedStatus(none);
           $('dockedRestore').hidden = true;
           return;
         }
         dockedOriginal = sql;
-        if (area.value !== sql) { area.value = sql; }
+        paintDockedSql(sql);
         setDockedStatus(L.dockedTitle || '');
         $('dockedRestore').hidden = true;
       }
@@ -2071,6 +2133,9 @@
         dockedPinned = false;
         dockedOriginal = null;
         $('dockedPreview').hidden = true;
+        // Both layers go empty with the pane: a reopened preview must not flash
+        // the colours of the row that was selected when it was closed.
+        paintDockedSql('');
         $('previewBtn').setAttribute('aria-pressed', 'false');
         $('previewBtn').classList.remove('tog-on');
       }
@@ -2081,8 +2146,9 @@
 
       function restoreDockedPreview() {
         dockedPinned = false;
-        var area = $('dockedSql');
-        if (dockedOriginal != null && area.value !== dockedOriginal) { area.value = dockedOriginal; }
+        // The original text goes back through the painter, so the coloured layer
+        // is repainted with it rather than left holding the user's edit.
+        if (dockedOriginal != null) { paintDockedSql(dockedOriginal); }
         refreshDockedPreview();
       }
 
@@ -3252,8 +3318,13 @@
       // context menu's "quick preview" entry post `open-line` / `preview-send`.
       $('previewBtn').addEventListener('click', toggleDockedPreview);
       $('dockedRestore').addEventListener('click', restoreDockedPreview);
+      // The textarea is the source of truth while the reader types: every edit
+      // repaints the coloured layer with the same text, so the pane keeps its
+      // highlighting through a hand edit instead of losing it until the next
+      // selection. The offsets are re-copied because an edit changes the extent.
       $('dockedSql').addEventListener('input', function () {
         if (!dockedOpen) { return; }
+        paintDockedSql($('dockedSql').value);
         // Typing pins the pane: the reference stops following as soon as the
         // document differs from the SQL it was opened with.
         if (dockedOriginal != null && $('dockedSql').value !== dockedOriginal) {
@@ -3262,6 +3333,10 @@
           $('dockedRestore').hidden = false;
         }
       });
+      // Scrolling (wheel, drag, caret-follow) moves only the textarea; the
+      // highlighter layer behind it has to be dragged along or a long statement
+      // shows two different offsets.
+      $('dockedSql').addEventListener('scroll', syncDockedScroll);
 
       // Follow (lane L26): scrolling away from the bottom pauses it, scrolling
       // back restores it; the host mirrors the flag for the status line.

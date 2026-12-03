@@ -2088,6 +2088,156 @@ mod tests {
         );
     }
 
+    /// Slice out one page function/rule body so an assertion can be scoped to
+    /// it. `PAGE` is one large string and a bare `contains` elsewhere in the
+    /// file would pass for the wrong reason (the list rows call the same
+    /// highlighter), so the contracts below look at the docked pane only.
+    fn page_slice<'a>(page: &'a str, start: &str, end: &str) -> &'a str {
+        let at = page
+            .find(start)
+            .unwrap_or_else(|| panic!("missing page anchor {start:?}"));
+        let rest = &page[at..];
+        let len = rest
+            .find(end)
+            .unwrap_or_else(|| panic!("missing page anchor {end:?} after {start:?}"));
+        &rest[..len]
+    }
+
+    #[test]
+    fn the_docked_preview_colours_its_sql_like_the_list() {
+        // Reported bug: selecting a row painted the list row with the shared
+        // lexer but the docked pane under the list showed the same statement as
+        // plain text. The pane was a bare `<textarea>`, which can only hold
+        // text, so it never went through `sql-highlight.js`. The fix stacks a
+        // read-only `<pre>` behind the textarea and paints it with
+        // `highlightInto`; these assertions pin the overlay so the pane cannot
+        // silently fall back to plain text again.
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+
+        // The layer that can hold `sqlv-*` spans exists, and it sits under the
+        // editable layer in source order (both are stacked, so paint order is
+        // what puts the textarea's caret above the coloured glyphs).
+        assert!(
+            page.contains(
+                "<pre id=\"dockedSqlView\" class=\"dockedsql-view\" aria-hidden=\"true\">"
+            ),
+            "the docked SQL needs a layer that can hold token spans"
+        );
+        assert!(
+            page.contains("<div class=\"dockedsql-wrap\">"),
+            "the two layers share one positioned box"
+        );
+        let view_at = page.find("<pre id=\"dockedSqlView\"").expect("view layer");
+        let area_at = page
+            .find("<textarea id=\"dockedSql\"")
+            .expect("textarea layer");
+        assert!(view_at < area_at, "the pre sits under the textarea");
+
+        // One painter for both layers: the textarea keeps the text (it is the
+        // editing layer, and the pin check reads it), the pre gets the coloured
+        // copy from the shared lexer.
+        let paint = page_slice(page, "function paintDockedSql(text)", "\n      }");
+        assert!(
+            paint.contains("highlightInto($('dockedSqlView'), text);"),
+            "the docked SQL must go through the shared lexer"
+        );
+        assert!(
+            paint.contains("if (area.value !== text) { area.value = text; }"),
+            "the textarea stays the editing layer"
+        );
+        assert!(
+            paint.contains("syncDockedScroll();"),
+            "a repaint re-copies the scroll offsets"
+        );
+
+        // The selection path — `selectLine` → `refreshDockedPreview` — writes
+        // through that painter, including both empty branches that used to blank
+        // the textarea only and would otherwise leave the previous row's colours
+        // on the view.
+        let refresh = page_slice(
+            page,
+            "function refreshDockedPreview()",
+            "function openDockedPreview()",
+        );
+        assert_eq!(
+            refresh.matches("paintDockedSql(").count(),
+            3,
+            "the row branch and both empty branches paint both layers"
+        );
+        assert!(
+            refresh.contains("paintDockedSql(sql);"),
+            "the selected row's SQL is what gets coloured"
+        );
+        assert!(
+            !refresh.contains("area.value ="),
+            "no branch may write the textarea without painting the view"
+        );
+        // Pin/restore semantics are untouched: a pinned pane still stops
+        // following before any document is written.
+        assert!(refresh.contains("if (dockedPinned) {"));
+        assert!(refresh.contains("setDockedStatus(L.dockedPinned || '');"));
+        assert!(refresh.contains("$('dockedRestore').hidden = false;"));
+
+        // Editing and scrolling keep the two layers together: `input` repaints
+        // (so highlighting survives a hand edit) and `scroll` copies the
+        // offsets (so a long statement cannot show two alignments).
+        assert!(
+            page.contains("paintDockedSql($('dockedSql').value);"),
+            "an edit repaints the coloured layer"
+        );
+        assert!(
+            page.contains("$('dockedSql').addEventListener('scroll', syncDockedScroll);"),
+            "the view follows the textarea's scroll"
+        );
+        let sync = page_slice(page, "function syncDockedScroll()", "\n      }");
+        assert!(sync.contains("view.scrollTop = area.scrollTop;"));
+        assert!(sync.contains("view.scrollLeft = area.scrollLeft;"));
+
+        // Closing the pane clears both layers, so a reopen cannot flash the
+        // previously selected row.
+        let close = page_slice(
+            page,
+            "function closeDockedPreview()",
+            "function toggleDockedPreview()",
+        );
+        assert!(
+            close.contains("paintDockedSql('');"),
+            "closing the pane clears the coloured layer"
+        );
+
+        // The layers have to line up: identical font, padding, line height and
+        // `white-space: pre` on both, and only the textarea may take pointer
+        // events (a hit-testable view would swallow caret clicks).
+        let shared = page_slice(page, ".dockedsql, .dockedsql-view {", "}");
+        for rule in [
+            "padding: 6px 8px",
+            "white-space: pre",
+            "overflow: auto",
+            "font: var(--openidea-font-size, 13px)/1.5 var(--openidea-font-mono, monospace)",
+        ] {
+            assert!(shared.contains(rule), "the layers must share {rule}");
+        }
+        let view_css = page_slice(page, "\n    .dockedsql-view {", "}");
+        assert!(
+            view_css.contains("pointer-events: none;"),
+            "the highlighter layer must not take clicks from the textarea"
+        );
+        let area_css = page_slice(page, ".dockedsql {\n", "}");
+        assert!(
+            area_css.contains("color: transparent;"),
+            "the textarea contributes the caret, not the glyphs"
+        );
+        assert!(
+            area_css.contains("caret-color: var(--openidea-fg);"),
+            "the caret stays visible over the coloured text"
+        );
+        assert!(
+            page.contains(".dockedsql::selection { background: var(--openidea-bg-selected); color: var(--openidea-fg); }"),
+            "a selection stays readable instead of hiding the glyphs"
+        );
+    }
+
     #[test]
     fn the_row_metadata_is_a_left_aligned_flow() {
         // The reference row header is one left-to-right flow:
