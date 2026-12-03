@@ -968,7 +968,7 @@ public interface UserMapper {
             .logs()
             .into_iter()
             .filter(|(level, message)| {
-                *level == openidea_plugin::LogLevel::Info
+                *level == openidea_plugin::LogLevel::Warn
                     && message.starts_with("[mpsv-timing] kind=index")
             })
             .map(|(_, message)| message)

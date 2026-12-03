@@ -36,12 +36,18 @@ pub fn enabled() -> bool {
     super::setting_on(TIMING_SETTING)
 }
 
-/// Writes one `[mpsv-timing] <msg>` line at `Info` level.
+/// Writes one `[mpsv-timing] <msg>` line at `Warn` level.
 ///
 /// Callers reach this only after [`enabled`] returned true; keeping the level
 /// and the prefix here is what makes the output a single greppable shape.
+///
+/// `Warn`, not `Info`, because the host log file keeps `WARN` and above —
+/// an `Info` line written by a plugin never reaches `openidea.<date>.log`
+/// (measured 2026-12-03: the capture module's `Warn` lines are there, no
+/// `Info` line from a plugin is). The switch is off by default, so this
+/// level costs nothing until a reader turns it on.
 pub fn log(msg: &str) {
-    host::log(LogLevel::Info, &format!("{PREFIX} {msg}"));
+    host::log(LogLevel::Warn, &format!("{PREFIX} {msg}"));
 }
 
 /// The current wall-clock time in unix milliseconds, `0` if the clock is before

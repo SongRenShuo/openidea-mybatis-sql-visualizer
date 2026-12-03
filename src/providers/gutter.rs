@@ -1280,7 +1280,7 @@ public class WrapperFullCoverageServiceImpl {
             .logs()
             .into_iter()
             .filter(|(level, message)| {
-                *level == openidea_plugin::LogLevel::Info
+                *level == openidea_plugin::LogLevel::Warn
                     && message.starts_with("[mpsv-timing] kind=gutter")
             })
             .map(|(_, message)| message)
