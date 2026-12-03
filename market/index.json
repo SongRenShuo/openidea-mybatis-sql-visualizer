@@ -996,7 +996,7 @@
       ],
       "publisher": "songrenshuo",
       "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin",
-      "digest": "f8bca7b424b6996fc572ea21ffb75afc403b2d3fa7d50ea76776f69ccf79fe65",
+      "digest": "5e4dd38b6fc26fec4c19344fd1988f7fcf329fc497043d44e382bcf09470c7b3",
       "capabilities": [
         "project.read",
         "events",
@@ -1016,7 +1016,7 @@
         "dark": null
       },
       "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-      "notes": "2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件\n2026.12.3 — 设置里「启动时自动开始监听」「自动保存历史 SQL」「自动下载引擎」三项过去只存值不生效，现在真正生效（自动保存默认关闭）\n2026.12.3 — 预览顶行不再把文件路径塞进「来源」：日志来源显示「出处: 类名#方法」；工具栏收成 4 个图标开关 + 3 个动作，窄窗不再挤爆\n2026.12.3 — 冷启动时索引按片让路、启动 30 秒内降配，gutter 图标不再因等待超过宿主 50 ms 预算而丢失\n2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉；未写注解时驼峰转列名改为 MyBatis-Plus 朴素规则（URLPath → u_r_l_path）\n2026.12.3 — 设置页把 61 个本版用不了的项标成「（本版不可用）」并集中到页尾「未实现（本版）」分组\n2026.12.3 — 插件详情页改用 Markdown 长描述（中英各一份）；权限被拒时通知上带「打开权限面板」，能力下方写明用途与降级方式\n2026.12.3 — 日志面板齿轮直达 SQL 日志设置页；本版要求 OpenIDEA 0.1.56 或更新；正式版上架插件市场",
+      "notes": "2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件\n2026.12.3 — 设置里「启动时自动开始监听」「自动保存历史 SQL」「自动下载引擎」三项过去只存值不生效，现在真正生效（自动保存默认关闭）\n2026.12.3 — 预览顶行不再把文件路径塞进「来源」：日志来源显示「出处: 类名#方法」；工具栏收成 4 个图标开关 + 3 个动作，窄窗不再挤爆\n2026.12.3 — 冷启动时索引按片让路、启动 30 秒内降配，gutter 图标不再因等待超过宿主 50 ms 预算而丢失\n2026.12.3 — SQL 历史「跳转 Java / 跳转 XML」失败不再静默：缺类名#方法、工程索引里找不到、打开失败三种都写明原因\n2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉；未写注解时驼峰转列名改为 MyBatis-Plus 朴素规则（URLPath → u_r_l_path）\n2026.12.3 — 设置页把 61 个本版用不了的项标成「（本版不可用）」并集中到页尾「未实现（本版）」分组\n2026.12.3 — 插件详情页改用 Markdown 长描述；权限被拒时通知带「打开权限面板」；日志面板齿轮直达设置页；本版要求 OpenIDEA 0.1.56 或更新",
       "downloads": null,
       "featured": false,
       "suggest": []
