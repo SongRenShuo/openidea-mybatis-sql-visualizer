@@ -250,6 +250,13 @@ mod tests {
     #[test]
     fn boot_timing_line_is_written_only_when_the_switch_is_on() {
         let host = MockHost::install();
+        // Activation reaches the log panel through `auto_start_on_activate`
+        // (lane W47): with `log.autoCaptureOnStart` on it pushes the panel state,
+        // which touches the process-wide row store. The timing switch is off
+        // here, so nothing is pushed today — but the lock is what keeps this
+        // test correct if that ever changes, and it is what makes "摘掉自动监听的
+        // 接线" show up as exactly one red (the switch's own case) instead of two.
+        let _guard = crate::capture::bridge::test_guard();
         let context = openidea_plugin::Context::default();
         let mut plugin = Main;
         // Off (the default): activating writes no timing line.
