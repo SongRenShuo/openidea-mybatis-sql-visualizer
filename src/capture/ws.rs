@@ -10,7 +10,9 @@
 //! - every frame is UTF-8 JSON text;
 //! - an event frame is `{"cmd":1,"body":"<the exact JSON body TCP sent>"}`, so
 //!   the event payload is byte-identical to the TCP transport and its semantics
-//!   do not change (`{"sql":…,"ts":…,"dn":…,"p":…,…}`);
+//!   do not change (`{"sql":…,"ts":…,"dn":…,"p":…,…}`); `dn` is **nanoseconds**
+//!   and keeps its sub-millisecond part here, because a statement that took
+//!   0.4 ms is timed, not untimed;
 //! - a canonical flat frame `{"id":…,"timestamp_ms":…,"sql":…,"params":…,
 //!   "duration_ms":…,"source":…,"error":…}` is accepted too, for producers that
 //!   emit the projection directly;
@@ -181,8 +183,17 @@ pub struct CaptureEvent {
     /// plain values from a canonical producer.
     #[serde(default)]
     pub params: Vec<Value>,
+    /// Execution time in milliseconds, **sub-millisecond part kept**, or `None`
+    /// when the producer reported no time at all.
+    ///
+    /// Three different facts used to share this one slot: "not measured"
+    /// (`None`), "measured zero" and "measured 0.4 ms" — the last two both
+    /// arrived as whole milliseconds and both collapsed to `0`. The agent
+    /// measures with `System.nanoTime()` and always sends `dn` in nanoseconds,
+    /// so the 0 was ours: `dn / 1_000_000` threw the fraction away, and the
+    /// panel then drew `—` for a statement that had in fact been timed.
     #[serde(default)]
-    pub duration_ms: u64,
+    pub duration_ms: Option<f64>,
     /// `file:line` (agent legacy keys `sf`/`sl`).
     #[serde(default)]
     pub source: String,
@@ -400,8 +411,10 @@ fn decode_event_body(body: &str) -> FrameDecode {
 }
 
 /// Reads an event object. Legacy keys are accepted because the agent's TCP body
-/// is reused verbatim: `ts` epoch ms, `dn` duration nanos, `p` parameters,
-/// `sf`/`sl` source, `err` error.
+/// is reused verbatim: `ts` epoch ms, `dn` duration **nanoseconds**, `p`
+/// parameters, `sf`/`sl` source, `err` error. The agent always writes `dn`
+/// (`Jsons.writeEvent` has no "absent" branch), so a missing duration on this
+/// path means a non-agent producer, never "the agent did not measure".
 fn decode_canonical(value: &Value) -> FrameDecode {
     let object = match value.as_object() {
         Some(object) => object,
@@ -426,14 +439,7 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         .and_then(Value::as_u64)
         .or_else(|| object.get("ts").and_then(Value::as_u64))
         .unwrap_or(0);
-    let duration_ms = match object.get("duration_ms").and_then(Value::as_u64) {
-        Some(ms) => ms,
-        // Legacy `dn` is nanoseconds; project it to whole milliseconds.
-        None => object
-            .get("dn")
-            .and_then(Value::as_u64)
-            .map_or(0, |ns| ns / 1_000_000),
-    };
+    let duration_ms = decode_duration(object);
     let params = match object.get("params").or_else(|| object.get("p")) {
         Some(Value::Array(items)) => items.clone(),
         _ => Vec::new(),
@@ -456,6 +462,30 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         source,
         error,
     })
+}
+
+/// Execution time in milliseconds, or `None` when the producer reported none.
+///
+/// `duration_ms` is already milliseconds and wins when present. The agent's
+/// legacy `dn` is **nanoseconds**, so it is divided by `1_000_000` as a float:
+/// truncating to whole milliseconds turned every sub-millisecond statement
+/// (the common case for a primary-key lookup) into `0`, which downstream read as
+/// "no duration" and drew as `—`. Absent keys stay `None` — a producer that
+/// says nothing must not be rendered as a measured zero, and a producer that
+/// says `0` has measured something.
+fn decode_duration(object: &serde_json::Map<String, Value>) -> Option<f64> {
+    if let Some(ms) = object.get("duration_ms").and_then(number) {
+        return Some(ms);
+    }
+    object.get("dn").and_then(number).map(|ns| ns / 1_000_000.0)
+}
+
+/// A non-negative, finite JSON number. Strings, booleans, `null` and negatives
+/// are "not a duration" rather than a silent zero.
+fn number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 /// `sf` + optional `sl` → `file:line`, the projection the panel shows.
@@ -1084,7 +1114,7 @@ mod tests {
                 assert_eq!(event.sql, "select * from t where id = ?");
                 assert_eq!(event.params.len(), 2);
                 assert_eq!(event.params[0], json!([1, "42", "Long"]));
-                assert_eq!(event.duration_ms, 3);
+                assert_eq!(event.duration_ms, Some(3.0));
                 assert_eq!(event.source, "UserMapper.java:88");
                 assert_eq!(event.error, None);
             }
@@ -1098,12 +1128,78 @@ mod tests {
             FrameDecode::Event(event) => {
                 assert_eq!(event.sql, "update t set a = ?");
                 assert_eq!(event.timestamp_ms, 1_700_000_000_456);
-                assert_eq!(event.duration_ms, 2); // 2_500_000 ns
+                // `dn` is nanoseconds and keeps its sub-millisecond part: 2.5 ms
+                // used to arrive here as 2 (integer division), which also made
+                // every sub-millisecond statement indistinguishable from untimed.
+                assert_eq!(event.duration_ms, Some(2.5));
                 assert_eq!(event.source, "T.java:12");
                 assert_eq!(event.error.as_deref(), Some("java.sql.SQLException: boom"));
                 assert_eq!(event.params, vec![json!([1, "x", "String"])]);
                 assert_eq!(event.id, 0, "legacy bodies carry no id");
             }
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    /// A sub-millisecond statement is timed, not untimed. The agent measures
+    /// with `System.nanoTime()` and always writes `dn`; `dn / 1_000_000` as an
+    /// integer threw the fraction away, so `dn: 400_000` arrived as `0` — the
+    /// same value an absent duration produced — and the panel drew `—` for the
+    /// majority of a fast workload (7 of the 9 event frames in the 2026-12-04
+    /// host log).
+    #[test]
+    fn a_sub_millisecond_dn_keeps_its_fraction() {
+        for (nanos, expected) in [
+            (400_000u64, 0.4),
+            (1_000u64, 0.001),
+            (999_999u64, 0.999_999),
+            (0u64, 0.0),
+            (1_000_000u64, 1.0),
+            (1_500_000u64, 1.5),
+        ] {
+            let frame = json!({
+                "cmd": CMD_EVENT,
+                "body": format!("{{\"sql\":\"select 1\",\"ts\":1700000000000,\"dn\":{nanos}}}"),
+            })
+            .to_string();
+            match decode_frame(&frame) {
+                FrameDecode::Event(event) => assert_eq!(
+                    event.duration_ms,
+                    Some(expected),
+                    "dn={nanos} ns must decode to {expected} ms"
+                ),
+                other => panic!("expected event, got {other:?}"),
+            }
+        }
+    }
+
+    /// "Not measured" and "measured zero" are different facts and must not share
+    /// a representation: the panel renders `None` as `—` and `Some(0.0)` as
+    /// `0ms`, and only one of those is the truth for each frame.
+    #[test]
+    fn an_absent_duration_is_none_not_zero() {
+        let frame = json!({
+            "cmd": CMD_EVENT,
+            "body": "{\"sql\":\"select 1\",\"ts\":1700000000000}",
+        })
+        .to_string();
+        match decode_frame(&frame) {
+            FrameDecode::Event(event) => assert_eq!(event.duration_ms, None),
+            other => panic!("expected event, got {other:?}"),
+        }
+        // A canonical producer that states `duration_ms: 0` has measured zero.
+        match decode_frame(&json!({"sql": "select 1", "duration_ms": 0}).to_string()) {
+            FrameDecode::Event(event) => assert_eq!(event.duration_ms, Some(0.0)),
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    /// `duration_ms` is already milliseconds: it wins over `dn` and is not
+    /// divided a second time.
+    #[test]
+    fn canonical_duration_ms_wins_over_dn() {
+        match decode_frame(&json!({"sql": "select 1", "duration_ms": 12, "dn": 999}).to_string()) {
+            FrameDecode::Event(event) => assert_eq!(event.duration_ms, Some(12.0)),
             other => panic!("expected event, got {other:?}"),
         }
     }

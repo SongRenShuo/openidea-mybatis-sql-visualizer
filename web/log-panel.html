@@ -1998,6 +1998,12 @@
       }
 
       function formatMs(ms) {
+        // Sub-millisecond durations are real measurements (the agent times with
+        // `System.nanoTime()`): one decimal would print `0.0` and hide them, so
+        // they get up to three, with no trailing zeros.
+        if (ms > 0 && ms < 1) {
+          return ms.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+        }
         if (Math.abs(ms - Math.round(ms)) < 0.001) { return String(Math.round(ms)); }
         return ms.toFixed(1);
       }
