@@ -15,7 +15,7 @@ crate-type = ["cdylib", "rlib"]
 # Pinned to the SDK shipped with openidea-plugin 0.1.56 (plugin API 1.19).
 # Building against `main` may target a newer API that no released IDE loads.
 [dependencies]
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.56" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.57" }
 # JSON for the engine protocol, MCP argument/result bodies and log records.
 # Both are Apache-2.0/MIT and already in the SDK's tree, so the build cost is nil.
 serde = { version = "1", features = ["derive"] }
