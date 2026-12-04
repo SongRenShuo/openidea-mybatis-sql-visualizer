@@ -82,8 +82,18 @@ pub fn is_explanation(key: &str) -> bool {
     key == KEY_WRAPPER_NOTE || key == KEY_WRAPPER_CONDITION_RUNTIME
 }
 
-/// No statement annotation with a string value was found.
+/// A statement annotation is there, but its value is not a string literal
+/// (`@Select(SQL_PROVIDER)`, `@Update(A_CONSTANT)`), so there is no SQL text to
+/// render.
+///
+/// Narrow on purpose: it names a fault in a method that *uses* annotations.
+/// A Java text with no statement annotation at all — the ordinary MyBatis-Plus
+/// service — reports [`KEY_NO_SQL`] instead, even though `annotation_pick` is
+/// what reaches both.
 pub const KEY_ANNOTATION_NOT_FOUND: &str = "annotation.not_found";
+/// No source at all: this Java text carries neither a wrapper chain nor a
+/// statement annotation, so there is nothing to render.
+pub const KEY_NO_SQL: &str = "preview.no_sql";
 /// The named method carries no statement annotation.
 pub const KEY_ANNOTATION_METHOD_NOT_FOUND: &str = "annotation.method.not_found";
 /// Several statements and no method (or caret) to pick one with.
@@ -806,6 +816,70 @@ pub fn annotation_methods(statements: &[AnnotatedStatement]) -> Vec<String> {
         .collect()
 }
 
+/// Why a Java text holds no renderable statement annotation, said in the terms
+/// the reader can act on.
+///
+/// Two situations look identical to [`annotation_pick`]'s caller and are not:
+///
+/// - the annotation *is* there (`@Select(SQL_PROVIDER)`, `@Update(A_CONSTANT)`)
+///   and its value is not a string literal — [`KEY_ANNOTATION_NOT_FOUND`] says
+///   exactly that, and points at the line;
+/// - the text carries no statement annotation at all, which is the ordinary
+///   shape of a MyBatis-Plus service whose methods build a wrapper chain. The
+///   wrapper route runs first and only falls through when it found no chain for
+///   this position, so answering "no @Select with a string value" claims a
+///   fault in a file that never used annotations — on the demo's
+///   `UserServiceImpl` (20 methods, not one annotation) that was the whole
+///   message the preview showed. [`KEY_NO_SQL`] says what is actually true.
+///
+/// Which annotation counts as "there" depends on what was asked for: the named
+/// method's own, the one whose method span holds the caret, or — with neither —
+/// any in the text.
+fn no_annotated_statement(
+    java: &str,
+    method: Option<&str>,
+    caret: Option<usize>,
+    source: &str,
+) -> RenderOutput {
+    let bare = crate::core::annotation::parse_bare_annotations(java);
+    let wanted = method
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(method_name);
+    let hit = match (&wanted, caret) {
+        (Some(wanted), _) => bare
+            .iter()
+            .find(|annotation| annotation.method_name.as_deref() == Some(wanted.as_str())),
+        (None, Some(caret)) => bare.iter().find(|annotation| {
+            caret >= annotation.annotation_start
+                && caret < span_end(java, annotation.method_start, annotation.annotation_end)
+        }),
+        (None, None) => bare.first(),
+    };
+    if let Some(annotation) = hit {
+        return RenderOutput::unresolved(
+            KEY_ANNOTATION_NOT_FOUND,
+            format!(
+                "{source}: @{} at line {} has no string literal for its value (a provider class or a constant expression cannot be rendered)",
+                annotation.kind.annotation_name(),
+                annotation.line
+            ),
+        );
+    }
+    let detail = match (&wanted, caret) {
+        (Some(wanted), _) => format!(
+            "{source}: method `{wanted}` has neither a MyBatis-Plus wrapper chain nor a @Select / @Insert / @Update / @Delete annotation"
+        ),
+        (None, Some(_)) => format!(
+            "{source}: nothing to render at this position; no MyBatis-Plus wrapper chain and no @Select / @Insert / @Update / @Delete annotation"
+        ),
+        (None, None) => format!(
+            "{source}: no MyBatis-Plus wrapper chain and no @Select / @Insert / @Update / @Delete annotation"
+        ),
+    };
+    RenderOutput::unresolved(KEY_NO_SQL, detail)
+}
+
 /// Picks the one annotated statement to render.
 ///
 /// Order: the named method, else the statement whose method span holds the
@@ -819,10 +893,7 @@ pub fn annotation_pick<'a>(
     source: &str,
 ) -> Result<&'a AnnotatedStatement, RenderOutput> {
     if statements.is_empty() {
-        return Err(RenderOutput::unresolved(
-            KEY_ANNOTATION_NOT_FOUND,
-            format!("{source}: no @Select / @Insert / @Update / @Delete with a string value"),
-        ));
+        return Err(no_annotated_statement(java, method, caret, source));
     }
     let available = annotation_methods(statements).join(", ");
     if let Some(raw) = method.map(str::trim).filter(|name| !name.is_empty()) {
@@ -880,17 +951,27 @@ pub fn annotation_statements(java: &str) -> Vec<AnnotatedStatement> {
 /// End of the method a statement annotates: past its `{ … }` body, or past its
 /// `;` in an interface. Falls back to the annotation's end.
 fn method_end(text: &str, statement: &AnnotatedStatement) -> usize {
+    span_end(text, statement.method_start, statement.annotation_end)
+}
+
+/// End of the declaration that starts at `method_start` (or of the annotation
+/// itself when no method follows): past its `{ … }` body, or past its `;` in an
+/// interface.
+///
+/// Shared by the annotated statements and by the annotations this reader cannot
+/// render, so "the caret is inside this method" means the same span for both.
+fn span_end(text: &str, method_start: Option<usize>, annotation_end: usize) -> usize {
     let bytes = text.as_bytes();
-    let from = statement.method_start.unwrap_or(statement.annotation_end);
+    let from = method_start.unwrap_or(annotation_end);
     let Some(open) = text
         .get(from..)
         .and_then(|rest| rest.find('('))
         .map(|found| from + found)
     else {
-        return statement.annotation_end;
+        return annotation_end;
     };
     let Some(after_params) = skip_group(bytes, open, b'(', b')') else {
-        return statement.annotation_end;
+        return annotation_end;
     };
     // `throws A, B {` sits between the parameter list and the body.
     let mut index = after_params;
@@ -909,7 +990,7 @@ fn method_end(text: &str, statement: &AnnotatedStatement) -> usize {
             _ => index += 1,
         }
     }
-    statement.annotation_end
+    annotation_end
 }
 
 /// One `[key]` note.
@@ -1161,10 +1242,107 @@ public interface UserMapper {
         assert_eq!(error.message_keys, [KEY_ANNOTATION_METHOD_AMBIGUOUS]);
     }
 
+    /// The demo project's shape: a service whose methods build wrapper chains
+    /// and whose file carries no statement annotation anywhere (not even in a
+    /// Javadoc that names `@Select`). "No @Select with a string value" was the
+    /// answer here, and it names a fault the file does not have.
+    const SERVICE_WITHOUT_ANNOTATIONS: &str = r#"
+public class UserServiceImpl extends ServiceImpl<UserMapper, User> {
+    /**
+     * 注解 SQL：@Select 纯文本（a Javadoc mention is not an annotation）
+     */
+    public List<User> listByLambdaQuery(User query) {
+        LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(User::getStatus, 1);
+        return this.list(queryWrapper);
+    }
+
+    public boolean updateWithVersion(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
     #[test]
-    fn a_text_without_annotations_says_so() {
+    fn a_text_without_annotations_reports_no_sql_at_all() {
+        // Nothing to render: no wrapper chain, no annotation.
+        let java = SERVICE_WITHOUT_ANNOTATIONS;
+        let error = annotation_pick(java, &[], Some("updateWithVersion"), None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+        // The method is named, and the reason is the absence of both sources —
+        // not a missing string value on an annotation this file never wrote.
+        // (The Javadoc mention of `@Select` above another method does not count
+        // as one: were it counted, the key would be `annotation.not_found`.)
+        let detail = &error.notes[0].detail;
+        assert!(
+            detail.contains("`updateWithVersion` has neither"),
+            "{detail}"
+        );
+        assert!(detail.contains("wrapper chain"), "{detail}");
+        assert!(!detail.contains("no string literal"), "{detail}");
+    }
+
+    #[test]
+    fn an_empty_text_without_annotations_reports_no_sql_at_all() {
         let error = annotation_pick("", &[], Some("find"), None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+    }
+
+    /// A provider annotation is the one case `annotation.not_found` describes:
+    /// the annotation is there, its value is not a string this reader can use.
+    const PROVIDER_MAPPER: &str = r#"
+public interface UserMapper {
+    @Select(SqlProvider.class)
+    User findById(Long id);
+
+    String notAStatement(Long id);
+}
+"#;
+
+    #[test]
+    fn a_provider_annotation_is_annotation_not_found_and_names_its_line() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        assert!(statements.is_empty(), "no string value to render");
+        let error = annotation_pick(PROVIDER_MAPPER, &statements, Some("findById"), None, "<t>")
+            .unwrap_err();
         assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+        assert!(
+            error.notes[0].detail.contains("@Select at line 3"),
+            "{}",
+            error.notes[0].detail
+        );
+    }
+
+    #[test]
+    fn another_methods_provider_annotation_does_not_blame_this_one() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        // `notAStatement` carries no annotation: the honest answer is that there
+        // is nothing to render, not that its `@Select` lacks a value.
+        let error = annotation_pick(
+            PROVIDER_MAPPER,
+            &statements,
+            Some("notAStatement"),
+            None,
+            "<t>",
+        )
+        .unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+        // Without a method the whole text is the unit, and it does carry one.
+        let error = annotation_pick(PROVIDER_MAPPER, &statements, None, None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+    }
+
+    #[test]
+    fn the_caret_inside_an_annotated_method_blames_that_methods_annotation() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        let inside = PROVIDER_MAPPER.find("findById").expect("method name");
+        let error =
+            annotation_pick(PROVIDER_MAPPER, &statements, None, Some(inside), "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+        let inside = PROVIDER_MAPPER.find("notAStatement").expect("method name");
+        let error =
+            annotation_pick(PROVIDER_MAPPER, &statements, None, Some(inside), "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
     }
 
     #[test]

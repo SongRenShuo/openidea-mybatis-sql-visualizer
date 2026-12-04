@@ -3562,11 +3562,15 @@ mod tests {
             module.contains("class=\"pv-toolbar-sep\""),
             "the switch group is separated from the actions"
         );
+        // Lane preview-fix: the switches draw their label, as the reference's
+        // text toolbar does; the glyph is the extra cue, not the only cue.
         assert!(
-            css.contains(
-                ".pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }"
-            ),
-            "an icon switch hides its label and keeps the tooltip"
+            !css.contains("pv-btn-icon [data-btnlabel] { display: none; }"),
+            "an icon switch no longer hides its label"
+        );
+        assert!(
+            css.contains(".pv-root .pv-input-toolbar .btn [data-btnlabel] { display: inline; }"),
+            "the input toolbar's five actions draw their text"
         );
         // W43: the error text's Copy sits on the warning strip, not in the
         // action row.

@@ -1005,19 +1005,10 @@ export function mountPreview(root, deps) {
     for (let index = 0; index < ids.length; index++) {
       setText(node(ids[index]), labels[PV_LABEL_KEYS[ids[index]]]);
     }
-    // The tab's input toolbar is icon-only, as the reference's ActionToolbar in
-    // icon mode: the label is the tooltip and the accessible name, never a
-    // piece of text next to the glyph.
-    const iconOnly = ['pvResolve', 'pvFormat', 'pvLoadFile', 'pvClear', 'pvOpenDialog'];
-    for (let index = 0; index < iconOnly.length; index++) {
-      const button = node(iconOnly[index]);
-      if (!button) { continue; }
-      const text = labels[PV_LABEL_KEYS[iconOnly[index]]] || '';
-      if (text) {
-        button.title = text;
-        button.setAttribute('aria-label', text);
-      }
-    }
+    // The tab's input toolbar draws text buttons, as the reference does: the
+    // label is the caption next to the glyph, not a tooltip-only affordance. The
+    // `setText` loop above already wrote it into the `[data-btnlabel]` span (and
+    // into title / aria-label), so there is nothing to override here.
     const openDialog = node('pvOpenDialog');
     if (openDialog) {
       // Lane L48: the tab mount can pop the preview out into the dialog; inside

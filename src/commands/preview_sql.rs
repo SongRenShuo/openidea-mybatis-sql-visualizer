@@ -640,10 +640,11 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") {
         // Even a Java file with no annotation goes to the annotation model: it
-        // renders `unresolved` with "no @Select … found", which is the truth,
-        // instead of pasting the class into the preview as if it were SQL.
-        // A wrapper chain is the one other source a Java file can be; the
-        // chain — never the whole file — is what the renderer reads.
+        // renders `unresolved` with the reason there is no SQL (`preview.no_sql`
+        // when the file carries no annotation at all), instead of pasting the
+        // class into the preview as if it were SQL. A wrapper chain is the one
+        // other source a Java file can be; the chain — never the whole file — is
+        // what the renderer reads.
         if sources::annotation_statements(&text).is_empty()
             && let Some(chain) = sources::wrapper_chain_near(&text, None)
         {
@@ -897,8 +898,10 @@ fn editor_input(ctx: &Invocation) -> Result<Input, CliError> {
             format!("{path}: the editor is empty; usage: {USAGE}"),
         ));
     }
-    // A whole Java document: render the annotation under the caret. The
-    // annotation model reports "no @Select … found" when the class has none.
+    // A whole Java document: render the annotation under the caret. With no
+    // annotation in it, the annotation model reports `preview.no_sql` — no
+    // wrapper chain and no statement annotation — rather than blaming a missing
+    // `@Select` value the file never had.
     if path.to_ascii_lowercase().ends_with(".java") {
         let caret = caret_offset(&document, &selections);
         // A wrapper chain is read at the caret (or as the document's only
@@ -2402,6 +2405,122 @@ public class UserService {
                     .is_some_and(|reason| reason.contains("ibatis.include.not_found")),
                 "{model}"
             );
+        });
+    }
+
+    // Which key says "there is no SQL here" (lane preview-fix) --------------
+
+    /// A service shaped like the demo's `UserServiceImpl`: wrapper chains only,
+    /// not one statement annotation in the file. Two chains on purpose — one
+    /// chain is what the document-wide route still renders without a caret.
+    const SERVICE_NO_ANNOTATIONS: &str = r#"package a;
+
+import b.entity.User;
+
+public class UserServiceImpl {
+    public java.util.List<User> listByStatus(Integer status) {
+        LambdaQueryWrapper<User> wrapper = new LambdaQueryWrapper<>();
+        wrapper.eq(User::getStatus, status);
+        return mapper.selectList(wrapper);
+    }
+
+    public java.util.List<User> listByAge(Integer age) {
+        QueryWrapper<User> wrapper = new QueryWrapper<>();
+        wrapper.eq("age", age);
+        return mapper.selectList(wrapper);
+    }
+
+    public boolean updateWithVersion(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
+    const SERVICE_ENTITY: &str = r#"package b.entity;
+
+@TableName("user_b")
+public class User {
+    @TableField("status")
+    private String status;
+}
+"#;
+
+    fn service_host() -> MockHost {
+        let host = MockHost::install();
+        host.add_file("/project/a/UserServiceImpl.java", SERVICE_NO_ANNOTATIONS);
+        host.add_file("/project/b/entity/User.java", SERVICE_ENTITY);
+        host.set_symbols(
+            "/project",
+            vec![symbol_of("User", "/project/b/entity/User.java")],
+        );
+        host
+    }
+
+    /// The 真机 report: a method of the demo service that builds no chain, with
+    /// the caret in it. The answer used to be "no @Select / @Insert / @Update /
+    /// @Delete with a string value" — a fault the file does not have, because it
+    /// has no annotation at all.
+    #[test]
+    fn commands_preview_sql_method_without_wrapper_or_annotation_says_no_sql() {
+        with_model_restore(|| {
+            let host = service_host();
+            let at = SERVICE_NO_ANNOTATIONS
+                .find("updateWithVersion")
+                .expect("the method");
+            run(
+                &host.invocation(),
+                Some(&format!("/project/a/UserServiceImpl.java@{at}")),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "unresolved", "{model}");
+            let reason = model["reason"].as_str().unwrap_or("");
+            assert!(reason.contains("preview.no_sql"), "{reason}");
+            assert!(!reason.contains("annotation.not_found"), "{reason}");
+        });
+    }
+
+    /// The same file with no caret at all: several chains, so the document-wide
+    /// route refuses to pick one, and there is no annotation to fall back on.
+    #[test]
+    fn commands_preview_sql_whole_java_document_without_annotation_says_no_sql() {
+        with_model_restore(|| {
+            let host = service_host();
+            run(&host.invocation(), Some("/project/a/UserServiceImpl.java")).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "unresolved", "{model}");
+            let reason = model["reason"].as_str().unwrap_or("");
+            assert!(reason.contains("preview.no_sql"), "{reason}");
+            assert!(!reason.contains("annotation.not_found"), "{reason}");
+        });
+    }
+
+    /// The one case `annotation.not_found` describes: the annotation is there and
+    /// its value is not a string literal this reader can render.
+    #[test]
+    fn commands_preview_sql_provider_annotation_keeps_annotation_not_found() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file(
+                "/project/UserMapper.java",
+                r#"public interface UserMapper {
+    @Select(SqlProvider.class)
+    User findById(Long id);
+}
+"#,
+            );
+            run(
+                &host.invocation(),
+                Some("/project/UserMapper.java#findById"),
+            )
+            .unwrap();
+
+            let model = model_of(&preview_state(&host));
+            let reason = model["reason"].as_str().unwrap_or("");
+            assert!(reason.contains("annotation.not_found"), "{reason}");
+            assert!(!reason.contains("preview.no_sql"), "{reason}");
         });
     }
 }
