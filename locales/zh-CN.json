@@ -3,6 +3,7 @@
   "Check SQL": "检查 SQL",
   "Performance Advice": "性能建议",
   "Generate CRUD": "生成 CRUD",
+  "Describe Table": "描述表结构",
   "Rollback Plan": "回滚计划",
   "Render SQL Log": "还原 SQL 日志",
   "Preview SQL": "预览 SQL",

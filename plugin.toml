@@ -53,7 +53,11 @@ required = ["project.read", "events", "storage"]
 # clipboard.read: the log→SQL tab can pull the log text from the clipboard. Its
 # own medium-risk grant, separate from write-only `clipboard`; refusing it leaves
 # the paste-into-the-box path.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read"]
+# database.schema (medium risk, API 1.20): reads column/index/foreign-key/comment
+# metadata of a table you right-click in the Database tool window. It never
+# returns rows or credentials and never executes SQL; refusing it only disables
+# Describe Table.
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -72,6 +76,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "net:127.0.0.1" = "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working."
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
+"database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
 
 [[contributes.commands]]
 id = "render-xml"
@@ -96,6 +101,13 @@ category = "MyBatis SQL Visualizer"
 [[contributes.commands]]
 id = "generate-crud"
 title = "Generate CRUD"
+category = "MyBatis SQL Visualizer"
+
+# F26（API 1.20）：Database 工具窗的表/视图节点右键，读列/索引/外键/注释。
+# 参数是宿主给的 JSON 字符串 `{"tables":[…]}`，不含连接配置与凭据。
+[[contributes.commands]]
+id = "describe-table"
+title = "Describe Table"
 category = "MyBatis SQL Visualizer"
 
 [[contributes.commands]]
@@ -305,6 +317,13 @@ submenu = "SQL Visualizer"
 menu = "editor.context"
 command = "preview-sql-diff"
 submenu = "SQL Visualizer"
+
+# `database.table.context` is the 1.20 point that only appears on table, view and
+# materialized-view nodes, so no `when` is needed: all three should be readable.
+# A mixed selection (columns, folders) simply does not show these commands.
+[[contributes.menus]]
+menu = "database.table.context"
+command = "describe-table"
 
 # The single plugin tool window: SQL Visualizer on the right rail, as the
 # IntelliJ plugin's SQL Logs tool window. Its five tabs carry the workbench too

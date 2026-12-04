@@ -131,6 +131,11 @@ needed="$(
     sec ~ /^contributes\.customEditors(\.|$)/ && /^[ \t]*binary[ \t]*=/ {
       emit(16, "contributes.customEditors.binary")
     }
+    # `[[contributes.menus]] menu = "database.table.context"` (1.20). The menu id
+    # is what the host gates on, not the generic `contributes.menus` key.
+    sec == "contributes.menus" && /database\.table\.context/ {
+      emit(20, "contributes.menus menu=database.table.context")
+    }
     # Capability token inside `[capabilities]`: `optional = [..., "database.schema"]`
     # needs 1.20 (Database table menus and schema inspection). The host refuses to
     # load a package whose floor is below the API its declared capability needs.

@@ -2017,6 +2017,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "SQL Server OFFSET/FETCH needs an ORDER BY",
         "SQL Server 的 OFFSET/FETCH 需要 ORDER BY",
     ),
+    // Describe Table (API 1.20): the only outcome that is a message rather than
+    // rendered text — the permission was refused or the source is not connected,
+    // so there is nothing to read. The command still succeeds partially when
+    // other tables in the same selection could be read.
+    (
+        "db.schema.unavailable",
+        "The table's structure could not be read: connect the data source in the Database tool window and grant the `database.schema` permission",
+        "读不到这张表的结构：请先在 Database 工具窗连上数据源，并授予 `database.schema` 权限",
+    ),
     // SQL → Java: the generator's own message keys. Without these the panel
     // printed the raw key (`gen.java.entity_required`) — seen in the live IDE
     // when the entity field was left empty.
@@ -3080,6 +3089,7 @@ mod tests {
     const KEY_PREFIXES: &[&str] = &[
         "capture",
         "cmd",
+        "db.schema",
         "perf",
         "render_log",
         "render_xml",
