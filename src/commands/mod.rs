@@ -20,6 +20,12 @@ pub mod common;
 pub mod describe_table;
 pub mod explain;
 pub mod generate_crud;
+// `generate-crud-files` (lane `lane/table-crud`): the table-node command that
+// writes the three files. `src/lib.rs` dispatch is the controller's, so until
+// that line lands nothing calls this module — hence the exemption, exactly as
+// `describe_table` carried one before its dispatch line was merged.
+#[allow(dead_code)]
+pub mod generate_crud_files;
 pub mod index_stats;
 pub mod mapper_goto;
 pub mod mapper_preview;

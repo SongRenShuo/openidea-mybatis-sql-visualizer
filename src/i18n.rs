@@ -2930,6 +2930,96 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // falls back to the English text; the key is here so the string lives in
     // the one text table like every other caption.
     ("view.logs.tab.more", "All tabs", "全部页签"),
+    // The table-node file generator (`generate-crud-files`, lane
+    // `lane/table-crud`). The summary's status tokens (`created`,
+    // `skipped-existing`, `refused`) are deliberately not here: they are the
+    // machine-readable column a user diffs against their working tree, and the
+    // text around them is what carries the language.
+    (
+        "crud.file.header.never_overwrites",
+        "an existing file is skipped, never overwritten; nothing outside the three roots above is written",
+        "已存在的文件一律跳过、绝不覆盖；只写上面三个根目录内的路径",
+    ),
+    (
+        "crud.file.error.package_empty",
+        "No file is generated: the package name is empty. Fill in `gen.java.package` under Settings › Tools › MyBatis SQL Visualizer first — this command does not guess a package.",
+        "不生成任何文件：包名为空。请先在「设置 › 工具 › MyBatis SQL Visualizer」里填好「生成源码的包名」（gen.java.package），本命令不猜包名。",
+    ),
+    (
+        "crud.file.error.package_invalid",
+        "No file is generated: the package name is not a Java package name (every segment starts with a letter, `_` or `$`).",
+        "不生成任何文件：包名不是合法的 Java 包名（每一段都要以字母、`_` 或 `$` 开头）。",
+    ),
+    (
+        "crud.file.error.dir_empty",
+        "No file is generated: one of the three generation directories is empty.",
+        "不生成任何文件：三个生成目录里有一个是空的。",
+    ),
+    (
+        "crud.file.error.dir_outside",
+        "No file is generated: a generation directory is an absolute path, or climbs out of the project root with `..`.",
+        "不生成任何文件：某个生成目录是绝对路径，或者用 `..` 爬出了工程根。",
+    ),
+    (
+        "crud.file.error.path_outside",
+        "The composed path would land outside the project root, so it was not written.",
+        "拼出来的路径会落到工程根之外，因此没有写入。",
+    ),
+    (
+        "crud.file.error.name_invalid",
+        "The table name yields no Java class name, so this table was skipped.",
+        "表名推不出 Java 类名，这张表被跳过。",
+    ),
+    (
+        "crud.file.error.write_failed",
+        "The host refused to write this file: the path is a directory, an editor holds unsaved changes for it, or the disk write failed.",
+        "宿主拒绝写这个文件：路径是目录、编辑器里有未保存的改动，或者磁盘写入失败。",
+    ),
+    (
+        "crud.file.error.exists_failed",
+        "The host could not answer whether this file already exists, so nothing was written over it.",
+        "宿主无法回答这个文件是否已存在，因此没有覆盖任何内容。",
+    ),
+    (
+        "crud.file.refused",
+        "The `project.write` permission is not granted, so no file was written. Every file's content is printed in the Output tab — copy it into place by hand, or grant the permission and run the command again.",
+        "未授予 `project.write` 权限，因此一个文件都没有写。三份内容已原样打印在输出页，可以自行粘贴到对应位置；也可以在权限面板授予后重跑本命令。",
+    ),
+    (
+        "crud.file.note.no_primary_key",
+        "the source reports no primary-key column, so no `@TableId` was generated",
+        "数据源没有报告主键列，因此未生成 `@TableId`",
+    ),
+    (
+        "crud.file.note.composite_primary_key",
+        "the table has several primary-key columns and MyBatis-Plus has a single `@TableId`, so none was generated",
+        "这张表有多个主键列，而 MyBatis-Plus 只有一个 `@TableId`，因此一个都没生成",
+    ),
+    (
+        "crud.file.note.unmapped",
+        "this column type has no Java type mapping, so the field is `String` and its javadoc carries the original type after `unmapped:`",
+        "这个列类型没有 Java 类型映射，字段用 `String`，并在 javadoc 里以 `unmapped:` 标出原类型",
+    ),
+    (
+        "crud.file.note.column_renamed",
+        "the column name carries no Java identifier characters, so the field is named `column<n>`; `@TableField` keeps the real column name",
+        "列名里没有可用的 Java 标识符字符，字段名取 `column<n>`；`@TableField` 保留了真实列名",
+    ),
+    (
+        "crud.file.note.no_columns",
+        "the source reported no columns, so this table produces no file",
+        "数据源没有报告任何列，这张表不生成文件",
+    ),
+    (
+        "crud.file.note.partial",
+        "tables could not be generated; the failed lines above name each one",
+        "张表未能生成，见上面逐条失败的行",
+    ),
+    (
+        "crud.file.note.capped",
+        "the selection is longer than one run reads; the tables past the cap were not attempted",
+        "选中的表超过一次处理的上限，超出的表未处理",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
@@ -3098,6 +3188,7 @@ mod tests {
     const KEY_PREFIXES: &[&str] = &[
         "capture",
         "cmd",
+        "crud.file",
         "db.schema",
         "perf",
         "render_log",
@@ -3124,10 +3215,12 @@ mod tests {
     /// Dotted literals that look like a key but are not one, with the reason.
     ///
     /// Kept short on purpose: every entry is a place where the reader could
-    /// expect text and will not get it. Three are settings, three are Java or
+    /// expect text and will not get it. Six are settings, three are Java or
     /// console fixture substrings that tests search for, one is a test-only
     /// message key, and two are diagnostic codes (the diagnostic carries its
-    /// own English `message` next to the code).
+    /// own English `message` next to the code). The five `gen.java.*` settings
+    /// are counted by [`SETTING_KEY_EXCLUSIONS`] so the one-off budget stays at
+    /// eight.
     const NOT_I18N_KEYS: &[(&str, &str)] = &[
         (
             "capture.port",
@@ -3161,7 +3254,38 @@ mod tests {
             "diag.unknown_column",
             "diagnostic code; the Diagnostic carries its own English `message`",
         ),
+        // The five `gen.java.*` keys of the table-node file generator (lane
+        // `lane/table-crud`). They are `SettingDef.key`s in `settings.rs`, and
+        // the `gen` prefix above catches them because the generator's message
+        // keys share that family. A setting key never goes through `t()`: the
+        // settings page renders the manifest row's own title and description.
+        (
+            "gen.java.package",
+            "setting key (settings.rs SettingDef); the page's title/description is the text",
+        ),
+        (
+            "gen.java.entityDir",
+            "setting key (settings.rs SettingDef); the page's title/description is the text",
+        ),
+        (
+            "gen.java.mapperDir",
+            "setting key (settings.rs SettingDef); the page's title/description is the text",
+        ),
+        (
+            "gen.java.mapperXmlDir",
+            "setting key (settings.rs SettingDef); the page's title/description is the text",
+        ),
+        (
+            "gen.java.tablePrefix",
+            "setting key (settings.rs SettingDef); the page's title/description is the text",
+        ),
     ];
+
+    /// How many of [`NOT_I18N_KEYS`] are setting keys rather than one-off
+    /// strings: the five `gen.java.*` rows added with the file generator. The
+    /// cap below counts them separately so the "one-off string" budget the table
+    /// was built to police stays at eight.
+    const SETTING_KEY_EXCLUSIONS: usize = 5;
 
     /// String-literal contents in `source`, with comments, raw strings and
     /// char literals skipped.
@@ -3387,7 +3511,7 @@ mod tests {
             "the scan found only {checked} key literals — did the source layout change?"
         );
         assert!(
-            NOT_I18N_KEYS.len() <= 8,
+            NOT_I18N_KEYS.len() <= 8 + SETTING_KEY_EXCLUSIONS,
             "the exclusion table grew to {} entries; that size means key-like strings are \
              being written where the table cannot see them",
             NOT_I18N_KEYS.len()

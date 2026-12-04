@@ -55,6 +55,9 @@ pub const GROUPS: &[&str] = &[
     "MyBatis core",
     "List display",
     "CRUD colors",
+    // The five `gen.java.*` keys of the table-node file generator: one group so
+    // the package and the three roots it governs are read together.
+    "SQL → Java",
     "ORM capture",
     "Auto save",
     "Source capture",
@@ -129,7 +132,7 @@ pub struct SettingDef {
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 138] = [
+pub static DEFINITIONS: [SettingDef; 143] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -419,6 +422,54 @@ pub static DEFINITIONS: [SettingDef; 138] = [
         group: "未实现（本版）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
+        needs_restart: false,
+    },
+    // SQL → Java group (lane `lane/table-crud`): where the Database tool
+    // window's "Generate CRUD Files" command puts the three files it creates.
+    // Five keys, not three: the package is one name for all three files (this
+    // build does not split entity/mapper packages, which would be a guess), and
+    // the table prefix is what turns `t_user` into `User`. The package has no
+    // default on purpose — an empty package refuses the whole run instead of
+    // inventing one. The three directories default to the Maven layout, which
+    // is what the plugin's own users have; read on every run, so no restart.
+    SettingDef {
+        key: "gen.java.package",
+        title: "生成源码的包名（空则不生成）",
+        group: "SQL → Java",
+        kind: Kind::String,
+        default: DefaultValue::Str(""),
+        needs_restart: false,
+    },
+    SettingDef {
+        key: "gen.java.entityDir",
+        title: "实体根目录（相对工程根）",
+        group: "SQL → Java",
+        kind: Kind::String,
+        default: DefaultValue::Str("src/main/java"),
+        needs_restart: false,
+    },
+    SettingDef {
+        key: "gen.java.mapperDir",
+        title: "Mapper 接口根目录（相对工程根）",
+        group: "SQL → Java",
+        kind: Kind::String,
+        default: DefaultValue::Str("src/main/java"),
+        needs_restart: false,
+    },
+    SettingDef {
+        key: "gen.java.mapperXmlDir",
+        title: "Mapper XML 根目录（相对工程根）",
+        group: "SQL → Java",
+        kind: Kind::String,
+        default: DefaultValue::Str("src/main/resources/mapper"),
+        needs_restart: false,
+    },
+    SettingDef {
+        key: "gen.java.tablePrefix",
+        title: "表前缀（推导类名时去掉，如 t_、sys_）",
+        group: "SQL → Java",
+        kind: Kind::String,
+        default: DefaultValue::Str(""),
         needs_restart: false,
     },
     // Table Name Mapping page, L-SettingsParity ---------------------------
@@ -1383,6 +1434,39 @@ pub fn integer_setting(key: &str) -> i64 {
         _ => 0,
     };
     get_i64(key, default)
+}
+
+/// Where `generate-crud-files` puts the files it creates, and under what name.
+///
+/// One snapshot for one run: the five keys are read once so a settings change
+/// halfway through a multi-table selection cannot write the first table's
+/// entity and the second table's mapper to different roots. `package` is empty
+/// until the user fills it in, and the generator refuses the whole run in that
+/// case rather than inventing a package name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaGen {
+    /// `gen.java.package` — the Java package of the entity and the mapper.
+    pub package: String,
+    /// `gen.java.entityDir` — project-relative root of the entity file.
+    pub entity_dir: String,
+    /// `gen.java.mapperDir` — project-relative root of the mapper interface.
+    pub mapper_dir: String,
+    /// `gen.java.mapperXmlDir` — project-relative root of the mapper XML.
+    pub mapper_xml_dir: String,
+    /// `gen.java.tablePrefix` — dropped from a table name before it becomes a
+    /// class name (`t_user` → `User`); empty means "use the whole name".
+    pub table_prefix: String,
+}
+
+/// [`JavaGen`] as the five `gen.java.*` keys currently read.
+pub fn java_gen() -> JavaGen {
+    JavaGen {
+        package: string_setting("gen.java.package"),
+        entity_dir: string_setting("gen.java.entityDir"),
+        mapper_dir: string_setting("gen.java.mapperDir"),
+        mapper_xml_dir: string_setting("gen.java.mapperXmlDir"),
+        table_prefix: string_setting("gen.java.tablePrefix"),
+    }
 }
 
 /// The log parser options the panel, the capture bridge and `render-log` share,
