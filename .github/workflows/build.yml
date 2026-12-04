@@ -104,9 +104,9 @@ jobs:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
 
-      # Exactly 0.1.56: the CLI pins the SDK tag (v0.1.56 → plugin API 1.19)
+      # Exactly 0.1.57: the CLI pins the SDK tag (v0.1.57 → plugin API 1.20)
       # that `new` and `build` write into Cargo.toml, and that is the floor
-      # `plugin.toml` declares as `engines.openidea = "^1.19"`. A CLI built from
+      # `plugin.toml` declares as `engines.openidea = "^1.20"`. A CLI built from
       # `main` targets a newer API line, and no released IDE loads such a
       # component.
       - name: Install openidea-plugin ${{ env.CLI_TAG }}

@@ -3,7 +3,8 @@
 状态：**已修复并在预发布验证**——[openidea#6940](https://github.com/l0ng-ai/openidea/issues/6940) 已关闭为
 `closed / completed`，实现 PR [#6958](https://github.com/l0ng-ai/openidea/pull/6958) 合并于
 `ac88059`（2026-11-30）。`v0.1.57-nightly.20261202.2`（2026-12-02 18:55Z）已含该修复，
-2026-12-03 真机实测通过；正式版仍待 `v0.1.57`。行为变化见文末「上游处置」与「真机复验」
+2026-12-03 真机实测通过；**`v0.1.57` 正式版（2026-12-03 05:59Z）已到货**，该 tag 的
+`crates/ide-host/src/plugins/index_ops.rs` 里已无 `supports up to 20,000` 字符串。行为变化见文末「上游处置」与「真机复验」
 证据基线：checkout `dfea6d2c1`（main），运行版本 0.1.55（`v0.1.55` 是报告时最新 release）
 模板：`.github/ISSUE_TEMPLATE/bug_report.yml`（Bug report）
 

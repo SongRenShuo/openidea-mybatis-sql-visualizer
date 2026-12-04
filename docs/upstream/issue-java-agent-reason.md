@@ -2,7 +2,8 @@
 
 状态：**已修复 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088)**（`closed / completed`，
 2026-11-30）：上游按方案 A 实现（PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101)，合并于 `8ac194c`），
-**尚未进发行版**。本仓补说明的步骤见文末「上游处置」与计划文档 §五。
+**已进 `v0.1.57` 正式版**（2026-12-03 05:59Z，`compare/8ac194c...v0.1.57` behind_by=0）。本仓已按文末
+「上游处置」与计划文档 §五 补上 `java.agent` 的 reason。
 证据基线：OpenIDEA 0.1.56（`v0.1.56`，插件 API 1.19），本仓 `2026.11.30-beta.2`
 相关：`[capabilities.reasons]` 是 API 1.19 的新面（#6830），本仓已按它给 8 个能力写了说明
 截图：`assets/java-agent-permissions.png`（Permissions 页里 `java.agent` 只有宿主说明，没有「插件说明：」）

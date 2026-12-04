@@ -29,6 +29,8 @@
 | P13 原版对齐与隐藏缺陷清账 | 实施完成、真机验收通过（2026-12-02：八车道合入，MCP 直连 10/10；GUI 走查经 CDP+ai-hands 验过 方法行双图标 / 更多菜单 7 项 / Explain 降级 / 日志面板 3 行与 N+1 摘要 / 设置页 137 键 0 缺失；B-17/B-19 与两份门禁脚本仍缺） | 计划：`docs/开发计划/20261201-2207-T-原版功能对齐与隐藏缺陷清账-开发计划.md`。六路并查 + MCP 真机直连：确认 3 处缺陷（`src/core/log/params.rs:427` 中文参数字节切片 panic 会 abort 整实例）、126 条开着的差距（A 17 / B 30 / C 27 / D 19 / S 28 / M 5）、145 个设置项里 96 个无消费者、OGNL `test` 失败策略与原版相反（fail-closed）。六个波次 W1–W6 已排，先做 W1-1 止血 |
 | P16 设置窗冷开 16 秒 | 完成（2026-12-02，平台侧） | 计划：`docs/开发计划/20261202-0920-T-设置窗冷开16秒-开发计划.md`。真机实测：**进程启动后首次**点齿轮，设置窗 target 出现需 **16 309 ms**（出现时 readyState=interactive、树项 0），窗口已在时再点只要 **14 ms**（554 ms 到 complete/19 树项）⇒ 慢在「设置窗冷创建」，不在跳转逻辑；插件侧 `logs::settings()` 只有一句 `host::open_settings("sql-log")`。三变体冷开实验（A 现状 / B 1 页 3 行 / C 8 页各 3 行）判定成本归属：我们这侧就裁剪合并设置页（目标 ≤3 s），平台侧就只做「点击即反馈」并登记 LIMITS |
 | P15 设置键接线清账 | 计划 | 计划：`docs/开发计划/20261202-0840-T-设置键接线清账-开发计划.md`。严格口径复算 **66/137 键生产代码零引用**（第一遍字面量口径 64，差的 `dialect.mode`／`preview.embeddedColumnNaming` 只在注释里出现）；逐键对原版核实后 **A 0（四条漏判通道全排除）/ B 42 / C 18 / D 4 / 另一车道 2**。C 类 18 条删完设置页 137→**119** 键（`about.buildNumber`、`engine.degradePolicy`、`shortcuts.*` 5 条、`dialect.mode`、`dialect.quoteIdentifiers`、`render.dateFormat`、`render.exportFormat`、`ui.consolePrepMode`、`ui.joinDiagramNative`、`log.autoOpenYield`、`log.stopOnWindowClose`、`log.autoSave*` 3 条）；四批 W1 ui-actions / W2 sql-preview / W3 sql-log / W4 其它，合计约 32–41 人日，每批带键数对账与「默认值不改行为 + 翻转后行为变」成对断言。`log.enhancedCapture`／`log.autoInjectInterceptor` 留在 P14 车道不重复排期 |
+| P19 平台基线 0.1.57 / 插件 API 1.20 | 实施中（2026-12-04） | 计划：`docs/开发计划/20261204-1015-T-平台基线抬到0.1.57与1.20到货收口-开发计划.md`。`v0.1.57` 正式版（2026-12-03 05:59Z）带 `openidea:plugin@1.20.0`；我们等正式版的三条修复（`ac88059` 导航截断、`8ac194c` 派生能力 reasons、`2b73ef73f` 设置窗快照节流）`compare` 均 behind_by=0，且该 tag 源码里 `supports up to 20,000` 已消失。三处 pin 同抬（SDK tag `v0.1.57`、`CLI_TAG` `v0.1.57`、`engines.openidea` `^1.20`），并补 `java.agent` 的能力说明。代价：安装方必须 ≥ 0.1.57。F26 表节点右键（1.20 的 `database.table.context`）另立车道 |
+| P20 等 1.21 正式版（控件族 / 状态栏 / run / build） | 已立项、不实施 | 计划：`docs/开发计划/20261204-1015-T-等1.21正式版-设置控件族与状态栏-开发计划.md`。nightly `0.1.58-nightly.20261203` 带 API 1.21；到货判据是 `v0.1.58` 正式版 tag 且其 `plugins/README.md` 声明 `1.21.0`。可解 LIMITS 第 19 条「颜色项是文本，不是取色器」 |
 
 ## 阶段验收（摘要）
 
@@ -76,4 +78,7 @@
 
 1. **不猜**：每条结果带 `exact/partial/unresolved`；`unresolved` 不出 SQL，只给「为什么 + 去哪补」。
 2. **不复制主仓源码**：引擎只认 `engine/ENGINE_VERSION` + sha256；语料走 `cases.jsonl` 对拍。
-3. **基线 1.18**：`engines.openidea = "^1.18"`（L48 随上游 0.1.54 升上来）；1.16 的 `frames` / `markdown_hover` / `customEditors.binary` 仍不进代码，1.18 只取 `dialogs`。
+3. **基线 1.20**：`engines.openidea = "^1.20"`（随上游 OpenIDEA `v0.1.57` 升上来，2026-12-04）；1.16 的
+   `frames` / `markdown_hover` / `customEditors.binary` 仍不进代码，1.18 的 `dialogs` 与 1.20 的
+   `database.table.context` / `database.schema` 可用。新键进门禁必须同步加进
+   `scripts/check-manifest-api.sh` 的映射表，否则宿主装包时整包不激活。
