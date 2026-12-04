@@ -52,6 +52,23 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
+/// The total budget an **automatic** start must stay inside, in milliseconds
+/// (lane capture-budget).
+///
+/// The host kills a plugin whose activation or event batch overruns 500 ms
+/// (`crashed (1), restarting in 1s: timed out after 500ms` in its log), and
+/// [`bootstrap`] is reached from all three of those entry points. The probe is
+/// the one stage whose cost the plugin cannot bound — a measured 343 ms against
+/// a 300 ms request — so the chain adds up what it has spent after the probe and
+/// **skips the dial** instead of gambling on the rest: one round without a
+/// connection costs the panel's 2 s `capture-retry` tick, while an overrun costs
+/// the plugin.
+///
+/// 400 ms leaves the probe's 120 ms, the first frame and one state push inside
+/// the host's 500 ms. A click is not gated: it runs under the command's own 5 s
+/// limit, and the user is watching it.
+pub const AUTO_START_BUDGET_MS: u64 = 400;
+
 /// One stage of the click-to-state clock (lane W17).
 ///
 /// `host::log` is the only channel a shipped plugin can read back, so each
@@ -63,31 +80,76 @@ struct Clock {
     label: &'static str,
     start: u64,
     last: u64,
+    /// The total budget this chain has to stay inside, when it has one. Only
+    /// the automatic start does: a click runs under the command's own limit.
+    budget_ms: Option<u64>,
+    /// A frozen "milliseconds since the start", fed straight to the budget
+    /// decision. `None` is the real host clock; tests set it so a budget
+    /// assertion never depends on how loaded the machine is (this repository
+    /// already had `one_hundred_thousand_lines_parse_within_the_budget` go red
+    /// under parallel load).
+    frozen_elapsed_ms: Option<u64>,
 }
 
 impl Clock {
     fn new() -> Self {
-        Self::with_label("capture.start")
+        Self::with_label("capture.start", None)
     }
 
     /// The bootstrap's clock. The click and the automatic start share one chain,
     /// so the stages alone cannot tell them apart — and "not one
     /// `capture-start (auto)` line in the host log" is how this lane's bug read.
     fn auto() -> Self {
-        Self::with_label("capture.start (auto)")
+        Self::with_label("capture.start (auto)", Some(AUTO_START_BUDGET_MS))
     }
 
-    fn with_label(label: &'static str) -> Self {
+    /// The automatic start's clock frozen at `elapsed_ms`: the injected time
+    /// source the budget tests use, so "over the line" and "inside the line" are
+    /// values a test states rather than something it waits for.
+    #[cfg(test)]
+    fn fixed(elapsed_ms: u64) -> Self {
+        Self {
+            frozen_elapsed_ms: Some(elapsed_ms),
+            ..Self::auto()
+        }
+    }
+
+    fn with_label(label: &'static str, budget_ms: Option<u64>) -> Self {
         let now = crate::views::log_panel::now_ms();
         Self {
             label,
             start: now,
             last: now,
+            budget_ms,
+            frozen_elapsed_ms: None,
         }
     }
 
+    /// "Now" on this clock: the host's clock, or the frozen one a test set.
+    fn now(&self) -> u64 {
+        match self.frozen_elapsed_ms {
+            Some(elapsed) => self.start.saturating_add(elapsed),
+            None => crate::views::log_panel::now_ms(),
+        }
+    }
+
+    /// Milliseconds since this chain started (its entry point, not its first
+    /// stage: a bootstrap that spends 300 ms looking for the project has spent
+    /// it just the same).
+    fn elapsed_ms(&self) -> u64 {
+        self.now().saturating_sub(self.start)
+    }
+
+    /// The budget this chain is already past, if any: `Some(budget)` means "do
+    /// not dial". `None` for a chain with no budget (the click) and for one that
+    /// is still inside it — exactly at the budget is not over it.
+    fn spent_budget(&self) -> Option<u64> {
+        let budget = self.budget_ms?;
+        (self.elapsed_ms() > budget).then_some(budget)
+    }
+
     fn mark(&mut self, stage: &str) {
-        let now = crate::views::log_panel::now_ms();
+        let now = self.now();
         let step = now.saturating_sub(self.last);
         let total = now.saturating_sub(self.start);
         host::log(
@@ -221,7 +283,33 @@ fn connect(
             let _ = crate::views::log_panel::push_state();
             return Ok(out);
         }
-        bridge::Probe::Reachable => {}
+        bridge::Probe::Reachable => {
+            // The automatic start's budget gate (lane capture-budget). This is
+            // the only branch a dial would follow, so it is the only place the
+            // budget has to be checked: the probe is the stage the plugin cannot
+            // bound (Windows' connect timeout returns late under load — 343 ms
+            // measured against a 300 ms request), so a chain that has already
+            // spent its budget does **not** dial. Losing one round is what the
+            // panel's 2 s tick absorbs; overrunning is what gets the plugin
+            // killed and the user a crash popup.
+            if let Some(budget_ms) = clock.spent_budget() {
+                let error = BridgeError::Budget {
+                    elapsed_ms: clock.elapsed_ms(),
+                    budget_ms,
+                };
+                let waiting = bridge::mark_waiting(port, &url, &error);
+                let _ = writeln!(
+                    out,
+                    "-- capture-start: {} [{}] ({})",
+                    waiting_text(port),
+                    bridge::KEY_WAITING,
+                    waiting.last_error,
+                );
+                let _ = writeln!(out, "-- {} [{}]", t(bridge::KEY_BUDGET), bridge::KEY_BUDGET);
+                let _ = crate::views::log_panel::push_state();
+                return Ok(out);
+            }
+        }
     }
     let dial = bridge::connect(project, &url);
     clock.mark("dial");
@@ -406,6 +494,17 @@ fn auto_start_slot() -> MutexGuard<'static, AutoStart> {
 ///   The chain's own waiting state keeps retrying the dial; a second bootstrap
 ///   would just spend the probe again.
 pub fn bootstrap() -> bool {
+    // The clock starts here, at the entry point, not at the first stage: the
+    // budget is about how long the host is kept waiting, and finding the project
+    // is part of that (lane capture-budget).
+    let mut clock = Clock::auto();
+    bootstrap_with(&mut clock)
+}
+
+/// [`bootstrap`] with its clock handed in: the automatic start's budget needs an
+/// injectable time source, or "over 400 ms" could only be tested by making a
+/// test wait for 400 ms (and by going red whenever the machine is loaded).
+fn bootstrap_with(clock: &mut Clock) -> bool {
     if !crate::settings::auto_capture_on_start() {
         return false;
     }
@@ -435,11 +534,10 @@ pub fn bootstrap() -> bool {
         LogLevel::Warn,
         &format!("-- capture-start (auto): starting for {key}"),
     );
-    let mut clock = Clock::auto();
     let started = match resolve_port(None) {
         Ok(port) => {
             clock.mark("settings");
-            match connect(&project, port, &mut clock) {
+            match connect(&project, port, clock) {
                 Ok(text) => {
                     let _ = common::emit(&text);
                     true
@@ -655,8 +753,8 @@ mod tests {
     fn a_refused_dial_waits_instead_of_failing() {
         // The sandbox has no listening socket and the agent has to be up first:
         // a refused dial must not turn the click into an error. Lane W17 puts a
-        // 300 ms port probe in front of the dial, so the recorded reason is the
-        // probe's, not the host's handshake error.
+        // port probe in front of the dial (120 ms since lane capture-budget), so
+        // the recorded reason is the probe's, not the host's handshake error.
         let host =
             MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         // `run` now pushes the panel state; `test_guard()` already holds that lock.
@@ -767,6 +865,217 @@ mod tests {
             bridge::waiting().is_none(),
             "capture-stop stops the retry loop"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // The automatic start's budget (lane capture-budget)
+    // -----------------------------------------------------------------
+    //
+    // Every case here *feeds* the elapsed time in through `Clock::fixed`. The
+    // bug was measured with the host's real clock (`probe took 343 ms`); a test
+    // must not wait for a clock — this repository already had
+    // `one_hundred_thousand_lines_parse_within_the_budget` go red under load.
+
+    /// The row the bootstrap reads, named once so a test says which switch it
+    /// turned on instead of carrying a bare literal.
+    const AUTO_SETTING: &str = "log.autoCaptureOnStart";
+
+    /// A host where the automatic start reaches the probe: the loopback grant is
+    /// what separates `NotListening` from `Denied`.
+    fn auto_host() -> MockHost {
+        MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"])
+    }
+
+    /// Something answers the port probe, so the chain reaches the one branch a
+    /// dial would follow.
+    fn port_answers(host: &MockHost) {
+        host.on_fetch(|_| {
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        });
+    }
+
+    /// The worst case the plugin controls is the probe's own ceiling, and it has
+    /// to fit inside the budget the host enforces: 300 ms probe + 61 ms first
+    /// frame = 361 ms of a 500 ms kill line is the arithmetic this lane opened
+    /// with (343 ms measured, i.e. already past the requested 300).
+    #[test]
+    fn the_probe_ceiling_fits_inside_the_auto_start_budget() {
+        assert_eq!(
+            bridge::PROBE_TIMEOUT_MS,
+            120,
+            "300 ms ate the host's budget"
+        );
+        assert_eq!(AUTO_START_BUDGET_MS, 400);
+        assert!(
+            u64::from(bridge::PROBE_TIMEOUT_MS) <= AUTO_START_BUDGET_MS,
+            "the probe alone has to fit: {} > {AUTO_START_BUDGET_MS}",
+            bridge::PROBE_TIMEOUT_MS
+        );
+    }
+
+    /// The gate itself, with no host involved: only the automatic start has a
+    /// budget, and being *at* the budget is still allowed (the host's line is
+    /// over 500 ms, not at it).
+    #[test]
+    fn the_budget_is_spent_only_past_the_line_and_only_for_the_auto_start() {
+        assert_eq!(Clock::fixed(AUTO_START_BUDGET_MS - 1).spent_budget(), None);
+        assert_eq!(
+            Clock::fixed(AUTO_START_BUDGET_MS).spent_budget(),
+            None,
+            "at the budget is not over it"
+        );
+        assert_eq!(
+            Clock::fixed(AUTO_START_BUDGET_MS + 1).spent_budget(),
+            Some(AUTO_START_BUDGET_MS)
+        );
+        assert_eq!(
+            Clock::fixed(500).elapsed_ms(),
+            500,
+            "the decision reads the injected clock, not the wall clock"
+        );
+        assert_eq!(
+            Clock::new().spent_budget(),
+            None,
+            "a click has no budget gate: it runs under the command's own limit"
+        );
+    }
+
+    /// Acceptance 1: nobody is listening, so the chain never reaches a dial — and
+    /// with the probe's 120 ms ceiling it also never reaches the budget. The
+    /// elapsed reading is the injected one, i.e. the probe's worst case.
+    #[test]
+    fn an_auto_start_nobody_answers_stays_inside_the_budget_and_never_dials() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+
+        // The probe at its ceiling, plus the round-trip around it.
+        let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
+        assert!(
+            bootstrap_with(&mut clock),
+            "the first chance runs the chain"
+        );
+        assert_eq!(
+            clock.spent_budget(),
+            None,
+            "{} ms of probe is still inside the {AUTO_START_BUDGET_MS} ms budget",
+            clock.elapsed_ms()
+        );
+
+        let waiting = bridge::waiting().expect("a probe with no answer waits");
+        assert_eq!(waiting.port, bridge::DEFAULT_PORT);
+        assert_eq!(waiting.attempts, 1, "one probe, and no dial behind it");
+        assert!(
+            waiting
+                .last_error
+                .contains("nothing answered on 127.0.0.1:17890"),
+            "the probe's answer is the reason: {}",
+            waiting.last_error
+        );
+        assert!(
+            waiting.last_error.contains("120 ms"),
+            "the reason states the probe's new ceiling: {}",
+            waiting.last_error
+        );
+        assert!(
+            !waiting.last_error.contains("wss"),
+            "the dial was never attempted: {}",
+            waiting.last_error
+        );
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains(bridge::KEY_WAITING), "{text}");
+        assert!(
+            !text.contains(bridge::KEY_BUDGET),
+            "the budget gate did not fire: {text}"
+        );
+        assert!(!bridge::Stats::current().connected);
+    }
+
+    /// Acceptance 2: the probe came back and the chain has already spent more
+    /// than its budget — what a Windows `connect_timeout` produces on a loaded
+    /// machine. The plugin must skip the dial, say why, and leave the rest to the
+    /// panel's 2 s tick instead of risking the host's 500 ms kill line.
+    #[test]
+    fn an_auto_start_over_budget_skips_the_dial_and_waits() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        port_answers(&host);
+        host.set_setting(AUTO_SETTING, "true");
+
+        let mut clock = Clock::fixed(500);
+        assert!(
+            bootstrap_with(&mut clock),
+            "the chain ran; it just did not dial"
+        );
+
+        let text = &host.output()[common::CHANNEL];
+        assert!(
+            text.contains(&format!(
+                "auto start skipped: budget 500 ms > {AUTO_START_BUDGET_MS} ms"
+            )),
+            "the reason is readable and states both numbers: {text}"
+        );
+        assert!(
+            text.contains(bridge::KEY_BUDGET),
+            "and it carries the key the reader can look up: {text}"
+        );
+        assert!(!text.contains("wss"), "no dial was attempted: {text}");
+
+        let waiting = bridge::waiting().expect("a skipped round still waits");
+        assert_eq!(waiting.port, bridge::DEFAULT_PORT);
+        assert_eq!(waiting.attempts, 1);
+        assert_eq!(waiting.last_key, bridge::KEY_BUDGET);
+        assert!(!bridge::Stats::current().connected);
+    }
+
+    /// Acceptance 3: a port that answers and a chain inside the budget behaves
+    /// exactly as before — the dial happens. The mock refuses `ws://` (it only
+    /// accepts `wss://`), so the recorded reason is the *dial's*: that is how
+    /// this case tells "went past the gate" from "skipped".
+    #[test]
+    fn a_reachable_port_still_dials_when_the_budget_is_intact() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        port_answers(&host);
+        host.set_setting(AUTO_SETTING, "true");
+
+        let mut clock = Clock::fixed(AUTO_START_BUDGET_MS - 1);
+        assert!(bootstrap_with(&mut clock));
+
+        let waiting = bridge::waiting().expect("the refused dial waits");
+        assert_eq!(
+            waiting.last_key,
+            crate::capture::ws::KEY_HOST,
+            "the reason is the dial's, so the gate let it through: {:?}",
+            waiting.last_error
+        );
+        assert!(
+            waiting.last_error.contains("wss"),
+            "the dial really ran: {}",
+            waiting.last_error
+        );
+    }
+
+    /// Acceptance 1's literal entry point — `bootstrap()`, which is what
+    /// `activate`, `run_command` and `handle_events` call — on the host's real
+    /// clock. No elapsed assertion here on purpose (the frozen clock above is
+    /// what reads the budget); what is pinned is that it runs the chain once and
+    /// settles the project.
+    #[test]
+    fn bootstrap_runs_the_chain_once_and_never_dials_without_a_listener() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+
+        assert!(bootstrap(), "the switch is on and a project is open");
+        let waiting = bridge::waiting().expect("the probe's refusal waits");
+        assert_eq!(waiting.port, bridge::DEFAULT_PORT);
+        assert!(!bridge::Stats::current().connected);
+        assert!(!bootstrap(), "one attempt per project");
     }
 
     #[test]

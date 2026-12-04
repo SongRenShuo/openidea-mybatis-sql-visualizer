@@ -1286,6 +1286,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Connected to the target application (port {port})",
         "已接入目标应用（端口 {port}）",
     ),
+    // Lane capture-budget: the automatic start skipped its dial on purpose
+    // because the host's time budget was already spent. A wait, not a failure —
+    // the panel's 2 s tick finishes the job — so the text says which round was
+    // skipped instead of reading like an error.
+    (
+        "capture.start.budget",
+        "Automatic start skipped this round: the port probe already used up the time the host allows, so the plugin did not dial; the panel retries every 2 s",
+        "本轮自动启动已跳过：端口探测已用掉宿主允许的时间预算，本次没有拨号；面板每 2 秒会再试一次",
+    ),
     // A dial the host refused for a missing capability: waiting cannot fix it,
     // so the message names the capability and the fallback that still works.
     (

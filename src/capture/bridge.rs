@@ -47,6 +47,10 @@ pub const KEY_ALREADY_CONNECTED: &str = "capture.start.already_connected";
 pub const KEY_DENIED: &str = crate::capture::ws::KEY_DENIED;
 /// A capture start that could not dial yet: the panel waits and retries.
 pub const KEY_WAITING: &str = "capture.start.waiting";
+/// An automatic start that spent its time budget before the dial and skipped
+/// this round on purpose (lane capture-budget). A wait, not a failure: the
+/// panel's 2 s tick dials for real.
+pub const KEY_BUDGET: &str = "capture.start.budget";
 /// A waiting capture start that finally connected.
 pub const KEY_CONNECTED: &str = "capture.start.connected";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
@@ -203,9 +207,20 @@ pub fn clear_denial() {
 ///
 /// A refused dial otherwise burns the host's whole WebSocket handshake budget
 /// (4.75 s at the default 5 s command limit) before the panel can say
-/// "waiting"; a loopback round-trip that has not answered in 300 ms has no
+/// "waiting"; a loopback round-trip that has not answered in 120 ms has no
 /// listener worth waiting for.
-pub const PROBE_TIMEOUT_MS: u32 = 300;
+///
+/// 120 ms, not the 300 ms this was (lane capture-budget): the probe also runs
+/// inside the host's **500 ms** kill budget, because
+/// `crate::commands::capture_start::bootstrap` is called from `activate` and
+/// from every event batch. The host log shows what
+/// that costs — `crashed (1), restarting in 1s: timed out after 500ms`, with the
+/// probe alone taking **343 ms against a 300 ms request**. Windows'
+/// `connect_timeout` is "start a connect, then wait", so the requested value is a
+/// floor, not a promise; that overshoot is what the total-budget gate in
+/// `capture_start` covers, and this value keeps the ordinary case far away from
+/// the line.
+pub const PROBE_TIMEOUT_MS: u32 = 120;
 
 /// A bounded "is anything listening on the agent's port" precheck.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,6 +264,13 @@ pub fn probe_agent_port(port: u16) -> Probe {
 pub enum BridgeError {
     Ws(WsError),
     Port(PortError),
+    /// The automatic start had already spent its total budget when the probe
+    /// answered, so it did **not** dial (lane capture-budget). A skip on
+    /// purpose, not a transport failure: the panel's 2 s tick picks the dial up.
+    Budget {
+        elapsed_ms: u64,
+        budget_ms: u64,
+    },
     AlreadyConnected,
     NotConnected,
 }
@@ -258,6 +280,7 @@ impl BridgeError {
         match self {
             Self::Ws(error) => error.message_key(),
             Self::Port(error) => error.key,
+            Self::Budget { .. } => KEY_BUDGET,
             Self::AlreadyConnected => KEY_ALREADY_CONNECTED,
             Self::NotConnected => KEY_NOT_CONNECTED,
         }
@@ -267,6 +290,10 @@ impl BridgeError {
         match self {
             Self::Ws(error) => error.to_string(),
             Self::Port(error) => error.detail.clone(),
+            Self::Budget {
+                elapsed_ms,
+                budget_ms,
+            } => format!("auto start skipped: budget {elapsed_ms} ms > {budget_ms} ms"),
             Self::AlreadyConnected => "one capture WebSocket is already open".to_string(),
             Self::NotConnected => "no capture WebSocket is open".to_string(),
         }
@@ -526,7 +553,7 @@ pub fn mark_waiting(port: u16, url: &str, error: &BridgeError) -> Waiting {
 /// Not a refused dial, so it does not bump `attempts` — the probe's own
 /// [`mark_waiting`] is what counts as attempt 1. Painting this before the probe
 /// is what makes the button settle in one host round-trip instead of after the
-/// probe's 300 ms budget (real machine: 428 ms → the round-trip alone).
+/// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
 pub fn mark_connecting(port: u16, url: &str) -> Waiting {
     let mut slot = waiting_slot();
     let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts);
