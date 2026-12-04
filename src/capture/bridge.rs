@@ -307,6 +307,7 @@ struct Session {
 
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 static SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
+static PROJECT_SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
 
 fn slot() -> MutexGuard<'static, Option<Session>> {
     let mutex = SESSION.get_or_init(|| Mutex::new(None));
@@ -317,6 +318,13 @@ fn slot() -> MutexGuard<'static, Option<Session>> {
 
 fn subscribed() -> MutexGuard<'static, bool> {
     let mutex = SUBSCRIBED.get_or_init(|| Mutex::new(false));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn project_subscribed() -> MutexGuard<'static, bool> {
+    let mutex = PROJECT_SUBSCRIBED.get_or_init(|| Mutex::new(false));
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -608,6 +616,38 @@ pub fn websocket_subscription_active() -> bool {
     *subscribed()
 }
 
+/// Subscribes to `file-opened` once per process, so the auto-start hook learns
+/// about a project *after* activation.
+///
+/// The host has no "project opened" event and no activation event for it either
+/// (`ide-extension/src/manifest.rs`, `ActivationEvent`); the closest thing a
+/// plugin can ask for is the first file of the project being opened, which is
+/// also when the SQL log has something to capture. The subscription is only
+/// there to wake [`crate::commands::capture_start::bootstrap`] — turn it off and
+/// the switch still works, just only on the next command.
+///
+/// A refusal (the `events` grant missing, or `events` withdrawn) is one WARN, not
+/// a silent hole: the switch must never look like it does nothing.
+pub fn ensure_project_subscription() -> bool {
+    let mut done = project_subscribed();
+    if *done {
+        return false;
+    }
+    match host::subscribe(EventKind::FileOpened) {
+        Ok(()) => {
+            *done = true;
+            true
+        }
+        Err(error) => {
+            host::log(
+                LogLevel::Warn,
+                &format!("capture: file-opened subscription failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
 /// Asks the agent to stop, closes the socket and returns the final statistics.
 ///
 /// A pending wait is dropped too: `capture-stop` while the plugin was still
@@ -639,9 +679,14 @@ pub fn disconnect() -> Result<Stats, BridgeError> {
 
 /// Drops every staged panel row (the panel's own Clear button does this too);
 /// used by tests before a fresh session.
+///
+/// The auto-start hook is reset too: its "settled for this project" mark is
+/// process-wide like the session, so a test that took the lock must not inherit
+/// the previous test's project.
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
     let _ = disconnect();
+    crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
 /// Resets the capture session **without** taking the test lock. For tests that
@@ -652,6 +697,7 @@ pub(crate) fn reset_for_tests() {
 #[cfg(test)]
 pub(crate) fn reset_capture_for_tests() {
     let _ = disconnect();
+    crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
 /// The one test lock for every process-wide store: the capture session, the
