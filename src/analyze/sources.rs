@@ -82,8 +82,18 @@ pub fn is_explanation(key: &str) -> bool {
     key == KEY_WRAPPER_NOTE || key == KEY_WRAPPER_CONDITION_RUNTIME
 }
 
-/// No statement annotation with a string value was found.
+/// A statement annotation is there, but its value is not a string literal
+/// (`@Select(SQL_PROVIDER)`, `@Update(A_CONSTANT)`), so there is no SQL text to
+/// render.
+///
+/// Narrow on purpose: it names a fault in a method that *uses* annotations.
+/// A Java text with no statement annotation at all — the ordinary MyBatis-Plus
+/// service — reports [`KEY_NO_SQL`] instead, even though `annotation_pick` is
+/// what reaches both.
 pub const KEY_ANNOTATION_NOT_FOUND: &str = "annotation.not_found";
+/// No source at all: this Java text carries neither a wrapper chain nor a
+/// statement annotation, so there is nothing to render.
+pub const KEY_NO_SQL: &str = "preview.no_sql";
 /// The named method carries no statement annotation.
 pub const KEY_ANNOTATION_METHOD_NOT_FOUND: &str = "annotation.method.not_found";
 /// Several statements and no method (or caret) to pick one with.
@@ -430,6 +440,131 @@ pub fn wrapper_chain_near(java: &str, caret: Option<usize>) -> Option<String> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// The method around the caret
+// ---------------------------------------------------------------------------
+
+/// Heads that are not a method declaration however much they look like one: an
+/// anonymous class (`new Thread() {`) and a statement that opens a body inside
+/// another expression (`return new Foo() {`). A record's header reaches the
+/// name scan as the record's name, which is why it is listed too.
+const NOT_A_METHOD_HEAD: [&str; 3] = ["new", "return", "record"];
+
+/// Names the declaration scan reports for a block that merely has parentheses.
+/// `if (cond) {` yields the name `if` and `synchronized (lock) {` yields
+/// `synchronized`, while a `synchronized void f() {` yields `f` — so the name
+/// is only decisive when it is one of these.
+const BLOCK_HEAD_NAMES: [&str; 6] = ["if", "for", "while", "switch", "catch", "synchronized"];
+
+/// Whether a statement (the text between two `;` / `{` / `}` delimiters) opens
+/// a method body.
+///
+/// The name comes from [`crate::core::annotation::method_head_at`] — the same
+/// scan that gives the annotated statements their `method_start` — so the two
+/// lanes cannot disagree about what a method head is. What that scan cannot see
+/// is the difference between a declaration and a block that merely has
+/// parentheses, so those heads are filtered by name here.
+fn is_method_head(head: &str) -> bool {
+    let head = head.trim_start();
+    let first = head
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or_default();
+    if NOT_A_METHOD_HEAD.contains(&first) {
+        return false;
+    }
+    match crate::core::annotation::method_head_at(head, 0) {
+        Some((name, _)) => !BLOCK_HEAD_NAMES.contains(&name.as_str()),
+        None => false,
+    }
+}
+
+/// The first non-trivia byte at or after `from`: whitespace, line comments and
+/// block comments (Javadoc included) are skipped.
+///
+/// A statement range starts right after the previous delimiter, so it carries
+/// the comment block that documents the declaration it introduces. Skipping it
+/// is what keeps a Javadoc's own `(…)` and `{…}` out of the span calculation.
+fn skip_trivia(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        match bytes[index] {
+            byte if byte.is_ascii_whitespace() => index += 1,
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => index = skip_block_comment(bytes, index),
+            _ => break,
+        }
+    }
+    index
+}
+
+/// The span of the method whose declaration or body holds `caret`, or `None`
+/// when the caret is outside every method body.
+///
+/// The span ends at [`span_end`] — the same end the annotated statements use —
+/// so "the caret is inside this method" means one thing whether the method
+/// carries a `@Select` or builds a wrapper chain. It starts at the first
+/// character of the declaration's own line, because the reader puts the caret
+/// on the indentation of a signature as often as on its name; a caret in the
+/// Javadoc above the method is *not* inside it.
+///
+/// Nested blocks are not methods: `if` / `for` / lambda heads are filtered out,
+/// so a caret inside one still reports the method around it.
+pub fn method_span_at(java: &str, caret: usize) -> Option<(usize, usize)> {
+    let bytes = java.as_bytes();
+    let mut innermost: Option<(usize, usize)> = None;
+    for (start, end) in statements(java) {
+        // The statement ranges stop short of their delimiter: a `{` right after
+        // one is what opens the body that follows it.
+        if bytes.get(end) != Some(&b'{') {
+            continue;
+        }
+        let head_start = skip_trivia(java, start);
+        if head_start >= end || !is_method_head(&java[head_start..end]) {
+            continue;
+        }
+        let span_end = span_end(java, Some(head_start), head_start);
+        let span_start = java[..head_start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1)
+            .max(start);
+        if caret >= span_start && caret < span_end {
+            // Statement starts increase, so the last span that holds the caret
+            // is the innermost one.
+            innermost = Some((span_start, span_end));
+        }
+    }
+    innermost
+}
+
+/// The wrapper chain of the method that holds `caret`.
+///
+/// This is the route for a caret that is *in* a method but not on its chain:
+/// the signature line, the `return this.list(wrapper);` that consumes it. The
+/// chain is the one the method's own gutter icon renders — the method's single
+/// chain root, resolved by [`wrapper_chain_at`] at that root's offset — so the
+/// two routes cannot disagree about the statement.
+///
+/// A method with no chain, or with several (the text does not say which one is
+/// *the* statement), yields `None`: the caller then answers with the annotation
+/// model, which is the truth for a method that carries no SQL at all.
+pub fn method_chain_at(java: &str, caret: usize) -> Option<String> {
+    let (start, end) = method_span_at(java, caret)?;
+    let mut roots = wrapper_chain_starts(java)
+        .into_iter()
+        .filter(|root| *root >= start && *root < end);
+    let root = roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    wrapper_chain_at(java, root)
 }
 
 /// The wrapper constructions and factories a statement may hold. Longest-first
@@ -806,6 +941,70 @@ pub fn annotation_methods(statements: &[AnnotatedStatement]) -> Vec<String> {
         .collect()
 }
 
+/// Why a Java text holds no renderable statement annotation, said in the terms
+/// the reader can act on.
+///
+/// Two situations look identical to [`annotation_pick`]'s caller and are not:
+///
+/// - the annotation *is* there (`@Select(SQL_PROVIDER)`, `@Update(A_CONSTANT)`)
+///   and its value is not a string literal — [`KEY_ANNOTATION_NOT_FOUND`] says
+///   exactly that, and points at the line;
+/// - the text carries no statement annotation at all, which is the ordinary
+///   shape of a MyBatis-Plus service whose methods build a wrapper chain. The
+///   wrapper route runs first and only falls through when it found no chain for
+///   this position, so answering "no @Select with a string value" claims a
+///   fault in a file that never used annotations — on the demo's
+///   `UserServiceImpl` (20 methods, not one annotation) that was the whole
+///   message the preview showed. [`KEY_NO_SQL`] says what is actually true.
+///
+/// Which annotation counts as "there" depends on what was asked for: the named
+/// method's own, the one whose method span holds the caret, or — with neither —
+/// any in the text.
+fn no_annotated_statement(
+    java: &str,
+    method: Option<&str>,
+    caret: Option<usize>,
+    source: &str,
+) -> RenderOutput {
+    let bare = crate::core::annotation::parse_bare_annotations(java);
+    let wanted = method
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(method_name);
+    let hit = match (&wanted, caret) {
+        (Some(wanted), _) => bare
+            .iter()
+            .find(|annotation| annotation.method_name.as_deref() == Some(wanted.as_str())),
+        (None, Some(caret)) => bare.iter().find(|annotation| {
+            caret >= annotation.annotation_start
+                && caret < span_end(java, annotation.method_start, annotation.annotation_end)
+        }),
+        (None, None) => bare.first(),
+    };
+    if let Some(annotation) = hit {
+        return RenderOutput::unresolved(
+            KEY_ANNOTATION_NOT_FOUND,
+            format!(
+                "{source}: @{} at line {} has no string literal for its value (a provider class or a constant expression cannot be rendered)",
+                annotation.kind.annotation_name(),
+                annotation.line
+            ),
+        );
+    }
+    let detail = match (&wanted, caret) {
+        (Some(wanted), _) => format!(
+            "{source}: method `{wanted}` has neither a MyBatis-Plus wrapper chain nor a @Select / @Insert / @Update / @Delete annotation"
+        ),
+        (None, Some(_)) => format!(
+            "{source}: nothing to render at this position; no MyBatis-Plus wrapper chain and no @Select / @Insert / @Update / @Delete annotation"
+        ),
+        (None, None) => format!(
+            "{source}: no MyBatis-Plus wrapper chain and no @Select / @Insert / @Update / @Delete annotation"
+        ),
+    };
+    RenderOutput::unresolved(KEY_NO_SQL, detail)
+}
+
 /// Picks the one annotated statement to render.
 ///
 /// Order: the named method, else the statement whose method span holds the
@@ -819,10 +1018,7 @@ pub fn annotation_pick<'a>(
     source: &str,
 ) -> Result<&'a AnnotatedStatement, RenderOutput> {
     if statements.is_empty() {
-        return Err(RenderOutput::unresolved(
-            KEY_ANNOTATION_NOT_FOUND,
-            format!("{source}: no @Select / @Insert / @Update / @Delete with a string value"),
-        ));
+        return Err(no_annotated_statement(java, method, caret, source));
     }
     let available = annotation_methods(statements).join(", ");
     if let Some(raw) = method.map(str::trim).filter(|name| !name.is_empty()) {
@@ -880,17 +1076,27 @@ pub fn annotation_statements(java: &str) -> Vec<AnnotatedStatement> {
 /// End of the method a statement annotates: past its `{ … }` body, or past its
 /// `;` in an interface. Falls back to the annotation's end.
 fn method_end(text: &str, statement: &AnnotatedStatement) -> usize {
+    span_end(text, statement.method_start, statement.annotation_end)
+}
+
+/// End of the declaration that starts at `method_start` (or of the annotation
+/// itself when no method follows): past its `{ … }` body, or past its `;` in an
+/// interface.
+///
+/// Shared by the annotated statements and by the annotations this reader cannot
+/// render, so "the caret is inside this method" means the same span for both.
+fn span_end(text: &str, method_start: Option<usize>, annotation_end: usize) -> usize {
     let bytes = text.as_bytes();
-    let from = statement.method_start.unwrap_or(statement.annotation_end);
+    let from = method_start.unwrap_or(annotation_end);
     let Some(open) = text
         .get(from..)
         .and_then(|rest| rest.find('('))
         .map(|found| from + found)
     else {
-        return statement.annotation_end;
+        return annotation_end;
     };
     let Some(after_params) = skip_group(bytes, open, b'(', b')') else {
-        return statement.annotation_end;
+        return annotation_end;
     };
     // `throws A, B {` sits between the parameter list and the body.
     let mut index = after_params;
@@ -909,7 +1115,7 @@ fn method_end(text: &str, statement: &AnnotatedStatement) -> usize {
             _ => index += 1,
         }
     }
-    statement.annotation_end
+    annotation_end
 }
 
 /// One `[key]` note.
@@ -1161,10 +1367,107 @@ public interface UserMapper {
         assert_eq!(error.message_keys, [KEY_ANNOTATION_METHOD_AMBIGUOUS]);
     }
 
+    /// The demo project's shape: a service whose methods build wrapper chains
+    /// and whose file carries no statement annotation anywhere (not even in a
+    /// Javadoc that names `@Select`). "No @Select with a string value" was the
+    /// answer here, and it names a fault the file does not have.
+    const SERVICE_WITHOUT_ANNOTATIONS: &str = r#"
+public class UserServiceImpl extends ServiceImpl<UserMapper, User> {
+    /**
+     * 注解 SQL：@Select 纯文本（a Javadoc mention is not an annotation）
+     */
+    public List<User> listByLambdaQuery(User query) {
+        LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(User::getStatus, 1);
+        return this.list(queryWrapper);
+    }
+
+    public boolean updateWithVersion(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
     #[test]
-    fn a_text_without_annotations_says_so() {
+    fn a_text_without_annotations_reports_no_sql_at_all() {
+        // Nothing to render: no wrapper chain, no annotation.
+        let java = SERVICE_WITHOUT_ANNOTATIONS;
+        let error = annotation_pick(java, &[], Some("updateWithVersion"), None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+        // The method is named, and the reason is the absence of both sources —
+        // not a missing string value on an annotation this file never wrote.
+        // (The Javadoc mention of `@Select` above another method does not count
+        // as one: were it counted, the key would be `annotation.not_found`.)
+        let detail = &error.notes[0].detail;
+        assert!(
+            detail.contains("`updateWithVersion` has neither"),
+            "{detail}"
+        );
+        assert!(detail.contains("wrapper chain"), "{detail}");
+        assert!(!detail.contains("no string literal"), "{detail}");
+    }
+
+    #[test]
+    fn an_empty_text_without_annotations_reports_no_sql_at_all() {
         let error = annotation_pick("", &[], Some("find"), None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+    }
+
+    /// A provider annotation is the one case `annotation.not_found` describes:
+    /// the annotation is there, its value is not a string this reader can use.
+    const PROVIDER_MAPPER: &str = r#"
+public interface UserMapper {
+    @Select(SqlProvider.class)
+    User findById(Long id);
+
+    String notAStatement(Long id);
+}
+"#;
+
+    #[test]
+    fn a_provider_annotation_is_annotation_not_found_and_names_its_line() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        assert!(statements.is_empty(), "no string value to render");
+        let error = annotation_pick(PROVIDER_MAPPER, &statements, Some("findById"), None, "<t>")
+            .unwrap_err();
         assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+        assert!(
+            error.notes[0].detail.contains("@Select at line 3"),
+            "{}",
+            error.notes[0].detail
+        );
+    }
+
+    #[test]
+    fn another_methods_provider_annotation_does_not_blame_this_one() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        // `notAStatement` carries no annotation: the honest answer is that there
+        // is nothing to render, not that its `@Select` lacks a value.
+        let error = annotation_pick(
+            PROVIDER_MAPPER,
+            &statements,
+            Some("notAStatement"),
+            None,
+            "<t>",
+        )
+        .unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
+        // Without a method the whole text is the unit, and it does carry one.
+        let error = annotation_pick(PROVIDER_MAPPER, &statements, None, None, "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+    }
+
+    #[test]
+    fn the_caret_inside_an_annotated_method_blames_that_methods_annotation() {
+        let statements = annotation_statements(PROVIDER_MAPPER);
+        let inside = PROVIDER_MAPPER.find("findById").expect("method name");
+        let error =
+            annotation_pick(PROVIDER_MAPPER, &statements, None, Some(inside), "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_ANNOTATION_NOT_FOUND]);
+        let inside = PROVIDER_MAPPER.find("notAStatement").expect("method name");
+        let error =
+            annotation_pick(PROVIDER_MAPPER, &statements, None, Some(inside), "<t>").unwrap_err();
+        assert_eq!(error.message_keys, [KEY_NO_SQL]);
     }
 
     #[test]
@@ -1398,5 +1701,180 @@ public interface UserMapper {
         let caret = two.find("new QueryWrapper").unwrap() + 3;
         let chain = wrapper_chain_near(&two, Some(caret)).expect("the caret names one");
         assert!(chain.contains("new QueryWrapper<User>"), "{chain}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The method around the caret
+    // -----------------------------------------------------------------------
+
+    /// A service whose method is the demo's `listByLambdaQuery` in shape: a
+    /// four-call chain, a Javadoc with parentheses in it, and a `return` that
+    /// consumes the wrapper. The caret reaches it from three places that are
+    /// not on the chain itself.
+    const SERVICE_WITH_JAVADOC: &str = r#"package a;
+
+public class UserServiceImpl {
+    /**
+     * 用户表(User)条件查询：and(w -> w.xxx.or().xxx)
+     */
+    public List<User> listByLambdaQuery(User query) {
+        LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(User::getStatus, query.getStatus());
+        queryWrapper.orderByDesc(User::getId);
+        return this.list(queryWrapper);
+    }
+
+    public boolean updateWithVersion(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
+    fn chain_at_root() -> String {
+        let root = SERVICE_WITH_JAVADOC
+            .find("LambdaQueryWrapper<User>")
+            .expect("the declaration");
+        wrapper_chain_at(SERVICE_WITH_JAVADOC, root).expect("the gutter route renders it")
+    }
+
+    #[test]
+    fn a_caret_on_the_signature_finds_the_methods_chain() {
+        let at_signature = SERVICE_WITH_JAVADOC
+            .find("public List<User> listByLambdaQuery")
+            .expect("the signature");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, at_signature),
+            Some(chain_at_root())
+        );
+    }
+
+    #[test]
+    fn a_caret_on_the_consuming_return_finds_the_same_chain() {
+        let at_return = SERVICE_WITH_JAVADOC
+            .find("return this.list(queryWrapper);")
+            .expect("the consuming call");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, at_return),
+            Some(chain_at_root())
+        );
+        // The consuming call is not part of the chain: the wrapper's statement
+        // is the wrapper's, not the mapper's.
+        assert!(
+            !chain_at_root().contains("this.list"),
+            "{}",
+            chain_at_root()
+        );
+    }
+
+    #[test]
+    fn a_caret_on_the_indentation_of_the_signature_is_inside_the_method() {
+        // The reader puts the caret on the line, not on a token; the span has to
+        // start at the line, not at the first non-blank character.
+        let line_start = SERVICE_WITH_JAVADOC
+            .find("    public List<User> listByLambdaQuery")
+            .expect("the signature line");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, line_start),
+            Some(chain_at_root())
+        );
+    }
+
+    #[test]
+    fn a_caret_in_the_javadoc_above_a_method_is_not_inside_it() {
+        let at_doc = SERVICE_WITH_JAVADOC
+            .find("用户表(User)")
+            .expect("the javadoc");
+        assert_eq!(method_span_at(SERVICE_WITH_JAVADOC, at_doc), None);
+        assert_eq!(method_chain_at(SERVICE_WITH_JAVADOC, at_doc), None);
+    }
+
+    #[test]
+    fn a_method_with_no_chain_has_no_chain_to_fall_back_on() {
+        let at_method = SERVICE_WITH_JAVADOC
+            .find("public boolean updateWithVersion")
+            .expect("the second method");
+        assert!(method_span_at(SERVICE_WITH_JAVADOC, at_method).is_some());
+        assert_eq!(method_chain_at(SERVICE_WITH_JAVADOC, at_method), None);
+    }
+
+    #[test]
+    fn the_method_span_is_the_method_not_the_class_around_it() {
+        let at_signature = SERVICE_WITH_JAVADOC
+            .find("public List<User> listByLambdaQuery")
+            .expect("the signature");
+        let (start, end) = method_span_at(SERVICE_WITH_JAVADOC, at_signature).expect("the span");
+        let span = &SERVICE_WITH_JAVADOC[start..end];
+        // From the signature's own line (its indentation included) to the end of
+        // the method's closing brace — not to the end of the class.
+        assert!(
+            span.trim_start()
+                .starts_with("public List<User> listByLambdaQuery"),
+            "{span}"
+        );
+        assert!(
+            span.ends_with("return this.list(queryWrapper);\n    }"),
+            "{span}"
+        );
+        assert!(!span.contains("updateWithVersion"), "{span}");
+    }
+
+    #[test]
+    fn a_nested_block_is_not_a_method_and_does_not_hide_the_chain() {
+        // A chain declared before an `if` is still the method's chain when the
+        // caret sits inside that `if`: the block is not a method of its own.
+        let text = r#"class S {
+    void run(String name) {
+        LambdaQueryWrapper<User> w = new LambdaQueryWrapper<>();
+        if (name != null) {
+            w.eq(User::getName, name);
+        }
+    }
+}"#;
+        let at_block = text.find("w.eq(User::getName").expect("the call");
+        let root = text
+            .find("LambdaQueryWrapper<User>")
+            .expect("the declaration");
+        assert_eq!(
+            method_chain_at(text, at_block),
+            wrapper_chain_at(text, root)
+        );
+    }
+
+    #[test]
+    fn a_method_with_two_chains_does_not_pick_one() {
+        let text = r#"class S {
+    void run() {
+        LambdaQueryWrapper<User> a = new LambdaQueryWrapper<>();
+        a.eq(User::getId, 1);
+        QueryWrapper<User> b = new QueryWrapper<>();
+        b.eq("id", 2);
+    }
+}"#;
+        let at_signature = text.find("void run()").expect("the signature");
+        assert!(method_span_at(text, at_signature).is_some());
+        assert_eq!(method_chain_at(text, at_signature), None);
+    }
+
+    #[test]
+    fn a_head_that_only_has_parentheses_is_not_a_method() {
+        // `if` / `catch` / `synchronized (lock)` reach the name scan with a name
+        // of their own; a `synchronized void f()` does not.
+        assert!(method_span_at("class A { void f() {\n if (x) {\n y();\n }\n} }", 26).is_some());
+        assert!(
+            method_span_at(
+                "class A { void f() {\n synchronized (o) {\n y();\n }\n} }",
+                32
+            )
+            .is_some()
+        );
+        assert!(!is_method_head("if (x) "));
+        assert!(!is_method_head("catch (IOException e) "));
+        assert!(!is_method_head("synchronized (lock) "));
+        assert!(!is_method_head("new Thread() "));
+        assert!(!is_method_head("return new Foo() "));
+        assert!(is_method_head("public void f() "));
+        assert!(is_method_head("synchronized void f() "));
+        assert!(is_method_head("@Override\npublic List<User> f() "));
+        assert!(is_method_head("static void main(String[] args) "));
     }
 }

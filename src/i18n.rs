@@ -1600,10 +1600,19 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "No Java class of that name is in the project index",
         "项目索引里没有找到该名称的 Java 类",
     ),
+    // A statement annotation is there but unreadable, or there is no source in
+    // this text at all. The two used to share `annotation.not_found`, which told
+    // every MyBatis-Plus service (no annotation anywhere in the file) that its
+    // `@Select` lacked a string value — a fault it does not have.
     (
         "annotation.not_found",
-        "No @Select / @Insert / @Update / @Delete with a string value",
-        "没有找到带字符串值的 @Select / @Insert / @Update / @Delete",
+        "This statement annotation has no string literal for its value",
+        "这条语句注解没有字符串字面量值（Provider 类或常量表达式无法还原）",
+    ),
+    (
+        "preview.no_sql",
+        "No previewable SQL here: neither a MyBatis-Plus wrapper chain nor a @Select / @Insert / @Update / @Delete annotation",
+        "这里没有可预览的 SQL：既没有 MyBatis-Plus 的 Wrapper 链，也没有 @Select / @Insert / @Update / @Delete 注解",
     ),
     (
         "annotation.method.not_found",

@@ -189,14 +189,14 @@ body.pv-root { margin: 0; }
   display: flex; align-items: center; gap: 2px; flex-wrap: nowrap;
   justify-content: flex-end; flex: 0 0 auto;
 }
-/* The display switches are icon buttons: the label is the tooltip and the
-   accessible name, never a caption that eats the row (the reference's
-   ActionToolbar in icon mode, as the input half already does). */
+/* The display switches (压缩/多行, 格式化, 关键字换行, 竖向排列) draw their label
+   too: the reference's toolbar is text buttons, and a row of bare glyphs made
+   the reader hover each one to find out what it does. They keep the glyph as the
+   extra cue and the row's own padding, so the labels line up with the actions
+   beside them. `pv-wrap-bar` folds/wraps the row instead of cropping a caption. */
 .pv-root .pv-toolbar .btn.pv-btn-icon {
-  padding: 1px 3px; min-width: 22px; min-height: 22px;
-  justify-content: center;
+  padding: 1px 6px; min-height: 22px;
 }
-.pv-root .pv-toolbar .btn.pv-btn-icon [data-btnlabel] { display: none; }
 /* The switch group | action group split: a 1 px rule, as the reference's
    toolbar separators. */
 .pv-root .pv-toolbar-group {
@@ -459,6 +459,9 @@ body.pv-root { margin: 0; }
   display: flex; align-items: center; gap: 6px; margin-left: auto;
 }
 .pv-root .pv-dialog-actions[hidden] { display: none; }
-/* The input toolbar is icon-only (the reference's ActionToolbar icon mode):
-   the label is the tooltip, not a caption beside the glyph. */
-.pv-root .pv-input-toolbar .btn [data-btnlabel] { display: none; }
+/* The input toolbar draws its five actions as text buttons (解析预览 / 格式化 /
+   从文件加载… / 清空 / 在弹框中打开), as the reference does. The glyph stays as
+   the extra cue; `flex-wrap` above keeps the row from cropping a label when the
+   panel is narrow. This rule has to come after the `.btn [data-btnlabel]`
+   default, which hides every label it is not told to show. */
+.pv-root .pv-input-toolbar .btn [data-btnlabel] { display: inline; }

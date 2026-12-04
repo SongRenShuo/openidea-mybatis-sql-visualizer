@@ -60,6 +60,17 @@ impl AnnotationKind {
             _ => None,
         }
     }
+
+    /// The annotation's simple name, capitalised as the source writes it
+    /// (`Select`, not `select`), for a message that points the reader at it.
+    pub fn annotation_name(self) -> &'static str {
+        match self {
+            Self::Select => "Select",
+            Self::Insert => "Insert",
+            Self::Update => "Update",
+            Self::Delete => "Delete",
+        }
+    }
 }
 
 /// One statement found in Java source text.
@@ -141,6 +152,87 @@ pub fn parse_annotations(java_text: &str) -> Vec<AnnotatedStatement> {
         i = annotation_end;
     }
     fill_lines(java_text, &mut out);
+    out
+}
+
+/// A statement annotation that is there, but whose value this reader cannot
+/// turn into SQL — `@Select(SQL_PROVIDER)`, `@Update(SOME_CONSTANT)`.
+///
+/// [`parse_annotations`] drops these (there is no SQL to return), which makes
+/// "the file has no annotated statement" ambiguous: it is true both for a class
+/// that carries no annotation at all and for one whose annotation holds a
+/// provider class. The two deserve different answers — the first has nothing to
+/// preview, the second has SQL this text-level reader will not guess — so the
+/// dropped ones are reported here instead of vanishing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BareStatementAnnotation {
+    pub kind: AnnotationKind,
+    /// Byte offset of the `@`.
+    pub annotation_start: usize,
+    /// Byte offset just past the annotation's closing `)`, or past the name when
+    /// the parentheses do not balance.
+    pub annotation_end: usize,
+    /// The method the annotation decorates, when one follows it.
+    pub method_name: Option<String>,
+    /// Byte offset of that method's name.
+    pub method_start: Option<usize>,
+    /// 1-based line of the annotation.
+    pub line: usize,
+}
+
+/// Every `@Select` / `@Insert` / `@Update` / `@Delete` with an argument list
+/// whose value is not a string (or string-array) literal.
+///
+/// Same scan as [`parse_annotations`], so the two never disagree about what an
+/// annotation is: a name inside a comment or a longer identifier is not one, and
+/// an annotation without `(` is not one either.
+pub fn parse_bare_annotations(java_text: &str) -> Vec<BareStatementAnnotation> {
+    let bytes = java_text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'@' {
+            i += 1;
+            continue;
+        }
+        if i > 0 && is_identifier_byte(bytes[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let Some((kind, name_end)) = annotation_name(java_text, i + 1) else {
+            i += 1;
+            continue;
+        };
+        let Some(pos) = skip_whitespace(java_text, name_end) else {
+            i += 1;
+            continue;
+        };
+        if pos >= bytes.len() || bytes[pos] != b'(' {
+            i += 1;
+            continue;
+        }
+        // The value is what decides: a literal one is a statement
+        // (`parse_annotations` has it), anything else is this struct's subject.
+        let rendered = parse_annotation_value(java_text, pos + 1)
+            .and_then(|(sql, after_args)| Some((sql, skip_whitespace(java_text, after_args)?)))
+            .filter(|(_, after_args)| bytes.get(*after_args) == Some(&b')'));
+        let end = skip_balanced(java_text, pos).unwrap_or(pos + 1);
+        if let Some((_, after_args)) = rendered {
+            // A statement: `parse_annotations` owns it.
+            i = after_args + 1;
+            continue;
+        }
+        let (method_name, method_start) = find_method_after(java_text, end);
+        out.push(BareStatementAnnotation {
+            kind,
+            annotation_start: i,
+            annotation_end: end,
+            method_name,
+            method_start,
+            line: line_of(java_text, i),
+        });
+        i = end;
+    }
     out
 }
 
@@ -318,6 +410,23 @@ fn parse_string_literal(text: &str, mut pos: usize) -> Option<(String, usize)> {
         pos += ch.len_utf8();
     }
     None
+}
+
+/// The method a declaration head declares: its name and the offset of the `(`
+/// that opens its parameter list.
+///
+/// This is [`find_method_after`] exposed without an annotation in front of it.
+/// The wrapper lane asks the same question — "which method does this statement
+/// declare?" — about a head that carries no annotation, and both lanes have to
+/// answer it the same way for "the caret is inside this method" to mean one
+/// thing across the reader.
+///
+/// The answer is textual: `if (cond) {` yields `if`, because this scan only
+/// knows identifiers and parentheses. Callers that need a *method* filter the
+/// block heads themselves.
+pub fn method_head_at(text: &str, from: usize) -> Option<(String, usize)> {
+    let (name, start) = find_method_after(text, from);
+    Some((name?, start?))
 }
 
 /// Skips annotations and modifiers after an annotation, then reports the method
