@@ -412,6 +412,23 @@ fn parse_string_literal(text: &str, mut pos: usize) -> Option<(String, usize)> {
     None
 }
 
+/// The method a declaration head declares: its name and the offset of the `(`
+/// that opens its parameter list.
+///
+/// This is [`find_method_after`] exposed without an annotation in front of it.
+/// The wrapper lane asks the same question — "which method does this statement
+/// declare?" — about a head that carries no annotation, and both lanes have to
+/// answer it the same way for "the caret is inside this method" to mean one
+/// thing across the reader.
+///
+/// The answer is textual: `if (cond) {` yields `if`, because this scan only
+/// knows identifiers and parentheses. Callers that need a *method* filter the
+/// block heads themselves.
+pub fn method_head_at(text: &str, from: usize) -> Option<(String, usize)> {
+    let (name, start) = find_method_after(text, from);
+    Some((name?, start?))
+}
+
 /// Skips annotations and modifiers after an annotation, then reports the method
 /// name and its offset. Stops at `;` / `{` / `}` without a parameter list.
 fn find_method_after(text: &str, from: usize) -> (Option<String>, Option<usize>) {

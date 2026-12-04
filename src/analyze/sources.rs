@@ -442,6 +442,131 @@ pub fn wrapper_chain_near(java: &str, caret: Option<usize>) -> Option<String> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The method around the caret
+// ---------------------------------------------------------------------------
+
+/// Heads that are not a method declaration however much they look like one: an
+/// anonymous class (`new Thread() {`) and a statement that opens a body inside
+/// another expression (`return new Foo() {`). A record's header reaches the
+/// name scan as the record's name, which is why it is listed too.
+const NOT_A_METHOD_HEAD: [&str; 3] = ["new", "return", "record"];
+
+/// Names the declaration scan reports for a block that merely has parentheses.
+/// `if (cond) {` yields the name `if` and `synchronized (lock) {` yields
+/// `synchronized`, while a `synchronized void f() {` yields `f` — so the name
+/// is only decisive when it is one of these.
+const BLOCK_HEAD_NAMES: [&str; 6] = ["if", "for", "while", "switch", "catch", "synchronized"];
+
+/// Whether a statement (the text between two `;` / `{` / `}` delimiters) opens
+/// a method body.
+///
+/// The name comes from [`crate::core::annotation::method_head_at`] — the same
+/// scan that gives the annotated statements their `method_start` — so the two
+/// lanes cannot disagree about what a method head is. What that scan cannot see
+/// is the difference between a declaration and a block that merely has
+/// parentheses, so those heads are filtered by name here.
+fn is_method_head(head: &str) -> bool {
+    let head = head.trim_start();
+    let first = head
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or_default();
+    if NOT_A_METHOD_HEAD.contains(&first) {
+        return false;
+    }
+    match crate::core::annotation::method_head_at(head, 0) {
+        Some((name, _)) => !BLOCK_HEAD_NAMES.contains(&name.as_str()),
+        None => false,
+    }
+}
+
+/// The first non-trivia byte at or after `from`: whitespace, line comments and
+/// block comments (Javadoc included) are skipped.
+///
+/// A statement range starts right after the previous delimiter, so it carries
+/// the comment block that documents the declaration it introduces. Skipping it
+/// is what keeps a Javadoc's own `(…)` and `{…}` out of the span calculation.
+fn skip_trivia(text: &str, from: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = from;
+    while index < bytes.len() {
+        match bytes[index] {
+            byte if byte.is_ascii_whitespace() => index += 1,
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => index = skip_block_comment(bytes, index),
+            _ => break,
+        }
+    }
+    index
+}
+
+/// The span of the method whose declaration or body holds `caret`, or `None`
+/// when the caret is outside every method body.
+///
+/// The span ends at [`span_end`] — the same end the annotated statements use —
+/// so "the caret is inside this method" means one thing whether the method
+/// carries a `@Select` or builds a wrapper chain. It starts at the first
+/// character of the declaration's own line, because the reader puts the caret
+/// on the indentation of a signature as often as on its name; a caret in the
+/// Javadoc above the method is *not* inside it.
+///
+/// Nested blocks are not methods: `if` / `for` / lambda heads are filtered out,
+/// so a caret inside one still reports the method around it.
+pub fn method_span_at(java: &str, caret: usize) -> Option<(usize, usize)> {
+    let bytes = java.as_bytes();
+    let mut innermost: Option<(usize, usize)> = None;
+    for (start, end) in statements(java) {
+        // The statement ranges stop short of their delimiter: a `{` right after
+        // one is what opens the body that follows it.
+        if bytes.get(end) != Some(&b'{') {
+            continue;
+        }
+        let head_start = skip_trivia(java, start);
+        if head_start >= end || !is_method_head(&java[head_start..end]) {
+            continue;
+        }
+        let span_end = span_end(java, Some(head_start), head_start);
+        let span_start = java[..head_start]
+            .rfind('\n')
+            .map_or(0, |newline| newline + 1)
+            .max(start);
+        if caret >= span_start && caret < span_end {
+            // Statement starts increase, so the last span that holds the caret
+            // is the innermost one.
+            innermost = Some((span_start, span_end));
+        }
+    }
+    innermost
+}
+
+/// The wrapper chain of the method that holds `caret`.
+///
+/// This is the route for a caret that is *in* a method but not on its chain:
+/// the signature line, the `return this.list(wrapper);` that consumes it. The
+/// chain is the one the method's own gutter icon renders — the method's single
+/// chain root, resolved by [`wrapper_chain_at`] at that root's offset — so the
+/// two routes cannot disagree about the statement.
+///
+/// A method with no chain, or with several (the text does not say which one is
+/// *the* statement), yields `None`: the caller then answers with the annotation
+/// model, which is the truth for a method that carries no SQL at all.
+pub fn method_chain_at(java: &str, caret: usize) -> Option<String> {
+    let (start, end) = method_span_at(java, caret)?;
+    let mut roots = wrapper_chain_starts(java)
+        .into_iter()
+        .filter(|root| *root >= start && *root < end);
+    let root = roots.next()?;
+    if roots.next().is_some() {
+        return None;
+    }
+    wrapper_chain_at(java, root)
+}
+
 /// The wrapper constructions and factories a statement may hold. Longest-first
 /// inside a family so `new LambdaQueryWrapper` is not cut down to a prefix.
 const CHAIN_TOKENS: [&str; 8] = [
@@ -1576,5 +1701,180 @@ public interface UserMapper {
         let caret = two.find("new QueryWrapper").unwrap() + 3;
         let chain = wrapper_chain_near(&two, Some(caret)).expect("the caret names one");
         assert!(chain.contains("new QueryWrapper<User>"), "{chain}");
+    }
+
+    // -----------------------------------------------------------------------
+    // The method around the caret
+    // -----------------------------------------------------------------------
+
+    /// A service whose method is the demo's `listByLambdaQuery` in shape: a
+    /// four-call chain, a Javadoc with parentheses in it, and a `return` that
+    /// consumes the wrapper. The caret reaches it from three places that are
+    /// not on the chain itself.
+    const SERVICE_WITH_JAVADOC: &str = r#"package a;
+
+public class UserServiceImpl {
+    /**
+     * 用户表(User)条件查询：and(w -> w.xxx.or().xxx)
+     */
+    public List<User> listByLambdaQuery(User query) {
+        LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(User::getStatus, query.getStatus());
+        queryWrapper.orderByDesc(User::getId);
+        return this.list(queryWrapper);
+    }
+
+    public boolean updateWithVersion(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
+    fn chain_at_root() -> String {
+        let root = SERVICE_WITH_JAVADOC
+            .find("LambdaQueryWrapper<User>")
+            .expect("the declaration");
+        wrapper_chain_at(SERVICE_WITH_JAVADOC, root).expect("the gutter route renders it")
+    }
+
+    #[test]
+    fn a_caret_on_the_signature_finds_the_methods_chain() {
+        let at_signature = SERVICE_WITH_JAVADOC
+            .find("public List<User> listByLambdaQuery")
+            .expect("the signature");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, at_signature),
+            Some(chain_at_root())
+        );
+    }
+
+    #[test]
+    fn a_caret_on_the_consuming_return_finds_the_same_chain() {
+        let at_return = SERVICE_WITH_JAVADOC
+            .find("return this.list(queryWrapper);")
+            .expect("the consuming call");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, at_return),
+            Some(chain_at_root())
+        );
+        // The consuming call is not part of the chain: the wrapper's statement
+        // is the wrapper's, not the mapper's.
+        assert!(
+            !chain_at_root().contains("this.list"),
+            "{}",
+            chain_at_root()
+        );
+    }
+
+    #[test]
+    fn a_caret_on_the_indentation_of_the_signature_is_inside_the_method() {
+        // The reader puts the caret on the line, not on a token; the span has to
+        // start at the line, not at the first non-blank character.
+        let line_start = SERVICE_WITH_JAVADOC
+            .find("    public List<User> listByLambdaQuery")
+            .expect("the signature line");
+        assert_eq!(
+            method_chain_at(SERVICE_WITH_JAVADOC, line_start),
+            Some(chain_at_root())
+        );
+    }
+
+    #[test]
+    fn a_caret_in_the_javadoc_above_a_method_is_not_inside_it() {
+        let at_doc = SERVICE_WITH_JAVADOC
+            .find("用户表(User)")
+            .expect("the javadoc");
+        assert_eq!(method_span_at(SERVICE_WITH_JAVADOC, at_doc), None);
+        assert_eq!(method_chain_at(SERVICE_WITH_JAVADOC, at_doc), None);
+    }
+
+    #[test]
+    fn a_method_with_no_chain_has_no_chain_to_fall_back_on() {
+        let at_method = SERVICE_WITH_JAVADOC
+            .find("public boolean updateWithVersion")
+            .expect("the second method");
+        assert!(method_span_at(SERVICE_WITH_JAVADOC, at_method).is_some());
+        assert_eq!(method_chain_at(SERVICE_WITH_JAVADOC, at_method), None);
+    }
+
+    #[test]
+    fn the_method_span_is_the_method_not_the_class_around_it() {
+        let at_signature = SERVICE_WITH_JAVADOC
+            .find("public List<User> listByLambdaQuery")
+            .expect("the signature");
+        let (start, end) = method_span_at(SERVICE_WITH_JAVADOC, at_signature).expect("the span");
+        let span = &SERVICE_WITH_JAVADOC[start..end];
+        // From the signature's own line (its indentation included) to the end of
+        // the method's closing brace — not to the end of the class.
+        assert!(
+            span.trim_start()
+                .starts_with("public List<User> listByLambdaQuery"),
+            "{span}"
+        );
+        assert!(
+            span.ends_with("return this.list(queryWrapper);\n    }"),
+            "{span}"
+        );
+        assert!(!span.contains("updateWithVersion"), "{span}");
+    }
+
+    #[test]
+    fn a_nested_block_is_not_a_method_and_does_not_hide_the_chain() {
+        // A chain declared before an `if` is still the method's chain when the
+        // caret sits inside that `if`: the block is not a method of its own.
+        let text = r#"class S {
+    void run(String name) {
+        LambdaQueryWrapper<User> w = new LambdaQueryWrapper<>();
+        if (name != null) {
+            w.eq(User::getName, name);
+        }
+    }
+}"#;
+        let at_block = text.find("w.eq(User::getName").expect("the call");
+        let root = text
+            .find("LambdaQueryWrapper<User>")
+            .expect("the declaration");
+        assert_eq!(
+            method_chain_at(text, at_block),
+            wrapper_chain_at(text, root)
+        );
+    }
+
+    #[test]
+    fn a_method_with_two_chains_does_not_pick_one() {
+        let text = r#"class S {
+    void run() {
+        LambdaQueryWrapper<User> a = new LambdaQueryWrapper<>();
+        a.eq(User::getId, 1);
+        QueryWrapper<User> b = new QueryWrapper<>();
+        b.eq("id", 2);
+    }
+}"#;
+        let at_signature = text.find("void run()").expect("the signature");
+        assert!(method_span_at(text, at_signature).is_some());
+        assert_eq!(method_chain_at(text, at_signature), None);
+    }
+
+    #[test]
+    fn a_head_that_only_has_parentheses_is_not_a_method() {
+        // `if` / `catch` / `synchronized (lock)` reach the name scan with a name
+        // of their own; a `synchronized void f()` does not.
+        assert!(method_span_at("class A { void f() {\n if (x) {\n y();\n }\n} }", 26).is_some());
+        assert!(
+            method_span_at(
+                "class A { void f() {\n synchronized (o) {\n y();\n }\n} }",
+                32
+            )
+            .is_some()
+        );
+        assert!(!is_method_head("if (x) "));
+        assert!(!is_method_head("catch (IOException e) "));
+        assert!(!is_method_head("synchronized (lock) "));
+        assert!(!is_method_head("new Thread() "));
+        assert!(!is_method_head("return new Foo() "));
+        assert!(is_method_head("public void f() "));
+        assert!(is_method_head("synchronized void f() "));
+        assert!(is_method_head("@Override\npublic List<User> f() "));
+        assert!(is_method_head("static void main(String[] args) "));
     }
 }

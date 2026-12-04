@@ -408,11 +408,21 @@ fn split_offset_arg(arg: &str) -> Option<(String, usize)> {
 
 /// The input a Java document at a byte offset resolves to.
 ///
-/// An offset inside an annotated statement's method span is that statement
-/// (whatever cursor position the icon was drawn from); otherwise it is the
-/// wrapper chain containing it. A offset that names neither is reported as "no
-/// input at this position" instead of falling back to the whole file — the
-/// gutter only ever points at something it found.
+/// Three routes, narrowest first:
+///
+/// 1. an offset inside an annotated statement's method span is that statement,
+///    whatever cursor position the icon was drawn from;
+/// 2. an offset on a wrapper chain (or on a statement that continues one) is
+///    that chain;
+/// 3. an offset that is merely *inside a method* — the signature line, the
+///    `return this.list(wrapper);` that consumes the chain — is the method's
+///    own chain, the same text the method's gutter icon renders. Without this
+///    step a caret in `listByLambdaQuery` answered "neither a wrapper chain nor
+///    an annotation" about a method that has a four-call chain in it.
+///
+/// An offset that names none of the three is reported as "no input at this
+/// position" instead of falling back to the whole file — the gutter only ever
+/// points at something it found.
 fn java_at(ctx: &Invocation, path: &str, java: String, offset: usize) -> Input {
     if let Some(statement) = sources::annotation_at(&java, offset) {
         return Input::Annotation {
@@ -422,18 +432,21 @@ fn java_at(ctx: &Invocation, path: &str, java: String, offset: usize) -> Input {
             caret: Some(offset),
         };
     }
-    match sources::wrapper_chain_at(&java, offset) {
-        Some(chain) => wrapper_input(ctx, &chain, Some(path.to_string())),
-        // The icon was drawn from a scan of the same text, so this only happens
-        // when the file changed between the draw and the click. Rendering the
-        // whole file as a chain would be the wrong statement; the annotation
-        // model reports "no annotated statement" for it, which is the truth.
-        None => Input::Annotation {
-            path: path.to_string(),
-            java,
-            method: None,
-            caret: Some(offset),
-        },
+    if let Some(chain) = sources::wrapper_chain_at(&java, offset) {
+        return wrapper_input(ctx, &chain, Some(path.to_string()));
+    }
+    if let Some(chain) = sources::method_chain_at(&java, offset) {
+        return wrapper_input(ctx, &chain, Some(path.to_string()));
+    }
+    // The icon was drawn from a scan of the same text, so this only happens
+    // when the file changed between the draw and the click. Rendering the whole
+    // file as a chain would be the wrong statement; the annotation model
+    // reports "no annotated statement" for it, which is the truth.
+    Input::Annotation {
+        path: path.to_string(),
+        java,
+        method: None,
+        caret: Some(offset),
     }
 }
 
@@ -2522,5 +2535,319 @@ public class User {
             assert!(reason.contains("annotation.not_found"), "{reason}");
             assert!(!reason.contains("preview.no_sql"), "{reason}");
         });
+    }
+
+    // A caret *in* the method, not on its chain ---------------------------
+
+    /// The 真机 method, kept in its shape: `listByLambdaQuery` builds a
+    /// four-call `LambdaQueryWrapper` chain and consumes it in a `return`, and
+    /// nothing in the file carries a statement annotation. The report that
+    /// opened this lane had the caret *in this method* and got "neither a
+    /// wrapper chain nor a @Select" back, about a method with the chain in it.
+    const DEMO_METHOD_SERVICE: &str = r#"package a;
+
+import b.entity.User;
+
+public class UserServiceImpl {
+    public List<User> listByLambdaQuery(User query) {
+        LambdaQueryWrapper<User> queryWrapper = new LambdaQueryWrapper<>();
+        queryWrapper.eq(StringUtils.hasText(query.getUsername()), User::getUsername, query.getUsername());
+        queryWrapper.eq(query.getStatus() != null, User::getStatus, query.getStatus());
+        queryWrapper.ge(query.getAge() != null, User::getAge, query.getAge());
+        queryWrapper.orderByDesc(User::getId);
+        return this.list(queryWrapper);
+    }
+
+    public boolean touch(User user) {
+        return this.updateById(user);
+    }
+}
+"#;
+
+    const DEMO_METHOD_ENTITY: &str = r#"package b.entity;
+
+@TableName("user")
+public class User {
+    @TableId("id")
+    private Long id;
+
+    @TableField("username")
+    private String username;
+
+    @TableField("status")
+    private String status;
+
+    @TableField("age")
+    private Integer age;
+}
+"#;
+
+    const DEMO_METHOD_PATH: &str = "/project/a/UserServiceImpl.java";
+
+    fn demo_method_host() -> MockHost {
+        let host = MockHost::install();
+        host.add_file(DEMO_METHOD_PATH, DEMO_METHOD_SERVICE);
+        host.add_file("/project/b/entity/User.java", DEMO_METHOD_ENTITY);
+        host.set_symbols(
+            "/project",
+            vec![symbol_of("User", "/project/b/entity/User.java")],
+        );
+        host
+    }
+
+    /// One preview of `path@offset`, in a mock host of its own.
+    ///
+    /// `preview_state` reads the view messages the command sent, and the harness
+    /// asserts there is exactly one — so every render in a test needs a fresh
+    /// host rather than a second `run` on the same one.
+    fn demo_model_at(offset: usize) -> Value {
+        let host = demo_method_host();
+        run(
+            &host.invocation(),
+            Some(&format!("{DEMO_METHOD_PATH}@{offset}")),
+        )
+        .unwrap();
+        model_of(&preview_state(&host))
+    }
+
+    /// The three carets the report used — the signature line, a chaining line,
+    /// and the `return` that consumes the wrapper — all render the statement the
+    /// gutter icon on the chain's declaration renders, byte for byte.
+    #[test]
+    fn commands_preview_sql_a_caret_anywhere_in_the_method_renders_its_chain() {
+        with_model_restore(|| {
+            let gutter = demo_model_at(
+                DEMO_METHOD_SERVICE
+                    .find("LambdaQueryWrapper<User>")
+                    .expect("the chain root"),
+            );
+            assert_eq!(gutter["kind"], "wrapper", "{gutter}");
+            let sql = gutter["sql"].as_str().unwrap_or_default().to_string();
+            assert!(sql.contains("FROM `user`"), "{gutter}");
+            assert!(
+                gutter["params"]
+                    .as_array()
+                    .is_some_and(|rows| rows.len() == 3),
+                "{gutter}"
+            );
+
+            let carets = [
+                ("the signature line", "public List<User> listByLambdaQuery"),
+                ("a chaining line", "queryWrapper.orderByDesc"),
+                ("the consuming return", "return this.list(queryWrapper);"),
+            ];
+            for (where_, needle) in carets {
+                let offset = DEMO_METHOD_SERVICE.find(needle).expect(needle);
+                let model = demo_model_at(offset);
+                assert_eq!(model["kind"], "wrapper", "{where_}: {model}");
+                // Byte for byte the gutter's statement: the two routes resolve
+                // the same chain, they do not render it twice.
+                assert_eq!(
+                    model["sql"].as_str().unwrap_or_default(),
+                    sql,
+                    "{where_}: {model}"
+                );
+                assert_eq!(model["table"], gutter["table"], "{where_}: {model}");
+                assert_eq!(model["params"], gutter["params"], "{where_}: {model}");
+            }
+        });
+    }
+
+    /// The line's indentation is inside the method too: the reader parks the
+    /// caret on the line, not on a token.
+    #[test]
+    fn commands_preview_sql_a_caret_on_the_indentation_of_the_signature_renders_it() {
+        with_model_restore(|| {
+            let offset = DEMO_METHOD_SERVICE
+                .find("    public List<User> listByLambdaQuery")
+                .expect("the signature line");
+            let model = demo_model_at(offset);
+            assert_eq!(model["kind"], "wrapper", "{model}");
+            assert!(
+                model["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("FROM `user`")),
+                "{model}"
+            );
+        });
+    }
+
+    /// A method with no chain in it keeps answering "no SQL here": the fallback
+    /// looks inside *this* method, not at the class around it.
+    #[test]
+    fn commands_preview_sql_a_method_without_a_chain_still_says_no_sql() {
+        with_model_restore(|| {
+            let offset = DEMO_METHOD_SERVICE
+                .find("public boolean touch")
+                .expect("the second method");
+            let model = demo_model_at(offset);
+            assert_eq!(model["confidence"], "unresolved", "{model}");
+            let reason = model["reason"].as_str().unwrap_or("");
+            assert!(reason.contains("preview.no_sql"), "{reason}");
+            assert!(!reason.contains("annotation.not_found"), "{reason}");
+        });
+    }
+
+    // The 真机 file itself --------------------------------------------------
+
+    /// The demo project on this machine, when it is there.
+    ///
+    /// ```text
+    /// MPSV_DEMO_ROOT=F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer-demo \
+    ///     cargo test --lib commands::preview_sql -- --ignored --nocapture
+    /// ```
+    ///
+    /// Ignored by default: the fixture lives outside this repository, so a plain
+    /// `cargo test` must not depend on it. When it *is* asked for, a missing file
+    /// fails the test rather than skipping it — a fixture that silently vanished
+    /// would leave a green test that proves nothing.
+    #[test]
+    #[ignore = "reads the demo project outside this repository: set MPSV_DEMO_ROOT"]
+    fn commands_preview_sql_the_real_demo_service_from_a_caret_in_each_method() {
+        with_model_restore(|| {
+            let root = std::env::var("MPSV_DEMO_ROOT")
+                .expect("set MPSV_DEMO_ROOT to the demo repository root");
+            let root = std::path::PathBuf::from(root);
+            let service = read_demo_file(&root, DEMO_SERVICE_REL);
+            let entity = read_demo_file(&root, DEMO_ENTITY_REL);
+
+            // 1. The three carets the report used, against the gutter's own.
+            let signature = service
+                .find("public List<User> listByLambdaQuery")
+                .expect("listByLambdaQuery in the demo service");
+            let (span_start, span_end) =
+                sources::method_span_at(&service, signature).expect("the method's span");
+            let gutter_offset = service[span_start..span_end]
+                .find("LambdaQueryWrapper<User>")
+                .map(|at| span_start + at)
+                .expect("the method's chain root");
+            let gutter = real_model(&service, &entity, gutter_offset);
+            assert_eq!(gutter["kind"], "wrapper", "{gutter}");
+            let sql = gutter["sql"].as_str().unwrap_or_default().to_string();
+            assert!(sql.contains("FROM `user`"), "{gutter}");
+            println!("\ngutter route (chain root) => {}", sql.replace('\n', " "));
+
+            for (where_, needle) in [
+                ("signature line", "public List<User> listByLambdaQuery"),
+                ("chaining line", "queryWrapper.eq(query.getStatus()"),
+                ("consuming return", "return this.list(queryWrapper);"),
+            ] {
+                let offset = service.find(needle).expect(needle);
+                let model = real_model(&service, &entity, offset);
+                assert_eq!(model["kind"], "wrapper", "{where_}: {model}");
+                // Byte for byte the gutter's statement: the two routes resolve
+                // one chain, they do not render it twice.
+                assert_eq!(
+                    model["sql"].as_str().unwrap_or_default(),
+                    sql,
+                    "{where_}: {model}"
+                );
+                assert_eq!(model["table"], gutter["table"], "{where_}: {model}");
+                assert_eq!(model["params"], gutter["params"], "{where_}: {model}");
+                println!("{where_:<18} => identical to the gutter route");
+            }
+
+            // 2. Every method of the file, caret on its signature line.
+            println!("\n{:<30} {:<11} detail", "method", "result");
+            let mut rows = Vec::new();
+            for (name, offset) in method_lines(&service) {
+                let model = real_model(&service, &entity, offset);
+                let kind = model["kind"].as_str().unwrap_or("").to_string();
+                let rendered = model["confidence"] != "unresolved" && !kind.is_empty();
+                let detail = if rendered {
+                    model["sql"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    model["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .replace('\n', " ")
+                };
+                // What the method route resolved, so a failure can be read as
+                // "no chain here" or "a chain this reader cannot render".
+                let chain = sources::method_chain_at(&service, offset)
+                    .map(|chain| chain.lines().next().unwrap_or_default().to_string())
+                    .unwrap_or_else(|| "<no chain in the method>".to_string());
+                let result = if rendered {
+                    kind.as_str()
+                } else {
+                    "unresolved"
+                };
+                println!(
+                    "{name:<30} {result:<11} {detail}\n{:<30} {:<11} {chain}",
+                    "", ""
+                );
+                rows.push((name, rendered));
+            }
+            let rendered = rows.iter().filter(|(_, ok)| *ok).count();
+            println!(
+                "\n{rendered} of {} methods render from a caret inside them",
+                rows.len()
+            );
+        });
+    }
+
+    const DEMO_SERVICE_REL: &str =
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/UserServiceImpl.java";
+    const DEMO_ENTITY_REL: &str =
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/entity/User.java";
+
+    fn read_demo_file(root: &std::path::Path, relative: &str) -> String {
+        let path = root.join(relative);
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path:?}: {error}"))
+    }
+
+    /// One preview of the demo file at `offset`, in a mock host of its own.
+    fn real_model(service: &str, entity: &str, offset: usize) -> Value {
+        let host = MockHost::install();
+        host.add_file("/project/demo/UserServiceImpl.java", service);
+        host.add_file("/project/demo/entity/User.java", entity);
+        host.set_symbols(
+            "/project",
+            vec![symbol_of("User", "/project/demo/entity/User.java")],
+        );
+        run(
+            &host.invocation(),
+            Some(&format!("/project/demo/UserServiceImpl.java@{offset}")),
+        )
+        .unwrap();
+        model_of(&preview_state(&host))
+    }
+
+    /// Every method of a Java text, as `(name, byte offset of its line)`.
+    ///
+    /// A signature here is a line that opens a body and starts with an access
+    /// modifier — how the demo writes them — so the harness does not need a
+    /// parser of its own.
+    fn method_lines(text: &str) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for line in text.split_inclusive('\n') {
+            let trimmed = line.trim();
+            let opens = trimmed.ends_with('{')
+                && ["public ", "private ", "protected "]
+                    .iter()
+                    .any(|prefix| trimmed.starts_with(prefix));
+            if opens && let Some(open) = trimmed.find('(') {
+                let name: String = trimmed[..open]
+                    .chars()
+                    .rev()
+                    .take_while(|ch| ch.is_alphanumeric() || *ch == '_')
+                    .collect::<Vec<char>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                if !name.is_empty() {
+                    out.push((name, offset));
+                }
+            }
+            offset += line.len();
+        }
+        out
     }
 }
