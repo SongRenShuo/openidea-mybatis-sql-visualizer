@@ -74,7 +74,7 @@ Apache-2.0。发布包由该仓 CI 从源码构建（`.github/workflows/release.
 
 ### 版本
 
-`engines.openidea = "^1.19"`（OpenIDEA 0.1.56 或更新）。首次发布，版本号 `2026.12.3`（日期制，tag 不带 `v` 前缀）。
+`engines.openidea = "^1.20"`（OpenIDEA 0.1.57 或更新）。首次发布，版本号 `2026.12.3`（日期制，tag 不带 `v` 前缀）。
 ```
 
 ## 提交步骤（真机测试通过后）

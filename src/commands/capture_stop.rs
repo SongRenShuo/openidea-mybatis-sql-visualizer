@@ -25,6 +25,11 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // the next `file-opened` — of the *other* open window too — so capture
     // appeared to keep running and the Stop button (and its shortcut) did
     // nothing.
+    // A stop is final for the session: without this the bootstrap re-dialled on
+    // the next `file-opened` — of the *other* open window too — so capture
+    // appeared to keep running and the Stop button (and its shortcut) did
+    // nothing.
+    crate::commands::capture_start::note_user_stop();
     let was_waiting = bridge::waiting().is_some();
     let result = match bridge::disconnect() {
         Ok(stats) => {

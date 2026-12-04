@@ -27,7 +27,7 @@ categories = ["tools"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.19"
+engines.openidea = "^1.20"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -57,12 +57,11 @@ optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "edi
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
-# 也可以是贡献点派生的能力（`java.agent` ← `[[contributes.javaAgents]]`，平台 PR #7101 起允许）。
-# 注意 #7101 晚于 v0.1.56：当前 CLI/宿主仍判 `java.agent` 为 `not under required or optional`，
-# 所以这一条等含该修复的发行版到了再加，文案与步骤备在
-# docs/开发计划/20261129-1925-平台跟进与发版收口-开发计划.md §五。
+# 也可以是贡献点派生的能力（`java.agent` ← `[[contributes.javaAgents]]`）——平台 PR #7101
+# 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
+# 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`，所以 `engines.openidea` 同步抬到了 `^1.19`。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.20`（0.1.57 起）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
@@ -72,6 +71,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "process:java" = "Starts the pinned, self-contained engine jar to run a read-only EXPLAIN for a statement you choose. Refusing it turns EXPLAIN into a structured 'unavailable' note; rendering, checking and generation keep working without the engine."
 "net:127.0.0.1" = "Connects, as a client, to the Java agent's loopback capture socket on this machine. Refusing it leaves the log-file path working."
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
+"java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 
 [[contributes.commands]]
 id = "render-xml"

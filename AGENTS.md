@@ -13,8 +13,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 插件 API | `engines.openidea = "^1.19"`（OpenIDEA 0.1.56+）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.19 的特性 |
-| SDK | `openidea-plugin = { git = "...", tag = "v0.1.56" }`（插件 API 1.19）；脚手架用 0.1.51 的 CLI 生成 |
+| 插件 API | `engines.openidea = "^1.20"`（OpenIDEA 0.1.57+）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.20 的特性 |
+| SDK | `openidea-plugin = { git = "...", tag = "v0.1.57" }`（插件 API 1.20）；CLI 同步 `CLI_TAG: v0.1.57`（本机 CLI 落后时 `check` 会按 floor 报错，以 CI 为准） |
 | Rust | 1.98.1（`rust-toolchain.toml`），target `wasm32-wasip2` |
 | Node | 22.22.3（`.nvmdrc`，NVM Desktop 目录级切换） |
 | 版本号 | `YYYY.M.D` 日期制（与原版仓一致），tag 不带 `v`；规则见 `docs/规范/版本号规范-说明文档.md` |

@@ -21,6 +21,11 @@
 #   1.18  contributes.overlays
 #   1.18  description-file / change-notes-file (package Markdown, #6776)
 #   1.19  [capabilities.reasons] (#6830)
+#   1.20  capabilities: database.schema (Database table menus and schema inspection)
+#   1.20  contributes.runConfigTypes (custom Run/Debug configuration forms)
+#   1.21  contributes.statusBar, settings `presentation` / `enumOptions` / `when`
+#         (not in a release yet as of 2026-12-04 — raising the floor for one of
+#         these means the plugin no longer installs on 0.1.57)
 # Anything else present today (commands, keymaps, menus, views, settings,
 # providers, markerIcons, fileIcons, documentIndexers, mcpTools, javaAgents,
 # skills, …) is available at 1.15 and is not judged.
@@ -116,6 +121,7 @@ needed="$(
       if (sec == "contributes.dialogs")         emit(18, "contributes.dialogs")
       if (sec == "contributes.overlays")        emit(18, "contributes.overlays")
       if (sec == "capabilities.reasons")        emit(19, "capabilities.reasons")
+      if (sec == "contributes.runConfigTypes")  emit(20, "contributes.runConfigTypes")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -124,6 +130,12 @@ needed="$(
     # Field form: `binary = …` while inside a customEditors entry or sub-table.
     sec ~ /^contributes\.customEditors(\.|$)/ && /^[ \t]*binary[ \t]*=/ {
       emit(16, "contributes.customEditors.binary")
+    }
+    # Capability token inside `[capabilities]`: `optional = [..., "database.schema"]`
+    # needs 1.20 (Database table menus and schema inspection). The host refuses to
+    # load a package whose floor is below the API its declared capability needs.
+    sec == "capabilities" && /database\.schema/ {
+      emit(20, "capabilities: database.schema")
     }
     # Dotted form at the top level of the manifest.
     /^[ \t]*contributes\.frames[ \t]*=/               { emit(16, "contributes.frames") }
