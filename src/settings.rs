@@ -60,6 +60,7 @@ pub const GROUPS: &[&str] = &[
     "Source capture",
     "MCP",
     "Engine",
+    "快捷键（只读参考）",
     "未实现（本版）",
 ];
 
@@ -1182,40 +1183,40 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     // these rows carry the reference's default keys as read-only text.
     SettingDef {
         key: "shortcuts.preview",
-        title: "预览 SQL 快捷键（本版不可用）",
-        group: "未实现（本版）",
+        title: "预览 SQL 快捷键（只读参考）",
+        group: "快捷键（只读参考）",
         kind: Kind::String,
         default: DefaultValue::Str("Alt+Shift+Q"),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.sqlToJava",
-        title: "SQL→Java 快捷键（本版不可用）",
-        group: "未实现（本版）",
+        title: "SQL→Java 快捷键（只读参考）",
+        group: "快捷键（只读参考）",
         kind: Kind::String,
         default: DefaultValue::Str("Alt+Shift+J"),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.explain",
-        title: "EXPLAIN 快捷键（本版不可用）",
-        group: "未实现（本版）",
+        title: "EXPLAIN 快捷键（只读参考）",
+        group: "快捷键（只读参考）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.count",
-        title: "COUNT 快捷键（本版不可用）",
-        group: "未实现（本版）",
+        title: "COUNT 快捷键（只读参考）",
+        group: "快捷键（只读参考）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "shortcuts.sample",
-        title: "抽样 10 行 快捷键（本版不可用）",
-        group: "未实现（本版）",
+        title: "抽样 10 行 快捷键（只读参考）",
+        group: "快捷键（只读参考）",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -2327,8 +2328,12 @@ mod tests {
     const UNAVAILABLE_SUFFIX: &str = "（本版不可用）";
     /// How many keys the audit measured as "no consumer in this build"
     /// (§4.3 of `docs/开发计划/20261203-1710-T-设置项假接线清账-开发计划.md`):
-    /// 138 keys = 73 wired + 5 wired by that lane + these 60.
-    const UNAVAILABLE_COUNT: usize = 61;
+    /// 138 keys = 73 wired + 5 wired by that lane + 60 that lane listed, plus
+    /// one more it found afterwards = 61. The five `shortcuts.*` rows left this
+    /// set on 2026-12-04: they are still not read by the plugin, but they are
+    /// now titled as a read-only reference that points at IDE Keymap instead of
+    /// pretending to be an unavailable feature.
+    const UNAVAILABLE_COUNT: usize = 56;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {

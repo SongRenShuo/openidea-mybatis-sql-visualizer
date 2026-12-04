@@ -2,38 +2,38 @@
   "properties": {
     "shortcuts.preview": {
       "type": "string",
-      "title": "预览 SQL 快捷键（本版不可用）",
-      "group": "未实现（本版）",
+      "title": "预览 SQL 快捷键（只读参考）",
+      "group": "快捷键（只读参考）",
       "default": "Alt+Shift+Q",
-      "description": "本版不可用：只读参考值 Alt+Shift+Q：平台设置 schema 没有只读控件，此框仍可编辑但插件不读取；改键请到 设置 › 快捷键（Keymap）里改 preview-sql 命令。此项可保存但不生效。"
+      "description": "参考值 Alt+Shift+Q。此处只读：插件不读取这一项；改键请到 设置 › 快捷键（Keymap）里改 preview-sql 命令。"
     },
     "shortcuts.sqlToJava": {
       "type": "string",
-      "title": "SQL→Java 快捷键（本版不可用）",
-      "group": "未实现（本版）",
+      "title": "SQL→Java 快捷键（只读参考）",
+      "group": "快捷键（只读参考）",
       "default": "Alt+Shift+J",
-      "description": "本版不可用：原版对照值 Alt+Shift+J：本版没有 SQL→Java 命令（只有日志面板的 SQL→Java 页签），此框改动不生效。此项可保存但不生效。"
+      "description": "参考值 Alt+Shift+J。此处只读：插件不读取这一项；改键请到 设置 › 快捷键（Keymap）里改 sql-to-java 命令。"
     },
     "shortcuts.explain": {
       "type": "string",
-      "title": "EXPLAIN 快捷键（本版不可用）",
-      "group": "未实现（本版）",
+      "title": "EXPLAIN 快捷键（只读参考）",
+      "group": "快捷键（只读参考）",
       "default": "",
-      "description": "本版不可用：原版对照值，默认未绑定：本版还没有 EXPLAIN 命令，此框改动不生效。此项可保存但不生效。"
+      "description": "本版有 explain 命令（Explain SQL，只读），但没有默认键位。此处只读：要绑键请到 设置 › 快捷键（Keymap）里改 explain 命令。"
     },
     "shortcuts.count": {
       "type": "string",
-      "title": "COUNT 快捷键（本版不可用）",
-      "group": "未实现（本版）",
+      "title": "COUNT 快捷键（只读参考）",
+      "group": "快捷键（只读参考）",
       "default": "",
-      "description": "本版不可用：原版对照值，默认未绑定：本版没有选中表名 COUNT 的快捷入口，此框改动不生效。此项可保存但不生效。"
+      "description": "本版没有对选中表名执行 COUNT 的命令，原版默认也未绑定；此处只读。"
     },
     "shortcuts.sample": {
       "type": "string",
-      "title": "抽样 10 行 快捷键（本版不可用）",
-      "group": "未实现（本版）",
+      "title": "抽样 10 行 快捷键（只读参考）",
+      "group": "快捷键（只读参考）",
       "default": "",
-      "description": "本版不可用：原版对照值，默认未绑定：本版没有选中表名抽样 10 行的快捷入口，此框改动不生效。此项可保存但不生效。"
+      "description": "本版没有对选中表名抽样 10 行的命令，原版默认也未绑定；此处只读。"
     }
   }
 }
