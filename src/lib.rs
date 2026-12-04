@@ -380,6 +380,104 @@ mod tests {
         );
     }
 
+    /// Two windows open means two project roots, and the bootstrap is asked on
+    /// every event: a single settled slot let them overwrite each other, so
+    /// capture re-dialled forever (real machine: three `capture-start (auto)`
+    /// lines minutes apart, with the user clicking Stop in between).
+    #[test]
+    fn two_open_projects_do_not_ping_pong_the_bootstrap() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        let mut plugin = Main;
+        let _guard = crate::capture::bridge::test_guard();
+
+        let open = |plugin: &mut Main, path: &str| {
+            openidea_plugin::Plugin::handle_events(
+                plugin,
+                &[openidea_plugin::Event::FileOpened(path.into())],
+                &host.invocation(),
+            );
+        };
+        let starts = || {
+            host.logs()
+                .iter()
+                .filter(|(_, line)| line.contains("capture-start (auto)"))
+                .count()
+        };
+
+        host.set_project_root(Some("/first"));
+        open(&mut plugin, "/first/pom.xml");
+        assert_eq!(starts(), 1, "the first project starts once");
+        host.set_project_root(Some("/second"));
+        open(&mut plugin, "/second/pom.xml");
+        assert_eq!(starts(), 2, "the second project gets its own attempt");
+        host.set_project_root(Some("/first"));
+        open(&mut plugin, "/first/pom.xml");
+        assert_eq!(
+            starts(),
+            2,
+            "the first project is settled: a second visit must not dial again"
+        );
+    }
+
+    /// Stop is a decision about the session, not about one window: with two
+    /// projects open, settling only the one that clicked lost to the other
+    /// project's next event, so the button (and its shortcut) read as dead.
+    #[test]
+    fn a_stop_click_holds_even_when_another_project_opens_a_file() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        let mut plugin = Main;
+        let _guard = crate::capture::bridge::test_guard();
+
+        host.set_project_root(Some("/first"));
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened("/first/pom.xml".into())],
+            &host.invocation(),
+        );
+        plugin
+            .run_command(commands::capture_stop::ID, &host.invocation(), None)
+            .unwrap();
+        let starts = |host: &MockHost| {
+            host.logs()
+                .iter()
+                .filter(|(_, line)| line.contains("capture-start (auto)"))
+                .count()
+        };
+        assert_eq!(starts(&host), 1);
+
+        host.set_project_root(Some("/second"));
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened("/second/pom.xml".into())],
+            &host.invocation(),
+        );
+        assert_eq!(
+            starts(&host),
+            1,
+            "after Stop, another project must not start capture either"
+        );
+
+        // Asking for capture again withdraws the stop for the next project.
+        plugin
+            .run_command(commands::capture_start::ID, &host.invocation(), Some("17890"))
+            .unwrap();
+        host.set_project_root(Some("/third"));
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened("/third/pom.xml".into())],
+            &host.invocation(),
+        );
+        assert_eq!(
+            starts(&host),
+            2,
+            "an explicit start puts the hook back to work"
+        );
+    }
+
     /// The plugin's Output channel text, or empty when nothing was written.
     fn channel_text(host: &MockHost) -> String {
         host.output()

@@ -21,6 +21,10 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // `disconnect` clears the waiting state itself, so ask before calling it:
     // "nothing was open" and "you cancelled a start that was waiting for the
     // application" are different outcomes and deserve different text.
+    // A stop is final for the session: without this the bootstrap re-dialled on
+    // the next `file-opened` — of the *other* open window too — so capture
+    // appeared to keep running and the Stop button (and its shortcut) did
+    // nothing.
     let was_waiting = bridge::waiting().is_some();
     let result = match bridge::disconnect() {
         Ok(stats) => {

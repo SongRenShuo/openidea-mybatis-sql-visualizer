@@ -39,6 +39,9 @@ pub const KEY_SETTING_OFF_HINT: &str = "capture.start.setting_off_hint";
 /// Dispatch entry. The optional argument is the capture port; without it the
 /// `capture.port` setting (default 17890) is used.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
+    // Asking for capture withdraws an earlier Stop, so a later project still
+    // gets its automatic start.
+    note_user_start();
     match start(ctx, arg) {
         Ok(text) => {
             settle_current(ctx);
@@ -358,9 +361,18 @@ const ANY_PROJECT: &str = "*";
 /// What the bootstrap has already done, per project root.
 #[derive(Default)]
 struct AutoStart {
-    /// The project the hook started capture for, reported a refusal for, or was
-    /// stopped for. `None` means "not yet", so the next chance tries again.
-    settled: Option<String>,
+    /// The projects the hook started capture for or reported a refusal for.
+    ///
+    /// A **set**, not one slot: two windows open means the bootstrap alternates
+    /// between two roots, and a single slot made them overwrite each other —
+    /// A settles, B does not match and starts, which overwrites the slot with B,
+    /// so A starts again on the next event. On a real machine that read as
+    /// "capture keeps restarting and the Stop button does nothing".
+    settled: std::collections::HashSet<String>,
+    /// The user pressed Stop (or ran `capture-stop`): no project is started
+    /// automatically until they ask for capture again. A stop that only settled
+    /// one root lost to the other window on the very next event.
+    stopped_by_user: bool,
     /// The "no project is open" reason was written for this episode: one line
     /// per episode, not one per command or per event batch.
     no_project_reported: bool,
@@ -409,10 +421,7 @@ pub fn bootstrap() -> bool {
     let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
     {
         let state = auto_start_slot();
-        if state
-            .settled
-            .as_deref()
-            .is_some_and(|settled| settled == key || settled == ANY_PROJECT)
+        if state.stopped_by_user || state.settled.contains(&key) || state.settled.contains(ANY_PROJECT)
         {
             return false;
         }
@@ -440,20 +449,30 @@ pub fn bootstrap() -> bool {
     };
     // Settled whether or not capture came up: one attempt per project.
     let mut state = auto_start_slot();
-    state.settled = Some(key);
+    state.settled.clear();
+    state.settled.insert(key);
     state.no_project_reported = false;
     started
 }
 
-/// A stop click settles the current project, so the bootstrap never re-dials
-/// capture the user just turned off.
+/// A stop click turns the automatic start off for the whole session, so the
+/// bootstrap never re-dials capture the user just turned off.
+///
+/// Per project is not enough: with two windows open, the other project's next
+/// `file-opened` was a fresh root and started capture again — the Stop button
+/// looked dead (and its own shortcut, which is the same command, looked dead
+/// too). Stopping is a decision about the session, not about one window.
 pub fn note_user_stop() {
-    let key = auto_project()
-        .ok()
-        .and_then(|project| project.root().ok())
-        .unwrap_or_else(|| ANY_PROJECT.to_string());
     let mut state = auto_start_slot();
-    state.settled = Some(key);
+    state.stopped_by_user = true;
+    state.no_project_reported = false;
+}
+
+/// The user asked for capture again (click or keybinding): the stop decision is
+/// withdrawn, and the project that just started needs no second probe.
+pub fn note_user_start() {
+    let mut state = auto_start_slot();
+    state.stopped_by_user = false;
     state.no_project_reported = false;
 }
 
@@ -465,7 +484,7 @@ fn settle_current(ctx: &Invocation) {
         return;
     };
     let mut state = auto_start_slot();
-    state.settled = Some(key);
+    state.settled.insert(key);
 }
 
 #[cfg(test)]
