@@ -421,7 +421,9 @@ pub fn bootstrap() -> bool {
     let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
     {
         let state = auto_start_slot();
-        if state.stopped_by_user || state.settled.contains(&key) || state.settled.contains(ANY_PROJECT)
+        if state.stopped_by_user
+            || state.settled.contains(&key)
+            || state.settled.contains(ANY_PROJECT)
         {
             return false;
         }
@@ -472,6 +474,18 @@ pub fn note_user_stop() {
 /// withdrawn, and the project that just started needs no second probe.
 pub fn note_user_start() {
     let mut state = auto_start_slot();
+    state.stopped_by_user = false;
+    state.no_project_reported = false;
+}
+
+/// Clears the process-wide hook state. Tests share [`AUTO_START`] and run in
+/// parallel, so a test that counts `capture-start (auto)` lines has to start
+/// from a known state: another test's Stop would otherwise read as "the switch
+/// is on but nothing started".
+#[cfg(test)]
+pub fn reset_auto_start_state() {
+    let mut state = auto_start_slot();
+    state.settled.clear();
     state.stopped_by_user = false;
     state.no_project_reported = false;
 }
