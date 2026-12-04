@@ -18,8 +18,8 @@
     "net:127.0.0.1",
     "editor.read"
   ],
-  "engine": "^1.19",
-  "categories": ["tools"],
+  "engine": "^1.20",
+  "categories": ["frameworks", "tools", "linters"],
   "icon": null,
   "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
   "notes": "Requires re-approving capabilities if the plugin was linked before this version: the manifest now declares events as required."

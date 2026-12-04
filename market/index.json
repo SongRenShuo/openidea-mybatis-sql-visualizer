@@ -1007,9 +1007,11 @@
         "net:127.0.0.1",
         "editor.read"
       ],
-      "engine": "^1.19, ^1.19",
+      "engine": "^1.20",
       "categories": [
-        "tools"
+        "frameworks",
+        "tools",
+        "linters"
       ],
       "icon": {
         "light": "<svg width=\"40\" height=\"40\" viewBox=\"0 0 40 40\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\">\n    <rect x=\"1\" y=\"1\" width=\"38\" height=\"38\" rx=\"9\" fill=\"#FFFFFF\" stroke=\"#D8DEE8\" stroke-width=\"1.5\"/>\n    <circle cx=\"28.5\" cy=\"27.5\" r=\"6.75\" fill=\"#E4F3FF\"/>\n    <path d=\"M14.25 14.5 L9.25 20 L14.25 25.5\" stroke=\"#1E9FFF\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n    <line x1=\"18\" y1=\"26\" x2=\"22\" y2=\"14\" stroke=\"#1E9FFF\" stroke-width=\"3\" stroke-linecap=\"round\"/>\n    <path d=\"M25.75 14.5 L30.75 20 L25.75 25.5\" stroke=\"#1E9FFF\" stroke-width=\"3\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\n    <circle cx=\"28.5\" cy=\"27.5\" r=\"6.75\" fill=\"none\" stroke=\"#0B6BCB\" stroke-width=\"2.6\"/>\n    <line x1=\"33.3\" y1=\"32.3\" x2=\"35.5\" y2=\"34.5\" stroke=\"#0B6BCB\" stroke-width=\"2.6\" stroke-linecap=\"round\"/>\n</svg>",

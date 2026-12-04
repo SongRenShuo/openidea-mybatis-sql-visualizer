@@ -20,7 +20,12 @@ change-notes = """2026.12.3 — Wrapper 预览按实体注解补注入：@TableL
 2026.12.3 — 插件详情页改用 Markdown 长描述；权限被拒时通知带「打开权限面板」；日志面板齿轮直达设置页；本版要求 OpenIDEA 0.1.56 或更新"""
 homepage = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer"
 license = "Apache-2.0"
-categories = ["tools"]
+# Marketplace shelves (up to 3; the first is the primary one). `frameworks` is
+# where the other MyBatis plugins sit (`openidea.mybatis`, `allon2.mybatis-helper`,
+# `felix.mybatis-transql` in market/index.json), so a MyBatis user browsing that
+# shelf finds this one; `tools` keeps it visible where it already was, and
+# `linters` matches Check SQL / Performance Advice (21 rules + diagnostics).
+categories = ["frameworks", "tools", "linters"]
 # Package logo: the 40×40 icon the IntelliJ plugin ships (Settings › Plugins and
 # the marketplace). Light only on purpose — the IntelliJ edition keeps
 # `pluginIcon_dark.svg` as a spare and always shows the light artwork, so

@@ -110,3 +110,18 @@
    则失去「官方收录」的部分意义。两边各有代价，属于产品取舍。
 6. **是否保留自建索引 workflow**——官方收录后它可以删，也可以留着当 Gitee 镜像入口。
 
+## 分类（2026-12-04）
+
+市场按 `categories` 分货架，最多 3 个、第一个是主货架：`languages`、`themes`、`icon-themes`、
+`linters`（linters and formatters）、`vcs`、`ai`、`frameworks`、`tools`、`other`。
+
+本插件原写 `["tools"]`，与同类插件的落位不一致：`market/index.json` 里 `openidea.mybatis`、
+`allon2.mybatis-helper` 都在 `frameworks`，`felix.mybatis-transql` 是 `["frameworks", "tools"]`。
+现改为 `["frameworks", "tools", "linters"]`（MyBatis/Spring 用 `frameworks`，原有的 `tools` 保留，
+Check SQL 与 Performance Advice 那 21 条规则对应 `linters`）。
+
+三处要一起改，缺一处就是「清单说一套、索引说另一套」：`plugin.toml`（包的真相）、
+`market/official-pr/registry-entry.json`（提交给登记仓的负载）、`market/index.json`（自建索引快照）。
+其中 `registry-entry.json` 与 `index.json` 的 `version` / `sha256` 仍在发版后按 CI 打印值回填——
+这两个文件现在按**下一版**（`^1.20`、三分类）预填，不代表已发布的 `2026.12.3` 包。
+
