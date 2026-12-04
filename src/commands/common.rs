@@ -220,15 +220,31 @@ fn report_titled(
     title: &str,
     actions: &[NotificationAction],
 ) -> Result<Option<String>, Error> {
-    let body = reason_body(key, detail);
+    report_titled_body(key, detail, &reason_body(key, detail), title, actions)
+}
+
+/// [`report_titled`] with the notification body supplied whole.
+///
+/// Chinese appends the detail to the translated reason, which is right when the
+/// detail is a host message the user has never seen. It is wrong when the detail
+/// would repeat the reason's own advice — a refused grant, where the detail is
+/// the host's English refusal and the reason already says where to tick. There
+/// the body is the translated sentence alone and the detail stays in Output.
+fn report_titled_body(
+    key: &str,
+    detail: &str,
+    body: &str,
+    title: &str,
+    actions: &[NotificationAction],
+) -> Result<Option<String>, Error> {
     if first_notice(key, detail) {
         let level = failure_level(key);
         if actions.is_empty() {
-            host::notify(level, title, &body);
+            host::notify(level, title, body);
         } else {
             // A notification the host refuses must not turn this failure into a
             // different one; the Output line below still carries it.
-            let _ = host::notify_with_actions(level, title, &body, actions);
+            let _ = host::notify_with_actions(level, title, body, actions);
         }
     }
     let _ = emit(&format!("-- error [{key}]: {detail}\n"));
@@ -343,6 +359,20 @@ pub fn fail(err: CliError) -> Result<Option<String>, Error> {
         ),
         None => report(&err.key, &err.detail),
     }
+}
+
+/// [`fail`] for a refusal whose advice already lives in the key's translation:
+/// the box carries the translated sentence alone (both languages), and the host's
+/// raw reason stays in Output. Use it when appending the detail would say the
+/// same thing twice.
+pub fn fail_localized(err: CliError) -> Result<Option<String>, Error> {
+    report_titled_body(
+        &err.key,
+        &err.detail,
+        &t(&err.key),
+        &t("cmd.permission.title"),
+        &[grant_action()],
+    )
 }
 
 /// The `open-permissions` command's id, kept here so this module does not have
