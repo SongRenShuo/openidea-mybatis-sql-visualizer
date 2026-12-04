@@ -1,6 +1,11 @@
 # 提交稿：SDK 的 `MockHost::install()` 少了 4 条它自己会 `require` 的能力
 
-> 状态：**已发送（2026-12-04）**：[#7946](https://github.com/l0ng-ai/openidea/issues/7946)。
+> 状态：**已修复（2026-12-04）**：[#7946](https://github.com/l0ng-ai/openidea/issues/7946) 已关闭，
+> 修复 [#7983](https://github.com/l0ng-ai/openidea/pull/7983)（merge `81d1285e`）：`MockHost::install()` 现在
+> 默认授予所有无参能力（补上 `project.write`、`database.schema`、`secrets`、`agents`，以及 `java.agent`），
+> 文档注释写明必须用 `with_capabilities` 的那批（`net:` / `net.http:` / `process:` / `fs.read:` /
+> `fs.write:` / `ipc:` / `lsp:` / `net:ask`），并加了两条测试把清单钉住（SDK 侧 + 宿主侧）。
+> 随下一个 SDK tag 发布。
 > 证据基线 `v0.1.57`（tag 提交 `ceb020857`，2026-12-03）。
 > 影响面：只影响插件作者写单元测试，不影响宿主与已发布插件。属「文档与实现不一致」，不是安全或数据问题。
 
