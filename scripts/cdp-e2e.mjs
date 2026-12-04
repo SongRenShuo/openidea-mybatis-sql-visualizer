@@ -341,12 +341,18 @@ async function run() {
   // 4. Host bridge. Without it the page still paints, which is exactly the
   //    false green this probe exists to kill.
   try {
-    const bridge = await panel.eval(`(() => ({
-      postMessage: typeof window.openidea?.postMessage,
-      onMessage: typeof window.openidea?.onMessage,
-      keys: Object.keys(window.openidea || {}).join(','),
-    }))()`);
-    check('panel.bridge', bridge.postMessage === 'function' && bridge.onMessage === 'function', bridge.keys);
+    // The page's own script installs the bridge; on a cold start the target is
+    // attachable a beat before that runs, so poll instead of reading once (that
+    // race read as "bridge missing" on the first linked-copy launch).
+    const bridge = await until(async () => {
+      const b = await panel.eval(`(() => ({
+        postMessage: typeof window.openidea?.postMessage,
+        onMessage: typeof window.openidea?.onMessage,
+        keys: Object.keys(window.openidea || {}).join(','),
+      }))()`);
+      return b.postMessage === 'function' && b.onMessage === 'function' ? b : false;
+    }, { timeout: 15_000, label: 'window.openidea bridge' });
+    check('panel.bridge', true, bridge.keys);
   } catch (e) {
     check('panel.bridge', false, e.message);
   }
