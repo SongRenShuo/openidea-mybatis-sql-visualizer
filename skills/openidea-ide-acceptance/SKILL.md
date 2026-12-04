@@ -65,6 +65,16 @@ node scripts/cdp-e2e.mjs                       # 已开着 9222 时直接连
 - 两个坑写在脚本注释里：别用 `Target.createTarget` 开包页（不注入桥）；页面是推 state，点完要轮询。
 - 托管 CI（GitHub `windows-latest`）跑不通：WebView2 不接受 `--remote-debugging-port`，浏览器进程命令行里看不到这条参数。已排除 App 构建、运行时版本、变量继承、权限令牌；要 CI 化只能上自托管 runner。详见 `docs/验收文档/20261203-2300-CDP真机验收探针与CI结论.md`。
 
+### 1.6.1 CDP 够不到的三件事（2026-12-04 实测，别再浪费时间）
+
+| 想验的 | CDP 能不能 | 原因 / 替代 |
+| --- | --- | --- |
+| 键盘映射（如 `Alt+Shift+Q` / `Alt+Shift+J`） | **不能** | 键位在宿主 Rust 侧处理。`Input.dispatchKeyEvent`（rawKeyDown/keyUp）与页面里 `dispatchEvent(new KeyboardEvent('keydown',{altKey,shiftKey}))` 都到不了；对照实验：已知好用的 `Alt+Shift+Q` 同样无反应。要么人按一次，要么改成调用命令本身 |
+| 设置窗口 | **不能** | 它不是可调试的 webview：点齿轮/菜单后 `/json/list` 不新增 target，OS 层也看不到新窗。设置页内容只能靠 schema 文件 + 人眼 |
+| 预览弹框（`preview.html?openid…`） | **不能** | 同上，弹框不开 target。要看 SQL/说明块得人眼看，或用面板页签里的同一渲染链 |
+
+能验的：主壳 DOM、面板页（bridge/状态行/页签）、靠右键菜单驱动的命令（`Input.dispatchMouseEvent` 右键 + JS `it.click()` 点菜单项是好用的，实测能跑 `preview-sql`）。
+
 ## 2 夹具先行
 
 在测试项目里准备**能判定**的输入，每条对应一个可写进文档的预期：
