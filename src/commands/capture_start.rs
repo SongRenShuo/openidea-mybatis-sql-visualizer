@@ -16,6 +16,7 @@
 //! [`crate::capture`]; this module only parses the port and formats the result.
 
 use std::fmt::Write as _;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::{Error, Invocation, LogLevel, host};
 
@@ -40,6 +41,7 @@ pub const KEY_SETTING_OFF_HINT: &str = "capture.start.setting_off_hint";
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match start(ctx, arg) {
         Ok(text) => {
+            settle_current(ctx);
             common::emit(&text)?;
             Ok(None)
         }
@@ -53,14 +55,29 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// stage writes one line with its own step and the running total: that is what
 /// turns "the click takes 2 s" into an owner.
 struct Clock {
+    /// The line prefix: `capture.start` for the click, `capture.start (auto)`
+    /// for [`bootstrap`], so the host log says which of the two chains ran.
+    label: &'static str,
     start: u64,
     last: u64,
 }
 
 impl Clock {
     fn new() -> Self {
+        Self::with_label("capture.start")
+    }
+
+    /// The bootstrap's clock. The click and the automatic start share one chain,
+    /// so the stages alone cannot tell them apart — and "not one
+    /// `capture-start (auto)` line in the host log" is how this lane's bug read.
+    fn auto() -> Self {
+        Self::with_label("capture.start (auto)")
+    }
+
+    fn with_label(label: &'static str) -> Self {
         let now = crate::views::log_panel::now_ms();
         Self {
+            label,
             start: now,
             last: now,
         }
@@ -72,7 +89,7 @@ impl Clock {
         let total = now.saturating_sub(self.start);
         host::log(
             LogLevel::Warn,
-            &format!("capture.start: {stage} took {step} ms (t+{total} ms)"),
+            &format!("{}: {stage} took {step} ms (t+{total} ms)", self.label),
         );
         self.last = now;
     }
@@ -315,44 +332,158 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
     Ok(None)
 }
 
-/// `log.autoCaptureOnStart`: the activation hook (lane W47).
+// ---------------------------------------------------------------------------
+// `log.autoCaptureOnStart`: start capture for a project that is really there
+// ---------------------------------------------------------------------------
+//
+// The row says "start listening when the project starts"; lane W47 wired it to
+// `Plugin::activate`, and the host does not call `activate` per project. The
+// manifest declares no `on-startup-finished` (`plugin.toml:34`), so the host
+// builds the runtime on the first code call and reuses it for the rest of the
+// session (`ide-host/src/plugins/mod.rs`, `ensure_active`: a live actor is
+// returned without calling `activate` again). `activate` therefore runs exactly
+// once, at whatever moment the host first needed this plugin's code — usually
+// *before* a project is mounted (one provider or view call during window
+// construction is enough), and never again once the project is there.
+//
+// So this is a bootstrap, not an activation hook: activation, every command and
+// every event batch ask for it (the `file-opened` subscription below is what
+// turns "the user opened a file of the project" into a wake-up), and it starts
+// capture **at most once per project root** so a command loop cannot dial twice.
+
+/// Project key standing for "any project": what a stop click settles when the
+/// window it came from names no project.
+const ANY_PROJECT: &str = "*";
+
+/// What the bootstrap has already done, per project root.
+#[derive(Default)]
+struct AutoStart {
+    /// The project the hook started capture for, reported a refusal for, or was
+    /// stopped for. `None` means "not yet", so the next chance tries again.
+    settled: Option<String>,
+    /// The "no project is open" reason was written for this episode: one line
+    /// per episode, not one per command or per event batch.
+    no_project_reported: bool,
+}
+
+static AUTO_START: OnceLock<Mutex<AutoStart>> = OnceLock::new();
+
+fn auto_start_slot() -> MutexGuard<'static, AutoStart> {
+    let mutex = AUTO_START.get_or_init(|| Mutex::new(AutoStart::default()));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// `log.autoCaptureOnStart`: start capture for the project open right now.
 ///
-/// Activation gets an [`openidea_plugin::Context`], not an [`Invocation`], so
-/// there is no project handle to hand the click's entry point;
-/// [`host::projects`] is the only way to one. From there the hook runs
-/// [`connect`] — the *same* chain `capture-start` runs — so "auto" and "click"
-/// cannot drift apart.
+/// The one entry every chance goes through — activation, every command, every
+/// event batch (see the block comment above). Returns `true` only when this call
+/// actually started the chain; the switch being off (the default), a project
+/// that is already settled, and "no project open yet" all return `false`.
 ///
-/// Every outcome is visible: the chain's own Output lines are emitted, and a
-/// failure it reports as an error is written to the Output tab **and** logged at
-/// WARN, because the complaint behind this lane was a switch that changed
-/// nothing and said nothing. Returns `true` only when capture actually started;
-/// off (the default) is silent, and that is the whole behaviour of "off".
-pub fn auto_start_on_activate() -> bool {
+/// Outcomes, and why each one is what it is:
+///
+/// - **off**: silent and stateless, so turning the switch on later in the same
+///   session still gets its chance;
+/// - **no project yet**: the reason is written once per episode (Output tab and
+///   one WARN, which is what the host keeps) and the hook stays un-settled — the
+///   next chance, i.e. the project appearing, starts capture;
+/// - **the chain ran** (connected, waiting for the application, denied, or the
+///   enhanced-channel switch off): settled for that project, one attempt only.
+///   The chain's own waiting state keeps retrying the dial; a second bootstrap
+///   would just spend the probe again.
+pub fn bootstrap() -> bool {
     if !crate::settings::auto_capture_on_start() {
         return false;
     }
-    let mut clock = Clock::new();
-    let (project, port) = match (auto_project(), resolve_port(None)) {
-        (Ok(project), Ok(port)) => (project, port),
-        (Err(error), _) | (_, Err(error)) => return report_auto(&error),
+    // Wake on the first file of a project being opened: the host has no
+    // project-open event, and without this a window that already shows the panel
+    // would only notice the project on the next command.
+    let _ = bridge::ensure_project_subscription();
+
+    let project = match auto_project() {
+        Ok(project) => project,
+        Err(error) => return report_auto_once(&error),
     };
-    clock.mark("settings");
-    match connect(&project, port, &mut clock) {
-        Ok(text) => {
-            let _ = common::emit(&text);
-            true
+    let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
+    {
+        let state = auto_start_slot();
+        if state
+            .settled
+            .as_deref()
+            .is_some_and(|settled| settled == key || settled == ANY_PROJECT)
+        {
+            return false;
+        }
+    }
+    // The one line that makes an auto start findable in the host log whatever
+    // the dial does next: "no `capture-start (auto)` line at all" is exactly how
+    // the bug behind this lane looked.
+    host::log(
+        LogLevel::Warn,
+        &format!("-- capture-start (auto): starting for {key}"),
+    );
+    let mut clock = Clock::auto();
+    let started = match resolve_port(None) {
+        Ok(port) => {
+            clock.mark("settings");
+            match connect(&project, port, &mut clock) {
+                Ok(text) => {
+                    let _ = common::emit(&text);
+                    true
+                }
+                Err(error) => report_auto(&error),
+            }
         }
         Err(error) => report_auto(&error),
-    }
+    };
+    // Settled whether or not capture came up: one attempt per project.
+    let mut state = auto_start_slot();
+    state.settled = Some(key);
+    state.no_project_reported = false;
+    started
 }
 
-/// The project an activation-time start belongs to.
+/// A stop click settles the current project, so the bootstrap never re-dials
+/// capture the user just turned off.
+pub fn note_user_stop() {
+    let key = auto_project()
+        .ok()
+        .and_then(|project| project.root().ok())
+        .unwrap_or_else(|| ANY_PROJECT.to_string());
+    let mut state = auto_start_slot();
+    state.settled = Some(key);
+    state.no_project_reported = false;
+}
+
+/// The click settles the project too: the bootstrap must not spend a second
+/// probe on a project `capture-start` already runs for. A click that names no
+/// project changes nothing.
+fn settle_current(ctx: &Invocation) {
+    let Some(key) = ctx.project().and_then(|project| project.root().ok()) else {
+        return;
+    };
+    let mut state = auto_start_slot();
+    state.settled = Some(key);
+}
+
+#[cfg(test)]
+pub(crate) fn reset_auto_start_for_tests() {
+    *auto_start_slot() = AutoStart::default();
+}
+
+/// The project an automatic start belongs to.
 ///
-/// The window's own project is not available here, so the first open project is
-/// used — the choice `views::workbench` already makes when it lists files. "No
-/// project open" is a failure with a reason, never a silent no-op.
+/// The invoking window's project wins (a command or an event serves one window),
+/// which `host::invoking_project` answers; activation serves no window, so the
+/// first open project is used — the choice `views::workbench` already makes when
+/// it lists files. "No project open" is a failure with a reason, never a silent
+/// no-op.
 fn auto_project() -> Result<openidea_plugin::Project, CliError> {
+    if let Some(project) = host::invoking_project() {
+        return Ok(project);
+    }
     host::projects()
         .map_err(|error| CliError::new(common::KEY_NO_PROJECT, error.to_string()))?
         .into_iter()
@@ -360,7 +491,20 @@ fn auto_project() -> Result<openidea_plugin::Project, CliError> {
         .ok_or_else(|| CliError::new(common::KEY_NO_PROJECT, "no project is open in this window"))
 }
 
-/// Writes an activation-time failure where it can be read: the Output tab (the
+/// [`report_auto`], once per "no project" episode: a command loop without a
+/// project must not rewrite the Output tab or the host log on every call.
+fn report_auto_once(error: &CliError) -> bool {
+    {
+        let mut state = auto_start_slot();
+        if state.no_project_reported {
+            return false;
+        }
+        state.no_project_reported = true;
+    }
+    report_auto(error)
+}
+
+/// Writes an automatic start's failure where it can be read: the Output tab (the
 /// reason sits there for the first click to find) and one WARN line, since the
 /// host's own log keeps WARN and above. Returns `false`: nothing started.
 fn report_auto(error: &CliError) -> bool {

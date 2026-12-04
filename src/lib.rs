@@ -41,15 +41,16 @@ pub struct Main;
 
 impl Plugin for Main {
     /// Writes the debug-timing boot line when `debug.timing` is on (S1 of the
-    /// cold-start gutter plan): the process's unix epoch in ms, the reference
-    /// point for "how long after startup did a provider request enter". Off (the
-    /// default) it writes nothing and formats nothing.
+    /// cold-start gutter plan).
     ///
-    /// Also the one place `log.autoCaptureOnStart` is honoured (lane W47): the
-    /// SQL Log row says "start listening when the project starts", and activation
-    /// is that moment. The hook runs the same chain the `capture-start` click
-    /// runs and reports its outcome in the Output tab and at WARN, so an
-    /// auto-start that cannot dial says why instead of looking idle.
+    /// Also the first of the three chances `log.autoCaptureOnStart` gets: the SQL
+    /// Log row says "start listening when the project starts", and the host's
+    /// `activate` is *not* that moment — the manifest declares no
+    /// `on-startup-finished`, so the host builds this runtime on the first code
+    /// call and reuses it for the whole session, which is usually before a
+    /// project is mounted. [`commands::capture_start::bootstrap`] therefore keeps
+    /// re-checking (here, in [`Self::run_command`] and in
+    /// [`Self::handle_events`]) and starts capture at most once per project root.
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
@@ -57,7 +58,7 @@ impl Plugin for Main {
                 crate::providers::debug::epoch_ms()
             ));
         }
-        crate::commands::capture_start::auto_start_on_activate();
+        crate::commands::capture_start::bootstrap();
         Ok(())
     }
 
@@ -67,6 +68,15 @@ impl Plugin for Main {
         ctx: &Invocation,
         arg: Option<&str>,
     ) -> Result<Option<String>, Error> {
+        // `log.autoCaptureOnStart` (see `capture_start::bootstrap`): activation is
+        // once per session, so every command is another chance for the project to
+        // have appeared. `capture-start` *is* the chain and `capture-stop` is the
+        // user's "not now", so neither one asks for it.
+        if id == commands::capture_stop::ID {
+            commands::capture_start::note_user_stop();
+        } else if id != commands::capture_start::ID {
+            commands::capture_start::bootstrap();
+        }
         match id {
             commands::render_xml::ID => commands::render_xml::run_with_arg(ctx, arg),
             commands::check_sql::ID => commands::check_sql::run(ctx, arg),
@@ -97,12 +107,17 @@ impl Plugin for Main {
     /// `websocket-ready` wakes the capture consumer instead of polling: the
     /// bridge drains at most 256 frames, reports host failures as a log line
     /// and never panics, so an event batch cannot fail activation.
+    ///
+    /// Every batch is also a chance to notice a project that was not there at
+    /// activation (the bootstrap subscribes to `file-opened` for exactly that):
+    /// it is idempotent per project, so `websocket-ready` traffic costs a lookup.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
         for event in events {
             if matches!(event, openidea_plugin::Event::WebSocketReady(_)) {
                 let _ = crate::capture::bridge::on_websocket_ready(ctx);
             }
         }
+        crate::commands::capture_start::bootstrap();
     }
 }
 
@@ -237,6 +252,131 @@ mod tests {
             );
             assert!(crate::capture::bridge::waiting().is_none());
         }
+    }
+
+    /// The bug the switch was reported for: the host activates this plugin once
+    /// per session (`plugin.toml` declares no `on-startup-finished`, so the
+    /// runtime is built on the first code call), and that moment is usually
+    /// before a project is mounted. Binding the switch to `activate` therefore
+    /// meant "one chance, probably with no project, never again" — the project
+    /// appearing afterwards started nothing and, since off is silent, left no
+    /// trace in the host log at all.
+    ///
+    /// This test walks that order: activation with no project, then the project
+    /// appears (a file of it is opened, the event the bootstrap subscribes to),
+    /// then a second chance that must **not** dial again.
+    #[test]
+    fn auto_capture_starts_when_the_project_shows_up_after_activation() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_project_root(None);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        let context = openidea_plugin::Context::default();
+        let mut plugin = Main;
+        // `test_guard()` resets the capture session and the hook's per-project
+        // state: both are process-wide, like the panel stores it guards.
+        let _guard = crate::capture::bridge::test_guard();
+
+        // 1. Activation, no project: the reason is written, nothing dials.
+        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        assert!(
+            channel_text(&host).contains(commands::common::KEY_NO_PROJECT),
+            "{}",
+            channel_text(&host)
+        );
+        assert!(
+            crate::capture::bridge::waiting().is_none(),
+            "no project, so there is nothing to dial for"
+        );
+
+        // 2. The project appears. Opening one of its files is the workbench
+        // event the hook asked for (`file-opened`); no second activation
+        // happens on the real machine, which is the whole point.
+        host.set_project_root(Some("/project"));
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened(
+                "/project/src/App.java".into(),
+            )],
+            &host.invocation(),
+        );
+        let waiting = crate::capture::bridge::waiting().expect(
+            "the project appearing must run the capture chain (a refused dial waits, it does not fail)",
+        );
+        assert_eq!(waiting.port, crate::capture::bridge::DEFAULT_PORT);
+        assert_eq!(waiting.attempts, 1, "one dial, not a retry loop");
+        let started_text = channel_text(&host);
+        assert!(started_text.contains("-- capture-start"), "{started_text}");
+        assert!(
+            host.logs().iter().any(|(level, message)| {
+                *level == openidea_plugin::LogLevel::Warn
+                    && message.contains("-- capture-start (auto): starting for /project")
+            }),
+            "the auto start is findable in the host log: {:?}",
+            host.logs()
+        );
+
+        // 3. A second chance is a no-op: no second dial, no rewritten Output.
+        let before = waiting.attempts;
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened(
+                "/project/src/Other.java".into(),
+            )],
+            &host.invocation(),
+        );
+        plugin
+            .run_command(commands::capture_status::ID, &host.invocation(), None)
+            .unwrap();
+        assert_eq!(
+            crate::capture::bridge::waiting().map(|waiting| waiting.attempts),
+            Some(before),
+            "a command must not dial the agent again for the same project"
+        );
+    }
+
+    /// The switch keeps its promise per project, and a stop click is final for
+    /// the project it stopped: the bootstrap must not fight the Stop button on
+    /// the next event or command.
+    #[test]
+    fn a_stop_click_keeps_the_bootstrap_from_dialling_again() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        let mut plugin = Main;
+        let _guard = crate::capture::bridge::test_guard();
+
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened(
+                "/project/pom.xml".into(),
+            )],
+            &host.invocation(),
+        );
+        assert!(
+            crate::capture::bridge::waiting().is_some(),
+            "the switch is on and a project is open: capture starts"
+        );
+
+        plugin
+            .run_command(commands::capture_stop::ID, &host.invocation(), None)
+            .unwrap();
+        assert!(
+            crate::capture::bridge::waiting().is_none(),
+            "the stop click cleared the wait"
+        );
+
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened(
+                "/project/src/App.java".into(),
+            )],
+            &host.invocation(),
+        );
+        assert!(
+            crate::capture::bridge::waiting().is_none(),
+            "the project the user stopped is settled: no silent restart"
+        );
     }
 
     /// The plugin's Output channel text, or empty when nothing was written.
