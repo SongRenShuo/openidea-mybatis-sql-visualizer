@@ -31,6 +31,7 @@ pub mod preview_sql_diff;
 pub mod render_log;
 pub mod render_xml;
 pub mod rollback_plan;
+pub mod sql_to_java;
 
 /// The Output tab every command writes to.
 ///

@@ -37,6 +37,9 @@ mod tabs;
 
 pub use self::history::history_capture;
 pub use self::logs::visible_sql;
+// A hand-off whose text the caller holds (the `sql-to-java` command) instead of
+// resolving it from a row: the store and the `SendToTab` payload live in
+// [`tabs`], and the command is the only caller outside this module.
 pub use self::rows::{
     PanelRow, RowCategory, SqlType, build_rows, build_rows_with, filter_row_refs, filter_rows,
     regex_is_invalid, row_matches,
@@ -47,6 +50,7 @@ pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, buffered_len, clear, display_mode,
     is_paused, set_filter, set_log_text, set_paused, snapshot, toggle_pause,
 };
+pub(crate) use self::tabs::set_send_to_tab;
 
 use self::history::history_state;
 use self::logs::all_sql;
