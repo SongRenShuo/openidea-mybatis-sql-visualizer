@@ -32,7 +32,9 @@ proven to have taken effect instead of assumed.
 Cold vs warm: the host builds the settings window once per process and a second
 click only focuses it, so a cold reading needs a fresh IDE process. Launch it
 with `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`, then
-run this once. **Never close the window from here**: `Page.close` leaves the
+run this once. `--warm` in the same process then gives the control reading
+(`focus_ms`: click -> the existing window has the focus). **Never close the
+window from here**: `Page.close` leaves the
 host believing the window still exists and it stops re-opening (measured), so
 the script refuses to run when the window is already there and says to restart
 instead. `record/cdp.py` is the transport; this script never launches or kills
@@ -179,6 +181,7 @@ def measure(
 
     before = {t["id"] for t in _targets()}
     started = time.monotonic()
+    clicked_at_unix_ms = int(time.time() * 1000)
     panel_client.eval("document.getElementById('settingsBtn').click()")
 
     appeared = None
@@ -244,7 +247,88 @@ def measure(
         "plugin_pages": final.get("pages"),
         "rows_final": final.get("rows"),
         "window_url_at_appearance": appeared.get("url"),
+        "clicked_at_unix_ms": clicked_at_unix_ms,
         "settle_s": settle,
+    }
+
+
+def measure_warm(label, panel_timeout=180.0, warm_timeout=20.0):
+    """The control reading: the window already exists, click the gear again.
+
+    The host builds the settings window once per process, so a second click
+    cannot produce a new target to time — it only focuses the window it already
+    has. What is left to measure is that focus: `focus_ms` is click ->
+    `document.hasFocus()` on the settings window, `ready_ms` is click -> the
+    page is `complete` with a tree on screen (usually true before the click, so
+    it reads ~0 — that is the point of the control, not a defect).
+
+    To give the click something to do the panel first calls `window.focus()`
+    on itself; `defocused` says whether that actually took the focus away. If
+    it did not, `focus_ms` is meaningless and is reported as null.
+    """
+    panel = wait_for_panel(panel_timeout)
+    if panel is None:
+        return {
+            "label": label,
+            "warm": True,
+            "error": "no log-panel.html target after %d s" % panel_timeout,
+        }
+    window = settings_window()
+    if window is None:
+        return {
+            "label": label,
+            "warm": True,
+            "error": "no settings window in this IDE process: run the cold "
+            "reading first, then this control in the same process",
+        }
+    panel_client = _attach(panel)
+    client = _attach(window)
+    try:
+        if not wait_panel_ready(panel_client):
+            return {"label": label, "warm": True, "error": "the log panel never finished loading"}
+        try:
+            panel_client.eval("window.focus()")
+        except Exception:
+            pass
+        time.sleep(0.3)
+        focused_before = bool(client.eval("document.hasFocus()"))
+        before_facts = _window_facts(client) or {}
+        started = time.monotonic()
+        clicked_at_unix_ms = int(time.time() * 1000)
+        panel_client.eval("document.getElementById('settingsBtn').click()")
+        focus_ms = None
+        ready_ms = None
+        while time.monotonic() - started < warm_timeout:
+            elapsed = round((time.monotonic() - started) * 1000)
+            if focus_ms is None and client.eval("document.hasFocus()"):
+                focus_ms = elapsed
+            now = _window_facts(client) or {}
+            if (
+                ready_ms is None
+                and now.get("rs") == "complete"
+                and (now.get("rows") or 0) > 0
+            ):
+                ready_ms = elapsed
+            if focus_ms is not None and ready_ms is not None:
+                break
+            time.sleep(POLL)
+        final = _window_facts(client) or {}
+    finally:
+        client.close()
+        panel_client.close()
+    return {
+        "label": label,
+        "warm": True,
+        "already_open": True,
+        "focused_before_click": focused_before,
+        "defocused": not focused_before,
+        "focus_ms": focus_ms if not focused_before else None,
+        "ready_ms": ready_ms,
+        "readyState": final.get("rs"),
+        "rows": final.get("rows"),
+        "plugin_pages": final.get("pages"),
+        "rows_before_click": before_facts.get("rows"),
+        "clicked_at_unix_ms": clicked_at_unix_ms,
     }
 
 
@@ -260,7 +344,17 @@ def main(argv):
         default=10.0,
         help="quiet seconds between the panel being ready and the click (default 10)",
     )
+    parser.add_argument(
+        "--warm",
+        action="store_true",
+        help="control reading: the settings window already exists in this "
+        "process, so time the focus instead of a cold creation",
+    )
     args = parser.parse_args(argv)
+    if args.warm:
+        reading = measure_warm(args.label, panel_timeout=args.panel_timeout)
+        print(json.dumps(reading, ensure_ascii=False))
+        return 0 if "error" not in reading else 2
     reading = measure(args.label, panel_timeout=args.panel_timeout, settle=args.settle)
     print(json.dumps(reading, ensure_ascii=False))
     if "error" in reading:
