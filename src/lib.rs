@@ -82,6 +82,7 @@ impl Plugin for Main {
             commands::capture_open_log::ID => commands::capture_open_log::run(ctx, arg),
             commands::open_logs::ID => commands::open_logs::run(ctx, arg),
             commands::open_workbench::ID => commands::open_workbench::run(ctx, arg),
+            commands::sql_to_java::ID => commands::sql_to_java::run(ctx, arg),
             commands::preview_sql::ID => commands::preview_sql::run(ctx, arg),
             commands::preview_sql_diff::ID => commands::preview_sql_diff::run(ctx, arg),
             commands::index_stats::ID => commands::index_stats::run(ctx, arg),

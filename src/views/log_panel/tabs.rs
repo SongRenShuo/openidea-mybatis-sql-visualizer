@@ -432,6 +432,22 @@ fn reason_lines(data: &Value) -> String {
 // Ops (the dispatch in `mod.rs` calls one of these per arm)
 // ---------------------------------------------------------------------------
 
+/// The hand-off [`send_to_tab`] builds out of a row, for a caller that already
+/// holds the text: the `sql-to-java` command, whose statement comes from the
+/// editor instead of from a captured log line.
+///
+/// The caller pushes the state itself (the command sequence is reveal → this →
+/// [`push_state`]), and the hand-off stays in the store until the page reports
+/// the tab it now shows, exactly as the row action's does — which is why the
+/// command needs no second push to survive a page that is still loading.
+pub(crate) fn set_send_to_tab(tab: &str, text: &str, select_tab: bool) {
+    store().send_to_tab = Some(SendToTab {
+        tab: tab.to_string(),
+        text: text.to_string(),
+        select_tab,
+    });
+}
+
 /// `send-to-tab`: "发送到 SQL→Java" / "发送到 日志→SQL".
 ///
 /// The two tabs' input panes are the next lane's work; what this lane owes them

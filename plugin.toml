@@ -222,6 +222,20 @@ category = "MyBatis SQL Visualizer"
 command = "preview-sql"
 key = "Alt+Shift+Q"
 
+# SQL → Java (the reference's `SendToSqlToJavaAction`, Alt+Shift+J): the editor's
+# selection — else the whole document — lands in the SQL log panel's "SQL → Java"
+# tab and that tab comes forward, over the panel's own `sendToTab` protocol. With
+# an argument, the argument is the text. `editor.read` is optional; without it the
+# tab still opens and Output says why the input pane stayed empty.
+[[contributes.commands]]
+id = "sql-to-java"
+title = "SQL to Java"
+category = "MyBatis SQL Visualizer"
+
+[[contributes.keymaps]]
+command = "sql-to-java"
+key = "Alt+Shift+J"
+
 # Java agent (L7/L12): captures SQL from Application / Spring Boot / JAR
 # Application run configurations. Declaring it derives the high-risk java.agent
 # capability; refusing it leaves the log-file path. The transport switch is a
