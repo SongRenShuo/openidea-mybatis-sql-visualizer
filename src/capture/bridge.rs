@@ -213,13 +213,12 @@ pub fn clear_denial() {
 /// 120 ms, not the 300 ms this was (lane capture-budget): the probe also runs
 /// inside the host's **500 ms** kill budget, because
 /// `crate::commands::capture_start::bootstrap` is called from `activate` and
-/// from every event batch. The host log shows what
-/// that costs — `crashed (1), restarting in 1s: timed out after 500ms`, with the
-/// probe alone taking **343 ms against a 300 ms request**. Windows'
-/// `connect_timeout` is "start a connect, then wait", so the requested value is a
-/// floor, not a promise; that overshoot is what the total-budget gate in
-/// `capture_start` covers, and this value keeps the ordinary case far away from
-/// the line.
+/// from every event batch. The host log shows what that costs —
+/// `crashed (1), restarting in 1s: timed out after 500ms`, with the probe alone
+/// taking **343 ms against a 300 ms request**. Windows' `connect_timeout` is
+/// "start a connect, then wait", so the requested value is a floor, not a
+/// promise; that overshoot is what the total-budget gate in `capture_start`
+/// covers, and this value keeps the ordinary case far away from the line.
 pub const PROBE_TIMEOUT_MS: u32 = 120;
 
 /// A bounded "is anything listening on the agent's port" precheck.
