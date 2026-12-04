@@ -17,6 +17,12 @@ pub mod capture_status;
 pub mod capture_stop;
 pub mod check_sql;
 pub mod common;
+// Dispatch is added by the controller with the registration merge
+// (`docs/registration/f26-table-menu.md`); until `src/lib.rs` names `ID`,
+// nothing in this module is reachable from the crate root, which is private
+// (`mod commands;`), so every item would warn as dead code.
+#[allow(dead_code)]
+pub mod describe_table;
 pub mod explain;
 pub mod generate_crud;
 pub mod index_stats;
