@@ -380,6 +380,48 @@ mod tests {
         );
     }
 
+    /// Two windows open means two project roots, and the bootstrap is asked on
+    /// every event: a single settled slot let them overwrite each other, so
+    /// capture re-dialled forever (real machine: three `capture-start (auto)`
+    /// lines minutes apart, with the user clicking Stop in between).
+    #[test]
+    fn two_open_projects_do_not_ping_pong_the_bootstrap() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        let mut plugin = Main;
+        let _guard = crate::capture::bridge::test_guard();
+        crate::commands::capture_start::reset_auto_start_state();
+
+        let open = |plugin: &mut Main, path: &str| {
+            openidea_plugin::Plugin::handle_events(
+                plugin,
+                &[openidea_plugin::Event::FileOpened(path.into())],
+                &host.invocation(),
+            );
+        };
+        let starts = || {
+            host.logs()
+                .iter()
+                .filter(|(_, line)| line.contains("capture-start (auto)"))
+                .count()
+        };
+
+        host.set_project_root(Some("/first"));
+        open(&mut plugin, "/first/pom.xml");
+        assert_eq!(starts(), 1, "the first project starts once");
+        host.set_project_root(Some("/second"));
+        open(&mut plugin, "/second/pom.xml");
+        assert_eq!(starts(), 2, "the second project gets its own attempt");
+        host.set_project_root(Some("/first"));
+        open(&mut plugin, "/first/pom.xml");
+        assert_eq!(
+            starts(),
+            2,
+            "the first project is settled: a second visit must not dial again"
+        );
+    }
+
     /// Stop is a decision about the session, not about one window: with two
     /// projects open, settling only the one that clicked lost to the other
     /// project's next event, so the button (and its shortcut) read as dead.

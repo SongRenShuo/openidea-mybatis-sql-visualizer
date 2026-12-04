@@ -451,7 +451,6 @@ pub fn bootstrap() -> bool {
     };
     // Settled whether or not capture came up: one attempt per project.
     let mut state = auto_start_slot();
-    state.settled.clear();
     state.settled.insert(key);
     state.no_project_reported = false;
     started
