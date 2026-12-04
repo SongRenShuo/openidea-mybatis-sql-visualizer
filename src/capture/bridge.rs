@@ -818,29 +818,64 @@ pub fn event_text(event: &CaptureEvent) -> String {
     if !event.params.is_empty() {
         let _ = writeln!(out, "{stamp}Preparing: {}", event.sql);
         let _ = writeln!(out, "Parameters: {}", params_text(&event.params));
-        if event.duration_ms > 0 {
-            let _ = writeln!(out, "elapsed {} ms", event.duration_ms);
-        }
+        push_elapsed(&mut out, event);
     } else if event.sql.contains('?') {
         // `elapsed N ms` in the duration field, not a bare number: p6spy's
         // extraction would otherwise take a small timestamp for the duration.
+        // The field stays even without a measurement — as `-` rather than
+        // empty — so the category column keeps its index *and* p6spy's "first
+        // small integer field is the duration" fallback has nothing numeric to
+        // mistake the epoch for. `-` is this page's own word for "unknown".
+        let elapsed = match event.duration_ms {
+            Some(ms) => format!("elapsed {} ms", format_ms(ms)),
+            None => "-".to_string(),
+        };
         let _ = writeln!(
             out,
-            "{}|elapsed {} ms|statement|{}|",
+            "{}|{}|statement|{}|",
             event.timestamp_ms,
-            event.duration_ms,
+            elapsed,
             one_line(&event.sql)
         );
     } else if !event.sql.trim().is_empty() {
         let _ = writeln!(out, "{stamp}Executing: {}", one_line(&event.sql));
-        if event.duration_ms > 0 {
-            let _ = writeln!(out, "elapsed {} ms", event.duration_ms);
-        }
+        push_elapsed(&mut out, event);
     }
     if let Some(error) = &event.error {
         let _ = writeln!(out, "SQLException: {}", one_line(error));
     }
     out
+}
+
+/// Appends the `elapsed N ms` line the panel reads as the statement's duration.
+///
+/// Written whenever the frame carried a measurement — **including a genuine
+/// zero** — and omitted only when it carried none. The old gate was
+/// `duration_ms > 0`, which could not tell "0 ms" from "not timed": every
+/// sub-millisecond statement lost its duration and the panel drew `—`.
+fn push_elapsed(out: &mut String, event: &CaptureEvent) {
+    if let Some(ms) = event.duration_ms {
+        let _ = writeln!(out, "elapsed {} ms", format_ms(ms));
+    }
+}
+
+/// Milliseconds as the log text spells them: whole numbers without a decimal
+/// point, otherwise rounded to at most three decimals with no trailing zeros.
+///
+/// The sub-millisecond branch is the point — `0.4` must not become `0`, and
+/// neither `0.4` nor `1.5` may be rounded to a whole millisecond.
+fn format_ms(ms: f64) -> String {
+    if !ms.is_finite() || ms < 0.0 {
+        return "0".to_string();
+    }
+    let rounded = (ms * 1000.0).round() / 1000.0;
+    if rounded.fract() == 0.0 {
+        return format!("{rounded:.0}");
+    }
+    format!("{rounded:.3}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
 }
 
 fn one_line(text: &str) -> String {
@@ -997,7 +1032,7 @@ mod tests {
         sql: &str,
         params: Value,
         timestamp_ms: u64,
-        duration_ms: u64,
+        duration_ms: Option<f64>,
         error: Option<&str>,
     ) -> CaptureEvent {
         CaptureEvent {
@@ -1137,7 +1172,7 @@ mod tests {
             "select * from user where id = ?",
             json!([[1, "42", "Long"]]),
             1_700_000_000_123,
-            3,
+            Some(3.0),
             None,
         );
         let entry = event_log_entry(&event).expect("one entry");
@@ -1158,7 +1193,7 @@ mod tests {
             "update user set status = ? where id = ?",
             json!([[1, "active", "String"], [2, 7, "Long"]]),
             0,
-            0,
+            None,
             None,
         );
         let entry = event_log_entry(&event).expect("one entry");
@@ -1178,7 +1213,7 @@ mod tests {
             "delete from user where id = ?",
             json!([[1, null, null]]),
             0,
-            0,
+            None,
             None,
         );
         let entry = event_log_entry(&event).expect("one entry");
@@ -1190,7 +1225,7 @@ mod tests {
     #[test]
     fn a_parameterless_frame_is_exact() {
         let _host = MockHost::install();
-        let event = event("select count(*) from user", json!([]), 0, 9, None);
+        let event = event("select count(*) from user", json!([]), 0, Some(9.0), None);
         let entry = event_log_entry(&event).expect("one entry");
         assert_eq!(entry.sql, "select count(*) from user");
         assert!(entry.params.is_empty());
@@ -1201,7 +1236,13 @@ mod tests {
     #[test]
     fn a_parameterless_frame_with_placeholders_is_partial() {
         let _host = MockHost::install();
-        let event = event("select * from user where id = ?", json!([]), 5, 2, None);
+        let event = event(
+            "select * from user where id = ?",
+            json!([]),
+            5,
+            Some(2.0),
+            None,
+        );
         let entry = event_log_entry(&event).expect("one entry");
         assert_eq!(entry.confidence, Confidence::Partial);
         assert!(
@@ -1213,10 +1254,119 @@ mod tests {
         assert_eq!(entry.duration_ms, Some(2.0));
     }
 
+    // -- duration reachability ---------------------------------------------
+
+    /// The user-visible defect: a sub-millisecond statement used to reach the
+    /// panel with `duration_ms = None` and be drawn `—`. The fix is upstream
+    /// (`ws` keeps the fraction, `bridge` no longer gates on `> 0`), so this
+    /// asserts the whole chain: text → parse → entry.
+    #[test]
+    fn a_sub_millisecond_frame_still_reports_its_duration() {
+        let _host = MockHost::install();
+        let event = event(
+            "select * from user where id = ?",
+            json!([[1, "42", "Long"]]),
+            1_700_000_000_000,
+            Some(0.4),
+            None,
+        );
+        assert!(
+            event_text(&event).contains("elapsed 0.4 ms"),
+            "text: {}",
+            event_text(&event)
+        );
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.duration_ms, Some(0.4));
+    }
+
+    /// A measured zero is still a measurement: the row states `0ms` rather than
+    /// pretending nothing was timed.
+    #[test]
+    fn a_measured_zero_is_reported_as_zero() {
+        let _host = MockHost::install();
+        let event = event("select count(*) from user", json!([]), 0, Some(0.0), None);
+        assert!(event_text(&event).contains("elapsed 0 ms"));
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.duration_ms, Some(0.0));
+    }
+
+    /// No measurement stays no measurement: no `elapsed` line is invented, so
+    /// the panel's `—` remains honest instead of becoming a fake `0ms`.
+    #[test]
+    fn an_unmeasured_frame_omits_the_elapsed_line() {
+        let _host = MockHost::install();
+        let event = event("select count(*) from user", json!([]), 0, None, None);
+        assert!(
+            !event_text(&event).contains("elapsed"),
+            "{}",
+            event_text(&event)
+        );
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.duration_ms, None);
+    }
+
+    /// The p6spy-shaped branch used to write `elapsed 0 ms` unconditionally —
+    /// the one place where a missing duration was rendered as a real zero. It
+    /// now states `-` (this page's word for "unknown"), which p6spy's "first
+    /// small integer field is the duration" fallback reads as no duration.
+    #[test]
+    fn a_placeholder_frame_without_a_duration_claims_none() {
+        let _host = MockHost::install();
+        let event = event(
+            "select * from user where id = ?",
+            json!([]),
+            1_700_000_000_000,
+            None,
+            None,
+        );
+        let text = event_text(&event);
+        assert!(text.contains("|-|statement|"), "text: {text}");
+        assert!(!text.contains("elapsed"), "text: {text}");
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.duration_ms, None);
+    }
+
+    /// The same branch with a real 13-digit epoch: the field stays `-` and the
+    /// row still parses as a partial statement, not as an untimed nothing.
+    #[test]
+    fn a_placeholder_frame_with_a_sub_millisecond_duration_keeps_it() {
+        let _host = MockHost::install();
+        let event = event(
+            "select * from user where id = ?",
+            json!([]),
+            1_700_000_000_000,
+            Some(0.4),
+            None,
+        );
+        let text = event_text(&event);
+        assert!(text.contains("|elapsed 0.4 ms|statement|"), "text: {text}");
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.duration_ms, Some(0.4));
+        assert_eq!(entry.confidence, Confidence::Partial);
+    }
+
+    /// `format_ms` is what the log text carries: whole milliseconds lose the
+    /// decimal point (so the existing `elapsed 3 ms` shape is unchanged), and a
+    /// fraction is neither rounded away nor padded with zeros.
+    #[test]
+    fn durations_are_spelled_without_trailing_zeros() {
+        for (ms, expected) in [
+            (3.0, "3"),
+            (20.0, "20"),
+            (0.0, "0"),
+            (0.4, "0.4"),
+            (1.5, "1.5"),
+            (0.001, "0.001"),
+            (0.0001, "0"),
+        ] {
+            assert_eq!(format_ms(ms), expected, "{ms} ms");
+        }
+    }
+
     #[test]
     fn an_error_frame_becomes_an_unresolved_error_row() {
         let _host = MockHost::install();
-        let event = event("", json!([]), 0, 0, Some("java.sql.SQLException: boom"));
+        let event = event("", json!([]), 0, None, Some("java.sql.SQLException: boom"));
         let entry = event_log_entry(&event).expect("one entry");
         assert_eq!(entry.class, crate::core::log::EntryClass::Error);
         assert_eq!(entry.confidence, Confidence::Unresolved);
