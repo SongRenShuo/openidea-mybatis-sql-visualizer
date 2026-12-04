@@ -1050,7 +1050,9 @@ fn mapper_model(
         .iter()
         .map(|issue| format!("[{}] {}: {}", issue.message_key, issue.path, issue.detail))
         .collect();
-    reasons.extend(reason_lines(out));
+    let (notes, diagnostics) = workbench::diagnostic_lines(out);
+    model.notes = notes.join("\n");
+    reasons.extend(diagnostics);
     model.reason = reasons.join("\n");
 
     let summary = rendered
@@ -1297,7 +1299,11 @@ fn output_model(
     } else {
         model.params = out.params.iter().map(param_text).collect();
     }
-    model.reason = reason_lines(out).join("\n");
+    // Same split as the panel's own renders: the explanation lines (`notes`)
+    // never appear under the page's "why it could not be rendered" heading.
+    let (notes, reasons) = workbench::diagnostic_lines(out);
+    model.notes = notes.join("\n");
+    model.reason = reasons.join("\n");
     model
 }
 
@@ -1307,27 +1313,6 @@ fn param_text(value: &serde_json::Value) -> String {
         serde_json::Value::String(text) => text.clone(),
         other => other.to_string(),
     }
-}
-
-/// `[key] detail` lines from a render's notes, plus any key that has no note.
-fn reason_lines(out: &RenderOutput) -> Vec<String> {
-    let mut lines: Vec<String> = out
-        .notes
-        .iter()
-        .map(|note| {
-            format!(
-                "[{}] {}",
-                note.message_key,
-                crate::i18n::reason_body(&note.message_key, &note.detail)
-            )
-        })
-        .collect();
-    for key in &out.message_keys {
-        if !out.notes.iter().any(|note| &note.message_key == key) {
-            lines.push(format!("[{key}]"));
-        }
-    }
-    lines
 }
 
 #[cfg(test)]
@@ -2117,9 +2102,14 @@ public class User extends BaseEntity {
                 reason.contains("wrapper.column_unmapped_parent"),
                 "{reason}"
             );
+            // The wrapper renderer puts its sentences under the one explanation
+            // key (`wrapper.render.note`), so the sentence lands in `notes`
+            // while the failure keeps its own key in `reason`. The page prints
+            // both blocks, in that order, so nothing is lost.
+            let notes = model["notes"].as_str().unwrap_or_default();
             assert!(
-                reason.contains("`BaseEntity` whose source is not in the project index"),
-                "{reason}"
+                notes.contains("`BaseEntity` whose source is not in the project index"),
+                "{notes}"
             );
             assert!(!reason.contains("field not in EntityColumns"), "{reason}");
         });

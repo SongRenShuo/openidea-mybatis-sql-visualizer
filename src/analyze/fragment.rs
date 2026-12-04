@@ -25,6 +25,7 @@
 //!   lands.
 
 use super::flag::{FlagKind, FlagOwner, condition_flag};
+use super::sources;
 use super::wrapper::{
     Condition, Connector, Ctx, EntityColumns, Op, Value, push_key, render_column_name,
     render_value, resolve_column, split_args, string_literal,
@@ -132,7 +133,7 @@ pub(super) fn compare_sql(
     {
         if kind == FlagKind::Runtime {
             ctx.partial = true;
-            push_key(ctx, "wrapper.condition_runtime");
+            push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
             ctx.notes.push(format!(
                 "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
                 rest[0].trim()

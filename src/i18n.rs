@@ -427,6 +427,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Why it could not be rendered",
         "未能还原的原因",
     ),
+    // The other half of the same split: a render that happened keeps its SQL
+    // and explains how final it is under this heading, so its notes never read
+    // as the heading above (`wrapper.render.note`, `wrapper.condition_runtime`).
+    ("view.workbench.note.title", "Notes", "说明"),
     ("view.workbench.kind.sql", "SQL", "SQL"),
     ("view.workbench.kind.xml", "mapper XML", "mapper XML 片段"),
     ("view.workbench.kind.wrapper", "Wrapper", "Wrapper 链"),

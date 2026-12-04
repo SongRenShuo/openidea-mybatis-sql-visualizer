@@ -750,11 +750,11 @@ export function mountPreview(root, deps) {
     const t = tabs();
     const l = preview.labels || {};
     return [
-      m.sql, m.reason, m.confidence, (m.params || []).join(','),
+      m.sql, m.reason, m.notes, m.confidence, (m.params || []).join(','),
       m.advice, m.source, m.kind,
       t.formatted, t.raw, t.columns, preview.tab, preview.mode,
       preview.compact ? 'c' : '',
-      l.empty, l.columnsEmpty, l.reasonTitle, pvLang,
+      l.empty, l.columnsEmpty, l.reasonTitle, l.noteTitle, pvLang,
     ].join('\u0001');
   }
 
@@ -814,6 +814,32 @@ export function mountPreview(root, deps) {
     gutter.textContent = out;
   }
 
+  /** The diagnostics a render carries, one `-- <title>` block each, in a fixed
+   *  order: the notes first (the render happened — this is how final it is),
+   *  then the reasons (what it could not render). An empty list prints
+   *  nothing, so a render with neither gains no heading at all. */
+  function diagnosticBlocks(m, labels) {
+    const blocks = [
+      [labels.noteTitle || '', m.notes || ''],
+      [labels.reasonTitle || '', m.reason || ''],
+    ];
+    const out = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const title = blocks[i][0];
+      const body = blocks[i][1];
+      if (!body) { continue; }
+      // `render-xml` prints its reasons as SQL comments; the page does the same
+      // so the text stays copyable and the highlighter keeps it grey.
+      let block = '-- ' + title;
+      const lines = body.split('\n');
+      for (let line = 0; line < lines.length; line++) {
+        block += '\n-- ' + lines[line];
+      }
+      out.push(block);
+    }
+    return out;
+  }
+
   function renderTab() {
     const body = node('pvTabBody');
     if (!body) { return; }
@@ -822,25 +848,25 @@ export function mountPreview(root, deps) {
     let text = '';
     let placeholder = false;
     if (preview.tab === 'sql') {
-      if (!m.sql && m.reason) {
-        text = (labels.reasonTitle || '') + '\n' + m.reason;
-      } else if (!m.sql) {
-        text = labels.empty || '';
-        placeholder = true;
+      if (!m.sql) {
+        // An unresolved render has no statement: the reasons (and any note the
+        // renderer attached before it gave up) are the whole tab.
+        text = diagnosticBlocks(m, labels).join('\n\n');
+        if (!text) {
+          text = labels.empty || '';
+          placeholder = true;
+        }
       } else {
         const source = tabs();
         text = preview.display.mode === 'formatted'
           ? (source.formatted || source.sql || '')
           : (source.sql || '');
         text = shapeForDisplay(text, preview.display);
-        if (m.reason) {
-          // A partial render keeps its SQL and explains itself below it the
-          // way `render-xml` prints reasons as comments.
-          text += '\n\n-- ' + (labels.reasonTitle || '');
-          const reasons = m.reason.split('\n');
-          for (let line = 0; line < reasons.length; line++) {
-            text += '\n-- ' + reasons[line];
-          }
+        const blocks = diagnosticBlocks(m, labels);
+        if (blocks.length) {
+          // A `partial` render keeps its SQL and explains itself below it: the
+          // notes say how final it is, the reasons say what is missing.
+          text += '\n\n' + blocks.join('\n\n');
         }
       }
     } else if (preview.tab === 'raw') {

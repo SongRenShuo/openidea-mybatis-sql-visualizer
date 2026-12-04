@@ -32,6 +32,7 @@ use crate::core::dialect::{Dialect, IdentifierCaseSource};
 use super::flag::{FlagKind, FlagOwner, condition_flag};
 use super::fragment;
 use super::inject::{self, EntityIntercepts};
+use super::sources;
 
 /// Result confidence, matching the product model (`docs/ARCHITECTURE.md` §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1387,7 +1388,7 @@ fn parse_calls(
                     }
                     if kind == FlagKind::Runtime {
                         ctx.partial = true;
-                        push_key(ctx, "wrapper.condition_runtime");
+                        push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
                         ctx.notes.push(format!(
                             "the group prefix `{}` is a runtime expression; the group renders as if it held",
                             args[0].trim()
@@ -1855,7 +1856,7 @@ fn parse_group_family(
     // and downgrade. Same rule and key as the per-condition flag (lane W1).
     if parsed.flag == Some(Flag::Runtime) {
         ctx.partial = true;
-        push_key(ctx, "wrapper.condition_runtime");
+        push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
     }
 
     let inner_text = parsed.args.join(",");
@@ -1976,7 +1977,7 @@ fn set_flag(args: &[String], needed: usize) -> SetFlag {
 fn note_runtime_set_flag(ctx: &mut Ctx, flag: FlagKind, raw: &str) {
     if flag == FlagKind::Runtime {
         ctx.partial = true;
-        push_key(ctx, "wrapper.condition_runtime");
+        push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
         ctx.notes.push(format!(
             "the SET prefix `{}` is a runtime expression; the entry renders as if it held",
             raw.trim()
@@ -3723,7 +3724,7 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     {
         if kind == FlagKind::Runtime {
             ctx.partial = true;
-            push_key(ctx, "wrapper.condition_runtime");
+            push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
             ctx.notes.push(format!(
                 "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
                 args[0].trim()
@@ -6254,7 +6255,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6275,7 +6276,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6316,7 +6317,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6357,7 +6358,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6378,7 +6379,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6401,7 +6402,7 @@ mod tests {
         );
         assert!(
             !out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6614,7 +6615,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "{:?}",
             out.message_keys
         );
@@ -6754,7 +6755,7 @@ mod tests {
         );
         assert!(
             out.message_keys
-                .contains(&"wrapper.condition_runtime".to_string()),
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
             "keys={:?}",
             out.message_keys
         );

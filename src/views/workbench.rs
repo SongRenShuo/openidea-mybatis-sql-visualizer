@@ -125,10 +125,18 @@ pub struct WorkbenchModel {
     /// `sql` or `xml`; empty before the first render.
     #[serde(default)]
     pub kind: String,
-    /// Why an `unresolved`/`partial` render is what it is, one line per
-    /// key/detail pair. Empty when the render was clean.
+    /// What could not be rendered, one line per key/detail pair — the render's
+    /// reasons, never its notes. Empty when nothing was left out.
     #[serde(default)]
     pub reason: String,
+    /// How final the render is, one line per key/detail pair: the explanation
+    /// keys of [`crate::analyze::sources::is_explanation`] (a runtime condition
+    /// rendered as if it held, the wrapper renderer's own sentence). A render
+    /// that *happened* keeps its SQL and says so here; mixing these into
+    /// `reason` made a successful wrapper preview read as a failure. Empty when
+    /// there is nothing to explain.
+    #[serde(default)]
+    pub notes: String,
     /// Localised performance-advice line for the rendered SQL.
     #[serde(default)]
     pub advice: String,
@@ -257,6 +265,7 @@ impl Default for WorkbenchModel {
             columns: Vec::new(),
             kind: String::new(),
             reason: String::new(),
+            notes: String::new(),
             advice: String::new(),
             statements: Vec::new(),
             statement: String::new(),
@@ -659,7 +668,11 @@ pub(crate) fn render_mapper_statement_with(
         model.sql = detailed.output.sql.trim_end().to_string();
         apply_parameters(&mut model, &detailed);
     }
-    reasons.extend(reason_lines(&detailed.output));
+    // The render's own diagnostics go to the two fields the page draws apart:
+    // `notes` says how final the SQL is, `reason` what was left out.
+    let (notes, diagnostics) = diagnostic_lines(&detailed.output);
+    model.notes = notes.join("\n");
+    reasons.extend(diagnostics);
     if detailed.output.confidence != Confidence::Unresolved {
         // C14: the MyBatis-Plus interceptors the settings page switched on.
         reasons.extend(apply_intercepts(&mut model, dialect_name));
@@ -747,11 +760,18 @@ pub fn wrapper_model(
     model.raw = text.to_string();
     model.confidence = confidence_str(out.confidence).to_string();
     model.table = render.chain.table.clone().unwrap_or_default();
+    // The explanation keys (a runtime condition rendered as if it held) are
+    // notes, not reasons: this render produced its SQL, so the page shows them
+    // under its note heading and leaves the "could not render" heading alone.
+    //
     // A runtime value is a `?` waiting for the reader, not a failed
-    // restoration: the reference lists the row in its parameter column and
-    // says nothing about it in the reason banner, so the note is dropped here
-    // (the confidence stays `partial` — the SQL really is not final).
-    model.reason = reason_lines(out)
+    // restoration either: the reference lists the row in its parameter column
+    // and says nothing about it in the reason banner, so its key is dropped
+    // here (the confidence stays `partial` — the SQL really is not final).
+    // It is not an explanation key, so it never reaches `notes`.`
+    let (notes, reasons) = diagnostic_lines(out);
+    model.notes = notes.join("\n");
+    model.reason = reasons
         .into_iter()
         .filter(|line| !line.starts_with("[wrapper.param_value]"))
         .collect::<Vec<String>>()
@@ -1090,30 +1110,50 @@ fn param_text(value: &Value) -> String {
     }
 }
 
-/// `[key] detail` lines from a render's notes, plus any key that has no note.
-/// The text after the key follows the IDE language (`i18n::reason_body`).
-fn reason_lines(out: &RenderOutput) -> Vec<String> {
+/// A render's diagnostics, split into the two claims they make: `(notes,
+/// reasons)`.
+///
+/// The first list explains a render that *did* happen — the keys
+/// [`sources::is_explanation`] names — and the second is what could not be
+/// rendered. A key with no note of its own is still a reason (the renderer
+/// reported it and said nothing more), so nothing is silently dropped: the
+/// split moves lines between the two lists, it never removes one.
+///
+/// Both lists are `[key] detail` lines, the text after the key following the
+/// IDE language (`i18n::reason_body`).
+pub(crate) fn diagnostic_lines(out: &RenderOutput) -> (Vec<String>, Vec<String>) {
     // One line per distinct `(message_key, detail)`: a render can attach the
     // same diagnostic once per condition, and three identical rows tell the
     // reader nothing the first one did not (the reference de-duplicates too).
     let mut seen: std::collections::BTreeSet<(&str, &str)> = std::collections::BTreeSet::new();
-    let mut lines: Vec<String> = Vec::with_capacity(out.notes.len());
+    let mut notes: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::with_capacity(out.notes.len());
     for note in &out.notes {
         if !seen.insert((note.message_key.as_str(), note.detail.as_str())) {
             continue;
         }
-        lines.push(format!(
+        let line = format!(
             "[{}] {}",
             note.message_key,
             crate::i18n::reason_body(&note.message_key, &note.detail)
-        ));
+        );
+        if sources::is_explanation(&note.message_key) {
+            notes.push(line);
+        } else {
+            reasons.push(line);
+        }
     }
     for key in &out.message_keys {
         if !out.notes.iter().any(|note| &note.message_key == key) {
-            lines.push(format!("[{key}]"));
+            let line = format!("[{key}]");
+            if sources::is_explanation(key) {
+                notes.push(line);
+            } else {
+                reasons.push(line);
+            }
         }
     }
-    lines
+    (notes, reasons)
 }
 
 /// The meta line's advice: counts only, because the individual rules return
@@ -1599,6 +1639,10 @@ pub fn preview_tab() -> Value {
             // guessing one out of the statement text.
             "table": &current.table,
             "reason": &current.reason,
+            // The explanation lines, drawn under their own heading below the
+            // SQL: a `partial` wrapper render says how final it is here, so the
+            // "why it could not be rendered" strip stays about real failures.
+            "notes": &current.notes,
             // The page wears a degradation strip whenever this is true: an
             // `unresolved` render carries no SQL, only reasons (lane L35b).
             "degraded": current.confidence == "unresolved",
@@ -1864,6 +1908,9 @@ fn labels(confidence: &str, show_confidence: bool) -> Value {
         "tabColumns": t("view.workbench.tab.columns"),
         "columnsEmpty": t("view.workbench.columns.empty"),
         "reasonTitle": t("view.workbench.reason.title"),
+        // The heading above the explanation lines: a `partial` render's notes
+        // are not failures, so they get their own title above the reasons.
+        "noteTitle": t("view.workbench.note.title"),
         "dialect": t("view.workbench.dialect"),
         "dialectDefault": t("view.workbench.dialect.default_suffix"),
         "dialectHint": t("view.workbench.dialect.hint"),
@@ -2637,9 +2684,16 @@ fn ai_context_text(current: &WorkbenchModel, idents: bool) -> String {
     if !current.params.is_empty() {
         lines.push(format!("params: {}", current.params_text()));
     }
+    // Two blocks, never one: an explanation (`notes`) is how final the render
+    // is, a reason is what it could not render. Both keep their `[key]` lines.
+    let notes = current.notes.trim();
+    if !notes.is_empty() {
+        lines.push("notes:".to_string());
+        lines.extend(notes.lines().map(|line| format!("  {line}")));
+    }
     let reason = current.reason.trim();
     if !reason.is_empty() {
-        lines.push("notes:".to_string());
+        lines.push("reason:".to_string());
         lines.extend(reason.lines().map(|line| format!("  {line}")));
     }
     lines.push("sql:".to_string());
@@ -5524,6 +5578,9 @@ mod tests {
     fn repeated_render_notes_collapse_to_one_line() {
         // The reader reported three identical `render.note` lines: a render can
         // attach the same diagnostic once per condition.
+        //
+        // `wrapper.render.note` is an explanation key, so the one surviving
+        // line lands in the notes stream, not the reasons one.
         let (host, _guard) = test_host();
         let note = || crate::core::xml::Note {
             message_key: "wrapper.render.note".to_string(),
@@ -5537,11 +5594,15 @@ mod tests {
             message_keys: vec!["wrapper.render.note".to_string()],
         };
         host.set_locale("zh-CN");
-        let lines = reason_lines(&out);
-        assert_eq!(lines.len(), 1, "{lines:?}");
+        let (notes, reasons) = diagnostic_lines(&out);
+        assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(
-            lines[0],
+            notes[0],
             "[wrapper.render.note] 包装器渲染说明（the chain has two groups）"
+        );
+        assert!(
+            reasons.is_empty(),
+            "an explanation is not a reason: {reasons:?}"
         );
         host.set_locale("en");
     }
@@ -5742,19 +5803,103 @@ mod tests {
         // sentence stays as a parenthetical; the `[key]` prefix is stable).
         host.set_locale("zh-CN");
         let model = wrapper_model(WRAPPER_CHAIN, &columns, false, "MySQL", &Default::default());
+        // The renderer's own sentence is an explanation (`wrapper.render.note`),
+        // so it goes to `notes`; `wrapper.table_unknown` is a real reason and
+        // stays in `reason` even though the same render carries both.
         assert!(
             model
-                .reason
+                .notes
                 .contains("[wrapper.render.note] 包装器渲染说明（"),
             "{}",
-            model.reason
+            model.notes
         );
         assert!(
             model.reason.contains("[wrapper.table_unknown]"),
             "{}",
             model.reason
         );
+        assert!(
+            !model.reason.contains("wrapper.render.note"),
+            "an explanation is not a reason: {}",
+            model.reason
+        );
         host.set_locale("en");
+    }
+
+    /// 真机回归（2026-12-04 截图）：预览渲染成功、SQL 也对，却在「未能还原的原因」
+    /// 下多出四行说明（三条 `[wrapper.render.note]` + 一条
+    /// `[wrapper.condition_runtime]`），整块看着像失败。
+    ///
+    /// 判定规则：`wrapper.render.note` / `wrapper.condition_runtime` 是**说明**，
+    /// 进 `notes`；其余键（含没有 note 的键）是**原因**，进 `reason`。
+    const RUNTIME_CONDITION_CHAIN: &str = "new LambdaQueryWrapper<User>()\n\
+        .eq(StringUtils.hasText(query.getUsername()), User::getUsername, query.getUsername())\n\
+        .eq(User::getStatus, status)";
+
+    #[test]
+    fn an_explained_wrapper_render_keeps_its_notes_out_of_the_reasons() {
+        let (_host, _guard) = test_host();
+        let model = wrapper_model(
+            RUNTIME_CONDITION_CHAIN,
+            &entity(),
+            false,
+            "MySQL",
+            &Default::default(),
+        );
+        // The render happened: a runtime condition renders as if it held.
+        assert_eq!(model.confidence, "partial");
+        assert!(!model.sql.is_empty(), "the SQL is the point");
+        assert!(
+            model.notes.contains("[wrapper.render.note]"),
+            "the renderer's sentence is a note: {}",
+            model.notes
+        );
+        assert!(
+            model.notes.contains(sources::KEY_WRAPPER_CONDITION_RUNTIME),
+            "the runtime-condition key is a note too: {}",
+            model.notes
+        );
+        // The reader's screenshot: neither line may reach the reasons, so the
+        // page's "why it could not be rendered" block stays empty here.
+        assert!(
+            !model.reason.contains(sources::KEY_WRAPPER_NOTE),
+            "{}",
+            model.reason
+        );
+        assert!(
+            model.reason.is_empty(),
+            "no failure to report: {}",
+            model.reason
+        );
+    }
+
+    #[test]
+    fn the_state_carries_the_notes_beside_the_reasons() {
+        let (_host, _guard) = test_host();
+        // The same wrapper render, pushed through the state the page reads.
+        set_model(wrapper_model(
+            RUNTIME_CONDITION_CHAIN,
+            &entity(),
+            false,
+            "MySQL",
+            &Default::default(),
+        ));
+        let state = tab();
+        let notes = state["model"]["notes"].as_str().expect("the notes");
+        assert!(
+            notes.contains(sources::KEY_WRAPPER_CONDITION_RUNTIME),
+            "{notes}"
+        );
+        assert_eq!(
+            state["model"]["reason"].as_str().unwrap_or_default(),
+            "",
+            "a render that happened reports no reason"
+        );
+        // A clean render clears both, so a later push cannot show a stale block.
+        send(json!({ "op": "preview-render", "text": "select 1" }));
+        let state = tab();
+        assert_eq!(state["model"]["notes"].as_str().unwrap_or_default(), "");
+        assert_eq!(state["model"]["reason"].as_str().unwrap_or_default(), "");
     }
 
     #[test]

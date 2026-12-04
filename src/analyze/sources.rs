@@ -59,8 +59,28 @@ pub const KEY_ENTITY_UNKNOWN: &str = "wrapper.entity.not_found";
 pub const KEY_COLUMN_DERIVED: &str = "wrapper.column.derived";
 /// One free-text note from the wrapper renderer.
 pub const KEY_WRAPPER_NOTE: &str = "wrapper.render.note";
+/// A condition / group / SET prefix is a runtime expression, so the fragment
+/// renders as if it held.
+pub const KEY_WRAPPER_CONDITION_RUNTIME: &str = "wrapper.condition_runtime";
 /// An update wrapper with no condition has nothing to render.
 pub const KEY_EMPTY_FRAGMENT: &str = "wrapper.empty_fragment";
+
+/// True when `key` explains a render that *did* happen instead of naming a
+/// reason it could not.
+///
+/// The two are different claims and the preview shows them apart. A note says
+/// "this is as final as the text allows" (a runtime condition rendered as if it
+/// held, a free-text sentence from the wrapper renderer); a reason says a piece
+/// was not rendered at all. The preview filed both under its "why it could not
+/// be rendered" heading, so a successful wrapper render — correct SQL, a
+/// runtime condition honestly flagged — looked like a failure.
+///
+/// Only these two keys are notes: everything else a render reports
+/// (`wrapper.table_unknown`, `wrapper.unknown_field`, `wrapper.column.derived`,
+/// the intercept keys, …) is a real reason the SQL is not what the source says.
+pub fn is_explanation(key: &str) -> bool {
+    key == KEY_WRAPPER_NOTE || key == KEY_WRAPPER_CONDITION_RUNTIME
+}
 
 /// No statement annotation with a string value was found.
 pub const KEY_ANNOTATION_NOT_FOUND: &str = "annotation.not_found";
