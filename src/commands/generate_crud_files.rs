@@ -63,10 +63,6 @@ use crate::settings;
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "generate-crud-files";
 
-/// What the command accepts as `arg`: the same selection `describe-table` gets.
-pub const USAGE: &str =
-    r#"{"tables":[{"sourceId":"pg:inventory","schema":"public","table":"users"}]}"#;
-
 /// The package name is empty, so the run is refused before any host call.
 pub const KEY_PACKAGE_EMPTY: &str = "crud.file.error.package_empty";
 /// The package name is not a Java package name.

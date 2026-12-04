@@ -62,7 +62,11 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# project.write (high risk, API 1.20 lane): writes the entity, mapper interface and
+# mapper XML for a table you right-click in the Database tool window. It only
+# creates new files under the three configured roots, and skips every path that
+# already exists; refusing it prints the three files in Output instead.
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "project.write"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -82,6 +86,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"project.write" = "Writes the entity, mapper interface and mapper XML for a table you right-click in the Database tool window. It only creates new files under the three directories and the package name you configure in Settings, and skips every path that already exists. Refusing it prints the three files in the Output tab instead of writing them."
 
 [[contributes.commands]]
 id = "render-xml"
@@ -113,6 +118,14 @@ category = "MyBatis SQL Visualizer"
 [[contributes.commands]]
 id = "describe-table"
 title = "Describe Table"
+category = "MyBatis SQL Visualizer"
+
+# API 1.20 + project.write：Database 工具窗表节点右键，按 MyBatis-Plus 惯例生成
+# 实体 / Mapper 接口 / Mapper XML 三个文件。参数与 describe-table 是同一份宿主
+# JSON `{"tables":[…]}`。
+[[contributes.commands]]
+id = "generate-crud-files"
+title = "Generate CRUD Files"
 category = "MyBatis SQL Visualizer"
 
 [[contributes.commands]]
@@ -329,6 +342,12 @@ submenu = "SQL Visualizer"
 [[contributes.menus]]
 menu = "database.table.context"
 command = "describe-table"
+
+# 同一个表节点菜单上的第二条：读结构、生成源码。宿主对每条菜单项逐项求值，
+# 所以两条并列而不是收进子菜单（子菜单键存在，但两条并列点击路径最短）。
+[[contributes.menus]]
+menu = "database.table.context"
+command = "generate-crud-files"
 
 # The single plugin tool window: SQL Visualizer on the right rail, as the
 # IntelliJ plugin's SQL Logs tool window. Its five tabs carry the workbench too

@@ -83,6 +83,7 @@ impl Plugin for Main {
             commands::explain::ID => commands::explain::run(ctx, arg),
             commands::perf_advice::ID => commands::perf_advice::run(ctx, arg),
             commands::generate_crud::ID => commands::generate_crud::run(ctx, arg),
+            commands::generate_crud_files::ID => commands::generate_crud_files::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
             commands::render_log::ID => commands::render_log::run(ctx, arg),
