@@ -1,83 +1,116 @@
 ---
 name: ide-ui-acceptance
-description: 用 CDP 驱动 OpenIDEA 做插件 UI 真机验收（gutter 图标、预览弹窗、跳转、面板页签）。当用户说「真机验收」「验一下 gutter 图标」「跑 B 组验收」「图标没出来」「预览点不出来」「CDP 验收」时使用。包含：冷启动带调试端口、数 `.cm-plugin-gutter-action`、按 tooltip 点图标、读 `preview.html` 弹窗、以及**关键绕行**——只有「启动首屏文档」才有图标，所以要一个文件一次重启；还有一棵完整的选择器/交互坑清单。
+description: OpenIDEA 插件 UI 真机验收（CDP）+ 从 IntelliJ 原版仓移植的通用验收法。当用户说「真机验收」「验一下 gutter 图标」「跑 B 组验收」「图标没出来」「预览点不出来」「CDP 验收」「先跑静态门禁再验」时使用。要点：①先跑零成本静态门禁再动 GUI；②只有「启动首屏文档」有插件视觉层，所以一个夹具一次重启；③渲染 ≠ 接线 ≠ 生效 三层判据；④一整棵「同名文件/锚点命中注释/Ctrl+G 模态/预览落在哪」的误判清单。
 ---
 
-# OpenIDEA 插件 UI 真机验收（CDP）
+# OpenIDEA 插件 UI 真机验收
 
-配套经验：`docs/经验总结/20261204-2355-gutter图标不渲染与真机验收坑-经验总结.md`（判定「插件侧 vs 宿主侧」的判据、上游 #8056）。
+本仓是 **Rust/wasm 插件 + WebView2 前端**，验收靠 **CDP（`--remote-debugging-port=9222`）**。
+配套经验：`docs/经验总结/20261204-2355-gutter图标不渲染与真机验收坑-经验总结.md`。
 
-## 0 先读这一条：只有「启动首屏文档」有插件视觉层
+> ⚠️ 原版 IntelliJ 仓（`mybatis-plus-sql-visualizer`，Kotlin/Swing）的验收 skill **明确否决 CDP**，因为 Swing 没有 DOM。
+> 那条否决**不适用于本仓**——本仓是 WebView2，CDP 才是正解。但原版的方法论（静态门禁、三层判据、误判清单）**高度可复用**，见 §1/§2/§6。
 
-宿主前端 `pluginVisuals` 按文档 `Text` 缓存请求 promise，只有 `docChanged / 导航变化 / marker 图标变化` 才重跑；**新开的编辑器拿不到视觉层，且失败不重试**（一次丢弃 = 该文档永久 0 图标）。
+## 0 铁律：只有「启动首屏文档」有插件视觉层
 
-所以验收 SOP 是：**一个夹具文件 → 打开它 → 完整重启 IDE → 它成为首屏 → 验 → 下一个**。不要在一个会话里连续切文件，否则后面全是 0，白验。
+宿主前端 `pluginVisuals` 按文档 `Text` 缓存请求 promise，只在 `docChanged / 导航变化 / marker 图标变化` 时重跑；**新开的编辑器拿不到视觉层，且失败不重试**（一次丢弃 = 该文档永久 0 图标，实测连续 56 分钟不恢复）。上游 [#8056](https://github.com/l0ng-ai/openidea/issues/8056)。
 
-判定插件还是宿主（唯一可靠）：
+所以 SOP 是：**一个夹具文件 → 打开它 → 完整重启 IDE → 它成为首屏 → 验 → 下一个**。
+不要在一个会话里连续切文件，否则后面全是 0，白验。
+
+判「插件侧还是宿主侧」只看一行日志：
+
 ```bash
 grep -a 'mpsv-timing] kind=gutter' "$LOCALAPPDATA/ai.l0ng.openidea/logs/openidea.$(date +%F).log" | tail
 ```
-- 有 `kind=gutter … actions=N ms=M` 但 DOM 0 枚 ⇒ 插件好、宿主渲染丢；
-- 一条都没有（`kind=index` 却有）⇒ 宿主没请求（`whenSynced` / 新编辑器不挂载）。
+- 有 `kind=gutter … actions=N ms=M` 但 DOM 0 枚 ⇒ 插件好、**宿主渲染丢**；
+- 一条都没有（`kind=index` 却有）⇒ **宿主没请求**（`whenSynced` 不 resolve / 新编辑器不挂载）。
 
-## 1 起一个可 CDP 的实例
+开关：`settings.toml` 里 `plugins."songrenshuo.mybatis-sql-visualizer"."debug.timing" = true`（只写 WARN，不改行为；验完删掉）。
+
+## 1 动手前先跑零成本静态门禁（编译过、测试绿 ≠ 运行期接通）
+
+原版仓总结的最大一类缺陷是**静默漂移**：两侧各自编译通过、测试全绿，运行时某条链悄悄不通——无异常、无日志、只是没反应。本仓同型的三条（都已有守卫，直接跑，别重造）：
+
+| # | 漂移面 | 本仓落点 | 既有守卫 |
+| --- | --- | --- | --- |
+| 1 | `web/` 页面发的 `{op:'xxx'}` ↔ Rust 视图 `match op` 臂 | `web/*.js` ↔ `src/views/**` | `node scripts/check-web-contract.mjs`（当前 96 op · 429 id 全绿） |
+| 2 | 脚本里 `$('id')` ↔ HTML 里真实 id | `web/*.js` ↔ `web/*.html` | 同一个 `check-web-contract.mjs` |
+| 3 | `plugin.toml` 的 `[[contributes.commands]] / [[contributes.providers]]` id ↔ 代码里的命令/能力常量 | `plugin.toml` ↔ `src/**`、`crates` | `openidea-plugin check`；gutter 若没在 `plugin.toml` 声明 `gutter-actions`，宿主**永不调用**该函数 |
+
+外加 `node scripts/check-web-syntax.mjs`（页面语法）。**红则连 IDE 都不用起。**
+
+两条口径纪律（原版血泪）：
+
+- **口径本身写进账面**：同一轮里扫不扫某类文件、剥不剥注释、算不算模板键，结论会从「一致」翻成「已漂移」。记录时要写口径，不只写读数。
+- **守卫必须自带反向注入自证**：改一处 → 必须红 → 还原 → 回绿。只跑一次绿不算生效（判据写歪时对坏形态同样绿）。
+
+## 2 三层判据：渲染 ≠ 接线 ≠ 生效
+
+| 层 | 证什么 | 怎么证 |
+| --- | --- | --- |
+| ① 渲染 | 控件/图标「摆出来了」 | 只能真机看。**绝不能当「能用」**——摆设件就是渲染得出、读写链不存在 |
+| ② 接线 | 键 → 访问器 → 生产调用方 | 静态图（本仓 `settings/*.json` 八个页 ↔ `src/settings.rs` 的 key ↔ 面板控件字段）；门禁/守卫覆盖 |
+| ③ 生效 | 跑起来真的读到新值 | **只能真机**：改值 → 切到别的页/关对话框 → 回来仍是新值 → 还原。抽查取「跨分区 + 一个下拉 + 一个数字/文本框」 |
+
+## 3 起一个可 CDP 的实例 + 基础探针
 
 ```bash
 taskkill //F //IM openidea.exe; sleep 3
 powershell -NoProfile -Command "\$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS='--remote-debugging-port=9222'; Start-Process 'D:\RuanJian\OpenIDEA\openidea.exe' -ArgumentList '<项目目录>'"
 ```
-- 冷启动到首屏图标出现要 **40~90 秒**（jdtls 起 + 索引）；用轮询等，不要一次就读。
-- 项目最好选**单模块目录**（多模块整仓根可能整段不渲染，见经验 L-2026.12.4-3）。
-- `taskkill //F` 不保存会话，但 IDE 记住 last-active 文档：想换首屏就「打开目标文件 → 强杀 → 重启」。
-
-## 2 基础探针（`record/cdp.py`）
+- 冷启动到首屏图标出现 **40~90 秒**（jdtls + 索引），用轮询等。
+- 项目选**单模块目录**；多模块整仓根可能整段不渲染（经验 L-2026.12.4-3）。
+- 换首屏：打开目标文件 → 强杀 → 重启（`taskkill //F` 不保存会话，但 IDE 记住 last-active 文档）。
 
 ```python
 import sys; sys.path.insert(0, "record"); import cdp
 c = cdp.Client([t for t in cdp.targets() if t.get("type") == "page"][0]["webSocketDebuggerUrl"])
-c.eval("document.querySelectorAll('.cm-plugin-gutter-action').length")   # 图标数
-c.eval("document.title")                                                # 当前文件
-c.shot("name", full=False)                                              # 截图（shots/name.png）
+c.eval("document.querySelectorAll('.cm-plugin-gutter-action').length")
+c.eval("document.title")
 ```
+图标清单（tooltip + y）：`[...document.querySelectorAll('.cm-plugin-gutter-action')]` 取 `title` / `getBoundingClientRect()`。
+tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的 SQL` / `跳转到 Mapper XML 语句` / `跳转到 Mapper 接口 / 对应方法`。
 
-图标清单（tooltip + 坐标，点第 i 个就 `es[i].click()`）：
-```js
-(()=>{const o=[];for(const e of document.querySelectorAll('.cm-plugin-gutter-action')){
-  const r=e.getBoundingClientRect();o.push({i:o.length,t:e.getAttribute('title')||'',y:Math.round(r.top+r.height/2)});}
-  return JSON.stringify(o);})()
-```
-tooltip 取值：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的 SQL` / `跳转到 Mapper XML 语句` / `跳转到 Mapper 接口 / 对应方法`。
+**按锚点定位图标**：找 `.cm-line` 里含锚点的 y，取 `|icon.y - y|` 最小；同行常见两枚（预览在左、跳转在右），按 tooltip 区分。
 
-**按锚点定位图标**：先找 `.cm-line` 里含锚点文本的 y，再取 `|icon.y - y|` 最小的那枚（同一行常有两枚：预览在左、跳转在右）。
+## 4 读预览（两种容器，先确认在哪）
 
-## 3 读预览弹窗
+1. **弹窗**：独立 iframe target，url 含 `preview.html?openidea=dialog`。
+   ```python
+   d = cdp.Client([t for t in cdp.targets() if t.get("type")=="iframe" and "preview.html" in (t.get("url") or "")][0]["webSocketDebuggerUrl"])
+   import time; time.sleep(2.5)   # 首次读 innerText 是空，等 2~4s
+   print(d.eval("(document.body.innerText||'')").replace("\n"," | "))
+   ```
+2. **面板页签**：落在 `log-panel.html` 的「SQL 预览」页签（部分注解预览走这条）；先点该 tab 再读 `pre/textarea`。
 
-```python
-d = cdp.Client([t for t in cdp.targets() if t.get("type")=="iframe" and "preview.html" in (t.get("url") or "")][0]["webSocketDebuggerUrl"])
-import time; time.sleep(2.5)                  # 首次读 innerText 会是空，等 2~4s
-print((d.eval("(document.body.innerText||'')")).replace("\n"," | "))
-```
-- 弹窗里关键字段：`方言` / `类型`（Mapper XML / 注解 SQL / Wrapper）/ `表` / `参数` / `SQL` / `部分` / `-- 说明` 与 `-- 未能还原的原因`。
-- 改参数验「值写入 SQL」：取 `input[type=text]` 的 rect，**真实鼠标点 + `Input.insertText`**（原生 setter+input 事件对复选框有效、对文本框有时不生效）；数字裸写、字符串加引号。
-- 个别注解预览会落进面板「SQL 预览」页签而不是弹窗：读面板 iframe 的 `pre/textarea` 内容。
+关键字段：`方言` / `类型`（Mapper XML / 注解 SQL / Wrapper）/ `表` / `参数` / `SQL` / `部分` / `-- 说明` / `-- 未能还原的原因`。
+改参数验「值写入 SQL」：取 `input[type=text]` 的 rect，**真实鼠标点 + `Input.insertText`**；数字裸写、字符串加引号。
 
-## 4 打开指定文件（不打字也能开）
+## 5 打开指定文件（三法，优先级从高到低）
 
-优先级从高到低（都实测过）：
-1. **工程树双击标签文字**（不是行左端、不是展开箭头）；文件夹先双击展开箭头。
-2. **搜索面板**：`Ctrl+Shift+N`（或「随处搜索」Shift Shift）→ 取 `input[class*=query]` → **原生 `value` setter + `input` 事件**写全文件名（`Input.insertText` 会累加旧内容）→ 点结果行。
-3. 已经有该文件的 tab：`[...document.querySelectorAll('[role=tab]')].find(e=>e.innerText.trim()===名字).click()`。
+1. **工程树双击标签文字**（不是行左端、不是展开箭头）；展开文件夹要双击展开箭头。
+2. **搜索面板** `Ctrl+Shift+N`：取 `input[class*=query]`，用**原生 `value` setter + `input` 事件**一次写全（`Input.insertText` 会累加旧内容），再点结果行。
+3. 已是 tab：`[...document.querySelectorAll('[role=tab]')].find(e=>e.innerText.trim()===名字).click()`。
 
-## 5 交互坑清单（照抄避坑）
+## 6 误判清单（左列来自 IntelliJ 原版实测，右列是本仓对应形态）
 
-- `Ctrl+G`「转到行列」弹框**必须关掉**（回车/取消），否则吞掉之后所有点击。
-- 切 tab 用 JS `.click()`；`aria-selected` 恒为 false，别当判据。
-- 窗口缩放后坐标会变：所有坐标从 `getBoundingClientRect()` 现取，不要硬编码（同一窗口 1920 与 1440 宽都见过）。
-- 多窗口时 `cdp.targets()` 会给出多个 page：先按 `title` 选对窗口，别默认第一个。
-- 弹窗是独立 iframe target，`Page.captureScreenshot` 只能对 page 用；弹窗内容用它的 ws 直接读 DOM。
-- 打开 debug.timing 后记得关掉（`settings.toml` 里删掉键），否则每次 provider 调用都写一行 WARN。
+| 原版坑（IntelliJ） | 本仓（OpenIDEA）对应 |
+| --- | --- |
+| `Ctrl+Shift+N` 同名文件开**首个**，仓内多份 `UserMapper.xml` 打开错模块 | 同病。demo 仓 `UserMapper.xml` 有 3+ 份；开完**必须核对窗口标题/面包屑的模块名** |
+| `nav.goto_text` 命中 KDoc/注释里的同串，把光标落到错方法 | 锚点别用注释里也会出现的串（KDoc 常逐字引用期望 SQL）；用**方法签名或方法体独有片段**，定位后核对行号/面包屑 |
+| `Ctrl+G` 是模态，Enter 未必提交；且**先点编辑器取焦再 Ctrl+G**（反了会把光标挪走，预览读成旧结果） | 同。本仓 `Ctrl+G` 弹「转到行列」，**用完必须回车/点取消**，否则吞掉之后所有点击（今天就栽在这） |
+| 预览面板可能**停靠底部**而不是浮窗，按浮窗找会判「没出来」 | 本仓两种容器（弹窗 / 面板页签），见 §4；先确认容器再读数 |
+| 读预览别用 `clipboard_get_text`；先确认点的是预览正文，点偏到编辑器就拿到源码原文 | 本仓直接读 iframe DOM，别经剪贴板；读数前确认读的是 `preview.html` 或预览页签 |
+| 预览浮窗 `Esc` 关不掉，要点面板右上 × | 本仓 `preview.html` 里点「取消」/「关闭」 |
+| 验收用**最大化**，别 F11 无边框全屏（工具栏/状态栏判据会消失；`SW_RESTORE` 会把最大化还原） | 同精神：判据（状态栏 `行:列`、面包屑）不能丢；窗口缩放会让硬编码坐标全偏，坐标一律现取 |
+| 数清单类断言的**文案要逐项数**（注释写 9 实为 10） | 同。`assertEquals` 元素对得上就不红、只有 message 错，最容易漏 |
+| 改项目级配置（`.idea/*.xml`）必须**正常退出 IDE 再写**，运行中写入会被内存态回写覆盖 | 同。`settings.toml` / `window-groups.json` 这类也会被回写——要改就关 IDE 再改再起 |
+| （原版）否决 CDP/UIA：Swing 无 DOM | **不适用**。本仓 WebView2，CDP 是正解 |
 
-## 6 B 组基线（2026.12.3 实测，回归照比）
+其余本仓专属坑：切 tab 用 JS `.click()`（`aria-selected` 恒 false）；多窗口时 `cdp.targets()` 有多个 page，先按 `title` 选对窗口；`Page.captureScreenshot` 只能对 page 用。
+
+## 7 B 组基线（2026.12.3 实测，回归照比）
 
 | 项 | 夹具 | 期望读数 |
 | --- | --- | --- |
@@ -88,8 +121,8 @@ print((d.eval("(document.body.innerText||'')")).replace("\n"," | "))
 | B5 MPJ 三表 | `MpjFullCoverageServiceImpl.joinKindsAndOverloads:39` | `INNER JOIN user_address … RIGHT JOIN area …`，别名 t/addressDO/areaDO |
 | B6 双向跳转 | `selectUserListByXml` ↔ XML | 两向都落到 `<select id="selectUserListByXml">` / 方法签名行 |
 
-## 7 收尾
+## 8 收尾
 
-- 读数写进 `docs/验收文档/<日期>-<版本>-真机验收记录.md` 的对应项，注明「dev/link 构建」还是「发行包」。
-- 发现宿主侧问题：先按 §0 判据定性，再提上游 issue（草稿放 `docs/upstream/submissions/`）。
-- 恢复现场：关掉调试端口实例，用正常方式重启 IDE；删掉 `shots/_*.png` 这类临时截图。
+- 读数写进 `docs/验收文档/<日期>-<版本>-真机验收记录.md`，注明「dev/link 构建」还是「发行包」——两者读数不能混。
+- 宿主侧问题先按 §0 定性，再提上游 issue（草稿放 `docs/upstream/submissions/`）。
+- 恢复现场：关掉带调试端口的实例，正常方式重启 IDE；删 `shots/_*.png` 临时截图；关掉 `debug.timing`。
