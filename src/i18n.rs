@@ -2041,8 +2041,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // other tables in the same selection could be read.
     (
         "db.schema.unavailable",
-        "The table's structure could not be read: connect the data source in the Database tool window and grant the `database.schema` permission",
-        "读不到这张表的结构：请先在 Database 工具窗连上数据源，并授予 `database.schema` 权限",
+        "The table's structure could not be read: tick `database.schema` in Settings › Plugins › Installed › Permissions (scroll down — it sits near the end of the list), and keep the data source connected in the Database tool window",
+        "读不到这张表的结构：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.schema`（往下翻，它在列表靠后），并确认 Database 工具窗里的数据源已连接",
     ),
     // SQL → Java: the generator's own message keys. Without these the panel
     // printed the raw key (`gen.java.entity_required`) — seen in the live IDE
