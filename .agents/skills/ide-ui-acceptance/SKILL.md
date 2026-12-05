@@ -109,6 +109,8 @@ tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的
 | 数清单类断言的**文案要逐项数**（注释写 9 实为 10） | 同。`assertEquals` 元素对得上就不红、只有 message 错，最容易漏 |
 | 改项目级配置（`.idea/*.xml`）必须**正常退出 IDE 再写**，运行中写入会被内存态回写覆盖 | 同。`settings.toml` / `window-groups.json` 这类也会被回写——要改就关 IDE 再改再起 |
 | （原版）否决 CDP/UIA：Swing 无 DOM | **不适用**。本仓 WebView2，CDP 是正解 |
+| （原版）数标记要**先滚动到对应行**，视口外的元素不存在 | 本仓同理且更狠：编辑器虚拟滚动，`querySelectorAll('.cm-plugin-gutter-action').length` 只数得到**当前屏幕**。判据要用「日志 `kind=gutter … actions=N`」对「滚动取样得到的最大 DOM 数」，两者混用会得出「插件算出 11 个、屏幕 0 个」的假结论 |
+| （原版）多模块工程里同名文件可能落在**另一个 module**，它的 PSI/索引不是当前工程 | 本仓：`mybatis-plus-sql-visualizer-demo` 下 `mybatis-plus-join-demo` 模块的文件，插件算得出 `actions=10` 但宿主一个都不画（疑似 20,000 图上限把它排在图外）。先确认文件属于哪个工程根，再判渲染 |
 
 其余本仓专属坑：切 tab 用 JS `.click()`（`aria-selected` 恒 false）；多窗口时 `cdp.targets()` 有多个 page，先按 `title` 选对窗口；`Page.captureScreenshot` 只能对 page 用。
 
