@@ -780,6 +780,9 @@ fn labels_actions() -> Value {
     json!({
         "captureStart": t("view.logs.button.capture_start"),
         "captureStop": t("view.logs.button.capture_stop"),
+        // Lane capture-button: the stop's own frame, painted before the host
+        // answers (see `stopOptimistically` in `web/log-panel.html`).
+        "captureStopping": t("view.logs.button.capture_stopping"),
         "scrollEnd": t("view.logs.button.scroll_end"),
         // Sort menu (lane A): the reference's seven `sortOptions()` entries in
         // menu order, and the `Sort: <current mode>` tooltip prefix. The page
@@ -2956,6 +2959,51 @@ mod tests {
         assert!(page.contains("right = L.followOff || ''"));
         // The scroll-to-bottom tooltip names the follow state too.
         assert!(page.contains("$('scrollEndBtn').title = follow ? (L.followOn"));
+    }
+
+    /// 车道 capture-button：「点关闭没反应」的两道守卫。
+    ///
+    /// Stop 点击原先**一帧都不画**：标签等宿主自己推的那一帧，而宿主在负载下
+    /// 可以晚几十秒（实测 0.3 s … 31.8 s），于是一个正常工作的停止和一个死按钮
+    /// 在用户眼里完全一样。两条守卫，都是后来改动很容易顺手删掉的那类：
+    ///
+    /// 1. 点击先画自己的一帧（`stopOptimistically` → 正在停止…）；
+    /// 2. 2 s 的重试 tick 同一时刻只允许**一个** retry 在飞，否则插件的命令队列
+    ///    会在点击前面堆起来（真机 A/B：22.4 s / 22.5 s 对 1.6 s / 2.1 s）。
+    #[test]
+    fn capture_button_stop_answers_the_click_and_bounds_the_retry_tick() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        // 1. 点击自己的一帧。
+        assert!(
+            live_line(page, "if (active) { stopOptimistically(); }"),
+            "the Stop click no longer paints its own frame: the label waits for \
+             the host's push again, and a late push reads as a dead button"
+        );
+        assert!(
+            live_line(page, "labelIconButton(captureBtn, L.captureStopping"),
+            "the stopping label is not bound to the button"
+        );
+        assert!(
+            live_line(page, "current.status.capture_waiting = null;"),
+            "the click no longer drops the local wait, so the retry tick keeps \
+             queueing dials behind the stop it just posted"
+        );
+        // 2. 同一时刻只有一个 retry 在飞。
+        assert!(
+            live_line(page, "if (captureRetryInFlight) { return; }"),
+            "the retry tick posts without a latch again: on a loaded host the \
+             command queue grows and a click posted behind it waits tens of seconds"
+        );
+        assert!(
+            live_line(page, "noteRetryAnswered();"),
+            "nothing clears the retry latch, so the tick would stop for good"
+        );
+        // 标签文案在宿主侧，两种语言都得有；缺了按钮就只剩英文兜底。
+        assert!(
+            labels_json()["captureStopping"].is_string(),
+            "the stopping label is missing from the host's label map"
+        );
     }
 
     /// 命中针的那一行必须是**活代码**，而不是注释。
