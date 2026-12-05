@@ -754,10 +754,13 @@ impl Waiting {
     pub fn with_all_taken(mut self, all_taken: bool) -> Self {
         self.all_taken = all_taken;
         let mut slot = waiting_slot();
-        if let Some(current) = slot.as_mut() {
-            if current.first == self.first && current.port == self.port {
+        // `match` rather than a nested `if`: clippy's `collapsible_if` wants the
+        // two conditions joined, and let-chains are edition-gated here.
+        match slot.as_mut() {
+            Some(current) if current.first == self.first && current.port == self.port => {
                 current.all_taken = all_taken;
             }
+            _ => {}
         }
         self
     }

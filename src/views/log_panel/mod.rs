@@ -3217,11 +3217,17 @@ mod tests {
             "a hard-coded 2 s period is still in the page"
         );
 
-        // 2. 推送归 0：判据是「没有 retry 在飞」——回声不清档位。
+        // 2. 档位归零只发生在「新一轮等待」，推送本身不清档位。
+        //    原判据是「没有 retry 在飞时的推送＝外来消息」，真机（两个窗口同开）证明
+        //    它站不住：另一个窗口的 tick 恰好就是这种推送，于是档位在 2 秒/4 秒之间
+        //    来回跳，40 s 内 21 次，永远上不到 8/10（2026-12-05 19:05 读数）。
         assert!(
-            live_line(page, "if (!captureRetryInFlight) { captureRetryStep = 0; }"),
-            "nothing resets the ladder: a wait that saw the user (or a connect) \
-             act would keep sitting on the 10 s tier"
+            !live_line(page, "if (!captureRetryInFlight) { captureRetryStep = 0; }"),
+            "a push must not reset the ladder: another window's tick is exactly that kind of push"
+        );
+        assert!(
+            live_line(page, "if (attempts <= 1) { captureRetryStep = 0; }"),
+            "a new wait (attempts <= 1) is what returns the ladder to its first tier"
         );
 
         // 3. 在飞时不发。
