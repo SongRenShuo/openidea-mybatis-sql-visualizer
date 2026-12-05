@@ -1410,6 +1410,10 @@ mod tests {
         // refused start waits for the target application. The host must dial
         // only while the wait exists, and `capture-stop` must end it.
         let (host, _guard) = test_host();
+        // The tick walks the port window (lane capture-port-range), so it needs
+        // the loopback grant: without it the first probe is a *denial*, which
+        // ends the wait instead of bumping its attempt count.
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         host.set_project_root(Some("/project"));
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         let pushed = host.view_messages().len();
@@ -1423,10 +1427,13 @@ mod tests {
         // Seed the wait directly: `capture-start` now probes the loopback port
         // first, and the mock host refuses that probe without the `net:` grant,
         // which would take the denied branch instead of the waiting one. The
-        // tick under test only cares that a wait exists.
+        // tick under test only cares that a wait exists — one port, no window
+        // walked (lane capture-port-range widened the signature, not the state).
         crate::capture::bridge::mark_waiting(
             17890,
-            "ws://127.0.0.1:17890/",
+            17890,
+            Vec::new(),
+            false,
             &crate::capture::bridge::BridgeError::NotConnected,
         );
         crate::views::log_panel::push_state().unwrap();
@@ -1435,6 +1442,14 @@ mod tests {
         assert!(waiting.is_object(), "the refused start waits: {state}");
         assert_eq!(waiting["attempts"], 1, "{waiting}");
         assert!(waiting["port"].as_u64().is_some(), "{waiting}");
+        // Lane capture-port-range: the bar needs both ends of the window to say
+        // "ports X–Y are all taken", and `exhausted` to know it should.
+        assert_eq!(waiting["first"], 17890, "{waiting}");
+        assert_eq!(waiting["last"], 17899, "{waiting}");
+        assert_eq!(
+            waiting["exhausted"], false,
+            "no round walked the window yet"
+        );
         assert!(
             waiting["lastError"]
                 .as_str()
@@ -1448,6 +1463,10 @@ mod tests {
             state["status"]["capture_waiting"]["attempts"], 2,
             "the tick dialled once more"
         );
+        assert_eq!(
+            state["status"]["capture_waiting"]["exhausted"], true,
+            "the tick walked the whole window and nothing answered: {state}"
+        );
 
         handle_panel_message(&host, "{\"op\":\"capture-stop\"}").unwrap();
         let state = state_of(&host);
@@ -1456,6 +1475,35 @@ mod tests {
             Value::Null,
             "capture-stop ends the wait so the page stops ticking"
         );
+    }
+
+    /// Lane capture-port-range: the status carries the port the session is on and
+    /// the window's first port — the pair the bar compares to say "port moved".
+    ///
+    /// A session opened directly claims no deferral (the scan's own deferred case
+    /// is pinned in `capture::bridge`); what this pins is that both numbers reach
+    /// the page at all, which is the half a cargo test can see.
+    #[test]
+    fn the_status_carries_the_session_port_and_where_the_window_started() {
+        let (host, _guard) = test_host();
+        let host = host.with_capabilities(&["project.read", "net:127.0.0.1"]);
+        host.set_project_root(Some("/project"));
+        let project = host.invocation().project().expect("the mock project");
+        crate::capture::bridge::connect(
+            &project,
+            &format!("wss://127.0.0.1:17891{}", crate::capture::bridge::WS_PATH),
+        )
+        .expect("connect");
+        crate::views::log_panel::push_state().unwrap();
+
+        let state = state_of(&host);
+        assert_eq!(state["status"]["agent_connected"], true, "{state}");
+        assert_eq!(state["status"]["capture_port"], 17891, "{state}");
+        assert_eq!(
+            state["status"]["capture_port_first"], 17891,
+            "a direct dial is its own window: {state}"
+        );
+        let _ = crate::capture::bridge::disconnect();
     }
 
     /// The page ticks a drain every 500 ms while capture is on. With nothing

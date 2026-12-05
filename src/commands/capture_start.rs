@@ -22,7 +22,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use openidea_plugin::{Error, Invocation, LogLevel, host};
 
 use crate::capture::bridge::{self, BridgeError};
-use crate::capture::ws::{MAX_QUEUED_FRAMES, WsError};
+use crate::capture::ws::MAX_QUEUED_FRAMES;
 use crate::commands::common::{self, CliError};
 use crate::i18n::t;
 
@@ -141,6 +141,12 @@ impl Clock {
         self.now().saturating_sub(self.start)
     }
 
+    /// The total budget this chain has to stay inside, when it has one. Only the
+    /// automatic start does; the click runs under the command's own limit.
+    fn budget(&self) -> Option<u64> {
+        self.budget_ms
+    }
+
     /// The budget this chain is already past, if any: `Some(budget)` means "do
     /// not dial". `None` for a chain with no budget (the click) and for one that
     /// is still inside it — exactly at the budget is not over it.
@@ -179,15 +185,18 @@ fn resolve_port(arg: Option<&str>) -> Result<u16, CliError> {
 }
 
 /// The chain after the port and the project handle: enhanced gate, first frame,
-/// subscription, probe, dial. **One** implementation, because
+/// subscription, port window, dial. **One** implementation, because
 /// [`auto_start_on_activate`] must start capture exactly the way the click does —
 /// a second copy is how the two drift apart.
+///
+/// `port` is the **first** port of the window (lane capture-port-range): the
+/// agent binds the first free one from there, so the chain probes and dials the
+/// candidates in order until one answers as this plugin's agent.
 fn connect(
     project: &openidea_plugin::Project,
     port: u16,
     clock: &mut Clock,
 ) -> Result<String, CliError> {
-    let url = bridge::capture_url(port);
     let mut out = String::new();
 
     // Lane W17: `log.enhancedCapture` is a real switch now. Off means "do not
@@ -215,7 +224,7 @@ fn connect(
     // and until this push the button sits on "Connecting…" for that whole time.
     // The frame carries no reason yet; the probe's answer overwrites it.
     if bridge::waiting().is_none() {
-        bridge::mark_connecting(port, &url);
+        bridge::mark_connecting(port);
         let _ = crate::views::log_panel::push_state();
     }
     clock.mark("first-frame");
@@ -232,97 +241,42 @@ fn connect(
     };
     clock.mark("subscribe");
 
-    // The gate in front of the dial: a dial with no listener would spend the
-    // host's whole handshake budget before the panel could say "waiting". The
-    // probe answers within `PROBE_TIMEOUT_MS`, and its denial is the permission
-    // signal the setting cannot tell apart on its own (`stored && granted`).
-    let probe = bridge::probe_agent_port(port);
-    clock.mark("probe");
-    match probe {
-        bridge::Probe::Denied(capability) => {
-            // The one fallback that is allowed, and it is spelled out: the grant
-            // is missing, here is the way to it, and the log channel still works.
-            bridge::clear_waiting();
-            let text = denied_text(&capability);
-            let _ = writeln!(
-                out,
-                "-- capture-start: {} [{}] ({capability})",
-                text,
-                bridge::KEY_DENIED,
-            );
-            let _ = writeln!(
-                out,
-                "-- agent: start the JVM with `port={port}` [{}]",
-                bridge::KEY_GUIDANCE
-            );
-            let _ = crate::views::log_panel::push_state();
-            common::notify_denied(&text);
-            return Ok(out);
-        }
-        bridge::Probe::NotListening => {
-            // Say "waiting" now instead of after the handshake budget. The
-            // panel's 2 s tick dials the real WebSocket (`capture-retry`), so a
-            // probe that could not answer while the agent was up costs one tick
-            // and never a lost connection.
-            let error = BridgeError::Ws(WsError::Host(format!(
-                "nothing answered on 127.0.0.1:{port} within {} ms",
-                bridge::PROBE_TIMEOUT_MS
-            )));
-            let waiting = bridge::mark_waiting(port, &url, &error);
-            let _ = writeln!(
-                out,
-                "-- capture-start: {} [{}] ({})",
-                waiting_text(port),
-                bridge::KEY_WAITING,
-                waiting.last_error,
-            );
-            let _ = writeln!(
-                out,
-                "-- agent: start the JVM with `port={port}`; the panel retries on a 2 s → 10 s backoff [{}]",
-                bridge::KEY_GUIDANCE
-            );
-            let _ = crate::views::log_panel::push_state();
-            return Ok(out);
-        }
-        bridge::Probe::Reachable => {
-            // The automatic start's budget gate (lane capture-budget). This is
-            // the only branch a dial would follow, so it is the only place the
-            // budget has to be checked: the probe is the stage the plugin cannot
-            // bound (Windows' connect timeout returns late under load — 343 ms
-            // measured against a 300 ms request), so a chain that has already
-            // spent its budget does **not** dial. Losing one round is what the
-            // panel's 2 s tick absorbs; overrunning is what gets the plugin
-            // killed and the user a crash popup.
-            if let Some(budget_ms) = clock.spent_budget() {
-                let error = BridgeError::Budget {
-                    elapsed_ms: clock.elapsed_ms(),
-                    budget_ms,
-                };
-                let waiting = bridge::mark_waiting(port, &url, &error);
-                let _ = writeln!(
-                    out,
-                    "-- capture-start: {} [{}] ({})",
-                    waiting_text(port),
-                    bridge::KEY_WAITING,
-                    waiting.last_error,
-                );
-                let _ = writeln!(out, "-- {} [{}]", t(bridge::KEY_BUDGET), bridge::KEY_BUDGET);
-                let _ = crate::views::log_panel::push_state();
-                return Ok(out);
-            }
-        }
-    }
-    let dial = bridge::connect(project, &url);
+    // The port window (lane capture-port-range): the agent binds the first free
+    // port from `port`, so the chain walks the window probing each candidate and
+    // dialling the one that answers. The probe stays in front of the dial (a dial
+    // with no listener spends the host's whole handshake budget), and the
+    // automatic start's budget gate (lane capture-budget) moved inside the scan,
+    // to the two points where a cost begins: the probe of a *new* candidate and
+    // the dial. Losing one round is what the panel's 2 s tick absorbs;
+    // overrunning the host's 500 ms kill line is what costs the plugin.
+    let scan = bridge::dial_scanning(project, port, port, bridge::capture_url, || {
+        clock.spent_budget().is_some()
+    });
     clock.mark("dial");
-    match dial {
-        Ok(socket) => {
+    match scan {
+        bridge::Scan::Connected {
+            port: found,
+            socket,
+            tried,
+        } => {
             bridge::clear_waiting();
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] (socket {socket}, websocket-ready: {subscription})",
-                connected_text(port),
+                connected_text(found),
                 bridge::KEY_CONNECTED,
             );
+            // The port moved: say which one answered and which ones did not, so
+            // a panel reading "17891" is explained where the user is looking.
+            if !tried.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "-- capture-start: {} [{}] (tried: {})",
+                    deferred_text(port, found),
+                    bridge::KEY_DEFERRED,
+                    tried_text(&tried),
+                );
+            }
             let _ = writeln!(
                 out,
                 "-- limits: {} frames per drain, {MAX_QUEUED_FRAMES} staged, 8 connections per plugin",
@@ -340,7 +294,7 @@ fn connect(
             let _ = crate::views::log_panel::push_state();
             Ok(out)
         }
-        Err(BridgeError::AlreadyConnected) => {
+        bridge::Scan::AlreadyConnected => {
             bridge::clear_waiting();
             let stats = bridge::Stats::current();
             let _ = writeln!(
@@ -351,42 +305,73 @@ fn connect(
             );
             Ok(out)
         }
-        Err(error) => {
-            // A permission denial never heals by waiting: the grant ledger does
-            // not change while the panel ticks. Report it plainly, with the
-            // fallback the user still has, instead of dressing it up as "the
-            // application is not up yet".
-            if let Some(capability) = bridge::denied_capability(&error) {
-                bridge::clear_waiting();
-                let text = denied_text(&capability);
-                let _ = writeln!(
-                    out,
-                    "-- capture-start: {} [{}] ({capability})",
-                    text,
-                    bridge::KEY_DENIED,
-                );
-                let _ = crate::views::log_panel::push_state();
-                // The panel's status line alone is easy to miss: raise the
-                // refusal where the user clicked, with the button that opens
-                // the permission list (API 1.19).
-                common::notify_denied(&text);
-                return Ok(out);
-            }
-            // The target application is (probably) not running yet. Keep the
-            // refusal as the waiting state's reason and let the panel retry.
-            let waiting = bridge::mark_waiting(port, &url, &error);
+        bridge::Scan::Denied { capability } => {
+            // The one fallback that is allowed, and it is spelled out: the grant
+            // is missing, here is the way to it, and the log channel still works.
+            // Waiting cannot fix it — the grant ledger does not change while the
+            // panel ticks.
+            bridge::clear_waiting();
+            let text = denied_text(&capability);
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}] ({capability})",
+                text,
+                bridge::KEY_DENIED,
+            );
+            let _ = writeln!(
+                out,
+                "-- agent: start the JVM with `port={port}` [{}]",
+                bridge::KEY_GUIDANCE
+            );
+            let _ = crate::views::log_panel::push_state();
+            common::notify_denied(&text);
+            Ok(out)
+        }
+        bridge::Scan::Paused { next, tried, .. } => {
+            // The automatic start ran out of its budget mid-window: record where
+            // the next round starts instead of gambling on the rest.
+            let budget_ms = clock.budget().unwrap_or(AUTO_START_BUDGET_MS);
+            let error = BridgeError::Budget {
+                elapsed_ms: clock.elapsed_ms(),
+                budget_ms,
+            };
+            let waiting = bridge::mark_waiting(port, next, tried, false, &error);
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] ({})",
-                waiting_text(port),
+                waiting_text(&waiting),
                 bridge::KEY_WAITING,
                 waiting.last_error,
+            );
+            let _ = writeln!(out, "-- {} [{}]", t(bridge::KEY_BUDGET), bridge::KEY_BUDGET);
+            let _ = crate::views::log_panel::push_state();
+            Ok(out)
+        }
+        bridge::Scan::Exhausted { tried, last } => {
+            // The whole window was walked and none of it is this plugin's agent.
+            // Both ends are named, and the two ways out are spelled out; the
+            // panel's 2 s tick keeps re-scanning from the first port, because the
+            // target application may still be starting.
+            let waiting = bridge::mark_waiting(port, port, tried, true, &last);
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}] ({})",
+                waiting_text(&waiting),
+                bridge::KEY_WAITING,
+                waiting.last_error,
+            );
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}]",
+                range_busy_text(waiting.first, waiting.last),
+                bridge::KEY_RANGE_BUSY,
             );
             let _ = writeln!(
                 out,
                 "-- agent: start the JVM with `port={port}`; the panel retries on a 2 s → 10 s backoff [{}]",
                 bridge::KEY_GUIDANCE
             );
+            let _ = crate::views::log_panel::push_state();
             Ok(out)
         }
     }
@@ -649,8 +634,12 @@ fn report_auto(error: &CliError) -> bool {
 }
 
 /// The localized "waiting for the target application" sentence.
-fn waiting_text(port: u16) -> String {
-    t(bridge::KEY_WAITING).replace("{port}", &port.to_string())
+///
+/// `{port}` carries the whole window once the scan walked it (`17890–17899`), so
+/// one sentence covers both "waiting on the port we asked for" and "nothing in
+/// the window answered" without inventing a second phrasing.
+fn waiting_text(waiting: &bridge::Waiting) -> String {
+    t(bridge::KEY_WAITING).replace("{port}", &waiting.range_text())
 }
 
 /// The localized "denied, here is what still works" sentence.
@@ -661,6 +650,30 @@ fn denied_text(capability: &str) -> String {
 /// The localized "connected" sentence.
 fn connected_text(port: u16) -> String {
     t(bridge::KEY_CONNECTED).replace("{port}", &port.to_string())
+}
+
+/// The localized "the agent was found further along the window" sentence.
+fn deferred_text(first: u16, port: u16) -> String {
+    t(bridge::KEY_DEFERRED)
+        .replace("{first}", &first.to_string())
+        .replace("{last}", &bridge::port_window_end(first).to_string())
+        .replace("{port}", &port.to_string())
+}
+
+/// The localized "nothing in the window answered, here is what to do" sentence.
+fn range_busy_text(first: u16, last: u16) -> String {
+    t(bridge::KEY_RANGE_BUSY)
+        .replace("{first}", &first.to_string())
+        .replace("{last}", &last.to_string())
+}
+
+/// The ports a round probed, as the Output line lists them.
+fn tried_text(tried: &[u16]) -> String {
+    tried
+        .iter()
+        .map(u16::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// One quiet reconnect for the panel's 2 s tick (`capture-retry`).
@@ -678,14 +691,23 @@ pub fn retry(ctx: &Invocation) -> Result<(), Error> {
         .map_err(|error| Error::Failed(format!("{}: {}", error.key, error.detail)))?;
     match bridge::retry(&project) {
         Ok(None) => {
-            let port = bridge::Stats::current()
-                .port
-                .unwrap_or(bridge::DEFAULT_PORT);
+            let stats = bridge::Stats::current();
+            let port = stats.port.unwrap_or(bridge::DEFAULT_PORT);
             common::emit(&format!(
                 "-- capture-start: {} [{}]\n",
                 connected_text(port),
                 bridge::KEY_CONNECTED,
             ))?;
+            // The tick walks the window too, so it can land on a port the start
+            // did not ask for. The session records where the scan began, which is
+            // the same fact the click's own line states.
+            if let Some(first) = stats.port_first.filter(|first| *first != port) {
+                common::emit(&format!(
+                    "-- capture-start: {} [{}] (scan started at {first})\n",
+                    deferred_text(first, port),
+                    bridge::KEY_DEFERRED,
+                ))?;
+            }
         }
         // Still refused: the state carries the new attempt count and reason.
         Ok(Some(_)) => {}
@@ -766,17 +788,28 @@ mod tests {
         assert!(out.is_none());
         let text = &host.output()[common::CHANNEL];
         assert!(text.contains(bridge::KEY_WAITING), "{text}");
+        // Lane capture-port-range: "waiting" now names the whole window, because
+        // the chain walked all ten ports before saying nobody is home.
         assert!(
-            text.contains(&t(bridge::KEY_WAITING).replace("{port}", "17890")),
-            "the line names the port and the wait: {text}"
+            text.contains(&t(bridge::KEY_WAITING).replace("{port}", "17890–17899")),
+            "the line names the window and the wait: {text}"
         );
         assert!(
-            text.contains("nothing answered on 127.0.0.1:17890"),
-            "the refusal reason sits in parentheses and names the probe: {text}"
+            text.contains(bridge::KEY_RANGE_BUSY),
+            "and it says the window is taken, not just that one port is: {text}"
+        );
+        assert!(
+            text.contains("nothing answered on 127.0.0.1:17899"),
+            "the refusal reason sits in parentheses and names the last probe: {text}"
         );
 
         let waiting = bridge::waiting().expect("the wait is recorded");
+        // The window was walked, so the next round starts over at the first port
+        // — a snapshot, not a verdict.
         assert_eq!(waiting.port, 17890);
+        assert_eq!((waiting.first, waiting.last), (17890, 17899));
+        assert!(waiting.exhausted, "the whole window was tried");
+        assert_eq!(waiting.tried, bridge::port_window(17890));
         assert_eq!(waiting.attempts, 1);
         assert!(!waiting.last_error.is_empty(), "the reason is kept");
         assert!(!waiting.last_key.is_empty(), "the key is kept");
@@ -948,6 +981,9 @@ mod tests {
     /// Acceptance 1: nobody is listening, so the chain never reaches a dial — and
     /// with the probe's 120 ms ceiling it also never reaches the budget. The
     /// elapsed reading is the injected one, i.e. the probe's worst case.
+    ///
+    /// Lane capture-port-range: "nobody is listening" now means the whole window
+    /// (ten probes), which is what the `tried`/`exhausted` assertions pin.
     #[test]
     fn an_auto_start_nobody_answers_stays_inside_the_budget_and_never_dials() {
         let host = auto_host();
@@ -969,13 +1005,22 @@ mod tests {
 
         let waiting = bridge::waiting().expect("a probe with no answer waits");
         assert_eq!(waiting.port, bridge::DEFAULT_PORT);
-        assert_eq!(waiting.attempts, 1, "one probe, and no dial behind it");
+        assert_eq!(waiting.attempts, 1, "one round, and no dial behind it");
+        // Lane capture-port-range: every port in the window is probed, so the
+        // reason kept is the *last* probe's (17899) — and the round is marked as
+        // having walked the whole window.
         assert!(
             waiting
                 .last_error
-                .contains("nothing answered on 127.0.0.1:17890"),
+                .contains("nothing answered on 127.0.0.1:17899"),
             "the probe's answer is the reason: {}",
             waiting.last_error
+        );
+        assert!(waiting.exhausted, "the whole window was tried");
+        assert_eq!(
+            waiting.tried,
+            bridge::port_window(bridge::DEFAULT_PORT),
+            "all ten ports, in order"
         );
         assert!(
             waiting.last_error.contains("120 ms"),

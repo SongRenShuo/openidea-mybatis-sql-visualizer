@@ -2448,17 +2448,39 @@
         } else if (s.capture_waiting) {
           // A refused capture start (lane A): the plugin is dialling, the target
           // application is not up yet. The port is the actionable detail.
-          right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
-            .replace('{port}', String(s.capture_waiting.port || ''));
-          // Lane capture-retry-backoff: name the tier the ladder is on. Without
-          // it "still waiting" and "the page quietly stopped retrying" look the
-          // same, and 10 s between dials reads as a hang.
-          right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
-            .replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)));
+          // Lane capture-port-range: when the last round walked the whole window
+          // the port alone would hide that nine more were tried, so the bar says
+          // the range is taken instead.
+          var waiting = s.capture_waiting;
+          if (waiting.exhausted) {
+            right = (L.statusCaptureExhausted || 'Ports {first}–{last} are all taken')
+              .replace('{first}', String(waiting.first || ''))
+              .replace('{last}', String(waiting.last || ''));
+          } else {
+            right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
+              .replace('{port}', String(waiting.port || ''));
+            // Lane capture-retry-backoff: name the tier the ladder is on. Without
+            // it "still waiting" and "the page quietly stopped retrying" look the
+            // same, and 10 s between dials reads as a hang.
+            right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
+              .replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)));
+          }
         } else if (s.follow === false) {
           right = L.followOff || '';
         } else if (s.agent_connected) {
           right = (L.statusAgentEventsPrefix || '') + ' ' + (s.agent_events || 0);
+          // Lane capture-port-range: the agent binds the first free port of the
+          // window, so a session can be on a neighbour of the pinned port. Say so
+          // — a bare `17891` next to a settings row that reads 17890 looks like a
+          // bug, which is exactly the confusion this lane removes. Appended, not
+          // substituted: the event count and the pid still belong on the bar.
+          var movedFrom = Number(s.capture_port_first);
+          var movedTo = Number(s.capture_port);
+          if (movedFrom > 0 && movedTo > 0 && movedTo !== movedFrom) {
+            right += ' · ' + (L.statusCaptureShifted || 'Port moved to {port} ({first} was taken)')
+              .replace('{port}', String(movedTo))
+              .replace('{first}', String(movedFrom));
+          }
           // P17: the pid the agent announced in its HELLO, so the bar names the
           // process actually attached. Numbers only — the value is coerced, so
           // nothing from the wire can be read as markup. No pid (an older agent,

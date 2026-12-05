@@ -131,6 +131,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "retry in {secs} s",
         "{secs} 秒后重试",
     ),
+    // Lane capture-port-range: the two states the window adds. The first is a
+    // connected session on a neighbour of the port the manifest pins; the second
+    // is the whole window walked with nothing answering. Both are complete
+    // sentences so the bar never reads as a bare port number.
+    (
+        "view.logs.status.capture_shifted",
+        "Port moved to {port} ({first} was taken)",
+        "已顺延到端口 {port}（{first} 被占用）",
+    ),
+    (
+        "view.logs.status.capture_exhausted",
+        "Ports {first}–{last} are all taken",
+        "端口 {first}–{last} 全被占用",
+    ),
     ("view.logs.status.total_prefix", "Total", "共"),
     ("view.logs.status.total_suffix", "rows", "条"),
     (
@@ -1300,6 +1314,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.start.connected",
         "Connected to the target application (port {port})",
         "已接入目标应用（端口 {port}）",
+    ),
+    // Lane capture-port-range: the agent binds the first free port of the window
+    // its `port=` starts, so "connected" can be on a neighbour of the port the
+    // manifest pins. Both sentences name the window, because "port 17891" alone
+    // reads like a typo when every other surface says 17890.
+    (
+        "capture.start.deferred",
+        "Port {first} is taken by something else, so capture moved to {port} (the agent takes the first free port in {first}–{last})",
+        "端口 {first} 被别的进程占用，已顺延到 {port}（agent 会在 {first}–{last} 里取第一个空闲端口）",
+    ),
+    (
+        "capture.start.range_busy",
+        "No agent answered on ports {first}–{last} (the whole window was tried): free a port in it, or move both `capture.port` and the agent's `port=` to another 10-port window",
+        "端口 {first}–{last} 上都没有本插件的 agent（整个窗口已试过）：腾出窗口内任一端口，或把 `capture.port` 与 agent 的 `port=` 一起改到另一个 10 端口窗口",
     ),
     // Lane capture-budget: the automatic start skipped its dial on purpose
     // because the host's time budget was already spent. A wait, not a failure —

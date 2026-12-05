@@ -11,8 +11,9 @@
 //! `unresolved` never produces SQL.
 
 // `serde_json::json!` expands recursively; the panels' label maps are past the
-// default 128 once a view carries ~45 strings.
-#![recursion_limit = "256"]
+// default 128 once a view carries ~45 strings, and past 256 once the capture
+// status line grew a shifted-port sentence and a retry-ladder tier.
+#![recursion_limit = "512"]
 
 mod commands;
 

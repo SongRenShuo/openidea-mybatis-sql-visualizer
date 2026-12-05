@@ -53,6 +53,11 @@ pub const KEY_WAITING: &str = "capture.start.waiting";
 pub const KEY_BUDGET: &str = "capture.start.budget";
 /// A waiting capture start that finally connected.
 pub const KEY_CONNECTED: &str = "capture.start.connected";
+/// The agent was found further along the port window (lane capture-port-range):
+/// the port the manifest pins was taken, so the connection is on a neighbour.
+pub const KEY_DEFERRED: &str = "capture.start.deferred";
+/// The whole port window was walked and none of it is this plugin's agent.
+pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
 pub const KEY_FILE_HINT: &str = "capture.status.file_hint";
 pub const KEY_OPEN_LOG_LIMITED: &str = "capture.open_log.page_limited";
@@ -114,6 +119,38 @@ fn checked_port(value: i64) -> Result<u16, PortError> {
 /// agent exposes (see [`crate::capture::ws::validate_url`]).
 pub fn capture_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}{WS_PATH}")
+}
+
+/// How many ports one capture start tries, starting at the resolved one.
+///
+/// The agent's `port=` is the **first** port of a window this wide: when that
+/// port is taken (a stray `motty.exe` on 17890 is the case this lane opened
+/// with) the agent binds the next free one instead of giving up, and the plugin
+/// walks the same window looking for it. The agent's half of the contract is
+/// `WsSenderLoop.PORT_WINDOW` in the other repository —
+/// `the_window_is_ten_ports_from_the_resolved_port` pins this half, and
+/// `scripts/check-agent-port.sh` keeps the window's *start* equal in the three
+/// places it is written.
+///
+/// Ten, not a hundred: a scan costs one [`PROBE_TIMEOUT_MS`] probe per candidate
+/// in the worst case, and a click may not turn into a sweep of the whole
+/// ephemeral range.
+pub const PORT_SPAN: u16 = 10;
+
+/// The ports one scan tries, in order: `first`, then its neighbours.
+///
+/// Clamped at the top of the `u16` range instead of wrapping — a window that
+/// wrapped would probe 0 and 1, which the agent refuses (`port must be
+/// 1-65535`).
+pub fn port_window(first: u16) -> Vec<u16> {
+    (0..PORT_SPAN)
+        .filter_map(|offset| first.checked_add(offset))
+        .collect()
+}
+
+/// The window's last port, for the sentences that name both ends.
+pub fn port_window_end(first: u16) -> u16 {
+    port_window(first).last().copied().unwrap_or(first)
 }
 
 // ---------------------------------------------------------------------------
@@ -255,6 +292,140 @@ pub fn probe_agent_port(port: u16) -> Probe {
 }
 
 // ---------------------------------------------------------------------------
+// The port window (lane capture-port-range)
+// ---------------------------------------------------------------------------
+
+/// What one pass over [`port_window`] did.
+///
+/// The agent binds the first free port of the same window (see [`PORT_SPAN`]),
+/// so "find the agent" is "probe and dial the candidates in order" — and each
+/// way that can end is a variant here instead of an `Option` plus a flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scan {
+    /// A candidate answered and the dial went through. `tried` lists the ports
+    /// probed (and refused) before it, so an empty list means the primary port
+    /// answered — no deferral.
+    Connected {
+        port: u16,
+        socket: u64,
+        tried: Vec<u16>,
+    },
+    /// The time budget ran out before the window was finished; `next` is where
+    /// the following round starts (the panel's 2 s tick resumes there). `last`
+    /// is the last refusal of the round, if there was one — the caller with a
+    /// budget of its own reports the budget instead.
+    Paused {
+        next: u16,
+        tried: Vec<u16>,
+        last: Option<BridgeError>,
+    },
+    /// Every port in the window was tried and none of them is this agent.
+    /// A snapshot, not a verdict: the next round starts over at `first`,
+    /// because the target application may still be starting.
+    Exhausted { tried: Vec<u16>, last: BridgeError },
+    /// The host refused a probe or a dial for a missing capability.
+    Denied { capability: String },
+    /// A capture socket is already open.
+    AlreadyConnected,
+}
+
+/// The reason recorded when a probe found nothing listening on `port`.
+///
+/// Kept as a host-shaped string on purpose: it is the machine detail that goes
+/// into the Output line's parentheses, never the sentence the panel shows.
+fn nothing_listening(port: u16) -> BridgeError {
+    BridgeError::Ws(WsError::Host(format!(
+        "nothing answered on 127.0.0.1:{port} within {} ms",
+        PROBE_TIMEOUT_MS
+    )))
+}
+
+/// Walks [`port_window`] from `from` and returns what stopped it.
+///
+/// `url_of` builds the dial URL for a candidate (production passes
+/// [`capture_url`]; the tests pass their `wss://` variant, because the mock host
+/// refuses `ws://` — the same reason every other dial test in this module uses
+/// `test_url`). `out_of_time` is the caller's budget gate.
+///
+/// Order matters and is the whole point of the lane:
+///
+/// 1. **Probe first, dial second.** A dial to a dead port burns the host's whole
+///    WebSocket handshake budget (4.75 s at the default 5 s command limit), so a
+///    candidate that answers nothing is never dialled.
+/// 2. **A listener is not necessarily our agent.** The probe can only prove that
+///    *something* speaks HTTP on that port; a refused dial means "not ours", so
+///    the scan moves on instead of reporting a fatal error.
+/// 3. **The budget is read before work starts**, at the two points where a cost
+///    begins (a new probe, and the dial). The round's *first* candidate is exempt
+///    from the probe gate: its probe is what tells "nothing is listening" from
+///    "the grant is missing", and skipping it would report a budget where the
+///    user needs the reason.
+pub fn dial_scanning(
+    project: &Project,
+    first: u16,
+    from: u16,
+    url_of: impl Fn(u16) -> String,
+    mut out_of_time: impl FnMut() -> bool,
+) -> Scan {
+    let window = port_window(first);
+    let start = window.iter().position(|port| *port == from).unwrap_or(0);
+    let mut tried: Vec<u16> = Vec::new();
+    let mut last: Option<BridgeError> = None;
+    for (index, port) in window.into_iter().enumerate().skip(start) {
+        if index > start && out_of_time() {
+            return Scan::Paused {
+                next: port,
+                tried,
+                last,
+            };
+        }
+        match probe_agent_port(port) {
+            Probe::Denied(capability) => return Scan::Denied { capability },
+            Probe::NotListening => {
+                last = Some(nothing_listening(port));
+                tried.push(port);
+            }
+            Probe::Reachable => {
+                // Lane capture-budget's gate, moved to where the dial happens:
+                // the probe is the stage the plugin cannot bound (Windows'
+                // connect timeout returns late under load), so a chain that has
+                // already spent its budget does **not** dial.
+                if out_of_time() {
+                    return Scan::Paused {
+                        next: port,
+                        tried,
+                        last,
+                    };
+                }
+                match connect_at(project, &url_of(port), Some(first)) {
+                    Ok(socket) => {
+                        return Scan::Connected {
+                            port,
+                            socket,
+                            tried,
+                        };
+                    }
+                    Err(BridgeError::AlreadyConnected) => return Scan::AlreadyConnected,
+                    Err(error) => {
+                        if let Some(capability) = denied_capability(&error) {
+                            return Scan::Denied { capability };
+                        }
+                        // Something answered but it is not this agent: try the
+                        // next port rather than reporting a dial failure.
+                        last = Some(error);
+                        tried.push(port);
+                    }
+                }
+            }
+        }
+    }
+    Scan::Exhausted {
+        tried,
+        last: last.unwrap_or_else(|| nothing_listening(from)),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -316,6 +487,10 @@ impl From<WsError> for BridgeError {
 struct Session {
     consumer: WsConsumer,
     port: u16,
+    /// The window's first port, i.e. what the start asked for. Equal to `port`
+    /// when the primary answered; different means the agent was found further
+    /// along the window (lane capture-port-range) and the panel says so.
+    port_first: u16,
     url: String,
     /// Decoded frames (events + controls + malformed), cumulative.
     frames: u64,
@@ -361,6 +536,10 @@ fn project_subscribed() -> MutexGuard<'static, bool> {
 pub struct Stats {
     pub connected: bool,
     pub port: Option<u16>,
+    /// The window's first port for this session: the resolved port the start
+    /// asked for. `port != port_first` means the agent was found further along
+    /// the window (lane capture-port-range).
+    pub port_first: Option<u16>,
     pub url: Option<String>,
     pub socket_id: Option<u64>,
     pub frames: u64,
@@ -379,6 +558,7 @@ impl Stats {
         Self {
             connected: !session.consumer.is_closed(),
             port: Some(session.port),
+            port_first: Some(session.port_first),
             url: Some(session.url.clone()),
             socket_id: Some(session.consumer.socket_id()),
             frames: session.frames,
@@ -430,7 +610,17 @@ impl Stats {
 
 /// Opens the one capture WebSocket and sends the initial `CONFIG` frame the
 /// agent watchdog expects. Returns the host socket id.
+///
+/// The window's first port is taken from the URL, i.e. a session opened here
+/// directly claims "no deferral".
 pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
+    connect_at(project, url, None)
+}
+
+/// [`connect`] with the window's first port handed in, so the panel can tell
+/// "connected on the port we asked for" from "the agent was found further along
+/// the window" (lane capture-port-range).
+fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, BridgeError> {
     let mut guard = slot();
     if let Some(existing) = guard.as_ref()
         && !existing.consumer.is_closed()
@@ -451,8 +641,11 @@ pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
         Err(error) => return Err(BridgeError::Ws(error)),
     };
     let endpoint = consumer.endpoint().clone();
+    let port = endpoint.port.unwrap_or(DEFAULT_PORT);
     let session = Session {
-        port: endpoint.port.unwrap_or(DEFAULT_PORT),
+        port,
+        // No scan (a direct dial) claims no deferral: the port is its own window.
+        port_first: first.unwrap_or(port),
         url: endpoint.url.clone(),
         frames: 0,
         events: 0,
@@ -507,6 +700,9 @@ fn refresh_policy() -> RefreshPolicy {
 /// floor).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Waiting {
+    /// The port the **next** round starts at: the candidate the following tick
+    /// will probe first. Equal to `first` once the window was walked (the next
+    /// round starts over).
     pub port: u16,
     pub url: String,
     /// How many dials have failed since the user asked to capture.
@@ -516,6 +712,29 @@ pub struct Waiting {
     pub last_error: String,
     /// The last refusal's message key (`capture.ws.host_error`, …).
     pub last_key: String,
+    /// The window this start scans: `first` is the resolved port (the one the
+    /// manifest pins) and `last` its end. Both are the same number when no scan
+    /// ran, so the sentences below read "port N" instead of a range.
+    pub first: u16,
+    pub last: u16,
+    /// The ports the last round probed, in order. Empty for the click's first
+    /// frame and for a start that never reached a probe.
+    pub tried: Vec<u16>,
+    /// The last round walked the whole window without finding the agent, so the
+    /// status line says "ports X–Y are all taken" instead of "waiting on port N".
+    pub exhausted: bool,
+}
+
+impl Waiting {
+    /// The `{from}`–`{to}` text the sentences fill in; a single port when the
+    /// window was never walked (`first == last`).
+    pub fn range_text(&self) -> String {
+        if self.first == self.last {
+            self.first.to_string()
+        } else {
+            format!("{}–{}", self.first, self.last)
+        }
+    }
 }
 
 static WAITING: OnceLock<Mutex<Option<Waiting>>> = OnceLock::new();
@@ -532,16 +751,32 @@ pub fn waiting() -> Option<Waiting> {
     waiting_slot().clone()
 }
 
-/// Records one refused dial, bumping the attempt counter.
-pub fn mark_waiting(port: u16, url: &str, error: &BridgeError) -> Waiting {
+/// Records one round that found no agent, bumping the attempt counter.
+///
+/// `first` is the window's start, `next` where the following round begins (equal
+/// to `first` when the window was walked), `tried` what this round probed and
+/// `exhausted` whether it walked the whole window. The URL is derived from `next`
+/// rather than passed in, so the recorded port and the recorded URL can never
+/// disagree.
+pub fn mark_waiting(
+    first: u16,
+    next: u16,
+    tried: Vec<u16>,
+    exhausted: bool,
+    error: &BridgeError,
+) -> Waiting {
     let mut slot = waiting_slot();
     let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts) + 1;
     let waiting = Waiting {
-        port,
-        url: url.to_string(),
+        port: next,
+        url: capture_url(next),
         attempts,
         last_error: error.detail(),
         last_key: error.message_key().to_string(),
+        first,
+        last: port_window_end(first),
+        tried,
+        exhausted,
     };
     *slot = Some(waiting.clone());
     waiting
@@ -550,19 +785,23 @@ pub fn mark_waiting(port: u16, url: &str, error: &BridgeError) -> Waiting {
 /// The click's **first frame**: a start is in progress, before the probe and the
 /// dial have answered.
 ///
-/// Not a refused dial, so it does not bump `attempts` — the probe's own
+/// Not a refused dial, so it does not bump `attempts` — the round's own
 /// [`mark_waiting`] is what counts as attempt 1. Painting this before the probe
 /// is what makes the button settle in one host round-trip instead of after the
 /// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
-pub fn mark_connecting(port: u16, url: &str) -> Waiting {
+pub fn mark_connecting(first: u16) -> Waiting {
     let mut slot = waiting_slot();
     let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts);
     let waiting = Waiting {
-        port,
-        url: url.to_string(),
+        port: first,
+        url: capture_url(first),
         attempts,
         last_error: String::new(),
         last_key: KEY_WAITING.to_string(),
+        first,
+        last: port_window_end(first),
+        tried: Vec::new(),
+        exhausted: false,
     };
     *slot = Some(waiting.clone());
     waiting
@@ -585,33 +824,67 @@ pub fn denied_capability(error: &BridgeError) -> Option<String> {
 
 /// One reconnect for the panel's 2 s tick.
 ///
+/// This is the **only** other place that walks the port window (the first is
+/// `capture-start`): a poll never probes, so the port a session is on is the
+/// cached answer for as long as the session lives.
+///
 /// `Ok(None)` means the connection is up (or there was nothing to retry);
-/// `Ok(Some(_))` means the dial was refused again and the returned state carries
-/// the new attempt count and reason. `Err` is reserved for a refusal retrying
-/// cannot fix (an invalid saved port), so the panel stops spinning.
+/// `Ok(Some(_))` means the round found nothing again and the returned state
+/// carries the new attempt count, the reason and where the next round starts.
+/// `Err` is reserved for a refusal retrying cannot fix (a permission denial), so
+/// the panel stops spinning.
 pub fn retry(project: &Project) -> Result<Option<Waiting>, BridgeError> {
+    retry_with(project, capture_url)
+}
+
+/// [`retry`] with the URL builder handed in: production passes [`capture_url`],
+/// and the tests pass their `wss://` variant because the mock host refuses the
+/// production scheme (the same seam [`dial_scanning`] has, for the same reason).
+fn retry_with(
+    project: &Project,
+    url_of: impl Fn(u16) -> String,
+) -> Result<Option<Waiting>, BridgeError> {
     let Some(current) = waiting() else {
         return Ok(None);
     };
-    match connect(project, &current.url) {
-        Ok(_) | Err(BridgeError::AlreadyConnected) => {
+    // A tick runs under the command's own limit, so it has no budget of its own:
+    // the window is walked to the end and the panel's next tick (or the stop
+    // click) is what ends the wait.
+    match dial_scanning(project, current.first, current.port, url_of, || false) {
+        Scan::Connected { .. } | Scan::AlreadyConnected => {
             clear_waiting();
             Ok(None)
         }
-        Err(BridgeError::Port(error)) => {
-            // A bad port never heals by retrying: drop the wait and let the
-            // caller surface the reason.
+        Scan::Denied { capability } => {
+            // The grant ledger does not change while the panel ticks, so waiting
+            // would dress the refusal up as "the application is not up yet"
+            // forever.
             clear_waiting();
-            Err(BridgeError::Port(error))
+            Err(BridgeError::Ws(WsError::Denied { capability }))
         }
-        Err(error @ BridgeError::Ws(WsError::Denied { .. })) => {
-            // Same for a permission denial: the grant ledger does not change
-            // while the panel ticks, so waiting would dress the refusal up as
-            // "the application is not up yet" forever.
-            clear_waiting();
-            Err(error)
+        Scan::Paused { next, tried, last } => {
+            // Only a budgeted round can pause, and a tick has no budget of its
+            // own: the arm is here so the state machine stays total. If it ever
+            // fires, the round's own refusal is the reason to show.
+            Ok(Some(mark_waiting(
+                current.first,
+                next,
+                tried,
+                false,
+                &last.unwrap_or_else(|| nothing_listening(next)),
+            )))
         }
-        Err(error) => Ok(Some(mark_waiting(current.port, &current.url, &error))),
+        Scan::Exhausted { tried, last } => {
+            // A snapshot, not a verdict: the application may still be starting,
+            // so the next tick starts over at the window's first port.
+            Ok(Some(mark_waiting(
+                current.first,
+                current.first,
+                tried,
+                true,
+                &last,
+            )))
+        }
     }
 }
 
@@ -1099,6 +1372,30 @@ mod tests {
 
     fn project(host: &MockHost) -> Project {
         host.invocation().project().expect("the mock project")
+    }
+
+    /// Only `ports` answer the loopback probe; every other port refuses, which is
+    /// what a dead port does (a `connect` refused on loopback).
+    ///
+    /// The agent's own answer to a plain `GET` is a `400 Bad Request`
+    /// (`WsFrameCodec.rejectUpgrade`), i.e. *any* HTTP status counts as
+    /// "something is listening" — that is what `probe_agent_port` reports.
+    fn only_these_ports_answer(host: &MockHost, ports: &[u16]) {
+        let answer: Vec<String> = ports
+            .iter()
+            .map(|port| format!("http://127.0.0.1:{port}/"))
+            .collect();
+        host.on_fetch(move |request| {
+            if answer.contains(&request.url) {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            } else {
+                Err(Error::NotFound(format!("nothing on {}", request.url)))
+            }
+        });
     }
 
     fn event(
@@ -1600,6 +1897,280 @@ mod tests {
         assert_eq!(report.controls, 1);
         assert_eq!(report.bad_frames, 0);
         assert_eq!(Stats::current().frames, 1);
+    }
+
+    // -- the port window (lane capture-port-range) -------------------------
+    //
+    // Every case here is a *deferral* case: the agent is not on the port the
+    // manifest pins, so "did the scan find it anyway" is the whole question. The
+    // mock refuses `ws://` (production's scheme), hence the injected `url_of`.
+
+    /// The window's shape is the contract with the agent's `PORT_WINDOW`: the
+    /// agent binds the first free port of `[port, port+9]`, so the plugin's own
+    /// window has to be the same ten ports, starting at the same number.
+    #[test]
+    fn the_window_is_ten_ports_from_the_resolved_port() {
+        assert_eq!(PORT_SPAN, 10, "the agent's window is ten ports wide");
+        assert_eq!(
+            port_window(DEFAULT_PORT),
+            (17890..=17899).collect::<Vec<u16>>(),
+            "17890 is the manifest's port, so the window is 17890-17899"
+        );
+        assert_eq!(port_window_end(DEFAULT_PORT), 17899);
+        assert_eq!(
+            port_window(17891).first().copied(),
+            Some(17891),
+            "a user-set port starts its own window"
+        );
+        // A window that would run off the top of the u16 range stops instead of
+        // wrapping to 0, which the agent refuses ("port must be 1-65535").
+        assert_eq!(port_window(65532), vec![65532, 65533, 65534, 65535]);
+        assert_eq!(port_window_end(65532), 65535);
+    }
+
+    /// The reported case: 17890 is taken by something that is not our agent, the
+    /// agent is on 17891. The scan has to find it and remember where it started.
+    #[test]
+    fn a_taken_primary_defers_to_the_next_free_port() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[17891]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        match scan {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891, "the agent's port, not the pinned one");
+                assert_eq!(tried, vec![17890], "the taken port is recorded as tried");
+            }
+            other => panic!("expected a deferred connection, got {other:?}"),
+        }
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17891));
+        assert_eq!(
+            stats.port_first,
+            Some(DEFAULT_PORT),
+            "the window's start is what the panel compares against"
+        );
+        assert!(stats.connected);
+    }
+
+    /// "Something answers" is not "our agent answers": the probe only proves a
+    /// listener, the dial decides. A refused dial moves the scan on instead of
+    /// ending it — the `motty.exe` case, where the squatter may well speak HTTP.
+    #[test]
+    fn a_foreign_listener_is_skipped_instead_of_reported() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[17890, 17891]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            |port| {
+                if port == DEFAULT_PORT {
+                    // Production's scheme: the mock refuses it, i.e. a dial that
+                    // reached a listener which is not this plugin's agent.
+                    capture_url(port)
+                } else {
+                    test_url(port)
+                }
+            },
+            || false,
+        );
+        match scan {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891);
+                assert_eq!(
+                    tried,
+                    vec![17890],
+                    "the foreign listener was tried, then skipped"
+                );
+            }
+            other => panic!("expected the scan to move on, got {other:?}"),
+        }
+    }
+
+    /// Nothing in the window answers: the whole window is walked (ten probes), the
+    /// last refusal is the recorded reason, and **no port is dialled** — a dial to
+    /// a dead port would spend the host's whole 4.75 s handshake budget.
+    #[test]
+    fn a_window_that_answers_nothing_is_reported_whole_and_never_dialled() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        match scan {
+            Scan::Exhausted { tried, last } => {
+                assert_eq!(tried, port_window(DEFAULT_PORT), "all ten, in order");
+                assert!(
+                    last.detail().contains("127.0.0.1:17899"),
+                    "the reason names the last candidate: {}",
+                    last.detail()
+                );
+            }
+            other => panic!("expected the window to be exhausted, got {other:?}"),
+        }
+        assert_eq!(
+            host.requests().len(),
+            usize::from(PORT_SPAN),
+            "one probe per candidate"
+        );
+        assert!(
+            host.websockets().is_empty(),
+            "a port that answered nothing must never be dialled"
+        );
+        assert!(!Stats::current().connected);
+    }
+
+    /// The budget gate in front of the dial (lane capture-budget): a port that
+    /// answers is not dialled once the chain has spent its time, and the state
+    /// says where to resume — it does not lose the candidate.
+    #[test]
+    fn an_over_budget_scan_never_dials_and_keeps_its_candidate() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || true,
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: DEFAULT_PORT,
+                tried: Vec::new(),
+                last: None,
+            },
+            "the round stopped in front of the dial, not after it"
+        );
+        assert!(
+            host.websockets().is_empty(),
+            "the gate is in front of the dial, so nothing was opened"
+        );
+        assert!(!Stats::current().connected);
+    }
+
+    /// The budget gate between candidates: the first probe always runs (it is what
+    /// tells "nothing listening" from "grant missing"), and the scan then stops
+    /// before beginning a second one.
+    #[test]
+    fn an_over_budget_scan_stops_between_candidates() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || true,
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: 17891,
+                tried: vec![17890],
+                last: Some(nothing_listening(17890)),
+            },
+            "one probe, then the gate, and the next candidate is kept"
+        );
+        assert_eq!(host.requests().len(), 1, "exactly one probe");
+    }
+
+    /// A paused round resumes at the candidate it stopped on, and a round that
+    /// walked the whole window starts over at the first port — the application may
+    /// still be starting, so "exhausted" is a snapshot, not a verdict.
+    #[test]
+    fn a_retry_resumes_where_it_stopped_and_rescans_after_the_window() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        mark_waiting(
+            DEFAULT_PORT,
+            17892,
+            vec![17890, 17891],
+            false,
+            &nothing_listening(17891),
+        );
+        assert!(retry(&project(&host)).unwrap().is_some(), "still nothing");
+        let after = waiting().expect("the wait is kept");
+        assert_eq!(
+            after.tried,
+            (17892..=17899).collect::<Vec<u16>>(),
+            "the tick picked the window up where the paused round stopped"
+        );
+        assert!(after.exhausted, "and it walked the rest of the window");
+        assert_eq!(
+            after.port, DEFAULT_PORT,
+            "the following round starts over at the first port"
+        );
+        assert_eq!(after.attempts, 2, "the tick counts as one more round");
+    }
+
+    /// The tick can land on a neighbour too, and the session records where the
+    /// window began — that is what the panel compares to say "port moved".
+    #[test]
+    fn a_retry_that_lands_on_a_neighbour_records_where_the_window_started() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[17893]);
+
+        mark_waiting(
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert!(
+            retry_with(&project(&host), test_url).unwrap().is_none(),
+            "the tick found the agent and cleared the wait"
+        );
+        assert!(waiting().is_none());
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17893));
+        assert_eq!(stats.port_first, Some(DEFAULT_PORT));
+    }
+
+    /// The scan runs on a start and a retry — **not** on a poll. A session's port
+    /// is the cached answer for as long as the session lives, which is what keeps
+    /// the per-frame path free of probes.
+    #[test]
+    fn a_poll_never_probes_the_window() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+        connect(&project(&host), &test_url(DEFAULT_PORT)).expect("connect");
+        let probes = host.requests().len();
+
+        host.push_websocket_message(1, &frame("select 1")).unwrap();
+        poll_inner(1_000, &mut |_| {}).expect("poll");
+        assert_eq!(
+            host.requests().len(),
+            probes,
+            "a drain of queued frames must not touch the port window"
+        );
+        assert_eq!(Stats::current().port, Some(DEFAULT_PORT));
     }
 
     // -- throttle state machine -------------------------------------------
