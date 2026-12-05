@@ -1477,7 +1477,7 @@ mod tests {
         );
         // The other reading, pinned: something else answering on a port of the
         // window is the only case that may claim the range is taken.
-        crate::capture::bridge::mark_waiting(
+        let _ = crate::capture::bridge::mark_waiting(
             17890,
             17890,
             Vec::new(),
