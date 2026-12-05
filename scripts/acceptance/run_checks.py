@@ -238,6 +238,17 @@ def _mcp_connect(project):
             cfg = json.load(fh)
     except (OSError, ValueError) as exc:
         return None, "读 server.json 失败：%s" % exc
+    if not project:
+        # 宿主要求带工程：没给 --project 时退回「最近打开的第一个工程」。
+        # 2026-12-05 实测：?project= 为空时 MCP 直接回 -32602「Specify projectPath …」。
+        try:
+            recent = os.path.expandvars(r"%APPDATA%\ai.l0ng.openidea\recent.json")
+            with open(recent, encoding="utf-8") as fh:
+                entries = json.load(fh)
+            if entries:
+                project = entries[0].get("path") or ""
+        except (OSError, ValueError):
+            project = ""
     url = "http://127.0.0.1:%d/mcp?project=%s" % (cfg.get("port", 0), (project or "").replace("\\", "/"))
     client = _Mcp(url, cfg.get("token", ""))
     try:
@@ -286,16 +297,19 @@ def recipe_mcp_call(params):
     check = _find_tool(tools, "sqlv_check_sql")
     if not render or not check:
         return _blocked("缺 sqlv_render_sql / sqlv_check_sql 工具", sorted(tools))
+    # 注解形态最省依赖：不需要工程里的文件，也不受 mapping/wrapper 推导影响。
+    # 2026-12-05 实测：render_sql 的入参是条件 schema（kind=annotation ⇒ 必须给 text），
+    # 早先给的 wrapper+entity 会被宿主判 "MCP arguments do not match inputSchema"。
     render_body = client.tool_body(render, params.get("render_args", {
-        "kind": "wrapper",
-        "text": "Wrappers.<User>lambdaQuery().eq(User::getId, 1)",
-        "entity": {"class": "User", "table": "user", "columns": {"id": "id", "name": "name"}},
+        "kind": "annotation",
+        "text": '@Select("SELECT * FROM user WHERE id = #{id}")',
+        "params": [1],
         "dialect": "mysql",
     }))
     sql = ""
     if isinstance(render_body, dict):
         sql = ((render_body.get("data") or {}).get("sql") or "")
-    check_body = client.tool_body(check, {"sql": "UPDATE t SET a = 1"})
+    check_body = client.tool_body(check, params.get("check_args", {"sql": "UPDATE t SET a = 1", "dialect": "mysql"}))
     findings = check_body.get("data", {}) if isinstance(check_body, dict) else {}
     ok_render = bool(sql)
     ok_check = isinstance(findings, dict) and bool(findings.get("findings") or findings.get("risk"))
