@@ -2676,6 +2676,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "引擎进程起不来，只能退回纯文本模式。检查本机 Java 是否可用。",
     ),
     (
+        "engine.java.unsupportedVersion",
+        "The `java` this machine runs is older than the engine jar's bytecode, so the engine cannot start and only plain-text mode is available. Install JDK 17 or newer, then point MPSV_ENGINE_JAVA (or JAVA_HOME) at it, or put that JDK first on PATH.",
+        "本机运行的 java 比引擎 jar 的字节码版本旧，引擎起不来，只能退回纯文本模式。装一个 JDK 17 或更高版本，再用 MPSV_ENGINE_JAVA（或 JAVA_HOME）指过去，或把它放到 PATH 最前面。",
+    ),
+    (
         "engine.handshake.failed",
         "The engine process started but did not answer the version handshake in time.",
         "引擎进程起来了，但没在时限内回应版本握手。重试一次；仍然失败就换回配套的引擎版本。",
@@ -3221,6 +3226,10 @@ mod tests {
         "engine.download",
         "engine.explain",
         "engine.handshake",
+        // The whole key, not the `engine.java` family: `engine.javaPath` is a
+        // setting key (settings.rs) and would otherwise be swept in as a message
+        // key that has no text.
+        "engine.java.unsupportedVersion",
         "engine.sha256",
         "engine.spawn",
         "engine.version",

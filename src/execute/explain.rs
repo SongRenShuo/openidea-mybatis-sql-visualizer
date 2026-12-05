@@ -505,7 +505,10 @@ fn degrade(reason: &DegradeReason) -> ExplainUnavailable {
 }
 
 /// One readable line per lifecycle failure. No variant carries a credential.
-fn degrade_detail(reason: &DegradeReason) -> String {
+///
+/// Public because the `explain` command prints the same line: one wording for
+/// "why the engine is not running", whichever entry point asked.
+pub fn degrade_detail(reason: &DegradeReason) -> String {
     match reason {
         DegradeReason::BinaryMissing => "the engine jar is not in the plugin directory".to_string(),
         DegradeReason::DownloadDisabled => {
@@ -519,6 +522,13 @@ fn degrade_detail(reason: &DegradeReason) -> String {
             format!("engine sha256 mismatch: expected {expected}, got {actual}")
         }
         DegradeReason::SpawnFailed(detail) => format!("engine spawn failed: {detail}"),
+        DegradeReason::JavaUnsupportedVersion {
+            class_file,
+            max_supported,
+        } => format!(
+            "the engine jar needs class file version {class_file} and this java accepts up to \
+             {max_supported}: install a newer JDK (17 or later)"
+        ),
         DegradeReason::HandshakeFailed(detail) => format!("engine handshake failed: {detail}"),
         DegradeReason::VersionMismatch { expected, got } => {
             format!("engine version mismatch: expected {expected}, got {got}")
