@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::t;
 use crate::indexer;
+use crate::notice::prefix_notice;
 use crate::settings;
 
 mod history;
@@ -60,7 +61,7 @@ use self::rows::{
 };
 use self::state::{
     CRUD_STYLE_SETTING, DISPLAY_MODE_SETTING, SHOW_DURATION_SETTING, buffer_cap, crud_style,
-    dedupe_active, ensure_parsed, slow_threshold, store,
+    dedupe_active, ensure_parsed, parse_options, slow_threshold, store,
 };
 use self::tabs::{log_to_sql_state, sql_to_java_state};
 
@@ -240,6 +241,24 @@ fn build_state() -> Value {
     let mut shown: Vec<&PanelRow> = filtered.drain(start..).collect();
     apply_sort(&mut shown, state.sort);
     let truncated = total > shown.len();
+
+    // D1 (12-05): a buffer that parsed to nothing is usually a mis-set
+    // `log.prefix`, and the empty state used to say only "no statements yet".
+    // The probe is a second scan, so it runs **only** when the pass produced no
+    // entries at all — the normal path pays nothing for it. Computed here
+    // because the store guard is held (`state.text`), and a notice without the
+    // buffered text is not answerable later.
+    let prefix_notice_text = if state.analysis.entries.is_empty() {
+        prefix_notice(&state.text, &parse_options())
+    } else {
+        None
+    };
+    // D3 (12-05): `logs.pageSize` is a project-scoped value too, and "the value
+    // I typed did not persist" was really "the project layer holds another
+    // one". The truncation segment names the layer, once per push and only
+    // while the cap is actually cutting rows.
+    let cap_scope =
+        truncated.then(|| settings::scope_of(crate::capture::bridge::PAGE_SIZE_SETTING).token());
 
     // The two location indexes are queried once per push, on the rows actually
     // sent, and only through memory: each lookup is a hash lookup over an index
@@ -445,7 +464,20 @@ fn build_state() -> Value {
             "n_plus_one": n_plus_one,
             "truncated": truncated,
             "cap": cap,
+            // D3: `project` / `global` / `default` — which layer the cap came
+            // from, so an override cannot look like a lost value. `null` while
+            // nothing is being cut.
+            "capScope": match &cap_scope {
+                Some(scope) => json!(scope),
+                None => Value::Null,
+            },
             "blocked": blocked,
+        },
+        // D1: the empty state's diagnosis, `null` whenever the buffer parsed
+        // into at least one statement (or carries no MyBatis rows at all).
+        "prefixNotice": match &prefix_notice_text {
+            Some(text) => json!(text),
+            None => Value::Null,
         },
         "status": {
             "console_lines": console_lines,
@@ -627,6 +659,9 @@ fn labels_base() -> Value {
         "totalPrefix": t("view.logs.status.total_prefix"),
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
+        // D3: the truncation segment's suffix while `counts.capScope` is
+        // `project` — the page states where the cap came from.
+        "capProject": t("view.logs.status.cap_project"),
         "nPlusOne": t("view.logs.badge.n_plus_one_suspect"),
         // B-15: the N+1 summary strip's "back to all" entry. The strip's own
         // wording travels ready-made in `nPlusOne.text`.
@@ -1327,6 +1362,67 @@ mod tests {
             handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
             assert_eq!(state_of(&host)["displayMode"], mode, "{stored}");
         }
+    }
+
+    /// The console shape the 2026-12-05 acceptance used: standard logback
+    /// MyBatis rows, whose prefix is `==>  Preparing:` rather than a line head.
+    const LOGBACK_LOG: &str = "\
+2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?
+2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)
+2026-12-05 10:00:00.110 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : <==      Total: 1
+";
+
+    #[test]
+    fn an_unmatched_prefix_is_named_in_the_empty_state() {
+        // Guard (defect 1, panel half): before this, a mis-set `log.prefix`
+        // produced the ordinary "no statements yet" empty state and nothing
+        // else — the user could only conclude the plugin was broken.
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        set_log_text(LOGBACK_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["total"], 0, "nothing parses");
+        let notice = state["prefixNotice"].as_str().expect("a notice");
+        assert!(notice.contains("识别到 3 行疑似 MyBatis 日志"), "{notice}");
+        assert!(notice.contains("`Preparing2:`"), "{notice}");
+    }
+
+    #[test]
+    fn a_working_prefix_leaves_the_empty_state_plain() {
+        // The other half of the guard: the normal path must not grow a notice
+        // (and must not pay for the second scan).
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        set_log_text(LOGBACK_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["total"], 1, "the statement parses");
+        assert_eq!(state["prefixNotice"], Value::Null);
+    }
+
+    #[test]
+    fn the_truncation_segment_names_the_layer_the_cap_came_from() {
+        // Guard (defect 2, pageSize half): the acceptance read "5 did not
+        // persist" when the project layer simply held 5 and the page showed the
+        // global 200. Naming the layer is the fix.
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "2");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["truncated"], true);
+        // A stored value with no project entry is the global layer.
+        assert_eq!(state["counts"]["capScope"], "global");
+
+        host.add_file(
+            ".openidea/settings.toml",
+            "plugins = { \"songrenshuo.mybatis-sql-visualizer\" = { \"logs.pageSize\" = 2 } }\n",
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["capScope"], "project");
     }
 
     #[test]

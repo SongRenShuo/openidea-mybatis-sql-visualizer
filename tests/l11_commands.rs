@@ -57,6 +57,11 @@ mod settings;
 // sources through `#[path]`: it needs the message table as well.
 #[path = "../src/i18n.rs"]
 mod i18n;
+// `render-log` prints the shared "your prefix did not match" sentence, which
+// lives at the crate root (`src/notice.rs`) because the panel shows it too. It
+// reaches only `core`, `i18n` and `settings`, all of which are in this binary.
+#[path = "../src/notice.rs"]
+mod notice;
 
 use openidea_plugin::mock::MockHost;
 

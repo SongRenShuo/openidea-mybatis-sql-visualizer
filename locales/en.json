@@ -424,7 +424,7 @@
   "Auto save": "Auto save",
   "Source capture": "Source capture",
   "SQL 前缀": "SQL prefix",
-  "控制台里定位 SQL 行的前缀关键字。": "Prefix keyword that marks a SQL line in the console.",
+  "控制台里定位 SQL 行的前缀关键字；默认 `Preparing:`（MyBatis 标准日志的 `==>  Preparing:` 也靠它匹配）。改成日志里没有的写法会让整族 MyBatis 日志解析成 0 条：此时日志面板空态与 capture-open-log / render-log 的 Output 会指出「识别到 N 行疑似 MyBatis 日志，但当前前缀是 X」，把这里改回去即可。": "Prefix keyword that marks a SQL line in the console; the default is `Preparing:`, which is also what matches the standard MyBatis `==>  Preparing:` rows. A value the log never contains makes the whole MyBatis family parse to 0 entries: the log panel's empty state and the capture-open-log / render-log Output then say 'found N lines that look like MyBatis rows, but the current prefix is X', so set it back to the value your log really uses.",
   "参数前缀": "Parameter prefix",
   "控制台里定位参数行的前缀关键字。": "Prefix keyword that marks a parameter line in the console.",
   "启用混合前缀": "Mixed prefix matching",

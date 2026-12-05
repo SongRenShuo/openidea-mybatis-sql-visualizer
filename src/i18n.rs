@@ -152,6 +152,37 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Truncated to cap",
         "已截断到上限",
     ),
+    // D3 of the 2026-12-05 acceptance: the truncation segment names the layer
+    // `logs.pageSize` came from, because the settings window reopens on
+    // `Global` and an override then reads as "my value did not persist".
+    (
+        "view.logs.status.cap_project",
+        "overridden by the project",
+        "项目覆盖",
+    ),
+    // D1 of the same acceptance: the empty state (and both log commands) say
+    // why a MyBatis console parsed to nothing. Whole sentences on purpose —
+    // the panel renders them as-is, and the command Output prints the same text.
+    (
+        "log.prefix.mismatch",
+        "Found {0} line(s) that look like MyBatis log rows, but the current prefix is `{1}` and nothing matched.",
+        "识别到 {0} 行疑似 MyBatis 日志，但当前前缀是 `{1}`，未匹配。",
+    ),
+    (
+        "log.prefix.mismatch.hint",
+        "Set \"SQL prefix\" to `{0}` under Settings › Plugins › MyBatis SQL Visualizer › SQL Log, or set it back to the default `Preparing:`.",
+        "在 设置 › 插件 › MyBatis SQL Visualizer › SQL 日志 里把「SQL 前缀」改成 `{0}`，或改回默认值 `Preparing:`。",
+    ),
+    (
+        "log.prefix.mismatch.mixed",
+        "\"Lenient prefix\" is off as well: a prefix inside the line (`==>  Preparing:`) is not recognised, so turn that on too.",
+        "另外「启用混合前缀」是关闭的：`==>  Preparing:` 这种行内前缀不会被识别，需要一并开启。",
+    ),
+    (
+        "log.prefix.mismatch.project",
+        "That prefix comes from the project's own settings (.openidea/settings.toml), which override the global value.",
+        "这个前缀来自项目自己的设置（.openidea/settings.toml），它覆盖了全局值。",
+    ),
     ("view.logs.badge.dedupe_prefix", "⨉", "⨉"),
     ("view.logs.badge.group_prefix", "×", "×"),
     ("view.logs.menu.copy_sql", "Copy SQL", "复制 SQL"),
