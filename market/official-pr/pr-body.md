@@ -1,7 +1,7 @@
 # Add MyBatis SQL Visualizer to the plugin marketplace
 
 **Plugin id:** `songrenshuo.mybatis-sql-visualizer`
-**Version:** 2026.12.3
+**Version:** 2026.12.5
 **Repository:** https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer
 **Mirror:** https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer
 **License:** Apache-2.0 (see `LICENSE` and `NOTICE`)
@@ -30,8 +30,8 @@ Short clips from the actual IDE (GIF; mp4/webp next to them in `assets/demo/`):
 
 ## Package
 
-- `songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin`（包内 id 与登记 id 一致）
-- sha256: `e146b58140cc5dce249529bc0d8135c8223e20a2ed878f2aa7253ac42dc60bad`（CI、GitHub 资产、Gitee 资产三方一致）
+- `songrenshuo.mybatis-sql-visualizer-2026.12.5.oiplugin`（包内 id 与登记 id 一致）
+- sha256: `62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39`（CI、GitHub 资产、Gitee 资产三方一致）
 - Built with `openidea-plugin` 0.1.56, plugin API 1.19, Rust 1.98.1 (wasm32-wasip2).
 - 22 commands, 12 read-only MCP tools, 8 settings pages.
 

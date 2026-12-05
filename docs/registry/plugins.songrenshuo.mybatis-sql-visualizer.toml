@@ -30,3 +30,10 @@ suggest = ["pom.xml"]
 version = "2026.12.3"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin"
 sha256 = "e146b58140cc5dce249529bc0d8135c8223e20a2ed878f2aa7253ac42dc60bad"
+
+# 2026-12-05：正式版 `2026.12.5` 双端发布（describe-table + 捕获预算修复）；
+# sha256 取 release.yml 这一轮的资产值，GitHub / Gitee 两端一致。
+[[versions]]
+version = "2026.12.5"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.5/songrenshuo.mybatis-sql-visualizer-2026.12.5.oiplugin"
+sha256 = "62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39"
