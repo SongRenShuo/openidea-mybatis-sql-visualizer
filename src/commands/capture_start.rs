@@ -348,12 +348,21 @@ fn connect(
             let _ = crate::views::log_panel::push_state();
             Ok(out)
         }
-        bridge::Scan::Exhausted { tried, last } => {
+        bridge::Scan::Exhausted {
+            tried,
+            answered,
+            last,
+        } => {
             // The whole window was walked and none of it is this plugin's agent.
             // Both ends are named, and the two ways out are spelled out; the
             // panel's 2 s tick keeps re-scanning from the first port, because the
             // target application may still be starting.
-            let waiting = bridge::mark_waiting(port, port, tried, true, &last);
+            //
+            // `answered` separates the two readings of "walked": a window where
+            // something else holds every port is taken, a window where nothing
+            // answered at all is simply waiting for the application.
+            let waiting = bridge::mark_waiting(port, port, tried, true, &last)
+                .with_all_taken(!answered.is_empty());
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] ({})",

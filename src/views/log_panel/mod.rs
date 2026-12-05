@@ -415,6 +415,9 @@ fn build_state() -> Value {
                 "last": waiting.last,
                 "tried": waiting.tried,
                 "exhausted": waiting.exhausted,
+                // Whether "walked" means "something else holds every port" or
+                // "nothing answered at all": only the first is a busy window.
+                "allTaken": waiting.all_taken,
             })
         })
         .unwrap_or(Value::Null);
@@ -635,6 +638,7 @@ fn labels_base() -> Value {
         // neighbour of the pinned port, and the whole window walked.
         "statusCaptureShifted": t("view.logs.status.capture_shifted"),
         "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
+        "statusCaptureWindowIdle": t("view.logs.status.capture_window_idle"),
         // P16: the gear's answer while the host builds the settings window
         // (the first build in a process can take seconds on the platform side).
         "settingsOpening": t("view.logs.settings.opening"),

@@ -322,7 +322,17 @@ pub enum Scan {
     /// Every port in the window was tried and none of them is this agent.
     /// A snapshot, not a verdict: the next round starts over at `first`,
     /// because the target application may still be starting.
-    Exhausted { tried: Vec<u16>, last: BridgeError },
+    ///
+    /// `answered` is the ports something *did* accept a TCP connection on
+    /// (they are taken, just not by our agent). Empty means the whole window
+    /// refused: nothing is listening at all, which is the ordinary "the target
+    /// application has not started yet" case and must not be reported as
+    /// "ports are taken".
+    Exhausted {
+        tried: Vec<u16>,
+        answered: Vec<u16>,
+        last: BridgeError,
+    },
     /// The host refused a probe or a dial for a missing capability.
     Denied { capability: String },
     /// A capture socket is already open.
@@ -370,6 +380,7 @@ pub fn dial_scanning(
     let window = port_window(first);
     let start = window.iter().position(|port| *port == from).unwrap_or(0);
     let mut tried: Vec<u16> = Vec::new();
+    let mut answered: Vec<u16> = Vec::new();
     let mut last: Option<BridgeError> = None;
     for (index, port) in window.into_iter().enumerate().skip(start) {
         if index > start && out_of_time() {
@@ -412,8 +423,11 @@ pub fn dial_scanning(
                         }
                         // Something answered but it is not this agent: try the
                         // next port rather than reporting a dial failure.
+                        // `answered` is what lets the status line tell "the
+                        // window is taken" from "nothing is listening yet".
                         last = Some(error);
                         tried.push(port);
+                        answered.push(port);
                     }
                 }
             }
@@ -421,6 +435,7 @@ pub fn dial_scanning(
     }
     Scan::Exhausted {
         tried,
+        answered,
         last: last.unwrap_or_else(|| nothing_listening(from)),
     }
 }
@@ -721,11 +736,32 @@ pub struct Waiting {
     /// frame and for a start that never reached a probe.
     pub tried: Vec<u16>,
     /// The last round walked the whole window without finding the agent, so the
-    /// status line says "ports X–Y are all taken" instead of "waiting on port N".
+    /// status line names the range instead of a single port.
     pub exhausted: bool,
+    /// Every port of the walked window was **answered by something else**, so
+    /// the range really is taken. `false` with `exhausted` means the window
+    /// refused every connection — nothing is listening yet, which is the
+    /// ordinary "the application has not started" case, not a busy window.
+    pub all_taken: bool,
 }
 
 impl Waiting {
+    /// Records whether the walked window was answered by something else (see
+    /// [`Waiting::all_taken`]); the caller knows it from
+    /// [`Scan::Exhausted::answered`], which is why it is set after the fact
+    /// rather than threaded through [`mark_waiting`]'s six call sites.
+    #[must_use]
+    pub fn with_all_taken(mut self, all_taken: bool) -> Self {
+        self.all_taken = all_taken;
+        let mut slot = waiting_slot();
+        if let Some(current) = slot.as_mut() {
+            if current.first == self.first && current.port == self.port {
+                current.all_taken = all_taken;
+            }
+        }
+        self
+    }
+
     /// The `{from}`–`{to}` text the sentences fill in; a single port when the
     /// window was never walked (`first == last`).
     pub fn range_text(&self) -> String {
@@ -777,6 +813,7 @@ pub fn mark_waiting(
         last: port_window_end(first),
         tried,
         exhausted,
+        all_taken: false,
     };
     *slot = Some(waiting.clone());
     waiting
@@ -802,6 +839,7 @@ pub fn mark_connecting(first: u16) -> Waiting {
         last: port_window_end(first),
         tried: Vec::new(),
         exhausted: false,
+        all_taken: false,
     };
     *slot = Some(waiting.clone());
     waiting
@@ -874,16 +912,17 @@ fn retry_with(
                 &last.unwrap_or_else(|| nothing_listening(next)),
             )))
         }
-        Scan::Exhausted { tried, last } => {
+        Scan::Exhausted {
+            tried,
+            answered,
+            last,
+        } => {
             // A snapshot, not a verdict: the application may still be starting,
             // so the next tick starts over at the window's first port.
-            Ok(Some(mark_waiting(
-                current.first,
-                current.first,
-                tried,
-                true,
-                &last,
-            )))
+            Ok(Some(
+                mark_waiting(current.first, current.first, tried, true, &last)
+                    .with_all_taken(!answered.is_empty()),
+            ))
         }
     }
 }
@@ -2014,7 +2053,15 @@ mod tests {
             || false,
         );
         match scan {
-            Scan::Exhausted { tried, last } => {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => {
+                assert!(
+                    answered.is_empty(),
+                    "nothing listens on a free window: {answered:?}"
+                );
                 assert_eq!(tried, port_window(DEFAULT_PORT), "all ten, in order");
                 assert!(
                     last.detail().contains("127.0.0.1:17899"),

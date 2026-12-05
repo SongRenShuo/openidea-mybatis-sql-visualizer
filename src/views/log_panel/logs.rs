@@ -1467,6 +1467,30 @@ mod tests {
             state["status"]["capture_waiting"]["exhausted"], true,
             "the tick walked the whole window and nothing answered: {state}"
         );
+        // Real machine 2026-12-05 17:5x: ten free ports (netstat: nothing on
+        // 17891–17900) were reported as "端口 17891–17900 全被占用". A window
+        // that refused every connection is "nothing listening yet", not a taken
+        // window; only `allTaken` may select the "taken" sentence.
+        assert_eq!(
+            state["status"]["capture_waiting"]["allTaken"], false,
+            "a window where nothing answered is not a taken window: {state}"
+        );
+        // The other reading, pinned: something else answering on a port of the
+        // window is the only case that may claim the range is taken.
+        crate::capture::bridge::mark_waiting(
+            17890,
+            17890,
+            Vec::new(),
+            true,
+            &crate::capture::bridge::BridgeError::NotConnected,
+        )
+        .with_all_taken(true);
+        crate::views::log_panel::push_state().unwrap();
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["capture_waiting"]["allTaken"], true,
+            "a port answered by something else makes the window taken: {state}"
+        );
 
         handle_panel_message(&host, "{\"op\":\"capture-stop\"}").unwrap();
         let state = state_of(&host);

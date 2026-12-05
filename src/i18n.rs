@@ -145,6 +145,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Ports {first}–{last} are all taken",
         "端口 {first}–{last} 全被占用",
     ),
+    // The other reading of a walked window: every port refused, so nothing is
+    // listening yet. Saying "all taken" here would be a false statement about
+    // the machine (seen on 2026-12-05: ten free ports reported as taken).
+    (
+        "view.logs.status.capture_window_idle",
+        "Nothing listening on ports {first}–{last}",
+        "端口 {first}–{last} 内没有服务在监听",
+    ),
     ("view.logs.status.total_prefix", "Total", "共"),
     ("view.logs.status.total_suffix", "rows", "条"),
     (
