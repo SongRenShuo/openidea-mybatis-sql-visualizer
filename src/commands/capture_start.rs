@@ -9,8 +9,9 @@
 //! **not** an error: the sandbox gives the plugin a WebSocket client only (the
 //! reference owns a `ServerSocket` and the agent dials in), so the plugin must
 //! dial out and the agent has to be up first. The click therefore records a
-//! waiting state ([`bridge::Waiting`]) and the panel retries every 2 s
-//! (`capture-retry`), which restores "click Capture, then start the app".
+//! waiting state ([`bridge::Waiting`]) and the panel retries on a backoff ladder
+//! (2 s, 4 s, 8 s, then 10 s forever — `capture-retry`), which restores "click
+//! Capture, then start the app".
 //!
 //! Thin shell: the session, the frame decoding and the refresh policy live in
 //! [`crate::capture`]; this module only parses the port and formats the result.
@@ -277,7 +278,7 @@ fn connect(
             );
             let _ = writeln!(
                 out,
-                "-- agent: start the JVM with `port={port}`; the panel retries every 2 s [{}]",
+                "-- agent: start the JVM with `port={port}`; the panel retries on a 2 s → 10 s backoff [{}]",
                 bridge::KEY_GUIDANCE
             );
             let _ = crate::views::log_panel::push_state();
@@ -383,7 +384,7 @@ fn connect(
             );
             let _ = writeln!(
                 out,
-                "-- agent: start the JVM with `port={port}`; the panel retries every 2 s [{}]",
+                "-- agent: start the JVM with `port={port}`; the panel retries on a 2 s → 10 s backoff [{}]",
                 bridge::KEY_GUIDANCE
             );
             Ok(out)
