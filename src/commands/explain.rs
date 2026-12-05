@@ -7,9 +7,12 @@
 //! 1. **the read-only gate** ([`crate::execute::explain::validate_live_sql`]):
 //!    one statement, starting with `SELECT` / `WITH` / `VALUES` / `TABLE`. A
 //!    write, a DDL or a second statement is refused here, before a JVM exists;
-//! 2. **whether the bundled engine can run at all**
-//!    ([`crate::sidecar::resolve_engine_path`], which resolves and re-verifies
-//!    the pinned jar without spawning it);
+//! 2. **whether the bundled engine can run on this machine**
+//!    ([`crate::sidecar::start`]: resolve, verify the pinned digest, spawn the
+//!    jar on the resolved `java` — `MPSV_ENGINE_JAVA` → `JAVA_HOME/bin/java` →
+//!    `PATH` — handshake, then stop again). Resolving alone would report "the
+//!    jar is here" for an install whose JDK is too old to load it, which is the
+//!    failure users actually hit;
 //! 3. **what a plan would still need** — a connection, which this build has no
 //!    setting for on purpose: credentials arrive per call through
 //!    `sqlv_explain`'s `connection` argument and are never stored.
@@ -28,11 +31,12 @@
 //! | none / blank | the focused editor's selection (a whole Java file is not one statement, so an empty selection is a usage error) |
 
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use openidea_plugin::{Error, Invocation};
 
 use crate::commands::common::{self, CliError};
-use crate::execute::explain::{KEY_EXPLAIN_UNAVAILABLE, validate_live_sql};
+use crate::execute::explain::{KEY_EXPLAIN_UNAVAILABLE, degrade_detail, validate_live_sql};
 use crate::i18n::t;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -46,7 +50,9 @@ pub const USAGE: &str = "<sql> | @<path> | <path> | (no argument: the editor sel
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match explain(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            // The verdict has no other surface: it is the Output tab, so bring
+            // it forward (`emit_showing`, same as build-info / index-stats).
+            common::emit_showing(&text)?;
             Ok(None)
         }
         Err(err) => common::fail(err),
@@ -83,16 +89,32 @@ fn explain(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     }
     let _ = writeln!(text, "verdict: read-only");
 
-    // 2. Can the engine run at all? Resolving verifies the pinned digest and
-    //    does not spawn, so a broken install is reported without a JVM.
-    match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
-        Ok(resolved) => {
-            let _ = writeln!(text, "engine: located (version {})", resolved.version);
+    // 2. Can the engine run **here**? Resolving only proves the jar is on disk
+    //    with the pinned digest; the failures that actually stop users are
+    //    downstream of that (a JDK older than the jar's bytecode, a refused
+    //    `process:java`), and they are invisible until something is spawned. So
+    //    this step starts the engine, reports the verdict, and stops it again:
+    //    a real answer for a command whose whole job is "will EXPLAIN work".
+    let java = crate::sidecar::resolve_java();
+    let _ = writeln!(text, "java: {java}");
+    let started = Instant::now();
+    match crate::sidecar::start(crate::sidecar::pinned_version()) {
+        Ok(mut handle) => {
+            let _ = writeln!(
+                text,
+                "engine: ready (version {}, handshake {} ms)",
+                handle.version,
+                started.elapsed().as_millis()
+            );
+            if let Err(reason) = handle.stop() {
+                let _ = writeln!(text, "engine: stop failed: {}", degrade_detail(&reason));
+            }
         }
         Err(reason) => {
             let _ = writeln!(text, "engine: unavailable");
             key_line(&mut text, "degrade", KEY_EXPLAIN_UNAVAILABLE);
             key_line(&mut text, "engine-key", reason.message_key());
+            let _ = writeln!(text, "detail: {}", degrade_detail(&reason));
         }
     }
 

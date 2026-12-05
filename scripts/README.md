@@ -12,6 +12,28 @@ engine jar against `engine/ENGINE_VERSION.sha256` and runs in CI's `package`
 job. `release.sh` deliberately does not call it, so a change to the pin check
 cannot break an unrelated release run.
 
+```sh
+scripts/verify-engine.sh --pin-only   # pin shape only (CI: no jar there)
+scripts/verify-engine.sh <jar>        # pin + digest against a real jar
+bash scripts/verify-engine.test.sh    # self-test, temp fixtures only
+```
+
+The pin is **one line, one fact**: `<sha256>  mpsv-engine-<ENGINE_VERSION>.jar`
+in `engine/ENGINE_VERSION.sha256`, written by the engine repo's Gradle `sha256`
+task next to the jar it hashed. Every way it can be unreadable ends as exit `4`
+with a reason on stderr — empty, missing, not a regular file, blank first line, a
+second line, a digest that is not 64 hex characters, or a file name that does not
+match `ENGINE_VERSION`. Before that it could end as a bare `exit 1` from `set -e`
+(`awk`/`tr` failing inside the command substitution) with an empty digest in
+hand, which reads like a crash and says nothing about the pin; the self-test
+pins that.
+
+A locally rebuilt jar never matches the pin: Gradle jars are not
+byte-reproducible, so every rebuild has a new digest. Re-pin only from the build
+you actually publish, and never "fix" a mismatch by re-pinning to whatever jar
+happens to be on disk — the digest is the only statement that the jar users
+download is the one this plugin was tested against.
+
 `scripts/check-manifest-api.sh` is a manifest gate, not a packaging step: it
 fails when `plugin.toml` declares a contributes key newer than its own
 `engines.openidea` floor allows.

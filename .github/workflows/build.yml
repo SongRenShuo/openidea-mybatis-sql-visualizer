@@ -127,6 +127,11 @@ jobs:
 
       # The jar is never committed (only the version + sha256 pin are), so the
       # gate checks the pin itself. A developer with the jar runs the full form.
+      #
+      # The self-test runs first: it is what proves an unreadable/empty/blank pin
+      # exits 4 with a reason instead of dying as a bare `exit 1` from `set -e`
+      # (which reads like a crash and says nothing about the pin).
+      - run: bash scripts/verify-engine.test.sh
       - name: Engine pin check
         run: bash scripts/verify-engine.sh --pin-only
 

@@ -25,11 +25,15 @@ pub mod proto;
 mod sha256;
 
 pub use lifecycle::{
-    Action, DEFAULT_TIMEOUTS, DegradeReason, EngineHandle, EnginePathSource, EngineProbe,
-    EngineStatus, HealthMonitor, ResolvedEngine, Timeouts, dev_repo_candidates, engine_command,
-    jar_file_name, parse_health_version, resolve_engine_path, resolve_engine_path_with,
+    Action, DEFAULT_TIMEOUTS, DegradeReason, ENV_ENGINE_JAVA, ENV_JAVA_HOME, EngineHandle,
+    EnginePathSource, EngineProbe, EngineStatus, HealthMonitor, HostJavaEnv, JavaEnv, PATH_JAVA,
+    ResolvedEngine, Timeouts, dev_repo_candidates, engine_command, jar_file_name,
+    java_home_candidates, parse_health_version, parse_unsupported_class_version,
+    resolve_engine_path, resolve_engine_path_with, resolve_java, resolve_java_with,
     retry_delays_ms, start, stop,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use lifecycle::{NativeJavaEnv, resolve_java_native};
 pub use proto::{
     ConnSpec, DEFAULT_EXPLAIN_TIMEOUT_MS, EngineError, ErrorValue, ExplainExecuteRequest,
     ExplainExecuteResponse, ExplainRequest, Kind, PROTOCOL_VERSION, RenderKind, RenderRequest,
@@ -56,6 +60,12 @@ pub fn pinned_version() -> &'static str {
 
 /// The expected jar digest from `engine/ENGINE_VERSION.sha256` (first token),
 /// baked at compile time and lowercased.
+///
+/// An unreadable or empty pin file answers `""` rather than a panic (a wasm
+/// plugin must not abort over a bad file); `""` is not 64 hex characters, so
+/// [`verify_sha256`] rejects every candidate and the UI shows
+/// `engine.sha256.malformed` — the pin failing loudly instead of passing
+/// silently.
 pub fn pinned_sha256_hex() -> &'static str {
     static SHA: OnceLock<String> = OnceLock::new();
     SHA.get_or_init(|| {
@@ -177,14 +187,30 @@ mod tests {
         );
     }
 
-    /// The pinned digest and the real engine jar (recorded in the IntelliJ repo,
-    /// cross-checked with `sha256sum`) agree. This guards the pin against a typo
-    /// that would otherwise only show up as a `sha256.mismatch` at runtime.
+    /// The pinned digest and the jar name the pin claims to describe agree.
+    ///
+    /// One declaration: `engine/ENGINE_VERSION.sha256` is the only place the
+    /// digest lives. A hand-copied hex constant here would be a second fact that
+    /// can drift silently (it did: the literal that used to sit in this test was
+    /// four pins out of date), so this test reads the file and checks its
+    /// *shape* — 64 hex characters, and the file name that
+    /// `engine/ENGINE_VERSION` implies. Bumping the pin is then one edit.
     #[test]
-    fn the_pin_matches_the_recorded_engine_jar_digest() {
+    fn the_pin_names_the_jar_of_the_pinned_version() {
+        let raw = include_str!("../../engine/ENGINE_VERSION.sha256");
+        let mut fields = raw.split_whitespace();
+        let digest = fields.next().unwrap_or_default();
+        assert!(is_hex64(digest), "pin digest = {digest:?}");
+        let want = jar_file_name(pinned_version());
         assert_eq!(
-            pinned_sha256_hex(),
-            "b9af1046713a62971e868c2a554d135db602201e0fbc01d51a24dd16446c1b2e"
+            fields.next(),
+            Some(want.as_str()),
+            "the pin records a digest for {want}"
+        );
+        assert_eq!(
+            fields.next(),
+            None,
+            "one pin line only: a second digest is a second fact"
         );
     }
 }

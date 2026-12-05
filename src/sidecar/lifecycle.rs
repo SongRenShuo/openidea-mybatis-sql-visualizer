@@ -20,8 +20,19 @@
 //! the health state machine ([`HealthMonitor`]), the retry schedule
 //! ([`retry_delays_ms`]), candidate ordering
 //! ([`dev_repo_candidates`]), handshake parsing
-//! ([`parse_health_version`]) and path resolution against a probe
-//! ([`resolve_engine_path_with`]). Only [`start`] / [`stop`] touch `host::`.
+//! ([`parse_health_version`]), which JVM runs the engine
+//! ([`resolve_java_with`]), the launch argv ([`engine_command`]) and path
+//! resolution against a probe ([`resolve_engine_path_with`]). Only [`start`] /
+//! [`stop`] touch `host::`.
+//!
+//! ## Which `java` runs the jar
+//!
+//! [`resolve_java`] is the plugin's answer and [`resolve_java_native`] the
+//! real-process test's, but both are one line over the same
+//! [`resolve_java_with`]: `MPSV_ENGINE_JAVA` → `JAVA_HOME/bin/java[.exe]`
+//! (only when that file exists) → `java` on `PATH`. A JVM too old for the jar
+//! degrades as [`DegradeReason::JavaUnsupportedVersion`], not as a spawn
+//! failure — the process ran, it just refused the bytecode.
 //!
 //! ## The jar-side entry point is not present yet
 //!
@@ -100,6 +111,19 @@ pub enum DegradeReason {
     Sha256Mismatch { expected: String, actual: String },
     /// `java` could not be started at all (approved `process:java`, PATH…).
     SpawnFailed(String),
+    /// The `java` that ran the engine is older than the jar's class files, so
+    /// the JVM refused the jar before any of our code ran.
+    ///
+    /// Split out of [`DegradeReason::SpawnFailed`] because the two have
+    /// different fixes: a spawn failure is a missing/refused program, this one
+    /// is "the program works, it is just too old" — the user has to install or
+    /// point the plugin at a newer JDK, and the numbers say which.
+    JavaUnsupportedVersion {
+        /// The class-file version the jar was compiled for (e.g. `55.0`).
+        class_file: String,
+        /// The highest class-file version the JVM accepts (e.g. `52.0`).
+        max_supported: String,
+    },
     /// The process ran but never produced the health reply.
     HandshakeFailed(String),
     /// The process reported a version other than the pin.
@@ -118,6 +142,7 @@ impl DegradeReason {
             DegradeReason::Sha256Malformed(_) => "engine.sha256.malformed",
             DegradeReason::Sha256Mismatch { .. } => "engine.sha256.mismatch",
             DegradeReason::SpawnFailed(_) => "engine.spawn.failed",
+            DegradeReason::JavaUnsupportedVersion { .. } => "engine.java.unsupportedVersion",
             DegradeReason::HandshakeFailed(_) => "engine.handshake.failed",
             DegradeReason::VersionMismatch { .. } => "engine.version.mismatch",
             DegradeReason::Crashed => "engine.crashed",
@@ -456,6 +481,156 @@ pub fn resolve_engine_path(version: &str) -> Result<ResolvedEngine, DegradeReaso
 }
 
 // ---------------------------------------------------------------------------
+// Which `java` runs the engine (one resolution, two callers)
+// ---------------------------------------------------------------------------
+
+/// The environment and filesystem surface [`resolve_java_with`] needs.
+///
+/// Two callers, one resolution: the plugin ([`HostJavaEnv`]) and the
+/// real-process tests ([`NativeJavaEnv`]). They differ only in what they can
+/// see, never in the order they try — a second hand-written copy is how the
+/// plugin and the test drift into disagreeing about which JVM ran.
+pub trait JavaEnv {
+    /// `name`'s value, or `None` when it is unset or invisible.
+    fn var(&self, name: &str) -> Option<String>;
+    /// Whether `path` is an existing file.
+    fn exists(&self, path: &str) -> bool;
+}
+
+/// Overrides the JVM the engine runs on: a full path to `java` / `java.exe`.
+pub const ENV_ENGINE_JAVA: &str = "MPSV_ENGINE_JAVA";
+
+/// The JDK whose `bin/java` is used when [`ENV_ENGINE_JAVA`] is unset.
+pub const ENV_JAVA_HOME: &str = "JAVA_HOME";
+
+/// The last tier: whatever `java` the host's `PATH` resolves to.
+pub const PATH_JAVA: &str = "java";
+
+/// `<home>/bin/java.exe` and `<home>/bin/java`, in that order.
+///
+/// Both are offered on every platform instead of branching on `cfg!(windows)`:
+/// the plugin compiles for `wasm32-wasip2`, where `cfg!(windows)` is `false`
+/// even when the host is Windows, so a `cfg` check would look for the POSIX
+/// name on the machine that only has the `.exe`. Existence decides, not a
+/// compile-time guess.
+pub fn java_home_candidates(home: &str) -> [String; 2] {
+    let base = home.trim().trim_end_matches(['/', '\\']);
+    [format!("{base}/bin/java.exe"), format!("{base}/bin/java")]
+}
+
+fn non_blank(value: Option<String>) -> Option<String> {
+    value
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// The `java` to launch, in the documented order.
+///
+/// 1. [`ENV_ENGINE_JAVA`] — an explicit override, used **as given**. A wrong
+///    value then fails as "cannot start <that path>", naming what the user
+///    wrote; falling through to `PATH` instead would run a different JVM and
+///    turn a typo into a confusing "your JDK is too old".
+/// 2. `JAVA_HOME/bin/java[.exe]` — only when that file really exists, so a
+///    stale `JAVA_HOME` cannot point the engine at nothing.
+/// 3. [`PATH_JAVA`] — the host resolves it against the login-shell `PATH`.
+pub fn resolve_java_with(env: &dyn JavaEnv) -> String {
+    if let Some(path) = non_blank(env.var(ENV_ENGINE_JAVA)) {
+        return path;
+    }
+    if let Some(home) = non_blank(env.var(ENV_JAVA_HOME)) {
+        for candidate in java_home_candidates(&home) {
+            if env.exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PATH_JAVA.to_string()
+}
+
+/// The plugin's view: a real filesystem, no environment.
+///
+/// A plugin runs sandboxed — `wit/plugin.wit` says it plainly ("no file system,
+/// network, environment"); the filesystem later arrived as an explicit
+/// capability, the environment never did. So the plugin cannot read
+/// [`ENV_ENGINE_JAVA`] or `JAVA_HOME` and falls to the `PATH` tier, while the
+/// native tests exercise the same function with the real environment. The
+/// plugin's own lever for a newer JDK is the `PATH` the IDE was started with.
+pub struct HostJavaEnv;
+
+impl JavaEnv for HostJavaEnv {
+    fn var(&self, _name: &str) -> Option<String> {
+        None
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        host::fs::stat(path).is_ok()
+    }
+}
+
+/// The `java` this plugin will launch (host-backed).
+pub fn resolve_java() -> String {
+    resolve_java_with(&HostJavaEnv)
+}
+
+/// The native view: the real process environment and filesystem.
+///
+/// Used by the real-process tests, so "which JVM ran" is decided by the same
+/// function the plugin calls rather than by a copy that can rot.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct NativeJavaEnv;
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JavaEnv for NativeJavaEnv {
+    fn var(&self, name: &str) -> Option<String> {
+        std::env::var(name).ok()
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        std::path::Path::new(path).is_file()
+    }
+}
+
+/// [`resolve_java`] against the real environment (tests / e2e harness).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolve_java_native() -> String {
+    resolve_java_with(&NativeJavaEnv)
+}
+
+/// The two class-file versions in a JVM's `UnsupportedClassVersionError`.
+///
+/// An old JVM prints one line to stderr and exits before running any of the
+/// jar's code:
+///
+/// ```text
+/// Exception in thread "main" java.lang.UnsupportedClassVersionError: mpsv/engine/StdioMain
+///     has been compiled by a more recent version of the Java Runtime
+///     (class file version 55.0), this version of the Java Runtime only
+///     recognizes class file versions up to 52.0
+/// ```
+///
+/// Returns `(55.0, 52.0)` — what the jar needs, and what this JVM accepts. Both
+/// numbers reach the degrade detail, so "install a newer JDK" comes with the
+/// evidence instead of as a guess.
+pub fn parse_unsupported_class_version(stderr: &str) -> Option<(String, String)> {
+    let at = stderr.find("UnsupportedClassVersionError")?;
+    let tail = &stderr[at..];
+    let class_file = version_after(tail, "class file version ")?;
+    let max_supported = version_after(tail, "up to ")?;
+    Some((class_file, max_supported))
+}
+
+/// The dotted number that follows `marker`, e.g. `55.0` after `up to `.
+fn version_after(text: &str, marker: &str) -> Option<String> {
+    let start = text.find(marker)? + marker.len();
+    let digits: String = text[start..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let trimmed = digits.trim_end_matches('.').to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+// ---------------------------------------------------------------------------
 // Start / stop (host-facing)
 // ---------------------------------------------------------------------------
 
@@ -465,6 +640,9 @@ pub struct EngineHandle {
     pub path: String,
     pub source: EnginePathSource,
     pub version: String,
+    /// The `java` this process was launched with ([`resolve_java`]), kept for
+    /// diagnostics: "which JVM ran" is the first question every degrade asks.
+    pub java: String,
     pub status: EngineStatus,
     pub restarts: u32,
     child: Option<Child>,
@@ -538,17 +716,23 @@ impl EngineHandle {
 /// test can never drift on the launch contract. The jar carries
 /// `Main-Class: mpsv.engine.StdioMain` (see `sub-projects/engine-jar/build.gradle.kts`),
 /// so `java -jar` is enough — no separate stdio jar, no classpath assembly.
-pub fn engine_command(jar: &str) -> (String, Vec<String>) {
+///
+/// `java` is a parameter rather than the literal `"java"`: which JVM runs the
+/// engine is decided by [`resolve_java_with`] and passed in, so this stays a
+/// pure function a test can pin and the launch path has exactly one opinion
+/// about the program name.
+pub fn engine_command(java: &str, jar: &str) -> (String, Vec<String>) {
     (
-        "java".to_string(),
+        java.to_string(),
         vec!["-jar".to_string(), jar.to_string(), "--stdio".to_string()],
     )
 }
 
 /// Start the pinned engine over stdin/stdout JSON lines.
 ///
-/// Steps: resolve → verify sha256 → spawn `java -jar <jar> --stdio` →
-/// handshake (a `ping` line, version check) within [`timeouts`].
+/// Steps: resolve the jar → verify sha256 → resolve the `java` → spawn
+/// `<java> -jar <jar> --stdio` → handshake (a `ping` line, version check) within
+/// [`timeouts`].
 pub fn start(version: &str) -> Result<EngineHandle, DegradeReason> {
     let resolved = resolve_engine_path(version)?;
 
@@ -557,7 +741,8 @@ pub fn start(version: &str) -> Result<EngineHandle, DegradeReason> {
         .map_err(|e| DegradeReason::SpawnFailed(format!("read {}: {e}", resolved.path)))?;
     verify_sha256(&bytes, pinned_sha256_hex()).map_err(DegradeReason::from_sha)?;
 
-    let (program, args) = engine_command(&resolved.path);
+    let java = resolve_java();
+    let (program, args) = engine_command(&java, &resolved.path);
     let mut command = Command::new(&program);
     for arg in &args {
         command = command.arg(arg);
@@ -573,6 +758,7 @@ pub fn start(version: &str) -> Result<EngineHandle, DegradeReason> {
         path: resolved.path,
         source: resolved.source,
         version: version.to_string(),
+        java,
         status: EngineStatus::Starting,
         restarts: 0,
         child: Some(child),
@@ -612,16 +798,33 @@ impl EngineHandle {
                 got: reported,
             });
         }
-        if let Some(code) = chunk.status {
-            return Err(DegradeReason::HandshakeFailed(format!(
-                "engine exited {code}: {}",
-                chunk.stderr.trim()
-            )));
+        Err(handshake_failure(
+            &chunk.stdout,
+            &chunk.stderr,
+            chunk.status,
+        ))
+    }
+}
+
+/// Why the handshake produced no usable version, given what the process printed.
+///
+/// Pure, so the precedence is pinnable: a JDK older than the jar's class files
+/// starts, prints nothing on stdout and exits, and its stderr says exactly what
+/// is wrong. That answer must win over the generic "exited N" / "no health
+/// reply", which would send the user looking for a missing engine instead of a
+/// newer JDK.
+fn handshake_failure(stdout: &str, stderr: &str, status: Option<i32>) -> DegradeReason {
+    if let Some((class_file, max_supported)) = parse_unsupported_class_version(stderr) {
+        return DegradeReason::JavaUnsupportedVersion {
+            class_file,
+            max_supported,
+        };
+    }
+    match status {
+        Some(code) => {
+            DegradeReason::HandshakeFailed(format!("engine exited {code}: {}", stderr.trim()))
         }
-        Err(DegradeReason::HandshakeFailed(format!(
-            "no health reply: {}",
-            chunk.stdout.trim()
-        )))
+        None => DegradeReason::HandshakeFailed(format!("no health reply: {}", stdout.trim())),
     }
 }
 
@@ -771,7 +974,7 @@ mod tests {
 
     #[test]
     fn engine_command_is_java_jar_stdio() {
-        let (program, args) = engine_command("/x/mpsv-engine-0.1.0.jar");
+        let (program, args) = engine_command("java", "/x/mpsv-engine-0.1.0.jar");
         assert_eq!(program, "java");
         assert_eq!(
             args,
@@ -780,6 +983,242 @@ mod tests {
                 "/x/mpsv-engine-0.1.0.jar".to_string(),
                 "--stdio".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn engine_command_uses_the_java_it_is_given() {
+        // No hardcoded "java": the program name is the resolver's answer, and a
+        // test can pin it, so "which JVM ran" cannot silently drift back to PATH.
+        let (program, args) = engine_command(
+            "C:/Users/dev/.jdks/ms-17.0.19/bin/java.exe",
+            "/x/mpsv-engine-0.1.0.jar",
+        );
+        assert_eq!(program, "C:/Users/dev/.jdks/ms-17.0.19/bin/java.exe");
+        assert_eq!(args.first().map(String::as_str), Some("-jar"));
+        assert_eq!(args.last().map(String::as_str), Some("--stdio"));
+        let (empty, _) = engine_command("", "/x/mpsv-engine-0.1.0.jar");
+        assert_eq!(empty, "", "the program name is passed through verbatim");
+    }
+
+    // ---- which java runs the engine (3 tiers) ----
+
+    /// Controlled environment, real filesystem: `exists` asks the disk, so the
+    /// `JAVA_HOME` tier is tested against a file that is really there.
+    struct FsEnv {
+        vars: Vec<(&'static str, String)>,
+    }
+
+    impl FsEnv {
+        fn new(vars: Vec<(&'static str, String)>) -> Self {
+            FsEnv { vars }
+        }
+    }
+
+    impl JavaEnv for FsEnv {
+        fn var(&self, name: &str) -> Option<String> {
+            self.vars
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.clone())
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            std::path::Path::new(path).is_file()
+        }
+    }
+
+    /// A temp dir holding an empty `bin/java.exe`, i.e. a JDK-shaped tree.
+    struct FakeJdk {
+        root: std::path::PathBuf,
+    }
+
+    impl FakeJdk {
+        fn new(tag: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("mpsv-java-home-{}-{}", tag, std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("bin")).expect("create the fake JDK tree");
+            std::fs::write(root.join("bin").join("java.exe"), b"").expect("write the fake java");
+            FakeJdk { root }
+        }
+
+        fn path(&self) -> String {
+            self.root.to_string_lossy().replace('\\', "/")
+        }
+    }
+
+    impl Drop for FakeJdk {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn java_tier1_the_override_wins_over_java_home_and_path() {
+        let jdk = FakeJdk::new("override");
+        let env = FsEnv::new(vec![
+            (ENV_ENGINE_JAVA, "D:/tools/jdk-21/bin/java.exe".to_string()),
+            (ENV_JAVA_HOME, jdk.path()),
+        ]);
+        assert_eq!(
+            resolve_java_with(&env),
+            "D:/tools/jdk-21/bin/java.exe",
+            "an explicit override is used as given"
+        );
+    }
+
+    #[test]
+    fn java_tier1_an_override_that_does_not_exist_is_still_used() {
+        // Falling through to PATH here would run a *different* JVM and turn a
+        // typo into a misleading "your JDK is too old"; the spawn error names
+        // the path the user wrote instead.
+        let env = FsEnv::new(vec![(
+            ENV_ENGINE_JAVA,
+            "D:/nope/does-not-exist/java.exe".to_string(),
+        )]);
+        assert_eq!(resolve_java_with(&env), "D:/nope/does-not-exist/java.exe");
+    }
+
+    #[test]
+    fn java_tier2_java_home_bin_java_when_it_exists() {
+        let jdk = FakeJdk::new("home");
+        let env = FsEnv::new(vec![(ENV_JAVA_HOME, jdk.path())]);
+        let got = resolve_java_with(&env);
+        assert_eq!(
+            got,
+            format!("{}/bin/java.exe", jdk.path()),
+            "JAVA_HOME's own bin/java is preferred over PATH"
+        );
+        assert!(
+            std::path::Path::new(&got).is_file(),
+            "the tier only answers with a file that exists: {got}"
+        );
+    }
+
+    #[test]
+    fn java_tier2_a_stale_java_home_falls_through_to_path() {
+        let env = FsEnv::new(vec![(
+            ENV_JAVA_HOME,
+            "D:/uninstalled/jdk-11".to_string(), // no bin/java there
+        )]);
+        assert_eq!(
+            resolve_java_with(&env),
+            PATH_JAVA,
+            "a JAVA_HOME pointing at nothing must not become the program name"
+        );
+    }
+
+    #[test]
+    fn java_tier3_path_is_the_last_resort() {
+        assert_eq!(resolve_java_with(&FsEnv::new(vec![])), "java");
+        // A blank value counts as unset: `MPSV_ENGINE_JAVA=` in a shell profile
+        // must not become the empty program name.
+        let blank = FsEnv::new(vec![
+            (ENV_ENGINE_JAVA, "   ".to_string()),
+            (ENV_JAVA_HOME, String::new()),
+        ]);
+        assert_eq!(resolve_java_with(&blank), PATH_JAVA);
+    }
+
+    #[test]
+    fn java_home_candidates_accept_a_trailing_separator() {
+        assert_eq!(
+            java_home_candidates("C:/jdk17/"),
+            [
+                "C:/jdk17/bin/java.exe".to_string(),
+                "C:/jdk17/bin/java".to_string()
+            ]
+        );
+        assert_eq!(
+            java_home_candidates("C:\\jdk17\\"),
+            [
+                "C:\\jdk17/bin/java.exe".to_string(),
+                "C:\\jdk17/bin/java".to_string()
+            ]
+        );
+    }
+
+    // ---- a JDK too old for the jar ----
+
+    /// The real line a JDK 8 JVM prints for a jar compiled for Java 11. Copied
+    /// verbatim from a Windows run (`java -jar mpsv-engine-0.1.0.jar --stdio`).
+    const TOO_OLD_STDERR: &str = "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: mpsv/engine/StdioMain has been compiled by a more recent version of the Java Runtime (class file version 55.0), this version of the Java Runtime only recognizes class file versions up to 52.0\n";
+
+    #[test]
+    fn an_old_jdk_is_parsed_into_both_class_file_versions() {
+        assert_eq!(
+            parse_unsupported_class_version(TOO_OLD_STDERR),
+            Some(("55.0".to_string(), "52.0".to_string())),
+            "the jar needs 55.0, this JVM stops at 52.0"
+        );
+        assert_eq!(
+            parse_unsupported_class_version("Exception in thread ..."),
+            None
+        );
+        assert_eq!(parse_unsupported_class_version(""), None);
+    }
+
+    #[test]
+    fn an_old_jdk_degrades_as_unsupported_version_not_as_a_spawn_failure() {
+        // The whole point of the split: the process *did* start, so the reason
+        // must not be `SpawnFailed` (that text sends the user hunting for a
+        // missing java) nor a bare `HandshakeFailed`.
+        let reason = handshake_failure("", TOO_OLD_STDERR, Some(1));
+        assert_eq!(
+            reason,
+            DegradeReason::JavaUnsupportedVersion {
+                class_file: "55.0".to_string(),
+                max_supported: "52.0".to_string(),
+            }
+        );
+        assert_eq!(reason.message_key(), "engine.java.unsupportedVersion");
+        assert_ne!(reason.message_key(), "engine.spawn.failed");
+        assert!(
+            !matches!(
+                reason,
+                DegradeReason::SpawnFailed(_) | DegradeReason::HandshakeFailed(_)
+            ),
+            "an old JDK is its own reason, not a spawn or handshake failure"
+        );
+    }
+
+    #[test]
+    fn the_resolved_jdk_decides_the_too_old_verdict() {
+        // The whole chain over its pure parts: which java the resolver picks →
+        // the argv it becomes → the verdict when *that* JVM refuses the jar.
+        // Hardcoding `"java"` anywhere in it (the launch program or the failure
+        // classification) turns this red, which is the point: the JVM that ran
+        // and the reason reported have to be the same JVM.
+        let jdk8 = "D:/HuanJing/Java/jdk1.8.0_181/bin/java.exe";
+        let env = FsEnv::new(vec![(ENV_ENGINE_JAVA, jdk8.to_string())]);
+        let java = resolve_java_with(&env);
+        let (program, args) = engine_command(&java, "engine/mpsv-engine-0.1.0.jar");
+        assert_eq!(
+            program, jdk8,
+            "the engine runs on the JVM the resolver chose"
+        );
+        assert_eq!(args.first().map(String::as_str), Some("-jar"));
+        assert_eq!(
+            handshake_failure("", TOO_OLD_STDERR, Some(1)),
+            DegradeReason::JavaUnsupportedVersion {
+                class_file: "55.0".to_string(),
+                max_supported: "52.0".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_dead_process_without_that_error_stays_a_handshake_failure() {
+        let reason = handshake_failure("", "java: could not reserve enough space", Some(1));
+        assert!(
+            matches!(reason, DegradeReason::HandshakeFailed(ref detail) if detail.contains("exited 1")),
+            "{reason:?}"
+        );
+        let silent = handshake_failure("noise", "", None);
+        assert!(
+            matches!(silent, DegradeReason::HandshakeFailed(ref detail) if detail.contains("no health reply")),
+            "{silent:?}"
         );
     }
 
@@ -971,6 +1410,10 @@ mod tests {
     ///
     /// Run:
     /// `MPSV_ENGINE_JAR=<path/to/mpsv-engine-0.1.0.jar> cargo test sidecar -- --ignored`
+    ///
+    /// The JVM comes from [`resolve_java_native`] and the argv from
+    /// [`engine_command`] — the same two the plugin uses — so this test cannot
+    /// pass on a JDK the plugin would have refused.
     #[test]
     #[ignore = "spawns the real engine jar; needs MPSV_ENGINE_JAR"]
     fn real_jar_stdio_round_trip() {
@@ -980,13 +1423,12 @@ mod tests {
 
         let jar =
             std::env::var("MPSV_ENGINE_JAR").expect("set MPSV_ENGINE_JAR to the engine jar path");
-        let (program, args) = engine_command(&jar);
-        let java = std::env::var("JAVA_HOME")
-            .map(|home| format!("{home}/bin/java"))
-            .unwrap_or(program);
+        let java = resolve_java_native();
+        let (program, args) = engine_command(&java, &jar);
+        eprintln!("engine java: {program}");
 
         let started = Instant::now();
-        let mut child = Command::new(java)
+        let mut child = Command::new(program)
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
