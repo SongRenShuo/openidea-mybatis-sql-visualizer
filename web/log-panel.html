@@ -1455,13 +1455,13 @@
         return CAPTURE_RETRY_BACKOFF_MS[Math.min(captureRetryStep, CAPTURE_RETRY_BACKOFF_MS.length - 1)];
       }
       function noteRetryAnswered() {
-        // A push is also the answer to the tick's last question — but not every
-        // push is: the host pushes a frame per answered retry, so resetting the
-        // ladder on *every* push would pin it to 2 s forever and the backoff
-        // would do nothing. Only a frame that arrives with no retry in flight is
-        // news from outside the loop (the capture-start answer, a connect, a
-        // click elsewhere), and only that kind returns the ladder to 2 s.
-        if (!captureRetryInFlight) { captureRetryStep = 0; }
+        // A push is the answer to the tick's last question, so the next beat may
+        // be posted. It does **not** touch the tier: measured on the real machine
+        // with two windows open, a push that arrives while no retry is in flight
+        // (the other window's tick, a file event) reset the ladder every round
+        // and the status bar showed 2 s ↔ 4 s forever, never 8 or 10. The tier is
+        // reset where a *new* wait begins instead — `syncCaptureRetry` on
+        // `attempts <= 1`, and `stopCaptureRetry` when the wait ends.
         captureRetryInFlight = false;
         if (captureRetryLatchTimer) { clearTimeout(captureRetryLatchTimer); captureRetryLatchTimer = null; }
       }
@@ -1495,8 +1495,13 @@
       }
       function syncCaptureRetry(state) {
         var waiting = !!(state.status && state.status.capture_waiting);
-        if (waiting && !captureRetryTimer) {
-          scheduleCaptureRetry();
+        if (waiting) {
+          // A wait whose first round has not been answered yet is a *new* wait:
+          // that, and only that, returns the ladder to its first tier. Counting
+          // pushes here instead made two open windows reset each other forever.
+          var attempts = (state.status.capture_waiting.attempts || 0);
+          if (attempts <= 1) { captureRetryStep = 0; }
+          if (!captureRetryTimer) { scheduleCaptureRetry(); }
         } else if (!waiting) {
           // Unconditional on the timer: a wait that ended while a retry was in
           // flight still has a tier to forget, or the *next* wait would start on
@@ -2493,12 +2498,13 @@
           } else {
             right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
               .replace('{port}', String(waiting.port || ''));
-            // Lane capture-retry-backoff: name the tier the ladder is on. Without
-            // it "still waiting" and "the page quietly stopped retrying" look the
-            // same, and 10 s between dials reads as a hang.
-            right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
-              .replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)));
           }
+          // Lane capture-retry-backoff: name the tier the ladder is on. Without
+          // it "still waiting" and "the page quietly stopped retrying" look the
+          // same, and 10 s between dials reads as a hang. A walked window keeps
+          // retrying too, so the tier is appended to both readings.
+          right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
+            .replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)));
         } else if (s.follow === false) {
           right = L.followOff || '';
         } else if (s.agent_connected) {
