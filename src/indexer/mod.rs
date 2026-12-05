@@ -44,6 +44,7 @@ pub(crate) mod budget;
 pub mod graph;
 mod java;
 mod java_methods;
+pub mod locate;
 pub(crate) mod scan;
 mod xml;
 mod xml_statements;
