@@ -28,10 +28,11 @@ pub const USAGE: &str = "<sql text> | <path> | @<path>";
 pub const KEY_NO_SQL: &str = "check_sql.no_sql";
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]), so a right-clicked `.sql` file is checked
+/// without typing its path.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match check(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
@@ -42,7 +43,8 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 }
 
 fn check(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let (sql, source) = common::sql_arg(ctx, arg)?;
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let (sql, source) = common::sql_arg(ctx, Some(&arg))?;
     if sql.trim().is_empty() {
         return Err(CliError::new(KEY_NO_SQL, "the SQL text is empty"));
     }
@@ -166,6 +168,28 @@ mod tests {
 
     fn text(host: &MockHost) -> String {
         host.output()[common::CHANNEL].clone()
+    }
+
+    /// P22: a right-clicked `.sql` file arrives as the selection.
+    #[test]
+    fn a_right_clicked_sql_file_is_checked() {
+        let host = MockHost::install();
+        host.add_file("/project/check.sql", "DELETE FROM users WHERE id = ?\n");
+        host.select_paths(&["/project/check.sql"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(text.contains("source: /project/check.sql"), "{text}");
+        assert!(text.contains("class: DML"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_argument_and_no_selection_is_an_error() {
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
     }
 
     #[test]

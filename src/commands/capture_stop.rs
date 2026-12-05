@@ -9,6 +9,7 @@ use openidea_plugin::{Error, Invocation, LogLevel, host};
 
 use crate::capture::bridge::{self, BridgeError};
 use crate::commands::common::{self, CliError};
+use crate::views::log_panel;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "capture-stop";
@@ -34,7 +35,7 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // write below is one more host call between the click and the label. A stop
     // that closed the socket is a stop even if the panel is gone by the time it
     // is told, so a failed push must not fail the command.
-    let _ = crate::views::log_panel::push_state();
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     // One greppable line per click. `capture-start` has written its stage lines
     // since lane W17; the stop wrote none at all, so "the button did nothing"
     // left no trace in the host log (0 `capture.stop` lines in a whole day of

@@ -218,11 +218,14 @@ fn preview(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     // Lane L48: the shell comes from `preview.presentation`; the dialog is a
     // view of its own, so it is revealed and posted to instead of the panel.
     let target = workbench::preview_target();
-    match target {
+    // Best-effort (P22): the model is in the store and the page re-asks for it
+    // on `preview-ready` / `ready`, so a refused push is a late page, not a
+    // failed render. Only the reveal below can fail the command.
+    let pushed = match target {
         workbench::PreviewTarget::Dialog => workbench::push_dialog(),
         workbench::PreviewTarget::Tab => log_panel::push_state(),
-    }
-    .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+    };
+    common::push_view_best_effort(target.view_id(), pushed);
     host::reveal_view(target.view_id())
         .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
 

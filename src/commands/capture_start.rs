@@ -25,6 +25,7 @@ use crate::capture::bridge::{self, BridgeError};
 use crate::capture::ws::MAX_QUEUED_FRAMES;
 use crate::commands::common::{self, CliError};
 use crate::i18n::t;
+use crate::views::log_panel;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "capture-start";
@@ -214,7 +215,7 @@ fn connect(
             t(KEY_SETTING_OFF_HINT),
             KEY_SETTING_OFF_HINT
         );
-        let _ = crate::views::log_panel::push_state();
+        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
         return Ok(out);
     }
 
@@ -225,7 +226,7 @@ fn connect(
     // The frame carries no reason yet; the probe's answer overwrites it.
     if bridge::waiting().is_none() {
         bridge::mark_connecting(port);
-        let _ = crate::views::log_panel::push_state();
+        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     }
     clock.mark("first-frame");
 
@@ -291,7 +292,7 @@ fn connect(
             // socket is up. The command may be run from the palette rather than
             // the panel's button, and then nothing else would push: frames would
             // arrive into the host's queue with no poll asking for them.
-            let _ = crate::views::log_panel::push_state();
+            common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
             Ok(out)
         }
         bridge::Scan::AlreadyConnected => {
@@ -323,7 +324,7 @@ fn connect(
                 "-- agent: start the JVM with `port={port}` [{}]",
                 bridge::KEY_GUIDANCE
             );
-            let _ = crate::views::log_panel::push_state();
+            common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
             common::notify_denied(&text);
             Ok(out)
         }
@@ -405,7 +406,7 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
     );
     let _ = host::open_settings(Some("sql-log"));
     common::emit(&out)?;
-    let _ = crate::views::log_panel::push_state();
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     Ok(None)
 }
 

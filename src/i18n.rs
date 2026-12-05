@@ -1497,6 +1497,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The agent stopped by itself: no CONFIG frame arrived within 15 seconds",
         "agent 自己停了：15 秒内没收到 CONFIG 帧",
     ),
+    // P22: a view push the host refused (`unknown WebSocket connection`) is
+    // logged, never reported — the command it followed had already succeeded.
+    // The English text is the whole line; the host log carries no locale.
+    (
+        "view.push.degraded",
+        "The view push was refused; the page re-asks for its state on its next handshake",
+        "视图推送被拒；页面下一次握手会重新取一次状态",
+    ),
     // Command output (T-D306 §3): the argument helpers, the byte cap and the
     // empty-result notes. `render_log.*` and `render_xml.*` sit here because
     // they are reported by the same `-- error [key]: detail` path.
@@ -1509,6 +1517,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.arg.empty",
         "The argument is empty; give a value",
         "参数是空的，请给出实际内容",
+    ),
+    // A `projectView.context` command with neither an argument nor a selection:
+    // the two ways the host can name a file are both empty, so the sentence says
+    // both of them instead of only "this command needs an argument".
+    (
+        "cmd.arg.missing_selection",
+        "This command needs a value: give it as the argument, or select a file in the project tree and run the command from its context menu",
+        "这条命令需要一个值：要么在参数里给出，要么在工程树里选中文件后用右键菜单执行",
     ),
     (
         "cmd.arg.title",

@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use openidea_plugin::{Error, Invocation, NotificationAction, NotificationLevel, host};
+use openidea_plugin::{Error, Invocation, LogLevel, NotificationAction, NotificationLevel, host};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -32,10 +32,23 @@ pub const MAX_OUTPUT_BYTES: usize = 200 * 1024;
 
 pub const KEY_MISSING_ARG: &str = "cmd.arg.missing";
 pub const KEY_EMPTY_ARG: &str = "cmd.arg.empty";
+/// Neither an argument nor a project-tree selection: the two ways a context
+/// menu command can be given a value are both empty.
+pub const KEY_NO_ARG_SELECTION: &str = "cmd.arg.missing_selection";
 pub const KEY_FILE_UNREADABLE: &str = "cmd.file.unreadable";
 pub const KEY_NO_PROJECT: &str = "cmd.project.missing";
 pub const KEY_JSON_INVALID: &str = "cmd.json.invalid";
 pub const KEY_OUTPUT_TRUNCATED: &str = "cmd.output.truncated";
+
+/// The marker on the one host-log line a degraded view push writes.
+///
+/// A push into a packaged page can fail while the command itself succeeded (the
+/// view's connection is gone — the host reports `unknown WebSocket connection`).
+/// That is not the user's failure, so it never reaches the notification or the
+/// command's result; it goes to the host log under this marker instead, which is
+/// what someone greps when the panel looks stale. The page re-asks for its state
+/// on `ready` / `preview-ready`, so the next handshake repairs the miss.
+pub const LOG_PUSH_DEGRADED: &str = "view.push.degraded";
 
 /// The settings page's key for the SQL dialect (`settings.schema.json`). Older
 /// builds read `sql.dialect`, which the schema never declared, so a value set in
@@ -286,7 +299,7 @@ fn failure_title(key: &str) -> String {
     t(match key {
         "nav.goto.not_indexed" => "nav.goto.pending.title",
         "nav.goto.unresolved" => "nav.goto.failed.title",
-        KEY_MISSING_ARG | KEY_EMPTY_ARG => "cmd.arg.title",
+        KEY_MISSING_ARG | KEY_EMPTY_ARG | KEY_NO_ARG_SELECTION => "cmd.arg.title",
         _ => "cmd.failed.title",
     })
 }
@@ -297,7 +310,7 @@ fn failure_title(key: &str) -> String {
 fn failure_level(key: &str) -> NotificationLevel {
     if matches!(
         key,
-        KEY_MISSING_ARG | KEY_EMPTY_ARG | "nav.goto.not_indexed"
+        KEY_MISSING_ARG | KEY_EMPTY_ARG | KEY_NO_ARG_SELECTION | "nav.goto.not_indexed"
     ) {
         NotificationLevel::Warning
     } else {
@@ -375,6 +388,30 @@ pub fn fail_localized(err: CliError) -> Result<Option<String>, Error> {
     )
 }
 
+/// Pushes `state` into the packaged page `view`, best-effort.
+///
+/// The panel and the preview dialog are packaged pages: `refresh_view` alone does
+/// not reach them, so a command pushes the new state over the view message
+/// channel. That channel can be gone — a closed dialog, a tool window the host
+/// re-created, the `unknown WebSocket connection` the host answers with — and
+/// the push then fails *after* the command has already done its work. Reporting
+/// that as a command failure told the user "command failed" over a panel that
+/// was in fact populated (`capture-open-log` printed its nine rows and still
+/// raised the box), so the failure now stops here: one greppable host-log line,
+/// no change to the command's result, and the page's own `ready` /
+/// `preview-ready` handshake re-asks for the state it missed.
+///
+/// Returning `()` is the point: there is nothing for a call site to `?`.
+pub fn push_view_best_effort(view: &str, pushed: Result<(), Error>) {
+    let Err(error) = pushed else {
+        return;
+    };
+    host::log(
+        LogLevel::Warn,
+        &format!("-- {view} [{LOG_PUSH_DEGRADED}]: {error}"),
+    );
+}
+
 /// The `open-permissions` command's id, kept here so this module does not have
 /// to name `commands::open_permissions`: the parity tests compile this file into
 /// their own binary through `#[path]`, where that module is not present.
@@ -422,6 +459,41 @@ pub fn required_arg(arg: Option<&str>) -> Result<&str, CliError> {
         return Err(CliError::new(KEY_EMPTY_ARG, "the argument is empty"));
     }
     Ok(arg)
+}
+
+/// The command's argument, or the project tree's selection when the host passed
+/// no argument.
+///
+/// `plugin.toml` promises that the first selected path *becomes* the argument
+/// for the `projectView.context` entries, but the host keeps the two apart
+/// (`Invocation::arg` and `Invocation::selected_paths`) and does not always fill
+/// the first: a file selected with the left button and then right-clicked
+/// arrived with an empty `arg` and a populated selection, so every command in
+/// that submenu answered `cmd.arg.missing` on a click that named a file. The
+/// selection is therefore the second source, not a nicety.
+///
+/// A typed argument always wins: the palette form of the same command has no
+/// selection, and a user who types a path means that path.
+pub fn arg_or_selected(
+    ctx: &Invocation,
+    arg: Option<&str>,
+    usage: &str,
+) -> Result<String, CliError> {
+    if let Some(value) = arg.map(str::trim).filter(|value| !value.is_empty()) {
+        return Ok(value.to_string());
+    }
+    if let Some(path) = ctx
+        .selected_paths()
+        .into_iter()
+        .map(|path| path.trim().to_string())
+        .find(|path| !path.is_empty())
+    {
+        return Ok(path);
+    }
+    Err(CliError::new(
+        KEY_NO_ARG_SELECTION,
+        format!("usage: {usage}"),
+    ))
 }
 
 /// True when `arg` can only be a path candidate: non-empty and free of
@@ -808,5 +880,161 @@ mod tests {
         let (key, detail) = gen_error_parts(&unresolved);
         assert_eq!(key, "gen.test");
         assert!(detail.contains("\"x\":1"));
+    }
+
+    // P22 · the project tree's selection as the second argument source.
+
+    #[test]
+    fn arg_or_selected_prefers_a_typed_argument() {
+        let host = MockHost::install();
+        host.select_paths(&["/project/selected.sql"]);
+        let arg = arg_or_selected(&host.invocation(), Some("  /typed.sql "), "<usage>").unwrap();
+        assert_eq!(
+            arg, "/typed.sql",
+            "a typed argument wins over whatever the tree has selected"
+        );
+    }
+
+    #[test]
+    fn arg_or_selected_falls_back_to_the_first_selected_path() {
+        let host = MockHost::install();
+        host.select_paths(&["/project/a.log", "/project/b.log"]);
+        assert_eq!(
+            arg_or_selected(&host.invocation(), None, "<usage>").unwrap(),
+            "/project/a.log"
+        );
+        // A blank argument is no argument: the live failure carried an empty
+        // string rather than `None`, and the selection has to be used then too.
+        assert_eq!(
+            arg_or_selected(&host.invocation(), Some("   "), "<usage>").unwrap(),
+            "/project/a.log"
+        );
+    }
+
+    #[test]
+    fn arg_or_selected_reports_both_sources_empty() {
+        let host = MockHost::install();
+        let err = arg_or_selected(&host.invocation(), None, "<usage>").unwrap_err();
+        assert_eq!(err.key, KEY_NO_ARG_SELECTION);
+        assert_eq!(err.detail, "usage: <usage>");
+        assert!(
+            err.capability.is_none(),
+            "nothing is fixed in Settings here"
+        );
+    }
+
+    // P22 · a refused view push is a log line, not a command failure.
+
+    #[test]
+    fn a_refused_view_push_is_logged_and_swallowed() {
+        // The live symptom: `capture-open-log` printed its nine rows and still
+        // raised "command failed / unknown WebSocket connection".
+        let host = MockHost::install();
+        push_view_best_effort(
+            "sqlv-logs",
+            Err(Error::Failed("unknown WebSocket connection".into())),
+        );
+        let logs = host.logs();
+        assert_eq!(logs.len(), 1, "one line, not a notification: {logs:?}");
+        assert_eq!(logs[0].0, LogLevel::Warn);
+        assert!(logs[0].1.contains(LOG_PUSH_DEGRADED), "{logs:?}");
+        assert!(
+            logs[0].1.contains("sqlv-logs"),
+            "the view is named: {logs:?}"
+        );
+        assert!(
+            logs[0].1.contains("unknown WebSocket connection"),
+            "the host's own reason survives: {logs:?}"
+        );
+        assert!(
+            host.notifications().is_empty(),
+            "a degraded push must not interrupt the user"
+        );
+        assert!(
+            !host.output().contains_key(CHANNEL),
+            "and it must not write to the command channel either"
+        );
+    }
+
+    #[test]
+    fn a_successful_view_push_writes_nothing() {
+        let host = MockHost::install();
+        push_view_best_effort("sqlv-logs", Ok(()));
+        assert!(host.logs().is_empty(), "{:?}", host.logs());
+    }
+
+    /// Every `.rs` file under `src/commands` with its test module cut off.
+    ///
+    /// `mod tests {` is the last thing in each of them, so cutting there leaves
+    /// the production code only — the tests push to a view directly to inspect
+    /// the state, which is not a call site. `common.rs` is skipped: it owns the
+    /// helper and calls it from the tests above.
+    fn command_production_sources() -> Vec<(String, String)> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(&root).expect("the commands directory is readable") {
+            let path = entry.expect("directory entry").path();
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+            if name == "common.rs" {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("command source is readable");
+            let production = match source.rfind("mod tests {") {
+                Some(index) => source[..index].to_string(),
+                None => source,
+            };
+            out.push((name, production));
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn no_command_turns_a_refused_view_push_into_a_command_failure() {
+        // The defect this pins: six call sites answered a refused
+        // `post_view_message` with `…map_err(…)?`, so a panel whose connection
+        // had gone made a *successful* command report itself as failed. A push
+        // result may therefore never be `?`-ed or `map_err`-ed, and a command
+        // that pushes at all must go through the logging helper.
+        let mut checked = 0;
+        for (name, production) in command_production_sources() {
+            let mut pushes = 0;
+            for push in ["push_state()", "push_dialog()"] {
+                for (index, _) in production.match_indices(push) {
+                    // The whole statement: from the start of the line the push is
+                    // on to the next `;`, so a failure shows the offending call
+                    // (`push_state().map_err(…)?`) and not just its first token.
+                    let start = production[..index].rfind('\n').map_or(0, |at| at + 1);
+                    let end = production[index..]
+                        .find(';')
+                        .map_or(production.len(), |at| index + at);
+                    let statement = production[start..end].trim();
+                    assert!(
+                        !statement.contains('?') && !statement.contains("map_err"),
+                        "{name}: `{push}` is turned into a command error — a refused view push \
+                         goes through `common::push_view_best_effort`: {statement}"
+                    );
+                    pushes += 1;
+                }
+            }
+            if pushes > 0 {
+                assert!(
+                    production.contains("push_view_best_effort("),
+                    "{name}: pushes into a view but never logs a refused push"
+                );
+            }
+            checked += pushes;
+        }
+        assert!(
+            checked >= 10,
+            "the scan found only {checked} view pushes — did `src/commands` move?"
+        );
     }
 }
