@@ -4,7 +4,13 @@
 > 上游回应（2026-12-05 18:55）：**认同方案 B**（一次性 `schedule` / `cancel`，经 `other` 投递带 `id`），作为 1.x 内的增量加入，
 > 并接受本文列的约束（最小间隔、在飞上限、同 `id` 替换、停用/卸载/关工程自动取消、到点唤醒空闲插件）；
 > 同时建议先把面板轮询改成「上一次返回后再排下一次」—— 该条已在 master 落地（`1665608` / `e32b0c6` / `fa1cd8f`）。
-> 回复稿见 `docs/upstream/submissions/20261205-1910-plugin-timer-scheduling-reply.md`（待发）
+> **已实现并关闭（2026-12-05 22:31）**：PR [#8239](https://github.com/l0ng-ai/openidea/pull/8239) 合并（`3f74972f11cc`），
+> 作为**插件 API 1.21（尚未随版本发布）**：`host::schedule(id, after_ms)` 250 ms–24 h、每插件最多 16 个待触发、
+> 同 id 替换、`host::cancel_schedule(id)`、`Event::Timer(id)` 按调用所属窗口送达、无需额外能力；
+> 插件需声明 `engines.openidea = "^1.21"`，SDK 带 `MockHost::timers()` / `fire_timer(id)`。
+> 我们的下一步：等带它的 nightly 出来后把捕获重试切过去，再把 A/B 读数交回。
+> 回复稿见 `docs/upstream/submissions/20261205-2245-plugin-timer-scheduling-reply-v2.md`（待发）；
+> 旧回复稿 `20261205-1910-plugin-timer-scheduling-reply.md` 已作废
 > 运行实例：OpenIDEA `0.1.58-nightly.20261204`（Windows，WebView2）
 > 插件：MyBatis SQL Visualizer `songrenshuo.mybatis-sql-visualizer` `2026.12.5`（`engines.openidea = "^1.20"`）
 > 影响面：任何需要「过一会儿再试一次」的插件——连接重试、端口探测、文件 tail、状态轮询、去抖
