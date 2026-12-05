@@ -502,8 +502,9 @@ fn refresh_policy() -> RefreshPolicy {
 /// platform has no listening socket (the sandbox gives the plugin a WebSocket
 /// *client* only), so the plugin must dial the agent — which means the target
 /// application has to be up first. Rather than failing the click, a refused
-/// dial records this state and the panel retries every 2 s (a page
-/// `setInterval`; `on-schedule` has a 60 s floor).
+/// dial records this state and the panel retries on a backoff ladder (2 s, 4 s,
+/// 8 s, then 10 s forever — a page `setTimeout` chain; `on-schedule` has a 60 s
+/// floor).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Waiting {
     pub port: u16,

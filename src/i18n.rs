@@ -124,6 +124,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Waiting for the target application (port {port})",
         "等待目标应用启动（端口 {port}）",
     ),
+    // Lane capture-retry-backoff: the tier the retry ladder is on, appended to
+    // the waiting sentence above. `{secs}` is filled in by the page.
+    (
+        "view.logs.status.capture_retry_next",
+        "retry in {secs} s",
+        "{secs} 秒后重试",
+    ),
     ("view.logs.status.total_prefix", "Total", "共"),
     ("view.logs.status.total_suffix", "rows", "条"),
     (
@@ -1296,12 +1303,12 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     // Lane capture-budget: the automatic start skipped its dial on purpose
     // because the host's time budget was already spent. A wait, not a failure —
-    // the panel's 2 s tick finishes the job — so the text says which round was
-    // skipped instead of reading like an error.
+    // the panel's retry ladder finishes the job — so the text says which round
+    // was skipped instead of reading like an error.
     (
         "capture.start.budget",
-        "Automatic start skipped this round: the port probe already used up the time the host allows, so the plugin did not dial; the panel retries every 2 s",
-        "本轮自动启动已跳过：端口探测已用掉宿主允许的时间预算，本次没有拨号；面板每 2 秒会再试一次",
+        "Automatic start skipped this round: the port probe already used up the time the host allows, so the plugin did not dial; the panel keeps retrying on a 2 s → 10 s backoff",
+        "本轮自动启动已跳过：端口探测已用掉宿主允许的时间预算，本次没有拨号；面板会按 2 秒 → 10 秒的退避继续重试",
     ),
     // A dial the host refused for a missing capability: waiting cannot fix it,
     // so the message names the capability and the fallback that still works.

@@ -762,9 +762,10 @@ pub(super) fn capture_stop(ctx: &Invocation) -> Result<(), Error> {
     Ok(())
 }
 
-/// `capture-retry`: the page ticks this every 2 s while a refused capture start
-/// waits for the target application. A tick with nothing pending is a no-op,
-/// and a tick after `capture-stop` finds no waiting state at all.
+/// `capture-retry`: the page ticks this on a backoff ladder (2 s, 4 s, 8 s, then
+/// 10 s forever) while a refused capture start waits for the target application.
+/// A tick with nothing pending is a no-op, and a tick after `capture-stop` finds
+/// no waiting state at all.
 pub(super) fn capture_retry(ctx: &Invocation) -> Result<(), Error> {
     if crate::capture::bridge::waiting().is_some() {
         crate::commands::capture_start::retry(ctx)?;
@@ -1405,9 +1406,9 @@ mod tests {
 
     #[test]
     fn capture_retry_ticks_only_while_a_start_is_waiting() {
-        // Lane A: the page ticks `capture-retry` every 2 s while a refused start
-        // waits for the target application. The host must dial only while the
-        // wait exists, and `capture-stop` must end it.
+        // Lane A: the page ticks `capture-retry` (on the backoff ladder) while a
+        // refused start waits for the target application. The host must dial
+        // only while the wait exists, and `capture-stop` must end it.
         let (host, _guard) = test_host();
         host.set_project_root(Some("/project"));
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
