@@ -1387,22 +1387,81 @@
         updateLabels();
       }
 
+      // Optimistic capture stop (lane capture-button). The start answered the
+      // click from the very beginning; the stop did not — it painted nothing
+      // until the host's own frame arrived, and on a loaded host that frame can
+      // be tens of seconds late (measured 0.3 s … 31.8 s on the reporter's
+      // machine, see the retry latch below). A click that paints nothing is the
+      // bug report itself: 「点关闭没反应」. So the click paints "stopping…" in
+      // its own frame, and the host's next push settles it — same contract as
+      // `capturePending`, including the expiry for an answer that never comes.
+      var captureStopping = false;
+      var captureStoppingTimer = null;
+      function setCaptureStopping(on) {
+        captureStopping = !!on;
+        if (captureStoppingTimer) { clearTimeout(captureStoppingTimer); captureStoppingTimer = null; }
+        if (captureStopping) {
+          captureStoppingTimer = setTimeout(function () {
+            captureStoppingTimer = null;
+            setCaptureStopping(false);
+          }, 8000);
+        }
+        updateLabels();
+      }
+
       // Capture retry (lane A): the platform gives the plugin a WebSocket
       // client only, so the plugin dials the agent and the target application
       // has to be up first (the reference IDE side owns a listening socket).
       // A refused start is a waiting state; this ticks `capture-retry` every
       // 2 s until the host clears it. `on-schedule` cannot do this: the host's
       // shortest schedule is 60 s.
+      //
+      // Lane capture-button: **one retry in flight at a time.** The tick used to
+      // post every 2 s whether or not the host had answered the previous one.
+      // A refused dial costs the host up to its handshake budget, so on a loaded
+      // host (measured: 1.1 s → 2.1 s per round trip) the queue grew and a click
+      // posted behind it waited tens of seconds — measured 22.4 s and 22.5 s for
+      // the Stop click against 1.6 s and 2.1 s with the tick held back, same
+      // shape, back to back. The host answers each retry with a state push, so
+      // the latch is cleared there ([`noteRetryAnswered`]); an answer that never
+      // comes expires, or a lost push would freeze the loop for good.
+      var captureRetryInFlight = false;
+      var captureRetryLatchTimer = null;
+      var RETRY_IN_FLIGHT_MS = 8000;
+      function noteRetryAnswered() {
+        captureRetryInFlight = false;
+        if (captureRetryLatchTimer) { clearTimeout(captureRetryLatchTimer); captureRetryLatchTimer = null; }
+      }
       function syncCaptureRetry(state) {
         var waiting = !!(state.status && state.status.capture_waiting);
         if (waiting && !captureRetryTimer) {
           captureRetryTimer = setInterval(function () {
+            if (captureRetryInFlight) { return; }
+            captureRetryInFlight = true;
+            if (captureRetryLatchTimer) { clearTimeout(captureRetryLatchTimer); }
+            captureRetryLatchTimer = setTimeout(function () {
+              captureRetryLatchTimer = null;
+              captureRetryInFlight = false;
+            }, RETRY_IN_FLIGHT_MS);
             post({ op: 'capture-retry' });
           }, 2000);
         } else if (!waiting && captureRetryTimer) {
           clearInterval(captureRetryTimer);
           captureRetryTimer = null;
         }
+        if (!waiting) { noteRetryAnswered(); }
+      }
+
+      // The Stop click's own frame: drop the wait locally first, so the button
+      // stops claiming capture is on *and* the 2 s retry tick stops queueing
+      // dials behind the click that is about to be posted, then say what is
+      // happening. Every part of it is overridden by the host's next push.
+      function stopOptimistically() {
+        if (current && current.status) {
+          current.status.capture_waiting = null;
+        }
+        syncCaptureRetry(current || {});
+        setCaptureStopping(true);
       }
 
       // Drain while the enhanced channel is on. The host wakes the plugin with
@@ -1499,7 +1558,17 @@
         var status = (current && current.status) || {};
         var active = !!(status.agent_connected || status.capture_waiting);
         var captureBtn = $('captureBtn');
-        if (capturePending && !active) {
+        if (captureStopping) {
+          // Lane capture-button: the stop's own frame, painted before the host
+          // has answered (it can be seconds later). The glyph stays the stop
+          // square — the request is still "capture off" — but the label names
+          // the wait and a second click is refused.
+          captureBtn.disabled = true;
+          labelIconButton(captureBtn, L.captureStopping || 'Stopping…');
+          captureBtn.classList.remove('run');
+          setHidden($('captureRunIcon'), true);
+          setHidden($('captureStopIcon'), false);
+        } else if (capturePending && !active) {
           // Lane W17: the click's own frame. The button says what is happening
           // and refuses a second click until the host answers.
           labelIconButton(captureBtn, L.captureConnecting || 'Connecting…');
@@ -2358,6 +2427,13 @@
           // ended in the log fallback (no waiting, no socket, no further push).
           setCapturePending(false);
         }
+        // Lane capture-button: the host's frame settles the stop's own frame.
+        // Any push counts — a stop that lands as "waiting cancelled" carries no
+        // wait, and one that could not stop carries it again; either way the
+        // button must show what the host says rather than "stopping…" forever.
+        if (captureStopping) {
+          setCaptureStopping(false);
+        }
         var channel = s.capture_channel || 'log';
         var channelLabel = channel === 'agent'
           ? (L.statusChannelAgent || '')
@@ -2808,6 +2884,10 @@
       function applyState(state) {
         current = state;
         L = state.labels || L;
+        // Lane capture-button: a push is also the answer to the retry tick's
+        // last question, so the tick may post its next one. Cleared here rather
+        // than in `syncCaptureRetry` because the answer is the push itself.
+        noteRetryAnswered();
         buildTypeMenu();
         updateLabels();
         syncFromState(state);
@@ -3219,6 +3299,10 @@
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
         var active = !!(s.agent_connected || s.capture_waiting);
+        // Lane capture-button: the stop answers in one frame too (see
+        // `stopOptimistically`) — it used to paint nothing until the host's
+        // frame arrived, which is the reported 「点关闭没反应」.
+        if (active) { stopOptimistically(); }
         // Lane W17: the click answers in one frame. Starting can take a host
         // round-trip (dialling the agent), so the page paints "connecting…" and
         // disables the button itself; the state that comes back overrides it.

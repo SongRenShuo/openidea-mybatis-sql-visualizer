@@ -210,6 +210,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "开始捕捉",
     ),
     ("view.logs.button.capture_stop", "Stop capture", "停止捕捉"),
+    // Lane capture-button: the Stop click's own frame. The button paints this
+    // before the host has answered, because the answer can be seconds late and
+    // a click that paints nothing is the bug report itself.
+    (
+        "view.logs.button.capture_stopping",
+        "Stopping…",
+        "正在停止…",
+    ),
     (
         "view.logs.button.scroll_end",
         "Scroll to bottom",

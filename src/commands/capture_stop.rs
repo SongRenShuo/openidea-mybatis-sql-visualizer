@@ -5,7 +5,7 @@
 
 use std::fmt::Write as _;
 
-use openidea_plugin::{Error, Invocation};
+use openidea_plugin::{Error, Invocation, LogLevel, host};
 
 use crate::capture::bridge::{self, BridgeError};
 use crate::commands::common::{self, CliError};
@@ -18,6 +18,7 @@ pub const KEY_STOP_WAITING: &str = "capture.stop.waiting";
 
 /// Dispatch entry.
 pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+    let started = crate::views::log_panel::now_ms();
     // `disconnect` clears the waiting state itself, so ask before calling it:
     // "nothing was open" and "you cancelled a start that was waiting for the
     // application" are different outcomes and deserve different text.
@@ -27,7 +28,28 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // nothing.
     crate::commands::capture_start::note_user_stop();
     let was_waiting = bridge::waiting().is_some();
-    let result = match bridge::disconnect() {
+    let outcome = bridge::disconnect();
+    // The button's own frame, before anything else can spend a host round-trip
+    // (lane capture-button): the page repaints only on a push, and the Output
+    // write below is one more host call between the click and the label. A stop
+    // that closed the socket is a stop even if the panel is gone by the time it
+    // is told, so a failed push must not fail the command.
+    let _ = crate::views::log_panel::push_state();
+    // One greppable line per click. `capture-start` has written its stage lines
+    // since lane W17; the stop wrote none at all, so "the button did nothing"
+    // left no trace in the host log (0 `capture.stop` lines in a whole day of
+    // the 2026-12-05 log, while the panel was visibly stuck). `waiting` says
+    // whether there was a pending start to cancel, `closed` whether a socket was
+    // actually closed.
+    host::log(
+        LogLevel::Warn,
+        &format!(
+            "-- capture-stop: click waiting={was_waiting} closed={} took {} ms",
+            outcome.is_ok(),
+            crate::views::log_panel::now_ms().saturating_sub(started)
+        ),
+    );
+    match outcome {
         Ok(stats) => {
             let mut out = String::new();
             let _ = writeln!(
@@ -55,12 +77,7 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
             Ok(None)
         }
         Err(error) => common::fail(CliError::new(error.message_key(), error.detail())),
-    };
-    // The button's own frame: stopping is a state change like starting, and the
-    // page only repaints on a push. Without this the label waited for whatever
-    // tick came next (real machine: 109 ms once, 1.3–1.8 s the next two times).
-    let _ = crate::views::log_panel::push_state();
-    result
+    }
 }
 
 #[cfg(test)]
@@ -111,5 +128,56 @@ mod tests {
             "the generic text would read like the user never started capture: {text}"
         );
         assert!(bridge::waiting().is_none(), "the wait must be cleared");
+    }
+
+    /// The frame the panel actually repaints from has to say "no wait" — the
+    /// page's button label is `agent_connected || capture_waiting`, so a push
+    /// that still carried the wait would leave the button on 停止捕捉 after a
+    /// stop that did work (lane capture-button).
+    #[test]
+    fn commands_capture_stop_pushes_a_frame_without_the_wait() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let _guard = test_guard();
+        crate::commands::capture_start::run(&host.invocation(), Some("17890")).unwrap();
+        assert!(bridge::waiting().is_some(), "a refused dial waits");
+        run(&host.invocation(), None).unwrap();
+        let frame = host
+            .view_messages()
+            .iter()
+            .filter(|(view, _)| view == crate::views::log_panel::VIEW_ID)
+            .map(|(_, message)| message.clone())
+            .next_back()
+            .expect("capture-stop pushes the panel state");
+        let state: serde_json::Value = serde_json::from_str(&frame).expect("state frame is JSON");
+        assert_eq!(
+            state["status"]["capture_waiting"],
+            serde_json::Value::Null,
+            "the pushed frame still claims a pending start: {frame}"
+        );
+    }
+
+    /// The stop wrote no line to the host log at all, so a click that changed
+    /// nothing left no trace to diagnose it from (a whole day's log on
+    /// 2026-12-05 had zero `capture.stop` lines while the panel was stuck).
+    /// One line per click, carrying what the click found.
+    #[test]
+    fn commands_capture_stop_writes_one_host_log_line() {
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let _guard = test_guard();
+        crate::commands::capture_start::run(&host.invocation(), Some("17890")).unwrap();
+        run(&host.invocation(), None).unwrap();
+        let lines: Vec<String> = host
+            .logs()
+            .into_iter()
+            .map(|(_, message)| message)
+            .filter(|message| message.contains("capture-stop: click"))
+            .collect();
+        assert_eq!(lines.len(), 1, "one line per stop click: {lines:?}");
+        assert!(
+            lines[0].contains("waiting=true") && lines[0].contains("closed=false"),
+            "the line has to say what the click found: {lines:?}"
+        );
     }
 }
