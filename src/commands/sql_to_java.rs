@@ -98,8 +98,10 @@ fn hand_off(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, CliEr
     // The hand-off lives in the store until that report, so one push is enough
     // even for a panel that was hidden a moment ago.
     log_panel::set_send_to_tab(TAB, &text, true);
-    log_panel::push_state()
-        .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+    // Best-effort (P22): the hand-off lives in the store until the page reports
+    // the tab it shows, so a refused push is taken on the next `ready` — the
+    // textarea comes up filled either way.
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     Ok(note)
 }
 

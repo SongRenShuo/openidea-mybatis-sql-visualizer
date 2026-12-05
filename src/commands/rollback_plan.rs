@@ -34,11 +34,16 @@ struct RollbackInput {
 }
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]): a right-clicked `.json` statement description
+/// is read through [`common::json_arg`]'s bare-path form.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
-    let input: RollbackInput = match common::json_arg(ctx, arg) {
+    let arg = match common::arg_or_selected(ctx, arg, USAGE) {
+        Ok(arg) => arg,
+        Err(err) => return common::fail(err),
+    };
+    let input: RollbackInput = match common::json_arg(ctx, Some(&arg)) {
         Ok(input) => input,
         Err(err) => return common::fail(err),
     };
@@ -118,6 +123,36 @@ mod tests {
 
     fn text(host: &MockHost) -> String {
         host.output()[common::CHANNEL].clone()
+    }
+
+    /// P22: a right-clicked `.json` statement description arrives as the
+    /// selection and is read through `json_arg`'s bare-path form.
+    #[test]
+    fn a_right_clicked_json_file_plans_the_rollback() {
+        let host = MockHost::install();
+        let file = format!(r#"{{"sql":"DELETE FROM user WHERE id = ?",{TABLE}}}"#);
+        host.add_file("/project/rollback.json", &file);
+        host.select_paths(&["/project/rollback.json"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(
+            text.contains("-- rollback-plan: delete `user` (mysql)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("INSERT INTO `user` (`id`, `name`, `status`) VALUES (?, ?, ?)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_missing_argument_and_no_selection_is_an_error() {
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
     }
 
     #[test]

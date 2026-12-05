@@ -268,6 +268,14 @@ vmOptions = ["-Dmpsv.capture.transport=ws"]
 
 # Project view context menu: the first selected path becomes the command
 # argument, so a log file opens without typing a path.
+#
+# The host does not always fill `arg` for these entries — a file selected with
+# the left button and then right-clicked arrived with an empty `arg` and the
+# selection in `Invocation.selected_paths`, so every command here answered
+# `cmd.arg.missing` on a click that named a file. The seven entries that need a
+# value therefore read `arg` first and the selection second
+# (`common::arg_or_selected`); `open-workbench` is the eighth and keeps its
+# empty-argument form, which is how the workbench opens with an empty input box.
 [[contributes.menus]]
 menu = "projectView.context"
 command = "capture-open-log"

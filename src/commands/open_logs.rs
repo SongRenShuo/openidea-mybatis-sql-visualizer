@@ -26,9 +26,10 @@ fn open() -> Result<(), CliError> {
     host::reveal_view(log_panel::VIEW_ID)
         .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
     // The panel body is a packaged page; a `refresh_view` alone does not reach
-    // it, so the state goes over the view message channel.
-    log_panel::push_state()
-        .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+    // it, so the state goes over the view message channel. Best-effort: the
+    // panel being revealed is the effect the user asked for, and a refused push
+    // is repaired by the page's `ready` handshake — it is not a failed command.
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     host::refresh_view(log_panel::VIEW_ID);
     Ok(())
 }

@@ -32,10 +32,11 @@ struct GenerateCrudInput {
 }
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]): a right-clicked `.json` table description is
+/// read through [`common::json_arg`]'s bare-path form.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match generate(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
@@ -46,7 +47,8 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 }
 
 fn generate(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let input: GenerateCrudInput = common::json_arg(ctx, arg)?;
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let input: GenerateCrudInput = common::json_arg(ctx, Some(&arg))?;
     let spec = common::build_table_spec(
         &input.table,
         input.schema.as_deref(),
@@ -97,6 +99,36 @@ mod tests {
 
     fn text(host: &MockHost) -> String {
         host.output()[common::CHANNEL].clone()
+    }
+
+    /// P22: a right-clicked `.json` table description arrives as the selection
+    /// and is read through `json_arg`'s bare-path form.
+    #[test]
+    fn a_right_clicked_json_file_generates_the_crud() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/user-table.json",
+            r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#,
+        );
+        host.select_paths(&["/project/user-table.json"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(text.contains("-- generate-crud: user (mysql)"), "{text}");
+        assert!(
+            text.contains("INSERT INTO `user` (`id`, `name`) VALUES (?, ?)"),
+            "{text}"
+        );
+        assert!(text.contains("DELETE FROM `user` WHERE `id` = ?"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_argument_and_no_selection_is_an_error() {
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
     }
 
     #[test]

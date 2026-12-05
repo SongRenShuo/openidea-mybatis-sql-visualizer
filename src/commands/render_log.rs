@@ -29,10 +29,11 @@ pub const KEY_NO_ENTRIES: &str = "render_log.no_entries";
 pub const KEY_PAGE_LIMITED: &str = "render_log.page_limited";
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]), so the early "no argument" return would skip
+/// the very case that made this command fail on a right-clicked file.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match render(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
@@ -43,8 +44,8 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 }
 
 fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::required_arg(arg)?;
-    let path = arg.strip_prefix('@').unwrap_or(arg).trim();
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
     if path.is_empty() {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
@@ -179,6 +180,29 @@ mod tests {
         assert!(text.contains("duration=280ms"));
         assert!(text.contains("rows_affected=3"));
         assert!(!text.contains("duration=-"));
+    }
+
+    /// P22: a right-clicked log file arrives as the selection, so the command
+    /// renders it without a typed path.
+    #[test]
+    fn a_right_clicked_file_is_rendered_through_the_selection() {
+        let host = MockHost::install();
+        host.add_file("/project/app.log", LOG);
+        host.select_paths(&["/project/app.log"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(text.contains("-- render-log: /project/app.log"), "{text}");
+        assert!(text.contains("entries: 1"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_value_without_a_selection_is_reported() {
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
     }
 
     #[test]

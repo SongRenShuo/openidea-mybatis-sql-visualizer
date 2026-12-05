@@ -9,6 +9,7 @@ use openidea_plugin::{Error, Invocation};
 
 use crate::capture::bridge::{self, BridgeError};
 use crate::commands::common::{self, CliError};
+use crate::views::log_panel;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "capture-stop";
@@ -59,7 +60,7 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // The button's own frame: stopping is a state change like starting, and the
     // page only repaints on a push. Without this the label waited for whatever
     // tick came next (real machine: 109 ms once, 1.3–1.8 s the next two times).
-    let _ = crate::views::log_panel::push_state();
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     result
 }
 

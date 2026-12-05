@@ -24,10 +24,11 @@ pub const ID: &str = "capture-open-log";
 pub const USAGE: &str = "<log path> | @<log path>";
 
 /// Dispatch entry.
+///
+/// No early return for a missing argument: the project-tree selection is the
+/// second source (see [`common::arg_or_selected`]), so "no argument" only means
+/// "look at what the user selected" until both are empty.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match open_log(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
@@ -38,8 +39,8 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 }
 
 fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::required_arg(arg)?;
-    let path = arg.strip_prefix('@').unwrap_or(arg).trim();
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
     if path.is_empty() {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
@@ -56,8 +57,10 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
     // The body is a packaged page: the host never re-renders it, so push the new
     // state explicitly (a freshly loaded page asks for it again with `ready`).
-    log_panel::push_state()
-        .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+    // Best-effort: a push the host refuses means the page is gone, not that the
+    // log failed to load — the rows are already in the store, and the `ready`
+    // handshake re-asks for them.
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     // The panel chrome (status line) is host-drawn; ask for one refresh.
     host::refresh_view(log_panel::VIEW_ID);
 
@@ -137,6 +140,42 @@ Parameters: 2(Long)
         let state: serde_json::Value = serde_json::from_str(&pushed[0].1).expect("valid JSON");
         assert_eq!(state["op"], "state");
         assert_eq!(state["rows"].as_array().map(Vec::len), Some(2));
+    }
+
+    /// P22: the live failure was `cmd.arg.missing` on a file the user had just
+    /// left-clicked and then right-clicked, so the selection has to load the
+    /// same file the argument form loads.
+    #[test]
+    fn commands_capture_open_log_uses_the_project_tree_selection() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        host.select_paths(&["/project/app.log"]);
+        run(&host.invocation(), None).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(
+            text.contains("-- capture-open-log: /project/app.log"),
+            "{text}"
+        );
+        assert!(text.contains("entries: 2"), "{text}");
+        assert_eq!(
+            host.revealed_views(),
+            [log_panel::VIEW_ID.to_string()],
+            "the panel still comes forward"
+        );
+    }
+
+    #[test]
+    fn commands_capture_open_log_still_needs_a_value_without_a_selection() {
+        let (host, _guard) = host_with_store_lock();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
+        assert!(
+            host.output()[common::CHANNEL].contains(common::KEY_NO_ARG_SELECTION),
+            "Output explains that both sources were empty"
+        );
     }
 
     #[test]

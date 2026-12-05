@@ -67,18 +67,20 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
     // view of its own, so it is revealed instead of the tool window; the
     // payload follows from `push_dialog` / the page's `preview-ready`
     // handshake, never from the panel's `state` push.
+    // Both pushes are best-effort (P22): the model is already in the store, so a
+    // refused push only means the page will take it on its next handshake
+    // (`preview-ready` / `ready`) — never that the hand-off failed. Revealing
+    // the shell stays fatal: a view that cannot open is a real failure.
     match workbench::preview_target() {
         workbench::PreviewTarget::Dialog => {
             workbench::note_page_tab();
-            workbench::push_dialog()
-                .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+            common::push_view_best_effort(workbench::DIALOG_VIEW_ID, workbench::push_dialog());
             host::reveal_view(workbench::DIALOG_VIEW_ID)
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
         }
         workbench::PreviewTarget::Tab => {
             workbench::request_tab();
-            log_panel::push_state()
-                .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+            common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
             host::reveal_view(log_panel::VIEW_ID)
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
         }
@@ -101,7 +103,10 @@ pub fn open_dialog_model(model: workbench::WorkbenchModel, base: &str) -> Result
     workbench::set_model_with_base(model, base);
     workbench::request_input_replace();
     workbench::format_handoff_sql();
-    workbench::push_dialog()?;
+    // Best-effort (P22), like the command's own hand-off: the model is in the
+    // store, so the dialog's `preview-ready` handshake takes it even when this
+    // push is refused. Revealing the dialog is what can still fail.
+    common::push_view_best_effort(workbench::DIALOG_VIEW_ID, workbench::push_dialog());
     host::reveal_view(workbench::DIALOG_VIEW_ID)?;
     Ok(())
 }
