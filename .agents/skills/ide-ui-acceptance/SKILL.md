@@ -125,6 +125,23 @@ tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的
 | B5 MPJ 三表 | `MpjFullCoverageServiceImpl.joinKindsAndOverloads:39` | `INNER JOIN user_address … RIGHT JOIN area …`，别名 t/addressDO/areaDO |
 | B6 双向跳转 | `selectUserListByXml` ↔ XML | 两向都落到 `<select id="selectUserListByXml">` / 方法签名行 |
 
+## 7.5 验增强捕获（C1）——先查端口，别改 agent
+
+面板底栏是唯一判据：`增强捕获：agent 通道 · 已收事件 N · pid <pid>` 才算通；显示
+`未连接，走日志回落 · 等待目标应用启动（端口 17890）` 就是没接上。
+
+顺序（2026-12-05 实测）：
+
+1. `netstat -ano | grep <port>`：**端口常被别的程序占**（本机是 `motty.exe` 占 17890），
+   agent 侧会报 `java.net.BindException: Address already in use: bind`，而面板只会安静地「未连接」。
+2. 被占就改 `settings.toml` 里 `plugins."songrenshuo.mybatis-sql-visualizer"."capture.port"`，
+   改完**重启 IDE**（运行中写入会被回写覆盖）。
+3. 目标应用必须带 agent 起来，两个参数都要：
+   `-Dmpsv.capture.transport=ws -javaagent:<plugins>/songrenshuo.mybatis-sql-visualizer/<ver>/agent/mps-sql-agent.jar=port=<port>,stackFrames=24`
+4. 从运行中的 JVM 里抠 `-cp` 直接复用最省事：
+   `Get-CimInstance Win32_Process -Filter "Name='java.exe'" | ? {$_.CommandLine -match '<main class 关键字>'}`。
+5. 通过读数：面板出现 SQL 行（带 `[MySQL]`、真实 ms），底栏 `已收事件 N · pid <pid>`。
+
 ## 8 收尾
 
 - 读数写进 `docs/验收文档/<日期>-<版本>-真机验收记录.md`，注明「dev/link 构建」还是「发行包」——两者读数不能混。
