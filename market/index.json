@@ -1086,7 +1086,7 @@
     {
       "id": "songrenshuo.mybatis-sql-visualizer",
       "name": "MyBatis SQL Visualizer",
-      "version": "2026.12.3",
+      "version": "2026.12.5",
       "description": "Write code without starting the app and still see the exact SQL the database will receive.\n\n- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in\n- Jump between a Mapper interface and its XML statements; hover a statement line to preview it\n- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection\n- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed\n- Five tabs and 12 read-only MCP tools\n\nWhen a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the \"log to SQL\" paste path working.\n",
       "descriptionLocales": {
         "zh-CN": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。\n\n- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数\n- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览\n- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测\n- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜\n- 五个页签、12 个只读 MCP 工具\n\n某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。\n"
@@ -1105,7 +1105,9 @@
         "clipboard.read",
         "process:java",
         "net:127.0.0.1",
-        "editor.read"
+        "editor.read",
+        "database.schema",
+        "java.agent"
       ],
       "engine": "^1.20",
       "categories": [
@@ -1118,7 +1120,7 @@
         "dark": null
       },
       "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-      "notes": "2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件\n2026.12.3 — 设置里「启动时自动开始监听」「自动保存历史 SQL」「自动下载引擎」三项过去只存值不生效，现在真正生效（自动保存默认关闭）\n2026.12.3 — 预览顶行不再把文件路径塞进「来源」：日志来源显示「出处: 类名#方法」；工具栏收成 4 个图标开关 + 3 个动作，窄窗不再挤爆\n2026.12.3 — 冷启动时索引按片让路、启动 30 秒内降配，gutter 图标不再因等待超过宿主 50 ms 预算而丢失\n2026.12.3 — SQL 历史「跳转 Java / 跳转 XML」失败不再静默：缺类名#方法、工程索引里找不到、打开失败三种都写明原因\n2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉；未写注解时驼峰转列名改为 MyBatis-Plus 朴素规则（URLPath → u_r_l_path）\n2026.12.3 — 设置页把 61 个本版用不了的项标成「（本版不可用）」并集中到页尾「未实现（本版）」分组\n2026.12.3 — 插件详情页改用 Markdown 长描述；权限被拒时通知带「打开权限面板」；日志面板齿轮直达设置页；本版要求 OpenIDEA 0.1.56 或更新",
+      "notes": "2026.12.5 — 新增 describe-table（F26）：Database 工具窗的表/视图节点右键读表结构，列、索引、外键、注释按宿主返回值原样列出；宿主没给的值标「未提供」不编造，集合到 4096 上限时标注\n2026.12.5 — 新增「SQL 转 Java」命令并绑定 Alt+Shift+J：编辑器选中或整篇 SQL 送进日志面板的「SQL 转 Java」页签\n2026.12.5 — 修自动捕获超过宿主 500 ms 预算被 timed out 杀掉：探针超时由 300 ms 收到 120 ms，自动启动再加 400 ms 总预算闸，超预算立刻显示「等待应用」而不是被清掉\n2026.12.5 — 修「自动开始监听」在工程出现时补启动、按工程去重、停止改按会话生效；亚毫秒耗时不再被抹成 0\n2026.12.5 — 修 Wrapper 预览：光标落在方法体内时改走该方法自己的 Wrapper 链，无注解的 Service 不再报「注解缺字符串值」，渲染说明不再塞进「未能还原的原因」\n2026.12.5 — describe-table 等可选能力被拒时，消息写清去哪里授权且只说一遍\n2026.12.5 — 快捷键设置页改成只读参考，并修掉 EXPLAIN 那一行的错事实\n2026.12.5 — 市场分类改为 frameworks / tools / linters 与同类 MyBatis 插件同货架；能力基线抬到 OpenIDEA 0.1.57（插件 API 1.20），新增 database.schema 可选能力",
       "downloads": null,
       "featured": false,
       "suggest": []

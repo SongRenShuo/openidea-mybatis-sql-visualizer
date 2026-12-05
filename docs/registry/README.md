@@ -28,7 +28,7 @@
 ## 提 PR 的具体步骤
 
 **第一步已经完成**：正式版 `2026.12.3` 已发布（CI 构建），双端 sha256
-`f61d95b7a70e4b2be8c54cc1a5d0398da94078ffacd46c64c63124c0fddd1e32` 一致，包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
+`e146b58140cc5dce249529bc0d8135c8223e20a2ed878f2aa7253ac42dc60bad` 一致，包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
 
 **2026-12-03 已发正式版 `2026.12.3`**（版本号已去后缀）。下一步：用 CI 那轮的 sha256
 回填 `[[versions]]`，用户真机验收通过后再提 PR。

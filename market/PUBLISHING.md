@@ -9,7 +9,7 @@
 
 ## 1 现状：入口不明（本轮实测）
 
-- `openidea-plugin --help`（0.1.56）共 11 个子命令：
+- `openidea-plugin --help`（0.1.57）共 11 个子命令：
   `new / build / check / link / unlink / links / keygen / endorse / pack / index / merge`。
   **没有** `submit` 或 `publish`。
 - 官方仓 `github.com/l0ng-ai/openidea` 的 README 只写了两件事：「插件从
@@ -23,7 +23,7 @@
 
 | 项 | 要求 | 本仓现状 |
 | --- | --- | --- |
-| 开源 | 源码公开、构建可复现 | Apache-2.0（`LICENSE`），CI 固定 CLI 0.1.56 + Rust 1.98.1 |
+| 开源 | 源码公开、构建可复现 | Apache-2.0（`LICENSE`），CI 固定 CLI 0.1.57 + Rust 1.98.1 |
 | 许可白名单 | Apache-2.0 / MIT / BSD 系；禁 GPL、AGPL | 直接依赖只有 `serde`、`serde_json` 与 SDK；`NOTICE` 已记 JSqlParser（取 Apache-2.0 分支）与 ASM（BSD-3-Clause） |
 | 插件 id | `<publisher>.<name>`，前缀与 publisher 完全一致 | `songrenshuo.mybatis-sql-visualizer`（2026-11-29 起；旧名 `…mybatis-plus-sql-visualizer`。旧名那版 `2026.11.29` 的包内 id 是旧名，发行版与 tag 已删除） |
 | 版本一致 | tag = `plugin.toml` 版本 | `release.yml` 里有一条硬校验 |
@@ -32,7 +32,7 @@
 | 能力诚实 | `plugin.toml` 声明的能力 = README 能力表 = 真实行为 | `project.read` + `events`（required），`clipboard` / `process:java` / `net:127.0.0.1`（optional，均有降级），`java.agent` 由 manifest 派生 |
 | 描述 | 不加未实现的功能承诺 | `plugin.toml` 的 description 只写已能做与将要做的事 |
 | 主页 | 可达的 HTTPS | 指向 Gitee 仓，提交前确认能打开 |
-| API 线 | `^1.19`（OpenIDEA 0.1.56+），不含 1.20 特性 | `engines.openidea = "^1.19"`；`description-file`、`dialogs` 与 `settings.pages` 顺序已是可用面，晚于 1.19 的新键未用（`scripts/check-manifest-api.sh` 在 CI 守这条线） |
+| API 线 | `^1.20`（OpenIDEA 0.1.57+） | `engines.openidea = "^1.20"`；用到的 1.20 面：`database.table.context` 与 `database.describe-table`（Describe Table），以及 `description-file`、`dialogs`、`settings.pages` 顺序；`scripts/check-manifest-api.sh` 在 CI 守这条线 |
 
 提交前跑一遍能跑的部分：
 
@@ -78,7 +78,7 @@ sha256sum dist/*.oiplugin                    # 与两处镜像的 .sha256 比对
 ## 5 上架之后
 
 - 每次发版都要同步索引条目（`scripts/build-index.sh` 同一套产出，两边指向同一份字节）。
-- 撤回只能发更高版本（0.1.56 仍没有 `revoke` 子命令，子命令表见第 1 节）；已装用户不会自动降级。
+- 撤回只能发更高版本（0.1.57 仍没有 `revoke` 子命令，子命令表见第 1 节）；已装用户不会自动降级。
 - 自建索引与官方注册表**可以并存**：自建给国内网络，官方给公开生态；两边条目必须
   指向相同 sha256 的包，否则同一版本在不同来源装出来的东西不一样。
 

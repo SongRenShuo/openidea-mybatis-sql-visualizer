@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "openidea-plugin-mybatis-plus-sql-visualizer"
-version = "2026.12.3"
+version = "2026.12.5"
 dependencies = [
  "openidea-plugin",
  "regex",
