@@ -262,10 +262,9 @@ path = "agent/mps-sql-agent.jar"
 args = "port=17890,stackFrames=24"
 vmOptions = ["-Dmpsv.capture.transport=ws"]
 
-# Agent skill: how to accept this plugin inside a real IDE (readings, defect
-# ledger, package-page traps). Shows under Settings › Agents › Skills.
-[[contributes.skills]]
-path = "skills/openidea-ide-acceptance/SKILL.md"
+# 作者自用的验收作业法不再随包分发：它教的是「怎么验这个插件」，装插件的人看到
+# 设置 › 智能体 › 技能 里多出一条只会迷糊。文件保留在 .agents/skills/ 下供本仓
+# 开发/验收使用（与 ide-ui-acceptance、openidea-release-workflow 同处）。
 
 # Project view context menu: the first selected path becomes the command
 # argument, so a log file opens without typing a path.
