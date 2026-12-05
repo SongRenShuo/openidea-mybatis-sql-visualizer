@@ -7,7 +7,7 @@
   "authors": ["songrenshuo"],
   "publisher": "songrenshuo",
   "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.3/songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin",
-  "digest": "f61d95b7a70e4b2be8c54cc1a5d0398da94078ffacd46c64c63124c0fddd1e32",
+  "digest": "e146b58140cc5dce249529bc0d8135c8223e20a2ed878f2aa7253ac42dc60bad",
   "capabilities": [
     "project.read",
     "events",

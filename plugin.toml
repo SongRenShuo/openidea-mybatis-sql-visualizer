@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.3"
+version = "2026.12.5"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
@@ -10,14 +10,14 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件
-2026.12.3 — 设置里「启动时自动开始监听」「自动保存历史 SQL」「自动下载引擎」三项过去只存值不生效，现在真正生效（自动保存默认关闭）
-2026.12.3 — 预览顶行不再把文件路径塞进「来源」：日志来源显示「出处: 类名#方法」；工具栏收成 4 个图标开关 + 3 个动作，窄窗不再挤爆
-2026.12.3 — 冷启动时索引按片让路、启动 30 秒内降配，gutter 图标不再因等待超过宿主 50 ms 预算而丢失
-2026.12.3 — SQL 历史「跳转 Java / 跳转 XML」失败不再静默：缺类名#方法、工程索引里找不到、打开失败三种都写明原因
-2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉；未写注解时驼峰转列名改为 MyBatis-Plus 朴素规则（URLPath → u_r_l_path）
-2026.12.3 — 设置页把 61 个本版用不了的项标成「（本版不可用）」并集中到页尾「未实现（本版）」分组
-2026.12.3 — 插件详情页改用 Markdown 长描述；权限被拒时通知带「打开权限面板」；日志面板齿轮直达设置页；本版要求 OpenIDEA 0.1.56 或更新"""
+change-notes = """2026.12.5 — 新增 describe-table（F26）：Database 工具窗的表/视图节点右键读表结构，列、索引、外键、注释按宿主返回值原样列出；宿主没给的值标「未提供」不编造，集合到 4096 上限时标注
+2026.12.5 — 新增「SQL 转 Java」命令并绑定 Alt+Shift+J：编辑器选中或整篇 SQL 送进日志面板的「SQL 转 Java」页签
+2026.12.5 — 修自动捕获超过宿主 500 ms 预算被 timed out 杀掉：探针超时由 300 ms 收到 120 ms，自动启动再加 400 ms 总预算闸，超预算立刻显示「等待应用」而不是被清掉
+2026.12.5 — 修「自动开始监听」在工程出现时补启动、按工程去重、停止改按会话生效；亚毫秒耗时不再被抹成 0
+2026.12.5 — 修 Wrapper 预览：光标落在方法体内时改走该方法自己的 Wrapper 链，无注解的 Service 不再报「注解缺字符串值」，渲染说明不再塞进「未能还原的原因」
+2026.12.5 — describe-table 等可选能力被拒时，消息写清去哪里授权且只说一遍
+2026.12.5 — 快捷键设置页改成只读参考，并修掉 EXPLAIN 那一行的错事实
+2026.12.5 — 市场分类改为 frameworks / tools / linters 与同类 MyBatis 插件同货架；能力基线抬到 OpenIDEA 0.1.57（插件 API 1.20），新增 database.schema 可选能力"""
 homepage = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer"
 license = "Apache-2.0"
 # Marketplace shelves (up to 3; the first is the primary one). `frameworks` is
