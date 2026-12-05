@@ -387,6 +387,15 @@ fn build_state() -> Value {
                 // The refusal's message key: the page can tell a wrong port
                 // from a host refusal without parsing the error text.
                 "lastKey": waiting.last_key,
+                // Lane capture-port-range: the window this start scans and
+                // whether the last round walked all of it. `exhausted` is what
+                // makes the bar say "ports X–Y are all taken" instead of
+                // "waiting on port X" — the number alone would hide the fact
+                // that nine more ports were tried.
+                "first": waiting.first,
+                "last": waiting.last,
+                "tried": waiting.tried,
+                "exhausted": waiting.exhausted,
             })
         })
         .unwrap_or(Value::Null);
@@ -455,6 +464,17 @@ fn build_state() -> Value {
             // Non-null while a refused capture start waits for the target
             // application; `null` once it connected or capture stopped.
             "capture_waiting": capture_waiting,
+            // Lane capture-port-range: the port the session is really on and the
+            // window's first port, so the bar can say "moved to 17891 (17890 was
+            // taken)" instead of silently showing a number nobody asked for.
+            "capture_port": match stats.port {
+                Some(port) => json!(port),
+                None => Value::Null,
+            },
+            "capture_port_first": match stats.port_first {
+                Some(port) => json!(port),
+                None => Value::Null,
+            },
             // Lane W17: `agent` / `log` / `denied` — the channel capture is
             // really on, and `capture_enhanced` the stored switch it comes from.
             "capture_channel": capture_channel,
@@ -576,6 +596,10 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        // Lane capture-port-range: the two window states — a session on a
+        // neighbour of the pinned port, and the whole window walked.
+        "statusCaptureShifted": t("view.logs.status.capture_shifted"),
+        "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
         // P16: the gear's answer while the host builds the settings window
         // (the first build in a process can take seconds on the platform side).
         "settingsOpening": t("view.logs.settings.opening"),
