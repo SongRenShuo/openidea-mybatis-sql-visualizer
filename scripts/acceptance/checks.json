@@ -1,0 +1,353 @@
+{
+  "version": "2026.12.5",
+  "note": "17 项来自 docs/验收文档/20261203-1030-2026.12.3-正式版-真机验收记录.md。mode=auto 的项由 run_checks.py 跑；其余交人工。B 组自动项前提：目标文件已是重启后的「启动首屏文档」（见 gutter.py firstscreen）。",
+  "mcp": {
+    "project": ""
+  },
+  "items": [
+    {
+      "id": "A1",
+      "area": "install",
+      "phase": 10,
+      "name": "安装后插件页显示版本与 id",
+      "mode": "manual",
+      "release_only": true,
+      "depends_on": [],
+      "steps": [
+        "若之前是 linked 目录加载：设置 › 插件 › 解除链接（避免 link + 安装包两份并存）",
+        "设置 › 插件 › 从文件安装，选 CI 出的 .oiplugin",
+        "设置 › 插件，找到 MyBatis SQL Visualizer"
+      ],
+      "expect": "显示 2026.12.5；id = songrenshuo.mybatis-sql-visualizer；无「预发布」标记",
+      "evidence": ".local/acceptance/<ts>/A1-plugin-page.png"
+    },
+    {
+      "id": "A2",
+      "area": "install",
+      "phase": 10,
+      "name": "从上一个 beta/正式版升级",
+      "mode": "manual",
+      "release_only": true,
+      "depends_on": ["A1"],
+      "steps": [
+        "先装 2026.12.3-beta.1（或上一个正式版），改一个设置值、生成一条历史、授权一次",
+        "从文件装入 2026.12.5",
+        "核对版本、设置值、历史快照、权限授权"
+      ],
+      "expect": "版本变为 2026.12.5；设置/历史/授权都保留。从未装过 beta 记 n/a",
+      "evidence": ".local/acceptance/<ts>/A2-before.png + A2-after.png"
+    },
+    {
+      "id": "A3",
+      "area": "install",
+      "phase": 11,
+      "name": "重启后插件页仍正常",
+      "mode": "manual",
+      "release_only": true,
+      "depends_on": ["A1"],
+      "steps": ["完全重启 IDE", "再打开设置 › 插件页"],
+      "expect": "仍为 2026.12.5；无重复条目；无「加载失败」",
+      "evidence": ".local/acceptance/<ts>/A3-after-restart.png"
+    },
+    {
+      "id": "B1",
+      "area": "tabs",
+      "phase": 20,
+      "name": "五个页签能打开、不截断",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "auto": {
+        "kind": "panel-tabs",
+        "params": {}
+      },
+      "steps": [
+        "打开右侧工具窗 SQL Visualizer",
+        "依次点 SQL 日志 / 日志转 SQL / SQL 转 Java / 历史 / SQL 预览"
+      ],
+      "expect": "5 个都能打开且有内容；默认宽度下页签不截断、不溢出",
+      "evidence": ".local/acceptance/<ts>/B1-*.png"
+    },
+    {
+      "id": "B2",
+      "area": "render",
+      "phase": 21,
+      "name": "mapper XML 语句行 gutter 预览 + 动态条件勾选",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "fixture": {
+        "file": "mybatis-plus-demo/src/main/resources/mapper/UserMapper.xml",
+        "statement": "selectUserListByXml",
+        "title": "mybatis-plus-demo"
+      },
+      "auto": {
+        "kind": "gutter-preview",
+        "params": {
+          "title": "mybatis-plus-demo",
+          "file": "UserMapper.xml",
+          "tooltip": "预览",
+          "anchor": "selectUserListByXml",
+          "must_contain": ["status", "username", "age"],
+          "settle": 3.5
+        }
+      },
+      "steps": [
+        "把 UserMapper.xml 设为启动首屏文档（openfile.py + 完全重启）",
+        "gutter.py click --tooltip 预览 --anchor selectUserListByXml --title mybatis-plus-demo",
+        "preview.py read",
+        "（人工）勾掉/勾上各 if 条件，看 WHERE 随之增删"
+      ],
+      "expect": "出 SQL；3 个动态条件勾选框（status != null / username != null and username != '' / age != null）；勾选后 SQL 只含对应条件；置信度 exact/partial",
+      "reuse_dev": "dev/link 构建 2026-12.4 已实测通过（读数见 12.3 记录 9.1）；发行包需在 0.1.56 上复测，重点看包内 wasm 与前端是否同源"
+    },
+    {
+      "id": "B3",
+      "area": "render",
+      "phase": 21,
+      "name": "@Select 注解方法预览",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "fixture": {
+        "file": "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java",
+        "anchor": "SELECT * FROM user WHERE id = #{id}",
+        "title": "mybatis-plus-demo"
+      },
+      "auto": {
+        "kind": "gutter-preview",
+        "params": {
+          "title": "mybatis-plus-demo",
+          "file": "UserMapper.java",
+          "tooltip": "注解",
+          "anchor": "SELECT * FROM user WHERE id = #{id}",
+          "must_contain": ["SELECT * FROM user WHERE id = ?"],
+          "settle": 3.5
+        }
+      },
+      "steps": [
+        "把 UserMapper.java 设为启动首屏文档",
+        "gutter.py click --tooltip 注解 --anchor \"SELECT * FROM user WHERE id = #{id}\" --title mybatis-plus-demo",
+        "preview.py read"
+      ],
+      "expect": "弹窗「方言 MySQL / 参数 1 / SELECT * FROM user WHERE id = ?」",
+      "reuse_dev": "dev 已实测通过；发行包复测同上"
+    },
+    {
+      "id": "B4",
+      "area": "render",
+      "phase": 21,
+      "name": "Wrapper 链预览 + 改值（含 @Version/update 子档）",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "fixture": {
+        "file": "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/UserServiceImpl.java",
+        "method": "listByLambdaQuery:65",
+        "title": "mybatis-plus-demo"
+      },
+      "auto": {
+        "kind": "gutter-preview",
+        "params": {
+          "title": "mybatis-plus-demo",
+          "file": "UserServiceImpl.java",
+          "tooltip": "Wrapper",
+          "anchor": "listByLambdaQuery",
+          "must_contain": ["username = ?", "ORDER BY id DESC"],
+          "settle": 3.5
+        }
+      },
+      "steps": [
+        "把 UserServiceImpl.java 设为启动首屏文档",
+        "gutter.py click --tooltip Wrapper --anchor listByLambdaQuery --title mybatis-plus-demo",
+        "preview.py read",
+        "（人工）把参数改成 admin / 1 / 20，再 preview.py read，看 SQL 实时变",
+        "子档 B4b：WrapperFullCoverageServiceImpl:86 点 Wrapper，只出 WHERE dept_id = ? AND version = ? + [wrapper.update_fragment_only]（partial 属设计）"
+      ],
+      "expect": "出完整 SQL：SELECT * FROM `user` WHERE username = ? AND status = ? AND age >= ? ORDER BY id DESC；改值后 username = 'admin' AND status = 1 AND age >= 20（字符串加引号、数字裸写）；有 @TableLogic/@Version 则出现",
+      "reuse_dev": "dev 已实测通过（B4 + B4b）；发行包复测"
+    },
+    {
+      "id": "B5",
+      "area": "render",
+      "phase": 21,
+      "name": "MPJ 联表 Wrapper 预览",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "fixture": {
+        "file": "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/service/impl/MpjFullCoverageServiceImpl.java",
+        "method": "joinKindsAndOverloads:39",
+        "title": "mybatis-plus-join-demo"
+      },
+      "auto": {
+        "kind": "gutter-preview",
+        "params": {
+          "title": "mybatis-plus-join-demo",
+          "file": "MpjFullCoverageServiceImpl.java",
+          "tooltip": "Wrapper",
+          "anchor": "joinKindsAndOverloads",
+          "must_contain": ["INNER JOIN", "RIGHT JOIN"],
+          "settle": 3.5
+        }
+      },
+      "steps": [
+        "在 mybatis-plus-join-demo 窗口把 MpjFullCoverageServiceImpl.java 设为启动首屏",
+        "gutter.py click --tooltip Wrapper --anchor joinKindsAndOverloads --title mybatis-plus-join-demo",
+        "preview.py read"
+      ],
+      "expect": "SELECT t.id, …, addressDO.tel FROM \"user\" t INNER JOIN user_address addressDO ON … RIGHT JOIN area areaDO ON … WHERE t.sex = 1；三表、别名 t/addressDO/areaDO 全对",
+      "reuse_dev": "dev 已实测通过；MPJ 夹具在 join-demo 模块，发行包复测注意别在 demo 窗口验"
+    },
+    {
+      "id": "B6",
+      "area": "nav",
+      "phase": 22,
+      "name": "Mapper ↔ XML 双向跳转",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "fixture": {
+        "file": "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java",
+        "method": "selectUserListByXml",
+        "title": "mybatis-plus-demo"
+      },
+      "auto": {
+        "kind": "gutter-jump",
+        "params": {
+          "title": "mybatis-plus-demo",
+          "file": "UserMapper.java",
+          "tooltip": "跳转到",
+          "anchor": "selectUserListByXml",
+          "expect_title_contains": "UserMapper.xml",
+          "expect_line_contains": "selectUserListByXml",
+          "settle": 3.5
+        }
+      },
+      "steps": [
+        "把 UserMapper.java 设为启动首屏，光标停在 selectUserListByXml 方法",
+        "gutter.py click --tooltip \"跳转到\" --anchor selectUserListByXml --title mybatis-plus-demo（Java→XML）",
+        "（人工/反向）切到 UserMapper.xml，在 <select id=\"selectUserListByXml\"> 行点「跳转到 Mapper 接口」，看是否回 Java 方法签名行"
+      ],
+      "expect": "Java→XML 落到 <select id=\"selectUserListByXml\">；XML→Java 落到方法签名行",
+      "reuse_dev": "dev 已实测双向通过；发行包复测两向"
+    },
+    {
+      "id": "C1",
+      "area": "capture",
+      "phase": 30,
+      "name": "授权后启动 demo 应用点「捕捉」",
+      "mode": "manual",
+      "release_only": true,
+      "depends_on": ["A1"],
+      "steps": [
+        "授权 java.agent + net:127.0.0.1（设置 › 权限）",
+        "启动 demo 应用（含 mybatis 日志）",
+        "面板点「捕捉」"
+      ],
+      "expect": "列表出现条目；状态行 `增强：已收事件 N · pid <pid>`（N>0；P17 前 pid 段可 n/a）；包内 web 含 agentPid、agent sha",
+      "evidence": ".local/acceptance/<ts>/C1-status.png"
+    },
+    {
+      "id": "C2",
+      "area": "capture",
+      "phase": 31,
+      "name": "拒绝 java.agent 后启动捕获",
+      "mode": "manual",
+      "release_only": true,
+      "depends_on": ["C1"],
+      "steps": ["拒绝 java.agent 权限", "再点「捕捉」"],
+      "expect": "明示「增强捕获不可用」并退回日志文件路径；不崩溃、不假装已连接",
+      "evidence": ".local/acceptance/<ts>/C2-degraded.png"
+    },
+    {
+      "id": "C3",
+      "area": "log",
+      "phase": 32,
+      "name": "日志转 SQL 还原真实参数",
+      "mode": "manual",
+      "depends_on": ["A1"],
+      "steps": [
+        "把一段 MyBatis 控制台日志粘进「日志转 SQL」",
+        "对照原文与还原结果"
+      ],
+      "expect": "还原出带真实参数的语句；参数与日志原文逐字一致；慢查询 / N+1 标记按阈值出现",
+      "reuse_dev": "反序列化逻辑 dev 已验；发行包需用一个含慢查询/重复参数的日志样本复测标记"
+    },
+    {
+      "id": "D1",
+      "area": "settings",
+      "phase": 40,
+      "name": "八个设置子页 + Apply + 作用域",
+      "mode": "manual",
+      "depends_on": ["A1"],
+      "steps": [
+        "设置 › 插件 › MyBatis SQL Visualizer，八个子页逐个打开",
+        "改一个值点 Apply",
+        "切 Global / This project，回读值"
+      ],
+      "expect": "每页都能开；Apply 生效；作用域切换后值按作用域回读",
+      "evidence": ".local/acceptance/<ts>/D1-*.png"
+    },
+    {
+      "id": "D2",
+      "area": "permissions",
+      "phase": 40,
+      "name": "权限页用途说明与降级",
+      "mode": "manual",
+      "depends_on": ["A1"],
+      "steps": ["打开 Permissions 列表", "看每个能力下方的用途说明与拒绝后的降级方式"],
+      "expect": "每个能力有本插件写的用途说明 + 拒绝后降级方式；被拒能力通知带「打开权限面板」",
+      "evidence": ".local/acceptance/<ts>/D2-perm.png"
+    },
+    {
+      "id": "E1",
+      "area": "mcp",
+      "phase": 50,
+      "name": "MCP tools/list",
+      "mode": "auto",
+      "depends_on": ["A1"],
+      "auto": {
+        "kind": "mcp-tools",
+        "params": { "expect_count": 12 }
+      },
+      "steps": [
+        "读 %APPDATA%\\ai.l0ng.openidea\\mcp\\server.json 的端口与 token",
+        "tools/list"
+      ],
+      "expect": "12 个 sqlv_* 工具，全部 readOnly；名字带 songrenshuo_mybatis_sql_visualizer__ 前缀",
+      "reuse_dev": "MCP 端点由宿主提供；发行包只要宿主 mcp/server.json 指向本插件即可复用"
+    },
+    {
+      "id": "E2",
+      "area": "mcp",
+      "phase": 51,
+      "name": "MCP 调用 render_sql / check_sql",
+      "mode": "auto",
+      "depends_on": ["E1"],
+      "auto": {
+        "kind": "mcp-call",
+        "params": {}
+      },
+      "steps": [
+        "调 sqlv_render_sql（mapper 语句或 wrapper）",
+        "调 sqlv_check_sql（无界 UPDATE）"
+      ],
+      "expect": "render 返回 SQL + 置信度；check 返回风险与规则；unresolved 不产出 SQL",
+      "reuse_dev": "同上；无界 UPDATE 的风险规则由插件实现，发行包复测规则集一致"
+    },
+    {
+      "id": "F1",
+      "area": "stability",
+      "phase": 60,
+      "name": "连续操作 10 分钟稳定性",
+      "mode": "auto",
+      "release_only": true,
+      "depends_on": ["B1", "C1", "D1", "E1"],
+      "auto": {
+        "kind": "soak",
+        "params": { "duration_s": 600, "interval_s": 20 }
+      },
+      "steps": [
+        "连续操作 10 分钟：切页签、预览、捕获、设置、MCP 各若干次（人操作）",
+        "run_checks.py --only F1 负责采样 pid/目标数并扫日志"
+      ],
+      "expect": "无崩溃、无错误弹窗；IDE 日志无 panic/abort；内存无明显持续增长",
+      "reuse_dev": "dev 已手工跑过 10 分钟（571s/20 采样：崩溃 0、重启 0）；发行包必须重跑（0.1.56 宿主）"
+    }
+  ]
+}
