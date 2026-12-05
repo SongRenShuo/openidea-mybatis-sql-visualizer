@@ -1,6 +1,10 @@
 # 提交稿：插件缺少「定时器 / 延迟调度」原语，退避重试只能由面板页硬轮询
 
 > 状态：**已提交** —— issue [#8195](https://github.com/l0ng-ai/openidea/issues/8195)（2026-12-05 16:52 Asia/Shanghai）
+> 上游回应（2026-12-05 18:55）：**认同方案 B**（一次性 `schedule` / `cancel`，经 `other` 投递带 `id`），作为 1.x 内的增量加入，
+> 并接受本文列的约束（最小间隔、在飞上限、同 `id` 替换、停用/卸载/关工程自动取消、到点唤醒空闲插件）；
+> 同时建议先把面板轮询改成「上一次返回后再排下一次」—— 该条已在 master 落地（`1665608` / `e32b0c6` / `fa1cd8f`）。
+> 回复稿见 `docs/upstream/submissions/20261205-1910-plugin-timer-scheduling-reply.md`（待发）
 > 运行实例：OpenIDEA `0.1.58-nightly.20261204`（Windows，WebView2）
 > 插件：MyBatis SQL Visualizer `songrenshuo.mybatis-sql-visualizer` `2026.12.5`（`engines.openidea = "^1.20"`）
 > 影响面：任何需要「过一会儿再试一次」的插件——连接重试、端口探测、文件 tail、状态轮询、去抖
