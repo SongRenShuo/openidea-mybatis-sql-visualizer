@@ -1392,6 +1392,11 @@ pub fn integer_setting(key: &str) -> i64 {
 /// full set and the panel's older subset), and a settings change that reached
 /// one but not the other made the panel and the command disagree about the same
 /// file. The bridge and the panel now delegate here.
+///
+/// The values come from [`host::setting`], i.e. the host's own resolution order
+/// (project over global over the schema default). Which layer answered is
+/// [`scope_of`]'s question, asked only where the answer is shown to the user —
+/// this function stays a plain read, because it runs once per parse.
 pub fn log_parse_options() -> crate::core::log::ParseOptions {
     let window = integer_setting("log.dedupeWindowMs");
     crate::core::log::ParseOptions {
@@ -1417,6 +1422,251 @@ pub fn log_parse_options() -> crate::core::log::ParseOptions {
         jdbc_enabled: bool_setting("log.jdbcEnabled"),
         ..crate::core::log::ParseOptions::default()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Setting scope (project over global over default)
+// ---------------------------------------------------------------------------
+//
+// The host resolves the value for us — `host::setting` is documented as "the
+// user's value (project over global) or the schema's default" — but it does not
+// say *which* layer answered, and the settings window reopens on `Global`. That
+// gap is what the 2026-12-05 acceptance hit twice: the page showed `Preparing:`
+// (global) while the plugin ran on `Preparing2:` (project override), and the
+// same illusion looked like "`logs.pageSize` failed to persist". The value in
+// force was right both times; only its source was invisible.
+//
+// So this section answers one question the platform API does not: where did the
+// value come from? It reads the project layer itself — `project.read` is a
+// required capability of this plugin and the file lives inside the project, so
+// no new grant is involved and `%APPDATA%` is never touched.
+
+/// The plugin id `plugin.toml` declares. Plugin values live under it in the
+/// project settings file, so the scope probe has to name the same string.
+pub const PLUGIN_ID: &str = "songrenshuo.mybatis-sql-visualizer";
+
+/// The project layer of the host's settings store (`<project>/.openidea/settings.toml`).
+///
+/// The global layer is `<app-config>/settings.toml`, outside the project: reading
+/// it would need an absolute `fs.read:<dir>` grant this plugin deliberately does
+/// not declare (`docs/registration/C-preview.md`), and the host already resolved
+/// it for us.
+pub const PROJECT_SETTINGS_FILE: &str = ".openidea/settings.toml";
+
+/// Where a setting's value in force came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// The project's own `settings.toml` carries the key (and the host took it).
+    Project,
+    /// The global `settings.toml` carries a non-default value.
+    Global,
+    /// Nobody stored it: the schema default is in force.
+    Default,
+}
+
+impl Scope {
+    /// Stable lower-case name for the panel state and the commands.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Project => "project",
+            Self::Global => "global",
+            Self::Default => "default",
+        }
+    }
+}
+
+/// Where `key`'s value in force comes from: project → global → default.
+///
+/// The project layer only wins when the host actually took its value, i.e. when
+/// the JSON in the file equals what [`host::setting`] returned. A project value
+/// the host rejected (wrong type, out of range — `SettingSchema::accepts`
+/// filters those silently) therefore never gets labelled `Project`: the label
+/// always describes the value the plugin really runs on.
+///
+/// A host call plus one project-file read, so callers keep it off per-row and
+/// per-parse paths — the two call sites are the empty-state notice and the
+/// truncation segment.
+pub fn scope_of(key: &str) -> Scope {
+    let effective = host::setting(key);
+    if let Some(project) = project_layer_json(key)
+        && effective.as_deref() == Some(project.as_str())
+    {
+        return Scope::Project;
+    }
+    match effective {
+        None => Scope::Default,
+        Some(value) if default_json(key).as_deref() == Some(value.as_str()) => Scope::Default,
+        Some(_) => Scope::Global,
+    }
+}
+
+/// The schema default of `key` as the JSON text [`host::setting`] returns.
+fn default_json(key: &str) -> Option<String> {
+    match definition(key)?.default {
+        DefaultValue::Bool(value) => Some(value.to_string()),
+        DefaultValue::Int(value) => Some(value.to_string()),
+        DefaultValue::Str(value) => serde_json::to_string(value).ok(),
+    }
+}
+
+/// `key`'s value in the project's own settings file, as JSON text, or `None`
+/// when the project layer does not carry it (or cannot be read at all).
+fn project_layer_json(key: &str) -> Option<String> {
+    let project = host::invoking_project()?;
+    let text = project.read_file(PROJECT_SETTINGS_FILE).ok()?;
+    project_toml_json(&text, PLUGIN_ID, key)
+}
+
+/// The value of `key` under plugin `plugin` in a project `settings.toml`, as the
+/// JSON text [`host::setting`] would return for it.
+///
+/// Hand-written on purpose: the crate has no TOML dependency, and the only
+/// question here is "does the project layer carry this key, and with what
+/// value". Two shapes the host writes are recognised — the one-line inline table
+/// `plugins = { "id" = { "key" = value } }` (what the desktop app writes today)
+/// and the table header `[plugins."id"]` followed by `"key" = value` — plus the
+/// dotted form `plugins."id"."key" = value`, which the header branch also covers.
+/// Anything else (arrays, dates, nested tables, a value this build cannot read)
+/// yields `None`, which the caller reads as "not from the project". Being wrong
+/// in that direction is safe: the label then falls back to global/default
+/// instead of claiming an override that may not be in force.
+pub(crate) fn project_toml_json(text: &str, plugin: &str, key: &str) -> Option<String> {
+    let region = plugin_region(text, plugin)?;
+    let quoted = format!("\"{key}\"");
+    let mut from = 0;
+    while let Some(at) = region[from..].find(&quoted) {
+        let end = from + at + quoted.len();
+        from = end;
+        let after = region[end..].trim_start_matches([' ', '\t']);
+        let Some(after) = after.strip_prefix('=') else {
+            continue;
+        };
+        return scalar_json(after.trim_start_matches([' ', '\t']));
+    }
+    None
+}
+
+/// The part of `text` that belongs to plugin `plugin` in the `[plugins]` table.
+fn plugin_region<'a>(text: &'a str, plugin: &str) -> Option<&'a str> {
+    let quoted = format!("\"{plugin}\"");
+    let mut from = 0;
+    while let Some(at) = text[from..].find(&quoted) {
+        let start = from + at;
+        let end = start + quoted.len();
+        from = end;
+        let after = &text[end..];
+        // `plugins = { "id" = { … } }`: the id's value is an inline table.
+        let value = after.trim_start_matches([' ', '\t']);
+        if let Some(value) = value.strip_prefix('=') {
+            let value = value.trim_start_matches([' ', '\t']);
+            if let Some(body) = value.strip_prefix('{') {
+                return balanced(body);
+            }
+        }
+        // `[plugins."id"]` / `plugins."id"."key" = …`: the id is part of a path.
+        let before = text[..start].trim_end_matches([' ', '\t']);
+        if before.ends_with('.') || before.ends_with('[') {
+            return Some(&after[..table_end(after)]);
+        }
+    }
+    None
+}
+
+/// The inner text of an inline table whose opening brace was already consumed.
+fn balanced(after_open: &str) -> Option<&str> {
+    let bytes = after_open.as_bytes();
+    let mut depth = 1usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                i = skip_string(after_open, i)?;
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&after_open[..i]);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Byte index just after the string that opens at `open` (`text[open] == '"'`).
+fn skip_string(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = open + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Where the table that starts at `rest` ends: the next line that opens a new
+/// table (`[`), or the end of the text.
+fn table_end(rest: &str) -> usize {
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        // The first line belongs to the header that named the plugin.
+        if offset > 0 && line.trim_start().starts_with('[') {
+            return offset;
+        }
+        offset += line.len();
+    }
+    rest.len()
+}
+
+/// A TOML scalar as JSON text: `true` / `false` / a number stay as they are, a
+/// basic string is unescaped and re-quoted. Everything else is `None`.
+fn scalar_json(value: &str) -> Option<String> {
+    if value.starts_with('"') {
+        let close = skip_string(value, 0)?;
+        let inner = unescape_toml(&value[1..close - 1]);
+        return serde_json::to_string(&inner).ok();
+    }
+    let end = value.find([',', '}', '\n', '#']).unwrap_or(value.len());
+    let token = value[..end].trim();
+    match serde_json::from_str::<serde_json::Value>(token) {
+        Ok(serde_json::Value::Bool(_)) | Ok(serde_json::Value::Number(_)) => {
+            Some(token.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// The escapes a settings value can carry (`\` `"` `\n` `\r` `\t`); anything
+/// else keeps its backslash, which is what TOML's own rules would reject anyway.
+fn unescape_toml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2552,6 +2802,144 @@ mod tests {
         let property = &page["properties"]["logs.pageSize"];
         assert_eq!(property["minimum"], Value::from(1));
         assert_eq!(property["maximum"], Value::from(20_000));
+    }
+
+    // -- setting scope (D3 of the 2026-12-05 acceptance) -------------------
+
+    /// The shape the desktop app really writes: one `plugins` line holding an
+    /// inline table per plugin id (copied from the demo project's own file).
+    const INLINE_TABLE: &str = "\
+plugins = { \"other.plugin\" = { \"log.prefix\" = \"Nope:\" }, \"songrenshuo.mybatis-sql-visualizer\" = { \"capture.port\" = 17891, \"log.prefix\" = \"Preparing2:\", \"logs.pageSize\" = 5 } }
+";
+
+    /// The other shape a settings file can carry: a table header per plugin.
+    const TABLE_HEADER: &str = "\
+[editor]
+fontSize = 14
+
+[plugins.\"songrenshuo.mybatis-sql-visualizer\"]
+\"log.prefix\" = \"Preparing2:\"
+\"logs.pageSize\" = 5
+
+[plugins.\"other.plugin\"]
+\"log.prefix\" = \"Nope:\"
+";
+
+    #[test]
+    fn the_project_layer_is_named_when_it_carries_the_key() {
+        // Guard (defect 2): the settings window shows the global value while the
+        // plugin runs on the project override. Naming the layer is the fix.
+        let host = MockHost::install();
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        host.set_setting("logs.pageSize", "5");
+        host.add_file(".openidea/settings.toml", INLINE_TABLE);
+        assert_eq!(scope_of("log.prefix"), Scope::Project);
+        assert_eq!(scope_of("logs.pageSize"), Scope::Project);
+    }
+
+    #[test]
+    fn a_table_header_shape_is_read_too() {
+        let host = MockHost::install();
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        host.add_file(".openidea/settings.toml", TABLE_HEADER);
+        assert_eq!(scope_of("log.prefix"), Scope::Project);
+    }
+
+    #[test]
+    fn a_project_value_the_host_rejected_is_not_labelled_project() {
+        // The host filters a stored value through `SettingSchema::accepts` and
+        // silently falls back. When that happened, the file is not the source of
+        // the value in force, so the label must not claim it is.
+        let host = MockHost::install();
+        host.set_setting("log.prefix", "\"Preparing:\"");
+        host.add_file(".openidea/settings.toml", INLINE_TABLE);
+        assert_eq!(
+            scope_of("log.prefix"),
+            Scope::Default,
+            "the project value was not the one in force"
+        );
+    }
+
+    #[test]
+    fn without_a_project_layer_the_label_falls_back_to_global_then_default() {
+        let host = MockHost::install();
+        // Nothing stored anywhere: the schema default is in force.
+        assert_eq!(scope_of("log.prefix"), Scope::Default);
+        // A stored non-default value with no project entry is the global layer.
+        host.set_setting("log.prefix", "\"SQL:\"");
+        assert_eq!(scope_of("log.prefix"), Scope::Global);
+        // A key the schema does not declare cannot be attributed.
+        assert_eq!(scope_of("no.such.key"), Scope::Default);
+    }
+
+    #[test]
+    fn a_missing_or_unreadable_project_file_is_not_a_failure() {
+        // No project at all (activation, a window without one): the probe stays
+        // quiet instead of guessing.
+        let host = MockHost::install();
+        host.set_project_root(None);
+        host.set_setting("log.prefix", "\"SQL:\"");
+        assert_eq!(scope_of("log.prefix"), Scope::Global);
+        // A project whose settings file was never written is the same case.
+        host.set_project_root(Some("/project"));
+        assert_eq!(scope_of("log.prefix"), Scope::Global);
+    }
+
+    #[test]
+    fn the_toml_probe_reads_only_the_named_plugins_keys() {
+        // Pure scanner: the same key under another plugin id must not leak in.
+        let plugin = PLUGIN_ID;
+        assert_eq!(
+            project_toml_json(INLINE_TABLE, plugin, "log.prefix").as_deref(),
+            Some("\"Preparing2:\"")
+        );
+        assert_eq!(
+            project_toml_json(INLINE_TABLE, plugin, "logs.pageSize").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            project_toml_json(TABLE_HEADER, plugin, "log.prefix").as_deref(),
+            Some("\"Preparing2:\"")
+        );
+        // Absent key, absent plugin, and a value shape the plugin never declares.
+        assert_eq!(
+            project_toml_json(INLINE_TABLE, plugin, "log.paramPrefix"),
+            None
+        );
+        assert_eq!(
+            project_toml_json(INLINE_TABLE, "absent.plugin", "log.prefix"),
+            None
+        );
+        assert_eq!(
+            project_toml_json(
+                "[plugins.\"songrenshuo.mybatis-sql-visualizer\"]\n\"log.prefix\" = [\"a\"]\n",
+                plugin,
+                "log.prefix"
+            ),
+            None
+        );
+        // Escapes come back as the JSON the host would have produced.
+        assert_eq!(
+            project_toml_json(
+                "plugins = { \"songrenshuo.mybatis-sql-visualizer\" = { \"log.prefix\" = \"a\\\"b\" } }\n",
+                plugin,
+                "log.prefix"
+            )
+            .as_deref(),
+            Some("\"a\\\"b\"")
+        );
+    }
+
+    #[test]
+    fn the_scope_probe_names_the_plugin_the_manifest_declares() {
+        // The project file keys plugin values by manifest id; a rename that
+        // missed this constant would make every label read "global".
+        let manifest = include_str!("../plugin.toml");
+        assert!(
+            manifest.contains(&format!("id = \"{PLUGIN_ID}\"")),
+            "plugin.toml id must match PLUGIN_ID"
+        );
+        assert_eq!(PROJECT_SETTINGS_FILE, ".openidea/settings.toml");
     }
 
     #[test]

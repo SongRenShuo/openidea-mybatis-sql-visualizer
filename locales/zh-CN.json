@@ -424,7 +424,7 @@
   "Auto save": "自动保存",
   "Source capture": "源码捕获",
   "SQL 前缀": "SQL 前缀",
-  "控制台里定位 SQL 行的前缀关键字。": "控制台里定位 SQL 行的前缀关键字。",
+  "控制台里定位 SQL 行的前缀关键字；默认 `Preparing:`（MyBatis 标准日志的 `==>  Preparing:` 也靠它匹配）。改成日志里没有的写法会让整族 MyBatis 日志解析成 0 条：此时日志面板空态与 capture-open-log / render-log 的 Output 会指出「识别到 N 行疑似 MyBatis 日志，但当前前缀是 X」，把这里改回去即可。": "控制台里定位 SQL 行的前缀关键字；默认 `Preparing:`（MyBatis 标准日志的 `==>  Preparing:` 也靠它匹配）。改成日志里没有的写法会让整族 MyBatis 日志解析成 0 条：此时日志面板空态与 capture-open-log / render-log 的 Output 会指出「识别到 N 行疑似 MyBatis 日志，但当前前缀是 X」，把这里改回去即可。",
   "参数前缀": "参数前缀",
   "控制台里定位参数行的前缀关键字。": "控制台里定位参数行的前缀关键字。",
   "启用混合前缀": "启用混合前缀",

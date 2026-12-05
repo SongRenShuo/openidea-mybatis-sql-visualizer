@@ -44,7 +44,10 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
-    let analysis = parse(&text, &bridge::parse_options());
+    // One derivation for the pass and for the mismatch probe below, so the
+    // prefix the notice names is the prefix that was really applied.
+    let options = bridge::parse_options();
+    let analysis = parse(&text, &options);
 
     log_panel::set_log_text(&text);
     // A loaded log becomes a history file (the reference's auto-saver); the
@@ -71,6 +74,13 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         analysis.unparsed_lines.len()
     );
     if analysis.entries.is_empty() {
+        // D1 (12-05): `entries: 0` used to be the whole story even when the file
+        // was full of MyBatis rows the configured `log.prefix` could not match.
+        // The probe runs only here, and the panel's empty state shows the same
+        // sentence (one wording, two channels).
+        if let Some(notice) = crate::notice::prefix_notice(&text, &options) {
+            let _ = writeln!(out, "-- {notice}");
+        }
         let _ = writeln!(
             out,
             "-- no SQL entries found [{}]",
@@ -157,6 +167,41 @@ Parameters: 2(Long)
         assert!(text.contains(bridge::KEY_OPEN_LOG_LIMITED), "{text}");
         assert!(text.contains("2 entries"), "{text}");
         assert!(text.contains("`logs.pageSize` (1)"), "{text}");
+    }
+
+    /// The 2026-12-05 fixture shape: standard logback MyBatis rows, matched by
+    /// `==>  Preparing:` rather than a line head.
+    const LOGBACK: &str = "\
+2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?
+2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)
+2026-12-05 10:00:00.110 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : <==      Total: 1
+";
+
+    #[test]
+    fn commands_capture_open_log_explains_an_unmatched_prefix() {
+        // Guard (defect 1, command half): `entries: 0` used to be the whole
+        // story. The Output now names the prefix in force and where to fix it.
+        let (host, _guard) = host_with_store_lock();
+        host.set_locale("zh-CN");
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        host.add_file("/project/app.log", LOGBACK);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains("entries: 0"), "{text}");
+        assert!(text.contains("识别到 3 行疑似 MyBatis 日志"), "{text}");
+        assert!(text.contains("`Preparing2:`"), "{text}");
+        assert!(text.contains(bridge::KEY_OPEN_LOG_NO_ENTRIES), "{text}");
+    }
+
+    #[test]
+    fn commands_capture_open_log_says_nothing_extra_when_the_prefix_matches() {
+        let (host, _guard) = host_with_store_lock();
+        host.set_locale("zh-CN");
+        host.add_file("/project/app.log", LOGBACK);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains("entries: 1"), "{text}");
+        assert!(!text.contains("疑似 MyBatis 日志"), "{text}");
     }
 
     #[test]

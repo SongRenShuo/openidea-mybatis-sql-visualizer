@@ -50,7 +50,8 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     }
     let text = common::read_file(ctx, path)?;
     let started = Instant::now();
-    let analysis = parse(&text, &crate::settings::log_parse_options());
+    let options = crate::settings::log_parse_options();
+    let analysis = parse(&text, &options);
     let page_size = page_size();
     let shown = analysis.entries.len().min(page_size);
 
@@ -63,6 +64,12 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         started.elapsed().as_millis()
     );
     if analysis.entries.is_empty() {
+        // Same trap as `capture-open-log` (D1 of the 2026-12-05 acceptance): a
+        // mis-set `log.prefix` turns a MyBatis console into `entries: 0` with no
+        // explanation. One wording, shared with the panel.
+        if let Some(notice) = crate::notice::prefix_notice(&text, &options) {
+            let _ = writeln!(out, "-- {notice}");
+        }
         let _ = writeln!(out, "-- no SQL entries found [{KEY_NO_ENTRIES}]");
         return Ok(out);
     }

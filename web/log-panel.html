@@ -334,6 +334,14 @@
       color: var(--openidea-fg-muted); padding: 16px; text-align: center;
     }
     .empty .hint { font-size: 12px; opacity: 0.9; }
+    /* D1 (12-05): the one empty-state line that explains a failure (the log has
+       MyBatis rows the configured prefix cannot match) rather than an empty
+       application. It keeps the muted ink but loses the fade, and it is left
+       aligned so a long sentence with a prefix in backticks stays readable. */
+    .empty .prefixnotice {
+      opacity: 1; max-width: 640px; text-align: left;
+      color: var(--openidea-danger); font-family: var(--openidea-font-mono, monospace);
+    }
     /* B-18: the empty state's action row — the panel must never be a dead end. */
     .empty .emptyactions {
       display: flex; flex-wrap: wrap; gap: 6px;
@@ -1655,6 +1663,18 @@
           hint.textContent = L.emptyHint;
           host.appendChild(hint);
         }
+        // D1 (12-05): when the buffer parsed to nothing *and* the text carries
+        // MyBatis rows the configured prefix did not match, the host sends the
+        // whole sentence (count, prefix in force, which settings layer, and the
+        // fix). It is the only line here that explains a failure rather than an
+        // empty application, so it goes last and stays `textContent`.
+        var notice = current && current.prefixNotice;
+        if (notice) {
+          var why = document.createElement('div');
+          why.className = 'hint prefixnotice';
+          why.textContent = notice;
+          host.appendChild(why);
+        }
         // The three entries. Each one posts/acts immediately: `capture-start`
         // is the enhanced channel (permission-gated, which is why the second and
         // third entries exist), the tab switch is local, and the sample copy asks
@@ -2318,6 +2338,13 @@
         var mid;
         if (c.truncated) {
           mid = (L.truncatedPrefix || '') + ' ' + c.cap;
+          // D3 (12-05): `counts.capScope` is `project` when the project's own
+          // settings file supplied `logs.pageSize`. The settings window reopens
+          // on `Global`, so without this the override reads as "my value did not
+          // persist". Only `project` is stated; global/default stay silent.
+          if (c.capScope === 'project' && L.capProject) {
+            mid += ' · ' + L.capProject;
+          }
         } else {
           mid = (L.totalPrefix || '') + ' ' + (c.total || 0) + ' ' + (L.totalSuffix || '');
         }

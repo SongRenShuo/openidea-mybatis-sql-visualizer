@@ -27,6 +27,10 @@ pub mod execute;
 pub mod i18n;
 pub mod indexer;
 pub mod mcp;
+// The "why is the capture empty" sentences (D1 of the 2026-12-05 acceptance):
+// the log panel and both log commands show the same text, so it belongs to
+// neither layer.
+pub mod notice;
 pub mod providers;
 pub mod settings;
 pub mod sidecar;
