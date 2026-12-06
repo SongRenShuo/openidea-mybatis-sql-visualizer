@@ -1433,6 +1433,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Turn on Settings › SQL Log › Enhanced capture for the agent channel (a point-in-time run works too: capture-start still reads the row)",
         "想走 agent 通道请在 设置 › SQL 日志 › 增强捕获 打开该项（改了即刻生效，下次 capture-start 就按新值走）",
     ),
+    // Lane capture-auto-arm-fix: a retry beat that fired but could not dial.
+    // The beat used to swallow this, so the ladder stopped with nothing in any
+    // log; the WARN body is this sentence, and the host's own error rides the
+    // Output tab (see `capture::retry::on_timer`).
+    (
+        "capture.start.retry_failed",
+        "The retry beat fired but could not dial; the wait stays, but this tick did not finish",
+        "重试拍子已触发但没能拨号；等待态仍在，但这一拍没走完",
+    ),
     // Lane W17: the status bar's current-channel segment. The effective value
     // is `stored && granted`, so "not granted" is its own state, never "on".
     (

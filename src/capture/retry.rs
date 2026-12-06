@@ -30,9 +30,13 @@
 //! The tier is still the one the plan pins: 2 s, 4 s, 8 s, then 10 s forever. A
 //! target application that starts late must be picked up in seconds, not minutes.
 
+use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::{Error, Invocation, LogLevel, host};
+
+use crate::commands::capture_start::KEY_RETRY_FAILED;
+use crate::i18n::t;
 
 /// The timer id. One per plugin, because the wait it paces is one per plugin:
 /// `bridge::waiting()` is a single process-wide slot, not a per-window one.
@@ -59,6 +63,16 @@ pub const BACKOFF_MS: [u32; 4] = [2000, 4000, 8000, 10000];
 /// named here so a future tier cannot silently go under it.
 pub const MIN_SCHEDULE_MS: u32 = 250;
 
+/// The margin past a beat's own tier that [`ensure_armed`] tolerates before it
+/// treats a still-pending beat as lost.
+///
+/// A live beat arrives essentially at `armed_at + tier`, so anything well past
+/// that is a beat that was never delivered — armed in a call that served no
+/// window, or left behind when its window closed. The margin only has to cover
+/// the gap between the host firing a beat and [`on_timer`] running; a dropped
+/// beat is always far past it.
+pub const STALE_GRACE_MS: u32 = 1000;
+
 /// The ladder's own state: which tier is pending and whether a beat is armed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Ladder {
@@ -67,6 +81,15 @@ struct Ladder {
     /// A `host::schedule` call for [`TIMER_ID`] is outstanding. Guarded so an
     /// unrelated state push cannot push the pending beat's deadline back.
     armed: bool,
+    /// When the pending beat was armed, in epoch ms (`0` for "never").
+    ///
+    /// [`ensure_armed`] compares it against the current tier to notice a beat
+    /// that was accepted by the host but never delivered: armed from a call that
+    /// served no window (`Main::activate` → `capture_start::bootstrap`), or left
+    /// behind when the window that armed it closed. Without this the ladder
+    /// trusted `armed` alone and waited forever — the real-machine symptom that
+    /// opened lane capture-auto-arm-fix.
+    armed_at_ms: u64,
 }
 
 static LADDER: OnceLock<Mutex<Ladder>> = OnceLock::new();
@@ -76,6 +99,52 @@ fn ladder_slot() -> MutexGuard<'static, Ladder> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+thread_local! {
+    /// Set while an automatic start runs from a call that serves no window.
+    ///
+    /// `host::schedule` delivers `Event::Timer` to **the window of the call that
+    /// set it**, and the host drops a window's timers when it closes. `Main::
+    /// activate` serves no window — `capture_start::auto_project`'s own comment
+    /// says so — so a beat armed there is accepted by the host and then never
+    /// delivered: the real machine sat on "retry in 2 s" for 94 minutes, with no
+    /// dial at all. The bootstrap therefore records the wait and defers its
+    /// first beat to the first panel call that does belong to a window
+    /// ([`ensure_armed`] on the page's `ready`).
+    ///
+    /// A thread-local, not a global: the plugin is one wasm instance and tests
+    /// run in parallel threads, each with its own host, so a shared flag would
+    /// let one test's deferral cancel another's arm.
+    static ARM_DEFERRED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Defers [`note_wait_began`]'s arm for the lifetime of the guard; see
+/// [`ARM_DEFERRED`]. Restores the previous value on drop, so nesting is safe.
+pub struct DeferArm {
+    previous: bool,
+}
+
+impl Drop for DeferArm {
+    fn drop(&mut self) {
+        ARM_DEFERRED.with(|flag| flag.set(self.previous));
+    }
+}
+
+/// Arms no beat until the guard drops: the automatic start's windowless chain
+/// uses this so the first beat is left to the panel ([`ensure_armed`]).
+///
+/// Only the automatic start from a call that serves no window needs it. A click
+/// and a command both run in a window, so their first beat arms immediately as
+/// it always did.
+pub fn defer_arm() -> DeferArm {
+    let previous = ARM_DEFERRED.with(|flag| flag.replace(true));
+    DeferArm { previous }
+}
+
+/// Whether the current call has deferred arming (see [`ARM_DEFERRED`]).
+fn arm_deferred() -> bool {
+    ARM_DEFERRED.with(|flag| flag.get())
 }
 
 /// The wait the next beat will use, in ms — clamped to the last tier.
@@ -123,7 +192,9 @@ pub fn note_wait_began(attempts: u32) {
         }
         (delay_for(ladder.step), !ladder.armed)
     };
-    if arm_now {
+    // A deferred call records the wait but leaves the arm to the panel: a beat
+    // armed here would be delivered to no window (see [`ARM_DEFERRED`]).
+    if arm_now && !arm_deferred() {
         arm(delay);
     }
 }
@@ -148,25 +219,39 @@ pub fn note_wait_ended() {
     }
 }
 
-/// Re-arms the beat if a wait is live and nothing is pending.
+/// Re-arms the beat if a wait is live and nothing (live) is pending.
 ///
-/// The one case the ladder cannot see by itself: `host::schedule` delivers the
-/// beat to the window of the call that set it, and the host drops a window's
-/// timers when that window closes. The wait is process-wide, so a wait started in
-/// window A survives A's close — with its beat gone, and nothing left to re-dial
-/// it. This is the hook the panel's own `ready` (its script starting, i.e. a
-/// window opening or reopening the panel) and the drain tick call, so the ladder
-/// resumes without a second click.
+/// Two cases the ladder cannot see by itself:
+///
+/// - **Nothing pending.** A wait whose first beat was deferred — the automatic
+///   start runs from `Main::activate`, which serves no window, so the bootstrap
+///   records the wait without arming (see [`defer_arm`]). This hook, on the
+///   panel's first `ready` (its script starting in a window), arms that beat.
+/// - **A beat that died.** `host::schedule` delivers the beat to the window of
+///   the call that set it, and the host drops a window's timers when that window
+///   closes. The wait is process-wide, so a wait started in window A survives
+///   A's close — with its beat gone. `armed` is still set, so the "nothing
+///   pending" arm above would not fire; the stale check does: more than one tier
+///   past `armed_at_ms` with no [`on_timer`] is a beat the host never delivered,
+///   and it is re-armed here rather than waiting forever.
 ///
 /// It is deliberately **not** called from [`build_state`](crate::views::log_panel):
 /// a state push must stay free of side effects — the tests push state from every
 /// corner, and one of them would then arm a timer it never fires.
 pub fn ensure_armed() {
-    let (delay, arm_now) = {
+    let now = crate::views::log_panel::now_ms();
+    let (delay, due) = {
         let ladder = ladder_slot();
-        (delay_for(ladder.step), !ladder.armed)
+        let delay = delay_for(ladder.step);
+        let due = if ladder.armed {
+            let stale_after = u64::from(delay.saturating_add(STALE_GRACE_MS));
+            now.saturating_sub(ladder.armed_at_ms) > stale_after
+        } else {
+            true
+        };
+        (delay, due)
     };
-    if arm_now && crate::capture::bridge::waiting().is_some() {
+    if due && crate::capture::bridge::waiting().is_some() {
         arm(delay);
     }
 }
@@ -199,10 +284,30 @@ pub fn on_timer(ctx: &Invocation, id: &str) -> Result<bool, Error> {
     // would leave `armed` on with no timer behind it, and the ladder would be
     // stuck for good.
     let dialed = crate::commands::capture_start::retry(ctx);
-    if dialed.is_ok() {
-        // The push carries the new attempt count *and* the tier now pending, so
-        // the status line follows the ladder in the same frame the dial went out.
-        let _ = crate::views::log_panel::push_state();
+    match &dialed {
+        Ok(()) => {
+            // The push carries the new attempt count *and* the tier now pending,
+            // so the status line follows the ladder in the same frame the dial
+            // went out.
+            let _ = crate::views::log_panel::push_state();
+        }
+        Err(error) => {
+            // This used to be dropped on the floor (`if dialed.is_ok() { … }`),
+            // so a tick that could not dial stopped the ladder with nothing in
+            // any log — one of the readings of "still waiting, never retries"
+            // was a silent failure here. Name it: the body is localised and goes
+            // to the host log, the host's own error goes to the Output tab where
+            // it can be copied. `retry` only errors when it cannot resolve the
+            // project from the timer's context, so this line is what turns "the
+            // beat fired but dialled nothing" into an owner.
+            let body = t(KEY_RETRY_FAILED);
+            let key = KEY_RETRY_FAILED;
+            host::log(LogLevel::Warn, &format!("-- capture-retry: {body} [{key}]"));
+            let _ = crate::commands::common::emit(&format!(
+                "-- capture-start: {} [{key}]\n",
+                crate::i18n::reason_body(key, &error.to_string()),
+            ));
+        }
     }
     // Advance after the dial: the tier names the wait that is now pending.
     let (delay, still_waiting) = {
@@ -230,7 +335,13 @@ pub fn on_timer(ctx: &Invocation, id: &str) -> Result<bool, Error> {
 /// wait itself still works — it just stops retrying, which the log line names.
 fn arm(delay_ms: u32) {
     match host::schedule(TIMER_ID, delay_ms) {
-        Ok(()) => ladder_slot().armed = true,
+        Ok(()) => {
+            let mut ladder = ladder_slot();
+            ladder.armed = true;
+            // Stamp the arm so [`ensure_armed`] can tell a live beat (about to
+            // arrive at `+delay`) from one the host never delivered.
+            ladder.armed_at_ms = crate::views::log_panel::now_ms();
+        }
         Err(error) => {
             ladder_slot().armed = false;
             host::log(
@@ -350,6 +461,144 @@ mod tests {
             host.timers()
         );
         assert_eq!(step(), 0, "the next wait must start on the first tier");
+    }
+
+    /// Lane capture-auto-arm-fix guard 1: a deferred arm records the wait but
+    /// arms nothing — a beat armed from a call that serves no window is accepted
+    /// by the host and then never delivered (the real-machine 94-minute wait).
+    /// The panel's `ensure_armed` (its `ready`) arms it instead.
+    ///
+    /// Counted through `MockHost::timers()`, not a log line: the arm is a host
+    /// call, so its presence or absence is exactly what "did we ask the host for
+    /// a beat" means.
+    #[test]
+    fn a_deferred_arm_records_the_wait_but_leaves_the_beat_to_the_panel() {
+        let (host, _guard) = host();
+        let deferred = defer_arm();
+        crate::capture::bridge::mark_waiting(
+            17890,
+            17890,
+            Vec::new(),
+            false,
+            &BridgeError::NotConnected,
+        );
+        assert!(
+            !host.timers().contains_key(TIMER_ID),
+            "a deferred arm asked the host for a beat: {:?}",
+            host.timers()
+        );
+        assert!(!is_armed(), "a deferred arm marked the ladder armed");
+        assert!(
+            crate::capture::bridge::waiting().is_some(),
+            "the deferred arm dropped the wait as well"
+        );
+
+        // The guard drops, and the first windowed call (the page's `ready` →
+        // `ensure_armed`) arms the beat.
+        drop(deferred);
+        ensure_armed();
+        assert_eq!(
+            host.timers().get(TIMER_ID),
+            Some(&delay_for(step())),
+            "the panel's ensure_armed did not arm the deferred beat: {:?}",
+            host.timers()
+        );
+    }
+
+    /// Lane capture-auto-arm-fix guard 2a: a beat that was armed but never
+    /// arrived — left behind when its window closed, or armed where no window
+    /// existed — is re-armed once more than a tier (plus the grace) has passed.
+    /// This is the safety net that keeps the ladder from being stuck for good.
+    #[test]
+    fn ensure_armed_re_dials_a_beat_that_never_arrived() {
+        let (host, _guard) = host();
+        wait(&host);
+        assert_eq!(host.timers().get(TIMER_ID), Some(&2000));
+        // The beat dies with its window: consume the pending timer without
+        // running the handler, so `armed` stays set and nothing re-dials.
+        let _ = host.fire_timer(TIMER_ID).expect("armed");
+        assert!(!host.timers().contains_key(TIMER_ID), "the beat is gone");
+        assert!(is_armed(), "the ladder still believes a beat is pending");
+        // Let a whole tier (plus the grace) pass with no beat: backdate the arm.
+        ladder_slot().armed_at_ms = 0;
+        ensure_armed();
+        assert!(
+            host.timers().contains_key(TIMER_ID),
+            "a beat that never arrived was never re-armed: {:?}",
+            host.timers()
+        );
+    }
+
+    /// Lane capture-auto-arm-fix guard 2b, the other half: a beat that is still
+    /// fresh must not be re-armed early — the staleness check is a threshold, not
+    /// "re-arm on every panel call". A re-arm here would push a live deadline
+    /// back on every `capture-poll`.
+    #[test]
+    fn ensure_armed_leaves_a_fresh_beat_alone() {
+        let (host, _guard) = host();
+        wait(&host);
+        // Consume the timer so a re-arm is visible, but keep the arm fresh:
+        // nothing is stale yet.
+        let _ = host.fire_timer(TIMER_ID).expect("armed");
+        assert!(is_armed());
+        ensure_armed();
+        assert!(
+            !host.timers().contains_key(TIMER_ID),
+            "a fresh beat was re-armed before its tier elapsed: {:?}",
+            host.timers()
+        );
+    }
+
+    /// Lane capture-auto-arm-fix guard 3: a beat whose dial fails must not be
+    /// silent. It used to `let _ =` the error, so the ladder stopped with
+    /// nothing in any log — one of the readings of "still waiting, never retries"
+    /// was a swallowed failure here.
+    ///
+    /// Asserted through **the mock's captured log** (`MockHost::logs`) and the
+    /// Output channel, not through a private counter: the point of the change is
+    /// that the failure reaches a reader, and the mock's log is that reader.
+    #[test]
+    fn a_beat_that_cannot_dial_writes_a_warn_and_the_host_error_to_output() {
+        let (host, _guard) = host();
+        // A live wait with a project (so the beat is armed), then a context that
+        // cannot resolve the project anymore — `retry`'s only `Err` path is
+        // `common::project(ctx)` failing on a timer event (`Timer` carries the
+        // context of the call that armed it, and this one no longer has one).
+        wait(&host);
+        host.set_project_root(None);
+        let event = host.fire_timer(TIMER_ID).expect("the beat was armed");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        let result = on_timer(&host.invocation(), &id);
+        assert!(result.is_err(), "retry should have failed: {result:?}");
+
+        let warn = host.logs().into_iter().find(|(level, text)| {
+            *level == LogLevel::Warn
+                && text.contains("-- capture-retry:")
+                && text.contains(KEY_RETRY_FAILED)
+        });
+        assert!(
+            warn.is_some(),
+            "the failed beat was silent (no WARN marker): {:?}",
+            host.logs()
+        );
+
+        // The host's own error text reaches the Output tab, where it can be
+        // copied — the localized sentence plus the raw `cmd.project.missing`.
+        let output = host
+            .output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            output.contains(KEY_RETRY_FAILED),
+            "the Output does not name the failure key: {output}"
+        );
+        assert!(
+            output.contains("cmd.project.missing"),
+            "the host's own error is missing from the Output: {output}"
+        );
     }
 
     /// A `Timer` event for a wait that is already gone does nothing: no dial, no
