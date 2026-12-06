@@ -999,16 +999,21 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "history" => history::run(&message)?,
         "history-open" => history::open(&message, ctx)?,
         "history-copy" => history::copy(&message)?,
-        "history-jump-java" => history::jump_java(&message)?,
-        "history-jump-xml" => history::jump_xml(&message)?,
+        // Both jumps carry `ctx`: a miss in the index is retried from disk
+        // (`indexer::locate`), and only a miss that survives that is reported
+        // (lane P28).
+        "history-jump-java" => history::jump_java(&message, ctx)?,
+        "history-jump-xml" => history::jump_xml(&message, ctx)?,
         "history-preview" => history::preview(&message)?,
         "history-preview-toggle" => history::preview_toggle(&message)?,
         // Row actions (lane L28): jump to the method / to the mapper XML, drop
         // the line, block the method. Each is a no-op when the row does not
         // state the dimension — the page disables those items, the host never
-        // guesses a target.
-        "jump-java" => logs::jump_java_op(&message)?,
-        "jump-xml" => logs::jump_xml_op(&message)?,
+        // guesses a target. The two jumps also carry `ctx` (lane P28): the
+        // index miss is retried from disk, and a miss that survives it is
+        // stated in Output instead of doing nothing.
+        "jump-java" => logs::jump_java_op(&message, ctx)?,
+        "jump-xml" => logs::jump_xml_op(&message, ctx)?,
         "delete-line" => logs::delete_line(&message)?,
         "block-method" => logs::block_method(&message)?,
         // The reference's row action of the same name: a rule from the row's
@@ -1282,6 +1287,19 @@ java.sql.SQLException: Table 'demo.user' doesn't exist
 2026-11-25 21:00:01.002 DEBUG 4242 --- [nio-8080-exec-1] c.e.m.mapper.UserMapper.selectById : ==> Parameters: 1(Long)
 2026-11-25 21:00:02.001 DEBUG 4242 --- [nio-8080-exec-2] traceId=abc123 c.e.m.mapper.OrderMapper.findByUser : ==>  Preparing: SELECT id FROM orders WHERE uid = ?
 2026-11-25 21:00:02.002 DEBUG 4242 --- [nio-8080-exec-2] traceId=abc123 c.e.m.mapper.OrderMapper.findByUser : ==> Parameters: 1(Long)
+";
+
+    /// The same shape with the logger printed **in full**.
+    ///
+    /// `SOURCED_LOG` keeps Spring's shortened package (`c.e.m.mapper`), which the
+    /// indexes match segment-wise but no disk path can be derived from; the
+    /// on-demand read (`indexer::locate`) turns a written name into
+    /// `com/example/myapp/mapper/UserMapper.java`, so the "index is empty, the
+    /// file is on disk" cases need the unabbreviated form — the one the demo
+    /// project's console actually prints.
+    pub(crate) const FULL_SOURCED_LOG: &str = "\
+2026-11-25 21:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] com.example.myapp.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?
+2026-11-25 21:00:01.002 DEBUG 4242 --- [nio-8080-exec-1] com.example.myapp.mapper.UserMapper.selectById : ==> Parameters: 1(Long)
 ";
 
     pub(crate) const USER_MAPPER_JAVA: &str = "\
@@ -2624,8 +2642,12 @@ mod tests {
             "twelve row actions + mute"
         );
         // An item is disabled exactly when the row does not state the dimension.
-        assert!(page.contains("enableItem('jump-java', !!(row && row.jump_file))"));
-        assert!(page.contains("enableItem('jump-xml', !!(row && row.xml_file))"));
+        // The two jumps ask for the row's source, not for a resolved file: the
+        // host reads the counterpart from disk on the click when the index has
+        // not fed it (lane P28), so gating them on `jump_file` / `xml_file` left
+        // both entries dead in a session whose index is still empty.
+        assert!(page.contains("enableItem('jump-java', !!(row && row.focus_key))"));
+        assert!(page.contains("enableItem('jump-xml', !!(row && row.focus_key))"));
         assert!(page.contains("enableItem('focus-method', !!(row && row.focus_key))"));
         assert!(page.contains("enableItem('focus-request', !!(row && row.request_id))"));
         assert!(page.contains("enableItem('block-method', !!(row && row.focus_key))"));
