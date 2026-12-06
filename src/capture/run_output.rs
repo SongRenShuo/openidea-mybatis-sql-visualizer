@@ -37,8 +37,9 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::host;
-use openidea_plugin::{Context, Error, Event, EventKind, LogLevel};
+use openidea_plugin::{Context, Error, Event, EventKind};
 
+use crate::subscription::Retry;
 use crate::views::log_panel;
 
 /// The `Event::Other` kind the host delivers.
@@ -336,13 +337,11 @@ struct Slot {
     suppressed: u64,
     long_lines: u64,
     reassembler: Reassembler,
-    /// Consecutive refusals; picks the wait in [`RETRY_BACKOFF_MS`].
-    failures: u32,
-    /// The earliest moment another try is allowed, in unix ms. `None` when no
-    /// refusal is pending.
-    retry_at: Option<u64>,
-    /// The refusal already reported at `Warn`, so the same one is not repeated.
-    reported: Option<String>,
+    /// The refusals of the subscription: how many in a row, the earliest moment
+    /// another try is allowed, and the reason already reported at `Warn`. The
+    /// ladder and the dedupe live in [`crate::subscription`], shared with the
+    /// `project-tree-expanded` guard.
+    retry: Retry,
 }
 
 impl Default for Slot {
@@ -356,9 +355,7 @@ impl Default for Slot {
             suppressed: 0,
             long_lines: 0,
             reassembler: Reassembler::new(),
-            failures: 0,
-            retry_at: None,
-            reported: None,
+            retry: Retry::new(),
         }
     }
 }
@@ -371,11 +368,6 @@ fn slot() -> MutexGuard<'static, Slot> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-
-/// How long to wait before trying again after the 1st, 2nd, 3rd … consecutive
-/// refusal. The last tier repeats, so a host that keeps saying no is asked at
-/// most once every 2 minutes.
-pub const RETRY_BACKOFF_MS: [u64; 3] = [5_000, 30_000, 120_000];
 
 /// Subscribes to `run-output` once per process.
 ///
@@ -396,7 +388,7 @@ pub const RETRY_BACKOFF_MS: [u64; 3] = [5_000, 30_000, 120_000];
 /// settled re-subscribes once per batch while the grant is missing — measured
 /// on a real machine as one `Warn` per L1 ladder beat, 0.9 s → 1.5 s → 4 s →
 /// 10 s apart. After each consecutive refusal the next try waits
-/// [`RETRY_BACKOFF_MS`]; a success zeroes the ladder.
+/// [`crate::subscription::RETRY_BACKOFF_MS`]; a success zeroes the ladder.
 pub fn ensure_subscription() -> bool {
     ensure_subscription_with(None, &real_clock, &real_dial)
 }
@@ -421,7 +413,8 @@ pub fn ensure_subscription() -> bool {
 ///
 /// There is no other hook: no capability event exists in API 1.21, so a grant
 /// that arrives without the plugin being restarted would be picked up by the
-/// backoff alone, at worst [`RETRY_BACKOFF_MS`]'s last tier (2 min) later.
+/// backoff alone, at worst [`crate::subscription::RETRY_BACKOFF_MS`]'s last tier
+/// (2 min) later.
 pub fn ensure_subscription_at_activate(ctx: &Context) -> bool {
     let granted = ctx.has(CAPABILITY);
     ensure_subscription_with(Some(granted), &real_clock, &real_dial)
@@ -457,11 +450,10 @@ fn ensure_subscription_with(grant_arrived: Option<bool>, clock: Clock, dial: Dia
         }
         if grant_arrived == Some(true) {
             // The grant is here; a pending backoff has nothing left to pace.
-            current.failures = 0;
-            current.retry_at = None;
+            current.retry.settle();
         }
         // A try is due unless a refusal put one off to a moment still ahead.
-        !matches!(current.retry_at, Some(at) if at > clock())
+        current.retry.due(clock())
     };
     if !try_now {
         return false;
@@ -472,9 +464,7 @@ fn ensure_subscription_with(grant_arrived: Option<bool>, clock: Clock, dial: Dia
             current.state = Some(State::Waiting);
             current.detail = None;
             // A success ends the ladder: the next refusal starts at 5 s again.
-            current.failures = 0;
-            current.retry_at = None;
-            current.reported = None;
+            current.retry.succeeded();
             true
         }
         Err(error) => {
@@ -483,26 +473,18 @@ fn ensure_subscription_with(grant_arrived: Option<bool>, clock: Clock, dial: Dia
             let detail = error.to_string();
             let (message, level) = {
                 let mut current = slot();
-                let tier = current.failures.min(RETRY_BACKOFF_MS.len() as u32 - 1) as usize;
-                current.retry_at = Some(clock().saturating_add(RETRY_BACKOFF_MS[tier]));
-                current.failures = current.failures.saturating_add(1);
+                let refusal = current.retry.refuse(&detail, clock());
                 current.state = Some(state);
                 current.detail = Some(detail.clone());
                 // One `Warn` per reason. While the same reason keeps coming
                 // back the log stays below `Warn` — the panel already shows it
                 // in the status-bar hover — and only a new reason is news.
-                if current.reported.as_deref() == Some(detail.as_str()) {
-                    (
-                        format!("capture: run-output subscription failed again: {detail}"),
-                        LogLevel::Debug,
-                    )
+                let message = if refusal.repeated {
+                    format!("capture: run-output subscription failed again: {detail}")
                 } else {
-                    current.reported = Some(detail.clone());
-                    (
-                        format!("capture: run-output subscription failed: {detail}"),
-                        LogLevel::Warn,
-                    )
-                }
+                    format!("capture: run-output subscription failed: {detail}")
+                };
+                (message, refusal.level)
             };
             // A line, not a dialog: a refused grant is a documented state.
             host::log(level, &message);
@@ -604,6 +586,8 @@ pub(crate) fn reset_for_tests() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscription::RETRY_BACKOFF_MS;
+    use openidea_plugin::LogLevel;
     use openidea_plugin::mock::MockHost;
 
     fn event(run_id: &str, stream: Stream, text: &str) -> RunOutputEvent {
@@ -1088,13 +1072,16 @@ mod tests {
         }
         {
             let current = slot();
-            assert_eq!(current.failures, 4, "four refusals were counted");
+            assert_eq!(current.retry.failures(), 4, "four refusals were counted");
             assert_eq!(
-                current.retry_at,
+                current.retry.retry_at(),
                 Some(refused.now.get() + RETRY_BACKOFF_MS[2]),
                 "a fifth try is pending on the cap"
             );
-            assert!(current.reported.is_some(), "the reason is remembered");
+            assert!(
+                current.retry.reported().is_some(),
+                "the reason is remembered"
+            );
         }
 
         // The grant lands, inside the pending tier: an ordinary call would still
@@ -1112,9 +1099,13 @@ mod tests {
         assert_eq!(stats().state, Some(State::Waiting));
         {
             let current = slot();
-            assert_eq!(current.failures, 0);
-            assert_eq!(current.retry_at, None, "nothing is pending any more");
-            assert_eq!(current.reported, None, "the reason is forgotten");
+            assert_eq!(current.retry.failures(), 0);
+            assert_eq!(
+                current.retry.retry_at(),
+                None,
+                "nothing is pending any more"
+            );
+            assert_eq!(current.retry.reported(), None, "the reason is forgotten");
             assert_eq!(current.detail, None);
         }
         // And a live subscription is not re-asked for, whatever the dial says.
@@ -1164,8 +1155,8 @@ mod tests {
         assert_eq!(stats().state, Some(State::Waiting));
         assert!(subscribed());
         // And the ladder is forgotten: the next refusal starts at 5 s.
-        assert_eq!(slot().failures, 0);
-        assert_eq!(slot().retry_at, None);
+        assert_eq!(slot().retry.failures(), 0);
+        assert_eq!(slot().retry.retry_at(), None);
     }
 
     /// The same recovery through `Plugin::activate`, which is the path the
