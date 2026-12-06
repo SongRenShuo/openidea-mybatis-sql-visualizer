@@ -550,5 +550,6 @@
   "降级前的引擎重启次数（本版不可用）": "降级前的引擎重启次数（本版不可用）",
   "本版不可用：引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。此项可保存但不生效。": "本版不可用：引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。此项可保存但不生效。",
   "引擎启动（spawn + 握手）的预算，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的启动超时；超时即降级为纯文本并写明原因。": "引擎启动（spawn + 握手）的预算，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的启动超时；超时即降级为纯文本并写明原因。",
-  "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。": "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。"
+  "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。": "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。",
+  "Asks the IDE's own language server for a document's symbols and definitions, so Go to Mapper lands without this plugin reading the file. Read-only, trusted projects only; when it is refused or the server is not running, the on-demand file read takes over.": "向 IDE 自带的语言服务器要文档符号与定义，跳转 Mapper 时不必由插件自己读文件。只读，只在受信任的工程生效；被拒或语言服务器没在跑时退回按需读取文件。"
 }

@@ -328,8 +328,8 @@ fn open(path: &str, line: u32, character: u32) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openidea_plugin::NotificationLevel;
     use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{Location, NotificationLevel, Range, SymbolInfo};
 
     const JAVA: &str = "package com.acme;\n\npublic interface UserMapper {\n  User findById(Long id);\n  int ping();\n}\n";
     const XML: &str = "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
@@ -531,6 +531,133 @@ mod tests {
             1,
             "and it stays indexed, so the next click is a plain lookup"
         );
+        indexer::clear_indexes();
+    }
+
+    /// What a JDT outline of [`JAVA`] answers, flattened the way the host
+    /// flattens it: the interface first, then its members with `container`.
+    fn mapper_outline() -> Vec<SymbolInfo> {
+        let at = |line: u32, ch: u32, len: usize| {
+            let start = Position::new(line, ch);
+            Location {
+                path: MODULE_JAVA.to_string(),
+                range: Range::new(start, Position::new(line, ch + len as u32)),
+            }
+        };
+        vec![
+            SymbolInfo {
+                name: "UserMapper".into(),
+                kind: "interface".into(),
+                container: None,
+                location: at(2, 17, "UserMapper".len()),
+            },
+            SymbolInfo {
+                name: "findById".into(),
+                kind: "method".into(),
+                container: Some("UserMapper".into()),
+                location: at(3, 7, "findById".len()),
+            },
+            SymbolInfo {
+                name: "ping".into(),
+                kind: "method".into(),
+                container: Some("UserMapper".into()),
+                location: at(4, 6, "ping".len()),
+            },
+        ]
+    }
+
+    /// Lane L2 (`code.semantics`, plugin API 1.21): the interface's own symbols
+    /// answer the XML→Java jump, so the file is never read from disk.
+    ///
+    /// The interface is deliberately **not** on the mock's disk: the disk pass
+    /// has nothing to read here, so a green jump can only have come from
+    /// `lsp_document_symbols`. `documents` is the same counter `sqlv_index_stats`
+    /// reports — it stays at 0 because no document was fed into the index from
+    /// disk.
+    #[test]
+    fn commands_mapper_goto_asks_the_language_server_before_reading_disk() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        indexer::clear_indexes();
+        host.add_file(MODULE_XML, XML);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+        assert_eq!(
+            indexer::index_stats().java_files,
+            0,
+            "the premise: the host never fed the interface, so the index is empty"
+        );
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "the language server's outline answered, and the caret is on the name"
+        );
+        assert_eq!(
+            indexer::index_stats().documents,
+            0,
+            "no document was read from disk into the index (sqlv_index_stats documents)"
+        );
+        assert_eq!(
+            indexer::index_stats().java_files,
+            1,
+            "the answer is entered in the index, so the next click is a plain lookup"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// The same jump with `code.semantics` refused: the tier is unavailable and
+    /// the disk pass answers exactly as it did before API 1.21.
+    #[test]
+    fn commands_mapper_goto_still_reads_disk_when_code_semantics_is_refused() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "storage"]);
+        restarted(&host);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "a refused grant must not change where the jump lands"
+        );
+        assert_eq!(
+            indexer::index_stats().documents,
+            1,
+            "the disk pass read the interface, as before"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// The same jump on an untrusted project: `code.semantics` only answers a
+    /// trusted one, so the disk pass takes over — unchanged.
+    #[test]
+    fn commands_mapper_goto_still_reads_disk_when_the_project_is_not_trusted() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        restarted(&host);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+        host.set_restricted(true);
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "an untrusted project still navigates, through the disk pass"
+        );
+        assert_eq!(indexer::index_stats().documents, 1);
         indexer::clear_indexes();
     }
 

@@ -20,7 +20,23 @@
 //! caller retry the lookup. Nothing is guessed into a location: a candidate only
 //! counts once the index resolves the namespace from its text.
 //!
-//! ## Cost
+//! ## Three tiers, cheapest first (lane L2, plugin API 1.21)
+//!
+//! ```text
+//! the caller's lookup
+//!   → 1. the in-memory index          (java_resolves / xml_resolves)
+//!   → 2. `code.semantics`             ([`semantics`]: ask the host's language
+//!                                      server for the document's symbols — no
+//!                                      file read, no parse)
+//!   → 3. the disk pass below          (read_file → feed the index → retry)
+//! ```
+//!
+//! Tier 2 is Java-side only and silent when unavailable: an untrusted project, a
+//! refused `code.semantics` grant or a language server that is not running all
+//! fall through to tier 3, which behaves exactly as it did before tier 2
+//! existed. See [`semantics`] for what it can and cannot answer.
+//!
+//! ## Cost of the disk pass
 //!
 //! The host kills a command that runs past 500 ms, so the tiers are ordered by
 //! cost and each is bounded:
@@ -49,6 +65,12 @@ const SEARCH_LIMIT: u32 = 20;
 ///
 /// Answers whether the index now resolves the type. Callers retry the lookup and
 /// keep their own "not indexed" answer when this says `false`.
+///
+/// Tier 2 first (see the module doc): the language server already holds the
+/// project parsed, so asking it costs no file read. It answers `false` for an
+/// untrusted project, a refused grant, a language server that is not running and
+/// a type no server describes — all of which leave the disk pass below exactly
+/// as it was.
 pub fn ensure_java(ctx: &Invocation, fqn: &str, near: &str) -> bool {
     if java_resolves(fqn) {
         return true;
@@ -56,6 +78,9 @@ pub fn ensure_java(ctx: &Invocation, fqn: &str, near: &str) -> bool {
     let Some(project) = ctx.project() else {
         return false;
     };
+    if super::semantics::ensure_java(&project, fqn, near) && java_resolves(fqn) {
+        return true;
+    }
     let Some(rel) = relative_source(fqn) else {
         return false;
     };
@@ -168,7 +193,11 @@ fn feed(project: &Project, path: &str) -> bool {
 
 /// The `read_file` bases to try for `near`: its module root first, then the
 /// project root.
-fn bases(project: &Project, near: &str) -> Vec<String> {
+///
+/// Shared with [`semantics`](super::semantics), which derives the same candidate
+/// paths to ask the language server about: one layout rule, so the two tiers
+/// cannot disagree about where a mapper interface may live.
+pub(crate) fn bases(project: &Project, near: &str) -> Vec<String> {
     let mut bases: Vec<String> = Vec::new();
     if let Some(module) = module_root(near) {
         bases.push(module);
@@ -191,8 +220,8 @@ fn module_root(path: &str) -> Option<String> {
 }
 
 /// `com.acme.UserMapper` → `com/acme/UserMapper.java`, or `None` when the name
-/// is not a dotted Java type.
-fn relative_source(fqn: &str) -> Option<String> {
+/// is not a dotted Java type. Shared with [`semantics`](super::semantics).
+pub(crate) fn relative_source(fqn: &str) -> Option<String> {
     let fqn = fqn.trim();
     if fqn.is_empty() || !fqn.split('.').all(|segment| !segment.is_empty()) {
         return None;

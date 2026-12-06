@@ -22,7 +22,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CLI_TAG: v0.1.57
+  CLI_TAG: v0.1.58-nightly.20261205
 
 jobs:
   static:
@@ -104,11 +104,11 @@ jobs:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
 
-      # Exactly 0.1.57: the CLI pins the SDK tag (v0.1.57 → plugin API 1.20)
-      # that `new` and `build` write into Cargo.toml, and that is the floor
-      # `plugin.toml` declares as `engines.openidea = "^1.20"`. A CLI built from
-      # `main` targets a newer API line, and no released IDE loads such a
-      # component.
+      # Exactly 0.1.58-nightly.20261205: the CLI pins the SDK tag (that tag →
+      # plugin API 1.21) that `new` and `build` write into Cargo.toml, and that
+      # is the floor `plugin.toml` declares as `engines.openidea = "^1.21"`.
+      # A CLI built from `main` targets a newer API line, and no released IDE
+      # loads such a component.
       - name: Install openidea-plugin ${{ env.CLI_TAG }}
         run: |
           set -euo pipefail
@@ -117,7 +117,7 @@ jobs:
           gunzip -c /tmp/openidea-plugin.gz > /usr/local/bin/openidea-plugin
           chmod +x /usr/local/bin/openidea-plugin
           openidea-plugin --version | tee /tmp/cli-version.txt
-          grep -F "0.1.57" /tmp/cli-version.txt
+          grep -F "0.1.58-nightly.20261205" /tmp/cli-version.txt
 
       - name: Build component
         run: openidea-plugin build

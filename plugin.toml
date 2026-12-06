@@ -44,7 +44,7 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -74,7 +74,23 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# code.semantics (low risk, API 1.21): asks the host's own language server (JDT)
+# for a document's symbols and for a definition, instead of walking the disk
+# ourselves. Read-only; refusing it falls back to the on-demand disk pass.
+# run.output (medium risk, API 1.21): reads the stdout/stderr of run
+# configurations this plugin declared, so SQL capture needs no logback file and
+# no agent. Refusing it leaves the log-file and agent paths.
+# database.query (medium risk, API 1.21): opens the Database tool window's table
+# data grid. It never runs a statement of ours; refusing it only removes that
+# menu item.
+#
+# `views.set-badge` is deliberately **not** here: it is not a capability. The bar
+# on the tool-window badge is `needs_api("views.set-badge", 21)` plus the view
+# being declared (`ide-host/src/plugins/api.rs` `set_view_badge` checks no grant),
+# and API 1.21 is already the floor below. Writing it into this array makes the
+# manifest unloadable: `Capability::from_str` answers
+# `unknown capability "views.set-badge"` (`ide-extension/src/capability.rs`).
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "code.semantics", "run.output", "database.query"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -82,7 +98,7 @@ optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "edi
 # 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
 # 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.20`（0.1.57 起）。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.21`（0.1.58 nightly 起）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
@@ -94,6 +110,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"code.semantics" = "Asks the IDE's own language server for a document's symbols and definitions, so Go to Mapper lands without this plugin reading the file. Read-only, trusted projects only; when it is refused or the server is not running, the on-demand file read takes over."
 
 [[contributes.commands]]
 id = "render-xml"
