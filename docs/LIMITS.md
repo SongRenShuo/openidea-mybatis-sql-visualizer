@@ -310,3 +310,14 @@
    这不是 bug，是**没接线**：`ColumnLookup` 是个裸函数指针 `fn(&str) -> Option<Vec<String>>`，
    要接通得先有「进程级 schema 缓存 + 谁去填（`describe-table` 的结果？）+ 一个读缓存的函数」三件，
    属新功能。当前替代做法：用「表结构」页签或 `sqlv_schema_context` 显式查列名。
+36. **面板状态无法按窗口隔离——`post_view_message` 是广播**（2026-12-07 登记）：
+   插件的等待态已经按工程根分表（`WaitKey` / `waiting_in(root)`），但**用户看不到隔离效果**：
+   `host::post_view_message(view, message)` 的宿主实现是 `sink.emit(None, event)`
+   （`crates/ide-host/src/plugins/api.rs:3305`），**没有 client 参数**，一次推送发给该 view 的所有窗口。
+   对照同一文件里的 `open_terminal`：它有 `client: Option<&str>` 并把它交给 `sink.emit(client, event)` ——
+   说明宿主有能力按窗口投递，只是视图推送这个 API 没开这个口。
+   实测：两个工程同时等 agent 时，在 A 窗口点「启用增强捕获」，**两个窗口的 `capture_waiting.attempts`
+   一起归 2 再一起往上爬**（2 → 29 → 30），两边读数逐拍相同。
+   插件侧没有可用的判别依据：payload 里不含工程根，页面也不知道自己属于哪个工程。
+   **解锁条件是宿主给视图推送加一个 client/connection 参数**，与 `open_terminal` 对齐。
+   在那之前：等待态的分表是**正确的存储**，只是读侧被广播抹平了。
