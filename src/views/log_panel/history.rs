@@ -17,6 +17,7 @@ use crate::i18n::t;
 use crate::indexer;
 
 use super::logs::try_open;
+use super::rows::{locate_java_source, locate_xml_source};
 use super::state::{ensure_parsed, parse_options, store};
 use super::{
     civil_from_days, format_epoch_ms, message_line, now_ms, push_state, sql_display_chars,
@@ -560,11 +561,13 @@ fn history_entry(line: usize) -> Option<HistoryEntry> {
         .cloned()
 }
 
-/// Why a `history-jump-*` op could not open its target.
+/// Why a jump could not open its target.
 ///
-/// The three arms are the three ways the jump used to silently do nothing; each
-/// reaches the user through [`report_miss`].
-enum JumpMiss {
+/// The three arms are the three ways a jump used to silently do nothing; each
+/// reaches the user through [`report_miss`]. The log list's row actions report
+/// their misses the same way (lane P28), which is why both live here rather than
+/// in two copies.
+pub(super) enum JumpMiss {
     /// The log line states no `class#method` to look up.
     NoSource,
     /// The line states a source, but the index holds no unique target for it.
@@ -583,7 +586,7 @@ enum JumpMiss {
 /// the capture diagnostics wrote, and losing those would hide why a stream is
 /// empty. The Output tab is revealed because this is the only feedback the
 /// action has. The shape matches the capture diagnostics' `-- … [KEY]` lines.
-fn report_miss(miss: JumpMiss) -> Result<(), Error> {
+pub(super) fn report_miss(miss: JumpMiss) -> Result<(), Error> {
     let (body, key) = match miss {
         JumpMiss::NoSource => {
             let key = "view.logs.history.jump.no_source";
@@ -611,19 +614,17 @@ fn report_miss(miss: JumpMiss) -> Result<(), Error> {
 
 /// Opens the entry's Java method. `None` means it opened; `Some(miss)` says why
 /// it did not (the old code returned `Ok(())` and swallowed every miss).
-fn reveal_java_source(source: &SourceRef) -> Option<JumpMiss> {
-    let location = indexer::java_methods()
-        .lookup_source_unique(source)
-        .map(|location| (location.file.clone(), location.line));
-    reveal_at(location, source.key())
+///
+/// A miss in the index is retried from disk first: the host's document feed is
+/// bounded and can arrive nearly empty after a restart, so "not in the index" is
+/// not "not in the project" (see [`locate_java_source`]).
+fn reveal_java_source(ctx: &Invocation, source: &SourceRef) -> Option<JumpMiss> {
+    reveal_at(locate_java_source(ctx, source), source.key())
 }
 
 /// Opens the entry's mapper XML statement (see [`reveal_java_source`]).
-fn reveal_xml_source(source: &SourceRef) -> Option<JumpMiss> {
-    let location = indexer::xml_statements()
-        .lookup_unique(&source.class_name, &source.method)
-        .map(|location| (location.file.clone(), location.line));
-    reveal_at(location, source.key())
+fn reveal_xml_source(ctx: &Invocation, source: &SourceRef) -> Option<JumpMiss> {
+    reveal_at(locate_xml_source(ctx, source), source.key())
 }
 
 /// Opens a resolved `(file, 0-based line)`; `None` is a miss the index cannot
@@ -747,28 +748,28 @@ pub(super) fn copy(message: &Value) -> Result<(), Error> {
 }
 
 /// `history-jump-java`: opens the entry's Java method and states any miss.
-pub(super) fn jump_java(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_java(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     let Some(entry) = message_line(message).and_then(history_entry) else {
         return Ok(());
     };
     let Some(source) = entry.source else {
         return report_miss(JumpMiss::NoSource);
     };
-    match reveal_java_source(&source) {
+    match reveal_java_source(ctx, &source) {
         Some(miss) => report_miss(miss),
         None => Ok(()),
     }
 }
 
 /// `history-jump-xml`: opens the entry's mapper XML statement and states any miss.
-pub(super) fn jump_xml(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_xml(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     let Some(entry) = message_line(message).and_then(history_entry) else {
         return Ok(());
     };
     let Some(source) = entry.source else {
         return report_miss(JumpMiss::NoSource);
     };
-    match reveal_xml_source(&source) {
+    match reveal_xml_source(ctx, &source) {
         Some(miss) => report_miss(miss),
         None => Ok(()),
     }
@@ -802,8 +803,8 @@ mod tests {
     use super::*;
     use crate::views::log_panel::set_log_text;
     use crate::views::log_panel::test_support::{
-        MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML, handle_panel_message, state_of,
-        test_host,
+        FULL_SOURCED_LOG, MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML,
+        handle_panel_message, state_of, test_host,
     };
 
     /// `log.autoSaveEnabled` is off by default (lane W47): the tests below are
@@ -1203,6 +1204,42 @@ mod tests {
     }
 
     #[test]
+    fn history_jump_java_reads_an_unfed_method_from_disk() {
+        // The state a restart leaves: the host fed nothing to the indexer while
+        // the interface is on disk. The click reads it and jumps (lane P28).
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        host.add_file(MAPPER_JAVA, USER_MAPPER_JAVA);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-java\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(MAPPER_JAVA.to_string(), 3, 0)],
+            "the interface was read from disk and the jump landed on the method"
+        );
+        assert!(
+            !output_of(&host).contains("无法跳转"),
+            "a jump that lands says nothing: {}",
+            output_of(&host)
+        );
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            1,
+            "and it stays indexed, so the next click is a plain lookup"
+        );
+    }
+
+    #[test]
     fn history_jump_java_reports_a_line_without_a_source() {
         // `MIXED_LOG` names no `class#method`, so there is nothing to look up;
         // this used to do nothing at all.
@@ -1270,6 +1307,41 @@ mod tests {
             !output_of(&host).contains("无法跳转"),
             "a successful jump stays silent: {}",
             output_of(&host)
+        );
+    }
+
+    #[test]
+    fn history_jump_xml_reads_an_unfed_mapper_from_disk() {
+        // The same restart state on the XML side (lane P28).
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        host.add_file(MAPPER_XML, USER_MAPPER_XML);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let line = open_snapshot_entry(&host, "FROM users");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-jump-xml\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(MAPPER_XML.to_string(), 1, 0)],
+            "the mapper XML was read from disk and the jump landed on the statement"
+        );
+        assert!(
+            !output_of(&host).contains("无法跳转"),
+            "a jump that lands says nothing: {}",
+            output_of(&host)
+        );
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            1,
+            "and it stays indexed"
         );
     }
 

@@ -3155,8 +3155,14 @@
       function openCtx(x, y, row) {
         ctxRow = row;
         ctxLine = row ? row.line : null;
-        enableItem('jump-java', !!(row && row.jump_file));
-        enableItem('jump-xml', !!(row && row.xml_file));
+        // The two jumps ask for the row's `class#method`, not for a file the
+        // host already resolved: when the index has not fed the counterpart
+        // yet (the state after a restart), the host reads it from disk on the
+        // click and says so if the project does not hold it either. Gating on
+        // `jump_file` / `xml_file` left both entries dead in exactly that
+        // session. A row that states no source still has nothing to jump to.
+        enableItem('jump-java', !!(row && row.focus_key));
+        enableItem('jump-xml', !!(row && row.focus_key));
         enableItem('focus-method', !!(row && row.focus_key));
         enableItem('focus-request', !!(row && row.request_id));
         enableItem('block-method', !!(row && row.focus_key));

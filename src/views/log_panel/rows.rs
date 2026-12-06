@@ -7,6 +7,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 
+use openidea_plugin::Invocation;
+
 use crate::core::log::{
     DuplicateGroup, EntryClass, LineSource, LogAnalysis, LogEntry, LogSources, NPlusOneGroup,
     SourceRef,
@@ -912,9 +914,7 @@ pub(super) fn java_target(
     row: &PanelRow,
     java: &indexer::JavaMethodIndex,
 ) -> Option<(String, u32)> {
-    let source = row.source_ref()?;
-    java.lookup_source_unique(source)
-        .map(|location| (location.file.clone(), location.line))
+    java_source_location(row.source_ref()?, java)
 }
 
 /// Where "Jump to Mapper XML" goes: the one mapper statement with this id.
@@ -927,9 +927,77 @@ pub(super) fn xml_target(
     row: &PanelRow,
     xml: &indexer::XmlStatementIndex,
 ) -> Option<(String, u32)> {
-    let source = row.source_ref()?;
+    xml_source_location(row.source_ref()?, xml)
+}
+
+/// The one Java method `source` names, looked up in `java`.
+fn java_source_location(
+    source: &SourceRef,
+    java: &indexer::JavaMethodIndex,
+) -> Option<(String, u32)> {
+    java.lookup_source_unique(source)
+        .map(|location| (location.file.clone(), location.line))
+}
+
+/// The one mapper statement `source` names, looked up in `xml`.
+fn xml_source_location(
+    source: &SourceRef,
+    xml: &indexer::XmlStatementIndex,
+) -> Option<(String, u32)> {
     xml.lookup_unique(&source.class_name, &source.method)
         .map(|location| (location.file.clone(), location.line))
+}
+
+/// The `near` a panel jump passes to [`indexer::locate`]: a log row carries
+/// `class#method` and no file, so there is no counterpart path to narrow the
+/// candidate list with. An empty `near` leaves the project root as the only
+/// base, which is what the panel can honestly claim to know.
+const NO_NEAR: &str = "";
+
+/// Where a *click* on "Jump to Java" lands: the same answer as [`java_target`],
+/// retried once from disk when the index does not hold it.
+///
+/// The push path must not read a file — [`java_target`] runs once per row, tens
+/// of them per push — but a click may, and has to: after a restart the host can
+/// report an inventory of a few dozen files for a project of tens of thousands,
+/// so "the index has no such method" is not "the project has no such method"
+/// (see [`indexer::locate`], and `55ce1ff` for the command-side half).
+///
+/// One limit worth naming: `locate` derives its candidate paths from the FQN, so
+/// a logger Spring shortened (`c.e.m.mapper.UserMapper`) cannot be turned back
+/// into a path. The index matches such a name segment-wise, disk paths cannot;
+/// the jump then reports the miss instead of opening the wrong file.
+pub(super) fn locate_java_source(ctx: &Invocation, source: &SourceRef) -> Option<(String, u32)> {
+    let indexed = {
+        let java = indexer::java_methods();
+        java_source_location(source, &java)
+    };
+    if indexed.is_some() {
+        return indexed;
+    }
+    if !indexer::locate::ensure_java(ctx, &source.class_name, NO_NEAR) {
+        return None;
+    }
+    let java = indexer::java_methods();
+    java_source_location(source, &java)
+}
+
+/// Where a *click* on "Jump to Mapper XML" lands: [`xml_target`]'s answer,
+/// retried once from disk (see [`locate_java_source`] for why the two paths
+/// differ).
+pub(super) fn locate_xml_source(ctx: &Invocation, source: &SourceRef) -> Option<(String, u32)> {
+    let indexed = {
+        let xml = indexer::xml_statements();
+        xml_source_location(source, &xml)
+    };
+    if indexed.is_some() {
+        return indexed;
+    }
+    if !indexer::locate::ensure_xml(ctx, &source.class_name, NO_NEAR) {
+        return None;
+    }
+    let xml = indexer::xml_statements();
+    xml_source_location(source, &xml)
 }
 
 #[cfg(test)]

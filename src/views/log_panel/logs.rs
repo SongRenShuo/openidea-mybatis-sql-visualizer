@@ -14,12 +14,12 @@ use serde_json::Value;
 use crate::commands::common;
 use crate::core::log::{LogEntry, SourceRef};
 use crate::i18n::t;
-use crate::indexer;
 use crate::settings;
 
+use super::history::{JumpMiss, report_miss};
 use super::rows::{
     PanelRow, SqlType, apply_sort, build_rows_with, dedupe_key_token, display_rows, filter_rows,
-    n_plus_one_key_token,
+    locate_java_source, locate_xml_source, n_plus_one_key_token,
 };
 use super::state::{
     ExportFile, Filter, Focus, FocusKind, SortMode, TypeFilter, buffer_cap, clear, dedupe_active,
@@ -78,49 +78,40 @@ pub(super) fn reveal(file: &str, line: u32) -> Result<(), Error> {
     }
 }
 
+/// The row's `class#method`, parsed on demand (the buffer is parsed lazily).
+fn row_source(line_no: usize) -> Option<SourceRef> {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let source = state.sources.source(line_no).cloned();
+    drop(state);
+    source
+}
+
 /// Jumps to the row's Java method.
-fn jump_java(line_no: usize) -> Result<(), Error> {
-    let target = {
-        let mut state = store();
-        ensure_parsed(&mut state);
-        let source = state.sources.source(line_no).cloned();
-        drop(state);
-        source
+///
+/// The index miss is retried from disk ([`locate_java_source`]): a session whose
+/// index is still empty — the state right after a restart — used to make this
+/// item do nothing at all. A miss that survives the retry is stated in the
+/// Output channel rather than swallowed, which is the same surface the history
+/// tab's jump uses.
+fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
+    let Some(source) = row_source(line_no) else {
+        return report_miss(JumpMiss::NoSource);
     };
-    let Some(source) = target else {
-        return Ok(());
-    };
-    let location = {
-        let java = indexer::java_methods();
-        java.lookup_source_unique(&source)
-            .map(|location| (location.file.clone(), location.line))
-    };
-    match location {
+    match locate_java_source(ctx, &source) {
         Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
+        None => report_miss(JumpMiss::NotIndexed(source.key())),
     }
 }
 
-/// Jumps to the row's mapper XML statement.
-fn jump_xml(line_no: usize) -> Result<(), Error> {
-    let target = {
-        let mut state = store();
-        ensure_parsed(&mut state);
-        let source = state.sources.source(line_no).cloned();
-        drop(state);
-        source
+/// Jumps to the row's mapper XML statement (see [`jump_java`]).
+fn jump_xml(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
+    let Some(source) = row_source(line_no) else {
+        return report_miss(JumpMiss::NoSource);
     };
-    let Some(source) = target else {
-        return Ok(());
-    };
-    let location = {
-        let xml = indexer::xml_statements();
-        xml.lookup_unique(&source.class_name, &source.method)
-            .map(|location| (location.file.clone(), location.line))
-    };
-    match location {
+    match locate_xml_source(ctx, &source) {
         Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
+        None => report_miss(JumpMiss::NotIndexed(source.key())),
     }
 }
 
@@ -644,17 +635,17 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
 }
 
 /// `jump-java`: the row's Java method.
-pub(super) fn jump_java_op(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_java_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
-        jump_java(line)?;
+        jump_java(ctx, line)?;
     }
     Ok(())
 }
 
 /// `jump-xml`: the row's mapper XML statement.
-pub(super) fn jump_xml_op(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_xml_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
-        jump_xml(line)?;
+        jump_xml(ctx, line)?;
     }
     Ok(())
 }
@@ -972,8 +963,8 @@ mod tests {
     use crate::views::log_panel::buffered_len;
     use crate::views::log_panel::set_log_text;
     use crate::views::log_panel::test_support::{
-        MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML, first_line_with,
-        handle_panel_message, row_of_line, row_tables, state_of, test_host,
+        FULL_SOURCED_LOG, MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML,
+        first_line_with, handle_panel_message, row_of_line, row_tables, state_of, test_host,
     };
 
     #[test]
@@ -1366,9 +1357,10 @@ mod tests {
     }
 
     #[test]
-    fn jump_xml_does_nothing_for_a_statement_the_index_does_not_hold() {
+    fn jump_xml_reports_a_statement_the_index_does_not_hold() {
         let (host, _guard) = test_host();
-        // Only the Java side is indexed: the XML item has nothing to open.
+        // Only the Java side is indexed: the XML item has nothing to open, and
+        // since lane P28 it says so instead of returning `Ok(())` in silence.
         crate::indexer::index_source(
             "/project/src/main/java/com/example/mapper/UserMapper.java",
             USER_MAPPER_JAVA,
@@ -1377,11 +1369,117 @@ mod tests {
         let users = first_line_with(&snapshot().entries, "FROM users");
         handle_panel_message(&host, &format!("{{\"op\":\"jump-xml\",\"line\":{users}}}")).unwrap();
         assert!(host.opened_locations().is_empty());
+        let out = output_of(&host);
+        assert!(
+            out.contains("view.logs.history.jump.not_indexed"),
+            "the miss is stated: {out:?}"
+        );
+        assert!(out.contains("UserMapper#selectById"), "{out}");
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         assert_eq!(
             row_of_line(&state_of(&host), users)["xml_file"],
             Value::Null
         );
+    }
+
+    /// The Output channel text — the only surface a failed jump has.
+    fn output_of(host: &openidea_plugin::mock::MockHost) -> String {
+        host.output()
+            .get(common::CHANNEL)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A restarted IDE: the host fed nothing to the indexer while both mapper
+    /// files are on disk.
+    fn unfed_mapper(host: &openidea_plugin::mock::MockHost) {
+        host.add_file(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        host.add_file(
+            "/project/src/main/resources/mapper/UserMapper.xml",
+            USER_MAPPER_XML,
+        );
+    }
+
+    #[test]
+    fn jump_java_reads_an_unfed_method_from_disk() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{users}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                3,
+                0
+            )],
+            "the interface was read from disk and the jump landed on the method"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            1,
+            "and it stays indexed, so the next click is a plain lookup"
+        );
+    }
+
+    #[test]
+    fn jump_xml_reads_an_unfed_mapper_from_disk() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-xml\",\"line\":{users}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/resources/mapper/UserMapper.xml".to_string(),
+                1,
+                0
+            )],
+            "the mapper XML was read from disk and the jump landed on the statement"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            1,
+            "and it stays indexed"
+        );
+    }
+
+    #[test]
+    fn jump_java_reports_a_source_neither_the_index_nor_the_disk_holds() {
+        // Nothing indexed and nothing on disk: the retry cannot invent the file,
+        // so the click states the miss. Returning `Ok(())` here is what made the
+        // item look dead (lane P28).
+        let (host, _guard) = test_host();
+        set_log_text(FULL_SOURCED_LOG);
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{users}}}")).unwrap();
+        let out = output_of(&host);
+        assert!(
+            out.contains("view.logs.history.jump.not_indexed"),
+            "the miss is stated, not swallowed: {out:?}"
+        );
+        assert!(
+            out.contains("com.example.myapp.mapper.UserMapper#selectById"),
+            "and it names what was looked for: {out}"
+        );
+        assert!(host.opened_locations().is_empty(), "a miss opens nothing");
     }
 
     #[test]
