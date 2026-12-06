@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::host;
-use openidea_plugin::{Error, Event, EventKind, LogLevel};
+use openidea_plugin::{Context, Error, Event, EventKind, LogLevel};
 
 use crate::views::log_panel;
 
@@ -336,6 +336,13 @@ struct Slot {
     suppressed: u64,
     long_lines: u64,
     reassembler: Reassembler,
+    /// Consecutive refusals; picks the wait in [`RETRY_BACKOFF_MS`].
+    failures: u32,
+    /// The earliest moment another try is allowed, in unix ms. `None` when no
+    /// refusal is pending.
+    retry_at: Option<u64>,
+    /// The refusal already reported at `Warn`, so the same one is not repeated.
+    reported: Option<String>,
 }
 
 impl Default for Slot {
@@ -349,6 +356,9 @@ impl Default for Slot {
             suppressed: 0,
             long_lines: 0,
             reassembler: Reassembler::new(),
+            failures: 0,
+            retry_at: None,
+            reported: None,
         }
     }
 }
@@ -362,45 +372,140 @@ fn slot() -> MutexGuard<'static, Slot> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// How long to wait before trying again after the 1st, 2nd, 3rd … consecutive
+/// refusal. The last tier repeats, so a host that keeps saying no is asked at
+/// most once every 2 minutes.
+pub const RETRY_BACKOFF_MS: [u64; 3] = [5_000, 30_000, 120_000];
+
 /// Subscribes to `run-output` once per process.
 ///
 /// Returns whether this call did the subscription. A refusal is recorded in the
-/// slot for the panel and logged once, never returned as an error: the whole
-/// point of this source is that it is optional, so a missing grant must not
-/// make anything else fail.
+/// slot for the panel and logged (one `Warn` per reason, then `Debug`), never
+/// returned as an error: the whole point of this source is that it is
+/// optional, so a missing grant must not make anything else fail.
 ///
 /// `run.output` needs API 1.21 (`Manifest::validate` gates the capability on
-/// it), so on an older host the subscription is the thing that fails, not the
-/// manifest — this module then reports [`State::Denied`].
+/// it), so on an older host the subscription is the failure, not the manifest:
+/// a host that knows the kind but withholds the grant answers `Denied`, and
+/// one that does not know it answers `Invalid` ([`State::Failed`]). Either way
+/// the refusal is recorded for the panel and backs off the same way.
+///
+/// A refusal is a terminal state with a backoff, not something to retry per
+/// call. [`handle_events`](crate::Plugin::handle_events) asks here at the top
+/// of every event batch, so a guard that treats only `Waiting` / `Receiving` as
+/// settled re-subscribes once per batch while the grant is missing — measured
+/// on a real machine as one `Warn` per L1 ladder beat, 0.9 s → 1.5 s → 4 s →
+/// 10 s apart. After each consecutive refusal the next try waits
+/// [`RETRY_BACKOFF_MS`]; a success zeroes the ladder.
 pub fn ensure_subscription() -> bool {
-    {
-        let current = slot();
+    ensure_subscription_with(None, &real_clock, &real_dial)
+}
+
+/// [`ensure_subscription`] at activation, where `ctx` carries the grants this
+/// instance was built with.
+///
+/// That snapshot is the only signal a grant change produces: API 1.21 has no
+/// capability event, and `settings-changed` carries only this plugin's own
+/// setting keys. What the host does instead is restart the plugin when a grant
+/// is given or taken away in Settings › Plugins — the instance is dropped,
+/// its subscriptions with it, and the next use activates a new one. So
+/// `activate` runs again with the new grants, and this slot, being instance
+/// memory, starts fresh. When the snapshot says `run.output` is granted, a
+/// pending backoff is dropped and the subscription is tried at once: the user
+/// just ticked the box, so nothing is gained by waiting.
+///
+/// A snapshot **without** the grant leaves the backoff alone. The grant may
+/// have arrived since the instance was built (the host only re-reads grants
+/// when it rebuilds one), so the snapshot is permission to skip the wait, never
+/// a reason to refuse a try that was due anyway.
+///
+/// There is no other hook: no capability event exists in API 1.21, so a grant
+/// that arrives without the plugin being restarted would be picked up by the
+/// backoff alone, at worst [`RETRY_BACKOFF_MS`]'s last tier (2 min) later.
+pub fn ensure_subscription_at_activate(ctx: &Context) -> bool {
+    let granted = ctx.has(CAPABILITY);
+    ensure_subscription_with(Some(granted), &real_clock, &real_dial)
+}
+
+/// The backoff's time source: unix milliseconds. Injected so the ladder is
+/// tested by moving the clock rather than by waiting.
+type Clock<'a> = &'a dyn Fn() -> u64;
+
+fn real_clock() -> u64 {
+    crate::providers::debug::epoch_ms() as u64
+}
+
+/// Asks the host for the subscription. Injected for the same reason as the
+/// clock: the mock only records *successful* subscriptions, so the guard for
+/// "a refusal is not retried per batch" has to count the attempts themselves.
+type Dial<'a> = &'a dyn Fn() -> Result<(), Error>;
+
+fn real_dial() -> Result<(), Error> {
+    host::subscribe(EventKind::RunOutput)
+}
+
+/// `grant_arrived` is what the activation context said about `run.output`
+/// (`None` outside activation).
+fn ensure_subscription_with(grant_arrived: Option<bool>, clock: Clock, dial: Dial) -> bool {
+    // Decided and recorded under one lock: `handle_events` can be re-entered
+    // from another thread, and two readers that both saw `Denied` would each
+    // dial the host.
+    let try_now = {
+        let mut current = slot();
         if matches!(current.state, Some(State::Waiting | State::Receiving)) {
             return false;
         }
+        if grant_arrived == Some(true) {
+            // The grant is here; a pending backoff has nothing left to pace.
+            current.failures = 0;
+            current.retry_at = None;
+        }
+        // A try is due unless a refusal put one off to a moment still ahead.
+        !matches!(current.retry_at, Some(at) if at > clock())
+    };
+    if !try_now {
+        return false;
     }
-    match host::subscribe(EventKind::RunOutput) {
+    match dial() {
         Ok(()) => {
             let mut current = slot();
             current.state = Some(State::Waiting);
             current.detail = None;
+            // A success ends the ladder: the next refusal starts at 5 s again.
+            current.failures = 0;
+            current.retry_at = None;
+            current.reported = None;
             true
         }
         Err(error) => {
             let denied = matches!(error, Error::Denied(_));
             let state = if denied { State::Denied } else { State::Failed };
             let detail = error.to_string();
-            {
+            let (message, level) = {
                 let mut current = slot();
+                let tier = current.failures.min(RETRY_BACKOFF_MS.len() as u32 - 1) as usize;
+                current.retry_at = Some(clock().saturating_add(RETRY_BACKOFF_MS[tier]));
+                current.failures = current.failures.saturating_add(1);
                 current.state = Some(state);
                 current.detail = Some(detail.clone());
-            }
-            // One line, not a dialog: a refused grant is a documented state,
-            // and the panel already says it in words.
-            host::log(
-                LogLevel::Warn,
-                &format!("capture: run-output subscription failed: {detail}"),
-            );
+                // One `Warn` per reason. While the same reason keeps coming
+                // back the log stays below `Warn` — the panel already shows it
+                // in the status-bar hover — and only a new reason is news.
+                if current.reported.as_deref() == Some(detail.as_str()) {
+                    (
+                        format!("capture: run-output subscription failed again: {detail}"),
+                        LogLevel::Debug,
+                    )
+                } else {
+                    current.reported = Some(detail.clone());
+                    (
+                        format!("capture: run-output subscription failed: {detail}"),
+                        LogLevel::Warn,
+                    )
+                }
+            };
+            // A line, not a dialog: a refused grant is a documented state.
+            host::log(level, &message);
             false
         }
     }
@@ -747,10 +852,380 @@ mod tests {
         assert_eq!(entry.family.as_str(), "mybatis");
     }
 
+    // -- a refusal is terminal, with a backoff ------------------------------
+
+    /// The prefix every subscription failure is logged under, at either level.
+    const FAILED_PREFIX: &str = "capture: run-output subscription failed";
+
+    /// Log lines about the subscription failure, as `(level, message)`.
+    fn failure_logs(host: &MockHost) -> Vec<(LogLevel, String)> {
+        host.logs()
+            .into_iter()
+            .filter(|(_, line)| line.starts_with(FAILED_PREFIX))
+            .collect()
+    }
+
+    /// A host with no `run.output` grant, a fresh slot and a frozen clock.
+    ///
+    /// It holds [`crate::views::test_state_lock`] for as long as it lives: the
+    /// slot is one process-wide `static`, so two of these tests running at the
+    /// same time would reset and re-deny each other's slot. (The mock host is
+    /// thread-local and does not help; the lock is what the rest of the crate
+    /// uses for its process-wide stores.)
+    struct Refused {
+        host: MockHost,
+        now: std::rc::Rc<std::cell::Cell<u64>>,
+        /// Held, never read: dropping it is what releases the lock.
+        _lock: crate::views::StateLockGuard,
+    }
+
+    impl Refused {
+        fn new() -> Self {
+            let lock = crate::views::test_state_lock();
+            let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+            reset_for_tests();
+            Self {
+                host,
+                now: std::rc::Rc::new(std::cell::Cell::new(1_000_000)),
+                _lock: lock,
+            }
+        }
+
+        /// The injected clock: reads the frozen `now`.
+        fn clock(&self) -> impl Fn() -> u64 + use<> {
+            let now = self.now.clone();
+            move || now.get()
+        }
+
+        /// Advances the frozen clock and returns the new `now`.
+        fn advance(&self, ms: u64) -> u64 {
+            self.now.set(self.now.get() + ms);
+            self.now.get()
+        }
+    }
+
+    /// The real machine's bug: `handle_events` asks at the top of every batch,
+    /// so a guard that treats only `Waiting` / `Receiving` as settled dials the
+    /// host once per batch for as long as the grant is missing, and writes the
+    /// same `Warn` each time.
+    ///
+    /// The attempt count is read from the injected `dial`, not inferred from the
+    /// mock's subscriptions (it records only successes) nor from the log (the
+    /// log line is itself what this lane changes).
+    #[test]
+    fn a_refused_grant_is_not_retried_on_every_event() {
+        let refused = Refused::new();
+        let dials = std::cell::Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::RunOutput)
+        };
+        for _ in 0..10 {
+            assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        }
+        assert_eq!(
+            dials.get(),
+            1,
+            "ten batches, one attempt: the refusal is a terminal state"
+        );
+        // And one `Warn`: the panel already shows the reason.
+        let logs = failure_logs(&refused.host);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].0, LogLevel::Warn);
+        assert_eq!(stats().state, Some(State::Denied));
+    }
+
+    /// The bug as the real machine showed it: `handle_events` is called once per
+    /// event batch, and every batch used to leave one more failure line in the
+    /// host log. Ten batches must leave one.
+    ///
+    /// This walks the production entry, where the dial cannot be injected, so it
+    /// reads the log rather than counting attempts; the attempt count itself is
+    /// what [`a_refused_grant_is_not_retried_on_every_event`] measures. Every
+    /// real attempt writes exactly one line (a `Warn`, or a `Debug` once the
+    /// reason is known), so the two readings agree.
+    #[test]
+    fn handle_events_leaves_one_failure_line_not_one_per_batch() {
+        // The plain lock (the slot is process-wide); `bridge::test_guard()` would
+        // reset the bridge before any host is installed.
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        reset_for_tests();
+        let mut plugin = crate::Main;
+        // Ten batches, as many `handle_events` calls as the host would deliver
+        // while the grant is missing.
+        for _ in 0..10 {
+            openidea_plugin::Plugin::handle_events(
+                &mut plugin,
+                &[Event::Scheduled],
+                &host.invocation(),
+            );
+        }
+        let logs = failure_logs(&host);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        // A `Warn`, and nothing at all after it: no batch re-asked the host.
+        assert_eq!(logs[0].0, LogLevel::Warn);
+        assert_eq!(stats().state, Some(State::Denied));
+    }
+
+    /// The ladder: the first refusal waits 5 s, the next 30 s, the third and
+    /// every later one 2 min. The clock is moved to each tier's edge, so the
+    /// retry moments are values this test states rather than waits for.
+    #[test]
+    fn the_retry_backs_off_5s_30s_2min() {
+        let refused = Refused::new();
+        let dials = std::cell::Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::RunOutput)
+        };
+        let attempt = || ensure_subscription_with(None, &refused.clock(), &dial);
+        let refused_at = |ms: u64| {
+            refused.advance(ms);
+            // Not yet: one millisecond short of the tier.
+            refused.now.set(refused.now.get() - 1);
+            assert!(!attempt(), "a retry fired before its tier elapsed");
+            refused.now.set(refused.now.get() + 1);
+        };
+
+        // 1st attempt at t=0 (the frozen clock's start).
+        assert!(!attempt());
+        let first = refused.now.get();
+
+        refused_at(5_000);
+        assert!(!attempt(), "the 2nd attempt, 5 s after the 1st");
+        let second = refused.now.get();
+        assert_eq!(second - first, RETRY_BACKOFF_MS[0]);
+
+        refused_at(30_000);
+        assert!(!attempt(), "the 3rd attempt, 30 s after the 2nd");
+        let third = refused.now.get();
+        assert_eq!(third - second, RETRY_BACKOFF_MS[1]);
+
+        refused_at(120_000);
+        assert!(!attempt(), "the 4th attempt, 2 min after the 3rd");
+        assert_eq!(refused.now.get() - third, RETRY_BACKOFF_MS[2]);
+
+        // The last tier repeats: still 2 min, not more.
+        refused_at(120_000);
+        assert!(!attempt(), "the cap holds");
+        assert_eq!(dials.get(), 5);
+    }
+
+    /// A failure that is not a denial (an older host, a refused kind) is a
+    /// terminal state with the same backoff, not a per-batch retry either.
+    #[test]
+    fn a_failed_subscription_backs_off_like_a_denied_one() {
+        let refused = Refused::new();
+        let dials = std::cell::Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            Err(Error::Invalid(
+                "no event kind run-output in this OpenIDEA".to_owned(),
+            ))
+        };
+        for _ in 0..10 {
+            assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        }
+        assert_eq!(dials.get(), 1);
+        assert_eq!(stats().state, Some(State::Failed));
+        assert_eq!(failure_logs(&refused.host).len(), 1);
+    }
+
+    /// The log stays quiet while the same reason comes back: the first refusal
+    /// is a `Warn`, a retry that is refused for the same reason drops to
+    /// `Debug`, and a new reason is `Warn` again.
+    #[test]
+    fn the_same_reason_is_reported_once_at_warn() {
+        let refused = Refused::new();
+        let dial = || host::subscribe(EventKind::RunOutput);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        refused.advance(RETRY_BACKOFF_MS[0]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        refused.advance(RETRY_BACKOFF_MS[1]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        let levels: Vec<LogLevel> = failure_logs(&refused.host)
+            .into_iter()
+            .map(|(level, _)| level)
+            .collect();
+        assert_eq!(levels, [LogLevel::Warn, LogLevel::Debug, LogLevel::Debug]);
+
+        // A new reason is news: back to `Warn`, and it becomes the one that is
+        // remembered.
+        refused.advance(RETRY_BACKOFF_MS[2]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &|| Err(
+            Error::Invalid("host out of event slots".to_owned())
+        )));
+        refused.advance(RETRY_BACKOFF_MS[2]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &|| Err(
+            Error::Invalid("host out of event slots".to_owned())
+        )));
+        let tail: Vec<LogLevel> = failure_logs(&refused.host)[3..]
+            .iter()
+            .map(|(level, _)| *level)
+            .collect();
+        assert_eq!(tail, [LogLevel::Warn, LogLevel::Debug]);
+    }
+
+    /// A success ends the ladder. What is left of the refusals is cleared on the
+    /// spot: `failures`, the pending `retry_at` and the remembered reason all go
+    /// back to a fresh slot's values.
+    ///
+    /// (The *next* refusal's tier is not observable in this process, and does
+    /// not need to be: a live subscription is final here, and when the host
+    /// withdraws a grant it destroys the instance, which takes this slot with
+    /// it. So the ladder a rebuilt instance starts from is always the first
+    /// tier — by construction, not by state left over.)
+    #[test]
+    fn a_successful_retry_zeroes_the_backoff() {
+        let refused = Refused::new();
+        // Climb to the cap on refusals, so there is a ladder to zero.
+        for wait in [0, 5_000, 30_000, 120_000] {
+            refused.advance(wait);
+            assert!(!ensure_subscription_with(None, &refused.clock(), &|| Err(
+                Error::Denied(CAPABILITY.to_owned())
+            )));
+        }
+        {
+            let current = slot();
+            assert_eq!(current.failures, 4, "four refusals were counted");
+            assert_eq!(
+                current.retry_at,
+                Some(refused.now.get() + RETRY_BACKOFF_MS[2]),
+                "a fifth try is pending on the cap"
+            );
+            assert!(current.reported.is_some(), "the reason is remembered");
+        }
+
+        // The grant lands, inside the pending tier: an ordinary call would still
+        // wait, but the host restarts the plugin and `activate` comes with the
+        // grant in its context, which drops the wait and the retry succeeds.
+        assert!(!ensure_subscription_with(
+            None,
+            &refused.clock(),
+            &|| Ok(())
+        ));
+        assert!(
+            ensure_subscription_with(Some(true), &refused.clock(), &|| Ok(())),
+            "the activation that carries the grant tries at once"
+        );
+        assert_eq!(stats().state, Some(State::Waiting));
+        {
+            let current = slot();
+            assert_eq!(current.failures, 0);
+            assert_eq!(current.retry_at, None, "nothing is pending any more");
+            assert_eq!(current.reported, None, "the reason is forgotten");
+            assert_eq!(current.detail, None);
+        }
+        // And a live subscription is not re-asked for, whatever the dial says.
+        assert!(!ensure_subscription_with(None, &refused.clock(), &|| {
+            panic!("a live subscription must not dial the host again")
+        }));
+    }
+
+    // -- a late grant -------------------------------------------------------
+
+    /// The grant change has no event of its own (API 1.21): what the host does
+    /// is stop the instance and start it again, so `activate` runs with a
+    /// context that now lists `run.output`. That is the signal, and it must not
+    /// wait for the backoff: the user just ticked the box.
+    #[test]
+    fn a_late_grant_recovers() {
+        let refused = Refused::new();
+        // Refused at activation, as on a host that withheld the grant.
+        let denied = Context {
+            capabilities: vec!["project.read".to_owned(), "events".to_owned()],
+            ..Context::default()
+        };
+        assert!(!ensure_subscription_at_activate(&denied));
+        assert_eq!(stats().state, Some(State::Denied));
+        // Well inside the first tier: an ordinary call stays put.
+        refused.advance(1_000);
+        assert!(!ensure_subscription());
+
+        // The user ticks `run.output`; the host restarts the plugin and
+        // `activate` runs again, now with the grant in its context.
+        let granted = Context {
+            capabilities: vec![
+                "project.read".to_owned(),
+                "events".to_owned(),
+                CAPABILITY.to_owned(),
+            ],
+            ..Context::default()
+        };
+        // The host would grant it by now; the mock's ledger is what
+        // `host::subscribe` asks.
+        let _granted_host =
+            MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        assert!(
+            ensure_subscription_at_activate(&granted),
+            "a granted activation subscribes at once, backoff or not"
+        );
+        assert_eq!(stats().state, Some(State::Waiting));
+        assert!(subscribed());
+        // And the ladder is forgotten: the next refusal starts at 5 s.
+        assert_eq!(slot().failures, 0);
+        assert_eq!(slot().retry_at, None);
+    }
+
+    /// The same recovery through `Plugin::activate`, which is the path the
+    /// host really takes after a grant change.
+    #[test]
+    fn a_reactivation_after_the_grant_subscribes_at_once() {
+        // The plain lock, not `bridge::test_guard()`: that one resets the
+        // bridge, which dials the host — and no host is installed yet here.
+        let _lock = crate::views::test_state_lock();
+        let mut plugin = crate::Main;
+        // Denied: the instance was built without the grant.
+        {
+            let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+            reset_for_tests();
+            openidea_plugin::Plugin::activate(&mut plugin, &host.context("plugin")).unwrap();
+            assert_eq!(stats().state, Some(State::Denied));
+        }
+        // Granted: the host rebuilt the instance, so `activate` runs again.
+        {
+            let host =
+                MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+            openidea_plugin::Plugin::activate(&mut plugin, &host.context("plugin")).unwrap();
+            assert_eq!(
+                stats().state,
+                Some(State::Waiting),
+                "the backoff must not hold back a granted activation"
+            );
+            assert!(
+                host.subscriptions().contains(&EventKind::RunOutput),
+                "the host recorded the subscription"
+            );
+        }
+    }
+
+    /// An activation whose context does **not** carry the grant is not a
+    /// licence to dial: the backoff still holds there.
+    #[test]
+    fn an_activation_without_the_grant_keeps_the_backoff() {
+        let refused = Refused::new();
+        assert!(!ensure_subscription_at_activate(&Context {
+            capabilities: vec!["events".to_owned()],
+            ..Context::default()
+        }));
+        let dials = std::cell::Cell::new(0);
+        refused.advance(1_000);
+        for _ in 0..5 {
+            assert!(!ensure_subscription_with(None, &refused.clock(), &|| {
+                dials.set(dials.get() + 1);
+                Err(Error::Denied(CAPABILITY.to_owned()))
+            }));
+        }
+        assert_eq!(dials.get(), 0, "still inside the first tier");
+    }
+
     // -- capability and trust ----------------------------------------------
 
     #[test]
     fn a_granted_capability_subscribes() {
+        // The slot is process-wide: the lock keeps the other slot tests out.
+        let _lock = crate::views::test_state_lock();
         let host = MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
         reset_for_tests();
         assert!(ensure_subscription(), "the first call subscribes");
@@ -766,6 +1241,7 @@ mod tests {
     fn a_refused_grant_is_a_silent_off_switch() {
         // No `run.output` in the ledger: the subscription is refused, nothing
         // panics, nothing is fed, and the panel has a reason to print.
+        let _lock = crate::views::test_state_lock();
         let host = MockHost::install().with_capabilities(&["project.read", "events"]);
         reset_for_tests();
         assert!(!ensure_subscription());
@@ -807,6 +1283,7 @@ mod tests {
 
     #[test]
     fn the_agent_channel_wins_and_the_console_copy_is_counted_not_fed() {
+        let _lock = crate::views::test_state_lock();
         reset_for_tests();
         // The first fed line calls `host::refresh_view`, which needs a host.
         let _host = MockHost::install();
@@ -831,6 +1308,7 @@ mod tests {
 
     #[test]
     fn the_non_application_streams_are_counted_as_skipped() {
+        let _lock = crate::views::test_state_lock();
         reset_for_tests();
         // A host so that, if the filter ever regressed, the failure is the
         // assertion below rather than a missing-host panic.
