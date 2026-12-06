@@ -17,6 +17,7 @@ pub mod capture_status;
 pub mod capture_stop;
 pub mod check_sql;
 pub mod common;
+pub mod db_menu;
 pub mod describe_table;
 pub mod explain;
 pub mod generate_crud;
@@ -25,6 +26,7 @@ pub mod mapper_goto;
 pub mod mapper_preview;
 pub mod open_logs;
 pub mod open_permissions;
+pub mod open_query_console;
 pub mod open_workbench;
 pub mod perf_advice;
 pub mod preview_sql;
@@ -33,6 +35,7 @@ pub mod render_log;
 pub mod render_xml;
 pub mod rollback_plan;
 pub mod sql_to_java;
+pub mod view_table_data;
 
 /// The Output tab every command writes to.
 ///

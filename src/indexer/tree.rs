@@ -249,9 +249,7 @@ pub fn warm(ctx: &Invocation, folders: &[String]) -> WarmReport {
         // Two ways the pass stops early, both named in one line: the folder cap,
         // the wall-clock budget, the batch's read budget, or both indexes
         // already at their own file cap.
-        if index >= MAX_DIRS_PER_BATCH
-            || now.saturating_sub(started) > BUDGET_MS
-            || budget.spent()
+        if index >= MAX_DIRS_PER_BATCH || now.saturating_sub(started) > BUDGET_MS || budget.spent()
         {
             report.dropped = folders.len() - index;
             break;
@@ -482,13 +480,14 @@ mod tests {
         assert_eq!(folders, ["/project/base/src/main/java/com/acme"]);
         let report = warm(&host.invocation(), &folders);
         assert_eq!(report.warmed, 1, "{report:?}");
-        assert_eq!(report.files, 1, "the .properties file is not ours: {report:?}");
+        assert_eq!(
+            report.files, 1,
+            "the .properties file is not ours: {report:?}"
+        );
         assert_eq!(counts(), (1, 0), "only the Java file was in that folder");
 
         // The XML folder in its own expand.
-        let folders = collect(&[expanded(&[
-            "/project/base/src/main/resources/mapper",
-        ])]);
+        let folders = collect(&[expanded(&["/project/base/src/main/resources/mapper"])]);
         assert_eq!(warm(&host.invocation(), &folders).files, 1);
         assert_eq!(counts(), (1, 1), "{:?}", crate::indexer::index_stats());
         assert!(
@@ -680,7 +679,10 @@ mod tests {
         let host = MockHost::install().with_capabilities(&["project.read"]);
         reset_subscription();
         assert!(!ensure_subscription());
-        assert!(!subscribed(), "a refused subscription is not remembered as done");
+        assert!(
+            !subscribed(),
+            "a refused subscription is not remembered as done"
+        );
         assert!(
             host.logs()
                 .iter()

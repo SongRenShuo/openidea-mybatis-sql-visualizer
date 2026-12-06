@@ -95,6 +95,8 @@ impl Plugin for Main {
             commands::perf_advice::ID => commands::perf_advice::run(ctx, arg),
             commands::generate_crud::ID => commands::generate_crud::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
+            commands::open_query_console::ID => commands::open_query_console::run(ctx, arg),
+            commands::view_table_data::ID => commands::view_table_data::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
             commands::render_log::ID => commands::render_log::run(ctx, arg),
             commands::capture_start::ID => commands::capture_start::run(ctx, arg),
@@ -153,6 +155,7 @@ register_plugin!(
     diagnostics,
     language_features,
     hover,
+    project_view,
     mcp
 );
 

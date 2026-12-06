@@ -23,9 +23,10 @@
 #   1.19  [capabilities.reasons] (#6830)
 #   1.20  capabilities: database.schema (Database table menus and schema inspection)
 #   1.20  contributes.runConfigTypes (custom Run/Debug configuration forms)
+#   1.21  capabilities: database.query (native table data grid)
+#   1.21  contributes.projectViewPanes (plugin panes in the Project tool window)
+#   1.21  contributes.menus menu=database.source.context / schema.context / column.context
 #   1.21  contributes.statusBar, settings `presentation` / `enumOptions` / `when`
-#         (not in a release yet as of 2026-12-04 — raising the floor for one of
-#         these means the plugin no longer installs on 0.1.57)
 # Anything else present today (commands, keymaps, menus, views, settings,
 # providers, markerIcons, fileIcons, documentIndexers, mcpTools, javaAgents,
 # skills, …) is available at 1.15 and is not judged.
@@ -122,6 +123,7 @@ needed="$(
       if (sec == "contributes.overlays")        emit(18, "contributes.overlays")
       if (sec == "capabilities.reasons")        emit(19, "capabilities.reasons")
       if (sec == "contributes.runConfigTypes")  emit(20, "contributes.runConfigTypes")
+      if (sec == "contributes.projectViewPanes") emit(21, "contributes.projectViewPanes")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -136,11 +138,25 @@ needed="$(
     sec == "contributes.menus" && /database\.table\.context/ {
       emit(20, "contributes.menus menu=database.table.context")
     }
+    # API 1.21 adds the three other Database menu levels.
+    sec == "contributes.menus" && /database\.source\.context/ {
+      emit(21, "contributes.menus menu=database.source.context")
+    }
+    sec == "contributes.menus" && /database\.schema\.context/ {
+      emit(21, "contributes.menus menu=database.schema.context")
+    }
+    sec == "contributes.menus" && /database\.column\.context/ {
+      emit(21, "contributes.menus menu=database.column.context")
+    }
     # Capability token inside `[capabilities]`: `optional = [..., "database.schema"]`
     # needs 1.20 (Database table menus and schema inspection). The host refuses to
     # load a package whose floor is below the API its declared capability needs.
     sec == "capabilities" && /database\.schema/ {
       emit(20, "capabilities: database.schema")
+    }
+    # `database.query` (native table data grid) is 1.21.
+    sec == "capabilities" && /database\.query/ {
+      emit(21, "capabilities: database.query")
     }
     # Dotted form at the top level of the manifest.
     /^[ \t]*contributes\.frames[ \t]*=/               { emit(16, "contributes.frames") }
