@@ -38,6 +38,12 @@ pub const KEY_SETTING_OFF: &str = "capture.start.setting_off";
 /// (the platform exposes no write call), so naming the row is all it can do.
 pub const KEY_SETTING_OFF_HINT: &str = "capture.start.setting_off_hint";
 
+/// A retry beat that fired but could not dial. The beat used to swallow this
+/// failure, so the ladder stopped with nothing in any log; `capture::retry`
+/// writes it as a localized WARN and puts the host's own error in the Output
+/// tab (lane capture-auto-arm-fix).
+pub const KEY_RETRY_FAILED: &str = "capture.start.retry_failed";
+
 /// Dispatch entry. The optional argument is the capture port; without it the
 /// `capture.port` setting (default 17890) is used.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -530,9 +536,19 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
         LogLevel::Warn,
         &format!("-- capture-start (auto): starting for {key}"),
     );
+    // The activation context serves no window (`auto_project` says so), and
+    // `host::schedule` delivers a beat to the window of the call that armed it.
+    // A beat armed here would be accepted by the host and then never delivered —
+    // the real-machine bug that opened lane capture-auto-arm-fix: the panel sat
+    // on "retry in 2 s" for 94 minutes with no dial. So a windowless chance
+    // records the wait and defers the first beat to the panel's `ready`
+    // (`retry::ensure_armed`); a chance that does belong to a window — a command
+    // or an event batch — arms it right away, exactly as the click does.
+    let windowless = host::invoking_project().is_none();
     let started = match resolve_port(None) {
         Ok(port) => {
             clock.mark("settings");
+            let _deferred = windowless.then(crate::capture::retry::defer_arm);
             match connect(&project, port, clock) {
                 Ok(text) => {
                     let _ = common::emit(&text);
@@ -1132,6 +1148,70 @@ mod tests {
         assert_eq!(waiting.port, bridge::DEFAULT_PORT);
         assert!(!bridge::Stats::current().connected);
         assert!(!bootstrap(), "one attempt per project");
+    }
+
+    /// Lane capture-auto-arm-fix guard 4: the automatic start from a **windowless**
+    /// context must not arm the beat itself.
+    ///
+    /// `Main::activate` serves no window (`auto_project` says so), and
+    /// `host::schedule` delivers a beat to the window of the call that set it —
+    /// so a beat armed here is accepted by the host and never delivered. The
+    /// real machine showed exactly that: "retry in 2 s" with no dial for 94
+    /// minutes. The bootstrap records the wait and leaves the first beat to the
+    /// panel's `ready` (`retry::ensure_armed`).
+    ///
+    /// Counted through `MockHost::timers()`: the arm *is* a host call, so "was a
+    /// beat asked for" is the presence of the timer.
+    #[test]
+    fn an_auto_start_without_a_window_defers_the_first_beat_to_the_panel() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+        // `activate` has no invoking window; the project comes from the fallback.
+        host.set_project_root(None);
+        host.add_project("/project");
+        host.set_setting(AUTO_SETTING, "true");
+
+        let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
+        assert!(
+            bootstrap_with(&mut clock),
+            "the windowless chance runs the chain"
+        );
+        assert!(bridge::waiting().is_some(), "a refused start waits");
+
+        assert!(
+            !host.timers().contains_key(crate::capture::retry::TIMER_ID),
+            "a windowless bootstrap armed a beat no window will deliver: {:?}",
+            host.timers()
+        );
+
+        // The panel's first `ready` belongs to a window, and arms the beat.
+        crate::capture::retry::ensure_armed();
+        assert_eq!(
+            host.timers().get(crate::capture::retry::TIMER_ID),
+            Some(&crate::capture::retry::next_delay_ms()),
+            "the panel's ensure_armed did not arm the deferred first beat: {:?}",
+            host.timers()
+        );
+    }
+
+    /// Lane capture-auto-arm-fix guard 5, the other half: the **click** runs in a
+    /// window, so it still arms the first beat immediately — the deferral is only
+    /// for the windowless automatic start, never the normal path.
+    #[test]
+    fn the_click_still_arms_the_first_beat_right_away() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+
+        let out = run(&host.invocation(), Some("17890")).unwrap();
+        assert!(out.is_none());
+        assert!(bridge::waiting().is_some(), "a refused click waits");
+        assert!(
+            host.timers().contains_key(crate::capture::retry::TIMER_ID),
+            "the click no longer arms the first beat: {:?}",
+            host.timers()
+        );
     }
 
     #[test]
