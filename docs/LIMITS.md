@@ -290,3 +290,15 @@
    直接 `unresolved`（`ognl.unsupported`）。原因是平台没有「这个常量类里那个字段等于什么」的来源：
    没有 PSI/类型解析，也没有编译期常量表，猜一个值等于在 SQL 里写一个不存在的常量。替代做法：把
    要比的值作为参数传进预览（`params` 里给该键），或在 `test` 里直接写条件。
+32. **`code.semantics` 只有 XML→Java 一个方向**（2026-12-06 登记，API 1.21）：`mapper-goto` 的解析
+   链路是「内存索引 → `code.semantics` → 磁盘回源」。`code.semantics` 能回答「XML 语句 id → Java
+   方法位置」，反过来 Java→XML 它答不了——Java 侧由 JDT/LemMinX 管，不在它的语义图里，所以仍走
+   磁盘回源 + Find-in-Files。`ensure_xml` 也还是两级（索引 → 磁盘），没有第三级。
+33. **`jdt://` 可读，但 jar 内的 mapper 不支持**（2026-12-06 登记）：`code.semantics` 返回的符号
+   路径能解析到 `jdt://` 开头的依赖 jar 内条目（路径可读），但**位置索引只收工程内的 `.java`**，
+   jar 里的 mapper 接口与 XML 不在索引范围内，跳转与预览都拿不到。替代做法：把依赖 jar 的源码解出来
+   作为工程的一部分，或直接把 XML 路径喂给 `render-xml`。
+34. **`sqlv_explain` 的成功路径仍 blocked**（2026-12-06 登记）：三个已知堵点——① 命令入口不接受
+   数据库连接参数，引擎拿不到 JDBC 连接；② 在命令内起 JVM 会被宿主 5 s 看门狗杀掉
+   （`crashed (1), restarting in 1s: timed out after 5s`），已撤回；③ 设置项 `engine.javaPath`
+   声明了但未接线。当前只有 MCP 的 `sqlv_explain`（由调用方自带连接参数）能走通。

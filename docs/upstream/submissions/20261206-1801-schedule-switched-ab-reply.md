@@ -1,6 +1,6 @@
 # 回复稿：#8195 定时调度原语（切到 `schedule` 之后的 A/B 读数）
 
-> 状态：**草稿，待用户确认后才发**
+> 状态：**已发**（2026-12-06 19:34 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8195#issuecomment-7456690904
 > 目标：issue [#8195](https://github.com/l0ng-ai/openidea/issues/8195)（接 2026-12-05 23:11 那条「切完会把同一组 A/B 读数交回来」的评论）
 > 事实依据：本仓 L1 提交 `35546df`（被测包构建自 `fc40a0b` 时的源码），插件 `songrenshuo.mybatis-sql-visualizer` `2026.12.6`
 > 运行实例：OpenIDEA `0.1.58-nightly.20261205`（Windows，WebView2），插件 API 1.21
