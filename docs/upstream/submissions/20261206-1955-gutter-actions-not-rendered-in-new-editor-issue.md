@@ -1,6 +1,6 @@
 # gutter 动作图标在「新打开的编辑器」里不渲染，且 stale / 派发失败都静默
 
-> 状态：**草稿，待用户确认后才提**
+> 状态：**已提**（2026-12-06 20:34 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8379
 > 环境：OpenIDEA `0.1.58-nightly.20261205`（Windows，WebView2），插件 `songrenshuo.mybatis-sql-visualizer` `2026.12.6`，插件 API 1.21
 > 工程：多模块工程根（31,074 个 java+xml）
 > 相关：`#8056` / `#8087`（merge `494d1a9b`）同族，但本条在该构建上仍复现
