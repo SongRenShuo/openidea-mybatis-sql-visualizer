@@ -111,6 +111,17 @@ impl Clock {
         Self::with_label("capture.start (auto)", Some(AUTO_START_BUDGET_MS))
     }
 
+    /// The re-arm after a rebuilt view connection (lane capture-rearm).
+    ///
+    /// It runs from a view event, and the host kills a plugin whose event batch
+    /// overruns 500 ms exactly as it does an activation, so it carries the same
+    /// budget the automatic start does. Its own label, because "which of the
+    /// three chains dialled" is what a host log has to answer: the click
+    /// (`capture.start`), the switch (`capture.start (auto)`) and this one.
+    fn rearm() -> Self {
+        Self::with_label("capture.start (rearm)", Some(AUTO_START_BUDGET_MS))
+    }
+
     /// The automatic start's clock frozen at `elapsed_ms`: the injected time
     /// source the budget tests use, so "over the line" and "inside the line" are
     /// values a test states rather than something it waits for.
@@ -204,6 +215,20 @@ fn connect(
     port: u16,
     clock: &mut Clock,
 ) -> Result<String, CliError> {
+    connect_with(project, port, clock, bridge::capture_url)
+}
+
+/// [`connect`] with the URL builder handed in — the same seam
+/// [`bridge::dial_scanning`] and [`bridge::retry_with`] have, for the same
+/// reason: production dials `ws://` on loopback, which the mock host refuses
+/// (it only accepts `wss://`), so a test that has to prove "the re-arm really
+/// reconnected" needs its own scheme. Nothing else about the chain changes.
+fn connect_with(
+    project: &openidea_plugin::Project,
+    port: u16,
+    clock: &mut Clock,
+    url_of: impl Fn(u16) -> String,
+) -> Result<String, CliError> {
     let mut out = String::new();
 
     // Lane W17: `log.enhancedCapture` is a real switch now. Off means "do not
@@ -256,7 +281,7 @@ fn connect(
     // to the two points where a cost begins: the probe of a *new* candidate and
     // the dial. Losing one round is what the panel's 2 s tick absorbs;
     // overrunning the host's 500 ms kill line is what costs the plugin.
-    let scan = bridge::dial_scanning(project, port, port, bridge::capture_url, || {
+    let scan = bridge::dial_scanning(project, port, port, url_of, || {
         clock.spent_budget().is_some()
     });
     clock.mark("dial");
@@ -463,6 +488,18 @@ struct AutoStart {
     /// automatically until they ask for capture again. A stop that only settled
     /// one root lost to the other window on the very next event.
     stopped_by_user: bool,
+    /// The user **wants** capture running: a click, a keybinding, the empty
+    /// state's 「启用增强捕获」, or a `log.autoCaptureOnStart` start that actually
+    /// ran. This is the standing intent, not the session state — which is the
+    /// whole point (lane capture-rearm): a session can die without the intent
+    /// dying with it, and the intent is the only thing that can tell
+    /// "the panel's view connection was rebuilt, put capture back" apart from
+    /// "the user turned capture off".
+    ///
+    /// Deliberately a flag of its own rather than `!stopped_by_user`:
+    /// `stopped_by_user` starts out `false` for a process where capture was
+    /// never started, so the negation would read "wanted" on a fresh session.
+    desired_running: bool,
     /// The "no project is open" reason was written for this episode: one line
     /// per episode, not one per command or per event batch.
     no_project_reported: bool,
@@ -536,6 +573,12 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
         LogLevel::Warn,
         &format!("-- capture-start (auto): starting for {key}"),
     );
+    // A start that got past the Stop gate is the user's standing intent: the
+    // switch says "listen when the project starts", so a later view rebuild has
+    // something to restore (lane capture-rearm). Set here and not earlier: the
+    // `stopped_by_user` return above must not be overridden by a hook that only
+    // ran because the user opened a file.
+    auto_start_slot().desired_running = true;
     // The activation context serves no window (`auto_project` says so), and
     // `host::schedule` delivers a beat to the window of the call that armed it.
     // A beat armed here would be accepted by the host and then never delivered —
@@ -576,6 +619,12 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
 pub fn note_user_stop() {
     let mut state = auto_start_slot();
     state.stopped_by_user = true;
+    // The explicit stop is the one thing that clears the standing intent, and it
+    // is why a rebuilt view connection must not put capture back: "I turned it
+    // off" outlives a webview reload (lane capture-rearm). `capture-stop` calls
+    // this before it touches the session, so a stop that finds nothing open
+    // still counts as the decision.
+    state.desired_running = false;
     state.no_project_reported = false;
 }
 
@@ -584,7 +633,19 @@ pub fn note_user_stop() {
 pub fn note_user_start() {
     let mut state = auto_start_slot();
     state.stopped_by_user = false;
+    state.desired_running = true;
     state.no_project_reported = false;
+}
+
+/// Whether the user still wants capture running (lane capture-rearm).
+///
+/// `true` after a click / keybinding / the empty state's entry, and after an
+/// automatic start that got past the Stop gate; `false` from a fresh process and
+/// after an explicit stop. The session's own state is **not** part of this
+/// answer — that is the point: a socket can die while the intent survives, and
+/// the rebuilt view connection is what turns the intent back into a session.
+pub fn desired_running() -> bool {
+    auto_start_slot().desired_running
 }
 
 /// Clears the process-wide hook state. Tests share [`AUTO_START`] and run in
@@ -596,6 +657,7 @@ pub fn reset_auto_start_state() {
     let mut state = auto_start_slot();
     state.settled.clear();
     state.stopped_by_user = false;
+    state.desired_running = false;
     state.no_project_reported = false;
 }
 
@@ -757,6 +819,127 @@ pub fn retry(ctx: &Invocation) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A rebuilt view connection: put capture back (lane capture-rearm)
+// ---------------------------------------------------------------------------
+//
+// The panel is a `plugin view`, so the host hands it a webview. Replacing that
+// webview (a CDP reload, an IDE view refresh) takes every WebSocket the plugin
+// had open on it down with it — the capture socket included. The host answers
+// `unknown WebSocket connection` for both kinds of connection, and the capture
+// half is the one that reaches the log as
+// `capture: capture.ws.host_error …` ([`bridge::on_websocket_ready`]); a refused
+// *view* push is a different line (`view.push.degraded`, lane P22).
+//
+// Nothing puts capture back on its own. The retry ladder only runs while a
+// *waiting* start exists (`crate::capture::retry`), and a session that had
+// connected has none; the panel cannot ask either, because its 500 ms drain tick
+// only starts after the state frame that says `agent_connected` — the very frame
+// it just lost. So the only surviving signal is the page's own handshake:
+// `ready`, posted once per page load (`web/log-panel.html`) and arriving **over
+// the new connection**, which is what makes receiving it a proof that the view is
+// live again rather than a hope.
+//
+// Acting on `ready` is what has to be careful, not noticing it: the same message
+// arrives on a plain first load, on a tool window being shown again, and after
+// the user pressed Stop. Hence the ordered gates below, the first of which is the
+// one the whole lane turns on — an explicit stop is a decision about the session,
+// so a rebuilt connection must never quietly undo it.
+
+/// The page's handshake arrived, so its connection is new (lane capture-rearm).
+///
+/// Called from the panel's `ready` / `page` arm **before** the state push, so the
+/// frame the page repaints from already carries the re-armed session.
+///
+/// Quiet on purpose in every branch but the dial: a `ready` arrives on every
+/// panel load, and one WARN line per load about a decision that was never in
+/// question ("nobody asked for capture") is noise. The skip lines exist for the
+/// case a reader has to explain — "capture was wanted, and it still did not come
+/// back" — and they name the gate that stopped it.
+pub fn rearm_after_view_rebuild(ctx: &Invocation) {
+    rearm_with(ctx, bridge::capture_url);
+}
+
+/// [`rearm_after_view_rebuild`] with the URL builder handed in (the same seam
+/// [`connect_with`] has, and for the same reason: the mock host refuses `ws://`).
+fn rearm_with(ctx: &Invocation, url_of: impl Fn(u16) -> String) {
+    // Gate 1 — the user's standing intent. `false` is the default of a fresh
+    // process and the state an explicit Stop leaves behind; both mean "there is
+    // nothing to restore", and the second one is the semantics this lane must not
+    // break. Silent: this is the ordinary case.
+    if !desired_running() {
+        return;
+    }
+    // Gate 2 — the ladder already owns the dial. It re-dials on its own beats, so
+    // a second chain here would fight it for the one process-wide session.
+    if bridge::waiting().is_some() {
+        rearm_note("skipped: the retry ladder is already dialling");
+        return;
+    }
+    // Gate 3 — the channel is switched off. `connect` would refuse to dial and
+    // rewrite the Output tab with the reason on every panel load; say it once, in
+    // the host log, and leave the tab alone.
+    if !bridge::enhanced_enabled() {
+        rearm_note(&format!("skipped: `{}` is off", bridge::ENHANCED_SETTING));
+        return;
+    }
+    // Gate 4 — a recorded denial. No amount of re-dialling changes the grant
+    // ledger, and the panel already carries the 「去授权」 entry that does.
+    if let Some(capability) = bridge::denial() {
+        rearm_note(&format!("skipped: the dial is denied ({capability})"));
+        return;
+    }
+    // Gate 5 — the socket still answers. `Stats::connected` cannot answer this:
+    // it only turns false once a drain has failed, so a reloaded webview leaves a
+    // stale `true` behind. One drain turns it into an answer, and a live session
+    // needs nothing but the state push the caller is about to make anyway.
+    if bridge::verify_session() {
+        rearm_note("skipped: the capture socket still answers (only the view broke)");
+        return;
+    }
+    // Gate 6 — capture was on, the user never stopped it, and the socket is gone:
+    // dial it again, exactly the way the click does.
+    let mut clock = Clock::rearm();
+    let project = match common::project(ctx) {
+        Ok(project) => project,
+        Err(error) => {
+            rearm_note(&format!("cannot re-dial: {} [{}]", error.detail, error.key));
+            return;
+        }
+    };
+    let port = match resolve_port(None) {
+        Ok(port) => port,
+        Err(error) => {
+            rearm_note(&format!("cannot re-dial: {} [{}]", error.detail, error.key));
+            return;
+        }
+    };
+    clock.mark("settings");
+    rearm_note(&format!(
+        "the panel's view connection was rebuilt and the capture socket is gone; re-dialling port {port}"
+    ));
+    let text = match connect_with(&project, port, &mut clock, url_of) {
+        Ok(text) => text,
+        Err(error) => format!(
+            "-- capture-start (rearm): {} [{}]\n",
+            error.detail, error.key
+        ),
+    };
+    // Appended, never `common::emit`: that clears the Output tab first, and an
+    // automatic recovery must not wipe the block the user is reading.
+    let _ = host::output_append(common::CHANNEL, &common::capped(&text));
+}
+
+/// One greppable line for the re-arm's decisions.
+///
+/// No message key: nothing here is user-facing (the Output tab carries the
+/// dial's own localized lines), and a `capture.*`-shaped literal would read as a
+/// key to `i18n`'s scanner. The `(rearm)` marker is what tells the three chains
+/// apart in a host log — `capture.start`, `capture.start (auto)`, this one.
+fn rearm_note(body: &str) {
+    host::log(LogLevel::Warn, &format!("-- capture-start (rearm): {body}"));
 }
 
 #[cfg(test)]
@@ -1226,5 +1409,233 @@ mod tests {
             text.contains("Log to SQL"),
             "the permission-free fallback is named: {text}"
         );
+    }
+
+    // -- lane capture-rearm: a rebuilt view connection puts capture back ------
+    //
+    // The defect: reloading the panel's webview takes the capture socket down
+    // with it, nothing re-dials (the retry ladder only runs for a *waiting*
+    // start), and the panel comes back on 「增强捕获：未开启」 until the user
+    // clicks the button again. `ready` — the page's own handshake, posted once
+    // per load over the new connection — is the only surviving signal, and these
+    // cases pin what acting on it must and must not do.
+
+    /// The mock host only accepts `wss://`; production dials `ws://` on loopback.
+    /// The re-arm therefore takes its URL builder as a parameter, the same seam
+    /// [`connect_with`] and `bridge::retry_with` have.
+    fn rearm_url(port: u16) -> String {
+        format!("wss://127.0.0.1:{port}{}", bridge::WS_PATH)
+    }
+
+    fn project_of(host: &MockHost) -> openidea_plugin::Project {
+        host.invocation().project().expect("the mock project")
+    }
+
+    fn rearm_lines(host: &MockHost) -> Vec<String> {
+        host.logs()
+            .into_iter()
+            .map(|(_, line)| line)
+            .filter(|line| line.contains("capture-start (rearm)"))
+            .collect()
+    }
+
+    /// The defect itself. A session is live, the webview reloads (the mock
+    /// forgets the socket, which is what the host does with every connection the
+    /// replaced webview owned), and the re-arm has to dial again — not merely
+    /// record a wait, so the assertion is a *new socket id* and a live session.
+    #[test]
+    fn a_view_rebuild_re_dials_a_capture_socket_the_host_forgot() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+        port_answers(&host);
+        let project = project_of(&host);
+
+        note_user_start();
+        let first = bridge::connect(&project, &rearm_url(17890)).expect("a live session");
+        assert!(
+            bridge::Stats::current().connected,
+            "the baseline is a live socket"
+        );
+
+        host.close_websocket(first)
+            .expect("the mock knows the socket");
+        rearm_with(&host.invocation(), rearm_url);
+
+        let stats = bridge::Stats::current();
+        assert!(stats.connected, "the re-arm did not reconnect: {stats:?}");
+        assert_ne!(
+            stats.socket_id,
+            Some(first),
+            "the same socket answered: nothing was re-dialled"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "a re-dial that worked left a wait behind"
+        );
+        assert_eq!(
+            rearm_lines(&host).len(),
+            1,
+            "one line per re-arm: {:?}",
+            rearm_lines(&host)
+        );
+        assert!(
+            rearm_lines(&host)[0].contains("re-dialling port 17890"),
+            "the line has to name what it did: {:?}",
+            rearm_lines(&host)
+        );
+        // The Output tab carries the chain's own localized line, appended rather
+        // than replacing whatever the user was reading.
+        assert!(
+            host.output()[common::CHANNEL].contains(bridge::KEY_CONNECTED),
+            "the re-dial's own line is missing: {:?}",
+            host.output()
+        );
+    }
+
+    /// The semantics this lane must not break: an explicit stop outlives a
+    /// rebuilt view connection. `capture-stop` clears the intent before it
+    /// touches the session, so even a stop that finds the socket already gone
+    /// counts as the decision.
+    #[test]
+    fn an_explicit_stop_keeps_capture_stopped_across_a_view_rebuild() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+        port_answers(&host);
+        let project = project_of(&host);
+
+        note_user_start();
+        let first = bridge::connect(&project, &rearm_url(17890)).expect("a live session");
+        crate::commands::capture_stop::run(&host.invocation(), None).expect("the stop runs");
+        assert!(!desired_running(), "the stop left the intent behind");
+        // The webview reloads after the stop: the socket is forgotten too.
+        let _ = host.close_websocket(first);
+
+        rearm_with(&host.invocation(), rearm_url);
+
+        assert!(
+            !bridge::Stats::current().connected,
+            "capture came back after an explicit stop"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "the stop was turned into a retry ladder"
+        );
+        assert!(
+            rearm_lines(&host).is_empty(),
+            "an explicit stop must not even reach the re-arm: {:?}",
+            rearm_lines(&host)
+        );
+    }
+
+    /// Only the view connection broke: the capture socket still answers, so the
+    /// recovery is the state push the `ready` arm makes anyway. Spending a probe
+    /// and a dial here would replace a healthy session for nothing.
+    #[test]
+    fn a_live_capture_socket_is_not_dialled_again() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+        port_answers(&host);
+        let project = project_of(&host);
+
+        note_user_start();
+        let first = bridge::connect(&project, &rearm_url(17890)).expect("a live session");
+        rearm_with(&host.invocation(), rearm_url);
+
+        assert_eq!(
+            bridge::Stats::current().socket_id,
+            Some(first),
+            "the re-arm replaced a healthy session"
+        );
+        assert_eq!(
+            host.websockets().len(),
+            1,
+            "a second WebSocket was opened for nothing"
+        );
+        assert!(
+            rearm_lines(&host)
+                .iter()
+                .any(|line| line.contains("still answers")),
+            "the skip has to say why: {:?}",
+            rearm_lines(&host)
+        );
+    }
+
+    /// Nobody ever asked for capture: a panel load must not start it. This is the
+    /// other half of the intent flag — its default is `false`, and no session
+    /// state can turn it on.
+    #[test]
+    fn a_view_rebuild_without_a_start_never_dials() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+        port_answers(&host);
+
+        assert!(!desired_running(), "a fresh process wants nothing");
+        rearm_with(&host.invocation(), rearm_url);
+
+        assert!(!bridge::Stats::current().connected);
+        assert!(bridge::waiting().is_none());
+        assert!(
+            host.websockets().is_empty(),
+            "a socket was opened without an intent: {:?}",
+            host.websockets()
+        );
+        assert!(
+            rearm_lines(&host).is_empty(),
+            "nothing to restore, nothing to say: {:?}",
+            rearm_lines(&host)
+        );
+    }
+
+    /// A refused start is already being retried by the ladder. A second chain
+    /// here would dial on top of it for the same one process-wide session.
+    #[test]
+    fn the_retry_ladder_owns_the_dial_while_a_start_waits() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+
+        run(&host.invocation(), Some("17890")).expect("the click waits");
+        let before = bridge::waiting().expect("a refused click waits");
+        assert_eq!(before.attempts, 1);
+
+        rearm_with(&host.invocation(), rearm_url);
+
+        let after = bridge::waiting().expect("the wait survives the panel load");
+        assert_eq!(after.attempts, 1, "the re-arm dialled on top of the ladder");
+        assert!(
+            rearm_lines(&host)
+                .iter()
+                .any(|line| line.contains("retry ladder is already dialling")),
+            "{:?}",
+            rearm_lines(&host)
+        );
+    }
+
+    /// The intent flag is written by the two commands and nothing else: a fresh
+    /// process wants nothing, a start wants capture, a stop does not, and an
+    /// automatic start that got past the Stop gate wants it again.
+    #[test]
+    fn the_intent_flag_tracks_the_two_capture_commands() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        crate::capture::retry::reset_for_tests();
+
+        assert!(!desired_running(), "a fresh process wants nothing");
+        run(&host.invocation(), Some("17890")).expect("the click waits");
+        assert!(desired_running(), "a click did not record the intent");
+        crate::commands::capture_stop::run(&host.invocation(), None).expect("the stop runs");
+        assert!(!desired_running(), "the stop did not clear the intent");
+
+        // The switch is the other way to want capture — but only once the hook is
+        // past the Stop gate, so the stop has to be forgotten first.
+        reset_auto_start_for_tests();
+        assert!(!desired_running(), "the reset did not clear the intent");
+        host.set_setting(AUTO_SETTING, "true");
+        assert!(bootstrap(), "the switch is on and a project is open");
+        assert!(desired_running(), "an automatic start is an intent too");
     }
 }

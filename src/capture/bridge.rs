@@ -1183,6 +1183,37 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
     Ok(report)
 }
 
+/// Whether the open session really still answers, asked of the socket itself.
+///
+/// [`Stats::connected`] is a **stale bit**: it is `!consumer.is_closed()`, and
+/// `closed` only becomes true once a drain has failed. A panel whose webview was
+/// reloaded therefore leaves a session that reads "connected" while the host has
+/// already forgotten the socket — and `connect_at` would refuse the re-dial with
+/// `AlreadyConnected` on that stale bit. This is the one drain that turns the
+/// stale bit into an answer:
+///
+/// - a live socket answers `Ok` (and any frames the panel missed are appended to
+///   it on the way, which is the same work a `capture-poll` does);
+/// - a socket the host forgot answers `Err`, which marks the consumer closed
+///   (see `WsConsumer::poll`) and so lets the next dial through;
+/// - no session at all is `false`.
+///
+/// Lane capture-rearm: this is the "is there anything to re-arm?" half of the
+/// view-rebuild recovery. It is a *probe*, not a state change — it never records
+/// a wait, never pushes and never dials.
+pub fn verify_session() -> bool {
+    if slot().is_none() {
+        return false;
+    }
+    match poll(log_panel::now_ms()) {
+        Ok(report) => !report.closed,
+        // `NotConnected` cannot happen (the slot was just read as occupied) and
+        // the host's own error is the reload case: either way there is nothing
+        // to keep.
+        Err(_) => false,
+    }
+}
+
 /// The agent's newest self-report, if a heartbeat has arrived.
 ///
 /// `None` means no heartbeat yet: the socket may be up while the agent has not

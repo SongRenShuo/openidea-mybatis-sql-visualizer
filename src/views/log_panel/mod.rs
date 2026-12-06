@@ -994,8 +994,18 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // The packaged page asks for the state once its script is ready.
         // Lane L1: it is also the point where a retry beat that died with its
         // window is re-armed (see `capture::retry::ensure_armed`).
+        //
+        // Lane capture-rearm: `ready` is *also* the plugin's only proof that the
+        // view connection was rebuilt, because the host has no callback for it
+        // (`EventKind` and `ViewEvent` in API 1.21 carry no view-lifecycle
+        // variant) and a reload takes the capture socket down with the webview.
+        // The page posts this once per load over the new connection, so receiving
+        // it means the connection works; the re-arm then decides from the user's
+        // standing intent whether capture comes back. It runs **before** the push
+        // so the frame the page repaints from already carries the new session.
         "ready" | "page" => {
             crate::capture::retry::ensure_armed();
+            crate::commands::capture_start::rearm_after_view_rebuild(ctx);
             let _ = push_state();
             // The page only runs when the tool window is on screen, so this is
             // also "the user is looking at the panel": clear the unseen-SQL badge
@@ -1434,6 +1444,51 @@ mod tests {
         let raw = state.to_string();
         assert!(!raw.contains("<div"), "no html markup in state");
         assert!(!raw.contains("<tr"), "no html markup in state");
+    }
+
+    /// Lane capture-rearm, the wiring half: the page's `ready` is the only proof
+    /// the plugin gets that its view connection was rebuilt, so the recovery has
+    /// to hang off that arm. The decision itself (`desired_running` + the five
+    /// gates) has its own cases in `commands::capture_start`; a correct decision
+    /// that nothing calls recovers nothing, which is what this pins.
+    #[test]
+    fn the_panel_handshake_re_arms_capture_after_a_view_rebuild() {
+        let (host, _guard) = test_host();
+        crate::commands::capture_start::note_user_start();
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the baseline: the user asked for capture"
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let lines: Vec<String> = host.logs().into_iter().map(|(_, line)| line).collect();
+        // "re-dialling", not merely the marker: a *skip* note carries the marker
+        // too, and a skip is exactly the failure this test is here to catch.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("capture-start (rearm)") && line.contains("re-dialling")),
+            "the `ready` arm never reached the re-arm's dial: {lines:?}"
+        );
+    }
+
+    /// The same arm, after the user stopped: the handshake arrives on every panel
+    /// load, so the wiring must not be the thing that undoes a stop either.
+    #[test]
+    fn the_panel_handshake_after_a_stop_leaves_capture_alone() {
+        let (host, _guard) = test_host();
+        crate::commands::capture_start::note_user_stop();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let lines: Vec<String> = host.logs().into_iter().map(|(_, line)| line).collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("capture-start (rearm)")),
+            "a stopped capture was re-armed by a panel load: {lines:?}"
+        );
+        assert!(
+            !crate::commands::capture_start::desired_running(),
+            "the handshake turned the intent back on"
+        );
     }
 
     #[test]
