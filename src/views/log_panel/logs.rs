@@ -1537,9 +1537,11 @@ mod tests {
         // tick under test only cares that a wait exists — one port, no window
         // walked (lane capture-port-range widened the signature, not the state).
         crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
             17890,
             17890,
             Vec::new(),
+            false,
             false,
             &crate::capture::bridge::BridgeError::NotConnected,
         );
@@ -1585,13 +1587,14 @@ mod tests {
         // The other reading, pinned: something else answering on a port of the
         // window is the only case that may claim the range is taken.
         let _ = crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
             17890,
             17890,
             Vec::new(),
             true,
+            true,
             &crate::capture::bridge::BridgeError::NotConnected,
-        )
-        .with_all_taken(true);
+        );
         crate::views::log_panel::push_state().unwrap();
         let state = state_of(&host);
         assert_eq!(
@@ -1641,7 +1644,7 @@ mod tests {
             state["status"]["capture_port_first"], 17891,
             "a direct dial is its own window: {state}"
         );
-        let _ = crate::capture::bridge::disconnect();
+        let _ = crate::capture::bridge::disconnect(&crate::capture::bridge::WaitKey::NONE);
     }
 
     /// The page ticks a drain every 500 ms while capture is on. With nothing

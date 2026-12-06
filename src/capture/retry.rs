@@ -10,12 +10,21 @@
 //! cannot call — a page-side ladder would need an op per beat *plus* a new
 //! host→page message for "the beat fired", and would still keep its tier in
 //! per-webview JS. That per-webview tier is exactly what the two-window bug was:
-//! the wait itself is **one** process-wide value ([`bridge::waiting`] reads a
-//! single `static`), while every open window ran its own copy of the tier, so a
-//! push caused by window A's beat reset window B's ladder — measured on the real
-//! machine, the status bar flipped between 2 s and 4 s twenty-one times in 40 s
-//! and never reached 8 or 10. Keeping the tier next to the wait it paces makes
-//! the ladder a single fact with a single owner.
+//! every open window ran its own copy of the tier, so a push caused by window A's
+//! beat reset window B's ladder — measured on the real machine, the status bar
+//! flipped between 2 s and 4 s twenty-one times in 40 s and never reached 8 or 10.
+//! Keeping the tier next to the wait it paces makes the ladder a single fact with
+//! a single owner.
+//!
+//! The **wait** itself is per project now ([`bridge::WaitKey`]: one entry per
+//! project root), so two windows no longer overwrite each other's attempts or
+//! cancel each other's record. The **tier** is still one value for the process:
+//! one `TIMER_ID`, one [`LADDER`]. Two projects waiting at once therefore share
+//! the tier — project B's first round sends it back to 2 s — and the ladder only
+//! stops when the whole table is empty ([`bridge::clear_waiting`] cancels the beat
+//! only then). Making the tier per project needs one timer id per project; that is
+//! a change to the capture session's lifecycle, not to the waiting state, so it is
+//! deliberately left to its own lane.
 //!
 //! Two more things fall out of the move:
 //!
@@ -38,8 +47,8 @@ use openidea_plugin::{Error, Invocation, LogLevel, host};
 use crate::commands::capture_start::KEY_RETRY_FAILED;
 use crate::i18n::t;
 
-/// The timer id. One per plugin, because the wait it paces is one per plugin:
-/// `bridge::waiting()` is a single process-wide slot, not a per-window one.
+/// The timer id. One per plugin: the waiting *state* is per project
+/// (`bridge::WaitKey`), but the tier that paces it is one value, so one id.
 ///
 /// `host::schedule` delivers `Event::Timer(id)` to the window of the call that
 /// set it, so the beat comes back to whichever window armed it — and since
@@ -229,7 +238,8 @@ pub fn note_wait_ended() {
 ///   panel's first `ready` (its script starting in a window), arms that beat.
 /// - **A beat that died.** `host::schedule` delivers the beat to the window of
 ///   the call that set it, and the host drops a window's timers when that window
-///   closes. The wait is process-wide, so a wait started in window A survives
+///   closes. A wait outlives its window (it is filed under the project root), so
+///   a wait started in window A survives
 ///   A's close — with its beat gone. `armed` is still set, so the "nothing
 ///   pending" arm above would not fire; the stale check does: more than one tier
 ///   past `armed_at_ms` with no [`on_timer`] is a beat the host never delivered,
@@ -251,7 +261,11 @@ pub fn ensure_armed() {
         };
         (delay, due)
     };
-    if due && crate::capture::bridge::waiting().is_some() {
+    // `any_waiting`, not one project's entry: the beat is a single process-wide
+    // timer (`TIMER_ID`), so "is there anything left to pace" is a whole-table
+    // question. Per-project pacing would need one timer id per project and is
+    // out of this lane's scope (see the plan's §七).
+    if due && crate::capture::bridge::any_waiting() {
         arm(delay);
     }
 }
@@ -268,7 +282,7 @@ pub fn on_timer(ctx: &Invocation, id: &str) -> Result<bool, Error> {
     if id != TIMER_ID {
         return Ok(false);
     }
-    if crate::capture::bridge::waiting().is_none() {
+    if !crate::capture::bridge::any_waiting() {
         // The wait ended while the beat was pending (a stop whose cancel did not
         // reach us, or a successful dial): forget the tier so the next wait
         // starts at 2 s instead of resuming on 8 s.
@@ -318,7 +332,7 @@ pub fn on_timer(ctx: &Invocation, id: &str) -> Result<bool, Error> {
         }
         (
             delay_for(ladder.step),
-            crate::capture::bridge::waiting().is_some(),
+            crate::capture::bridge::any_waiting(),
         )
     };
     if still_waiting {
@@ -383,9 +397,11 @@ mod tests {
     /// test too (a ladder that nothing arms never ticks).
     fn wait(host: &MockHost) {
         crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
             17890,
             17890,
             Vec::new(),
+            false,
             false,
             &BridgeError::NotConnected,
         );
@@ -454,7 +470,9 @@ mod tests {
         let (host, _guard) = host();
         wait(&host);
         assert!(host.timers().contains_key(TIMER_ID), "a beat is pending");
-        crate::capture::bridge::clear_waiting();
+        crate::capture::bridge::clear_waiting(&crate::capture::bridge::WaitKey::of_ctx(
+            &host.invocation(),
+        ));
         assert!(
             host.timers().is_empty(),
             "the stop left a beat armed: {:?}",
@@ -476,9 +494,11 @@ mod tests {
         let (host, _guard) = host();
         let deferred = defer_arm();
         crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
             17890,
             17890,
             Vec::new(),
+            false,
             false,
             &BridgeError::NotConnected,
         );
@@ -611,7 +631,9 @@ mod tests {
         let _ = host.fire_timer(TIMER_ID).expect("armed");
         // Drop the wait without the cancel reaching the ladder, as a lost stop
         // or a successful dial from another path would.
-        crate::capture::bridge::clear_waiting();
+        crate::capture::bridge::clear_waiting(&crate::capture::bridge::WaitKey::of_ctx(
+            &host.invocation(),
+        ));
         reset_for_tests();
         ladder_slot().step = 3;
         on_timer(&host.invocation(), TIMER_ID).expect("a stale beat is not an error");
@@ -674,8 +696,13 @@ mod tests {
             host.timers()
         );
         // The stop, then a fresh click's first frame.
-        crate::capture::bridge::clear_waiting();
-        crate::capture::bridge::mark_connecting(17890);
+        crate::capture::bridge::clear_waiting(&crate::capture::bridge::WaitKey::of_ctx(
+            &host.invocation(),
+        ));
+        crate::capture::bridge::mark_connecting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
+            17890,
+        );
         note_wait_began(0);
         assert_eq!(
             host.timers().get(TIMER_ID),

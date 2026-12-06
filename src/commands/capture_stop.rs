@@ -18,7 +18,7 @@ pub const KEY_STOP_NOT_CONNECTED: &str = "capture.stop.not_connected";
 pub const KEY_STOP_WAITING: &str = "capture.stop.waiting";
 
 /// Dispatch entry.
-pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+pub fn run(ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
     let started = crate::views::log_panel::now_ms();
     // `disconnect` clears the waiting state itself, so ask before calling it:
     // "nothing was open" and "you cancelled a start that was waiting for the
@@ -28,8 +28,12 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // appeared to keep running and the Stop button (and its shortcut) did
     // nothing.
     crate::commands::capture_start::note_user_stop();
-    let was_waiting = bridge::waiting().is_some();
-    let outcome = bridge::disconnect();
+    // This window's project's wait, and only that one (lane waiting-per-project):
+    // with two projects open, stopping here must not forget the other window's
+    // pending start — that is half of what the single slot got wrong.
+    let key = bridge::WaitKey::of_ctx(ctx);
+    let was_waiting = bridge::waiting_in(&key).is_some();
+    let outcome = bridge::disconnect(&key);
     // The button's own frame, before anything else can spend a host round-trip
     // (lane capture-button): the page repaints only on a push, and the Output
     // write below is one more host call between the click and the label. A stop

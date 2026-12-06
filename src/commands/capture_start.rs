@@ -230,8 +230,13 @@ fn connect(
     // budget (the probe up to `PROBE_TIMEOUT_MS`, a refused dial up to 4.75 s),
     // and until this push the button sits on "Connecting…" for that whole time.
     // The frame carries no reason yet; the probe's answer overwrites it.
-    if bridge::waiting().is_none() {
-        bridge::mark_connecting(port);
+    //
+    // The wait belongs to **this** project (lane waiting-per-project): the key is
+    // the project root, so a start in one window cannot paint over the other
+    // window's pending start.
+    let key = bridge::WaitKey::of_project(project);
+    if bridge::waiting_in(&key).is_none() {
+        bridge::mark_connecting(&key, port);
         common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     }
     clock.mark("first-frame");
@@ -266,7 +271,7 @@ fn connect(
             socket,
             tried,
         } => {
-            bridge::clear_waiting();
+            bridge::clear_waiting(&key);
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] (socket {socket}, websocket-ready: {subscription})",
@@ -302,7 +307,7 @@ fn connect(
             Ok(out)
         }
         bridge::Scan::AlreadyConnected => {
-            bridge::clear_waiting();
+            bridge::clear_waiting(&key);
             let stats = bridge::Stats::current();
             let _ = writeln!(
                 out,
@@ -317,7 +322,7 @@ fn connect(
             // is missing, here is the way to it, and the log channel still works.
             // Waiting cannot fix it — the grant ledger does not change while the
             // panel ticks.
-            bridge::clear_waiting();
+            bridge::clear_waiting(&key);
             let text = denied_text(&capability);
             let _ = writeln!(
                 out,
@@ -342,7 +347,7 @@ fn connect(
                 elapsed_ms: clock.elapsed_ms(),
                 budget_ms,
             };
-            let waiting = bridge::mark_waiting(port, next, tried, false, &error);
+            let waiting = bridge::mark_waiting(&key, port, next, tried, false, false, &error);
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] ({})",
@@ -367,8 +372,8 @@ fn connect(
             // `answered` separates the two readings of "walked": a window where
             // something else holds every port is taken, a window where nothing
             // answered at all is simply waiting for the application.
-            let waiting = bridge::mark_waiting(port, port, tried, true, &last)
-                .with_all_taken(!answered.is_empty());
+            let waiting =
+                bridge::mark_waiting(&key, port, port, tried, true, !answered.is_empty(), &last);
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] ({})",
@@ -710,11 +715,16 @@ fn tried_text(tried: &[u16]) -> String {
 /// "connected" line once, and a refusal retrying cannot fix (an invalid port)
 /// clears the wait so the loop stops and the real reason is shown.
 pub fn retry(ctx: &Invocation) -> Result<(), Error> {
-    if bridge::waiting().is_none() {
-        return Ok(());
-    }
+    // The project comes **first**: the wait this tick is allowed to dial is that
+    // project's wait (lane waiting-per-project), and a context that names no
+    // project is the one failure this function reports (the beat's WARN + Output
+    // line). Asking "is anything waiting" first would answer for some other
+    // project and then dial one nobody asked about.
     let project = common::project(ctx)
         .map_err(|error| Error::Failed(format!("{}: {}", error.key, error.detail)))?;
+    if bridge::waiting_for(&project).is_none() {
+        return Ok(());
+    }
     match bridge::retry(&project) {
         Ok(None) => {
             let stats = bridge::Stats::current();
@@ -920,7 +930,7 @@ mod tests {
         let _guard = crate::capture::bridge::test_guard();
         run(&host.invocation(), Some("17890")).unwrap();
         assert!(bridge::waiting().is_some());
-        let _ = bridge::disconnect();
+        let _ = bridge::disconnect(&bridge::WaitKey::of_ctx(&host.invocation()));
         assert!(
             bridge::waiting().is_none(),
             "capture-stop stops the retry loop"
@@ -1177,7 +1187,20 @@ mod tests {
             bootstrap_with(&mut clock),
             "the windowless chance runs the chain"
         );
-        assert!(bridge::waiting().is_some(), "a refused start waits");
+        // Filed under the project the fallback found, not under the sentinel: a
+        // windowless call writes for the project it resolved. The *read* side
+        // stays windowless here too, so it sees nothing — that is the sentinel
+        // rule (a windowless read must not borrow another project's wait), and
+        // the window that owns `/project` reads it back below.
+        let key = bridge::WaitKey::of_root("/project");
+        assert!(
+            bridge::waiting_in(&key).is_some(),
+            "a refused start waits, filed under the project it started for"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "a windowless read borrowed a project's wait"
+        );
 
         assert!(
             !host.timers().contains_key(crate::capture::retry::TIMER_ID),

@@ -79,6 +79,12 @@ impl Plugin for Main {
             ));
         }
         crate::indexer::tree::ensure_subscription_at_activate(ctx);
+        // The waiting table is keyed by project root (lane waiting-per-project),
+        // so it has to learn when a project goes away. The host reports exactly
+        // that (`project-closed`, carrying the root), which is cheaper and more
+        // honest than guessing from read patterns; a refusal is one WARN and the
+        // table's own bound keeps it finite either way.
+        crate::capture::bridge::ensure_project_closed_subscription();
         crate::commands::capture_start::bootstrap();
         // `run.output` (API 1.21): the Run console is the one capture source the
         // user does not have to set up, so it is subscribed as early as the
@@ -184,6 +190,12 @@ impl Plugin for Main {
                 // a `Timer` id we did not set is left alone.
                 openidea_plugin::Event::Timer(id) => {
                     let _ = crate::capture::retry::on_timer(ctx, id);
+                }
+                // Lane waiting-per-project: a closed project's wait entry goes
+                // with it. The event carries the root, so the table does not have
+                // to keep an entry for a project the host has forgotten.
+                openidea_plugin::Event::ProjectClosed(root) => {
+                    crate::capture::bridge::on_project_closed(root);
                 }
                 _ => {}
             }
