@@ -44,7 +44,7 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -74,7 +74,19 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# code.semantics (API 1.21): asks the host's language server for document symbols,
+# definitions, references and hover text instead of walking the disk. It reads
+# nothing outside the project the IDE already has open; refusing it only keeps the
+# plugin on its own index.
+# run.output (API 1.21): reads stdout/stderr of the plugin's own run
+# configurations from the Run console. Trusted projects only; refusing it leaves
+# the log-file and Java-agent capture paths.
+# views.set-badge (API 1.21): shows the unread SQL count on the tool window
+# button. Refusing it only drops the badge number.
+# database.query (API 1.21): opens a table's data grid from the Database tool
+# window. It never sends a statement of its own; refusing it only disables that
+# menu item.
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "code.semantics", "run.output", "views.set-badge", "database.query"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -94,6 +106,10 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"code.semantics" = "Asks the IDE's own language server for document symbols, definitions, references and hover text, so jumps and renames use the semantic model it already built instead of re-reading files from disk. Refusing it keeps the plugin on its own index."
+"run.output" = "Reads the stdout and stderr of the run configurations this plugin started from the Run console, so captured SQL needs no logback configuration. Trusted projects only. Refusing it leaves the log-file and Java-agent paths."
+"views.set-badge" = "Shows how many captured statements you have not looked at yet as a number on the tool window button. Refusing it only drops the number."
+"database.query" = "Opens a table's data grid from the Database tool window. It never sends a statement of its own. Refusing it only disables that menu item."
 
 [[contributes.commands]]
 id = "render-xml"
