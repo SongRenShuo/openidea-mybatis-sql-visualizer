@@ -5,7 +5,7 @@
 //! SQL files, the preview SQL history or the parameter history. This port's
 //! runtime caches are the process-wide Java/XML method and statement indexes
 //! (the host refills them from the open documents) and the pending
-//! capture-start slot. The log panel's contents, its SQL history snapshots and
+//! capture-start waits. The log panel's contents, its SQL history snapshots and
 //! the suppression rules are user data and stay.
 
 use std::fmt::Write as _;
@@ -24,7 +24,11 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     // Snapshot before clearing, so the Output line says what was thrown away.
     let stats = indexer::index_stats();
     indexer::clear_indexes();
-    bridge::clear_waiting();
+    // Every project's pending start, not just this window's: this is the user's
+    // explicit "clear the runtime caches" action, and it says so in the output
+    // below. No automatic path is allowed to clear another project's wait
+    // (lane waiting-per-project) — this one is not automatic.
+    bridge::clear_all_waiting();
 
     let mut out = String::new();
     let _ = writeln!(
@@ -34,7 +38,7 @@ pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Erro
     );
     let _ = writeln!(
         out,
-        "-- cache-clear: cleared the pending capture-start slot"
+        "-- cache-clear: cleared every pending capture-start wait (all projects)"
     );
     let _ = writeln!(
         out,
@@ -68,7 +72,7 @@ mod tests {
         let text = &host.output()[common::CHANNEL];
         assert!(text.contains("java 1 files / 1 methods"), "{text}");
         assert!(text.contains("xml 1 files / 1 statements"), "{text}");
-        assert!(text.contains("capture-start slot"), "{text}");
+        assert!(text.contains("capture-start wait"), "{text}");
         assert!(text.contains("were not touched"), "{text}");
         assert_eq!(indexer::index_stats().java_methods, 0);
         assert_eq!(indexer::index_stats().xml_statements, 0);

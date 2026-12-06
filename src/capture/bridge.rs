@@ -540,6 +540,7 @@ struct Session {
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 static SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
 static PROJECT_SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
+static CLOSED_SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
 
 fn slot() -> MutexGuard<'static, Option<Session>> {
     let mutex = SESSION.get_or_init(|| Mutex::new(None));
@@ -557,6 +558,13 @@ fn subscribed() -> MutexGuard<'static, bool> {
 
 fn project_subscribed() -> MutexGuard<'static, bool> {
     let mutex = PROJECT_SUBSCRIBED.get_or_init(|| Mutex::new(false));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn closed_subscribed() -> MutexGuard<'static, bool> {
+    let mutex = CLOSED_SUBSCRIBED.get_or_init(|| Mutex::new(false));
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -762,25 +770,6 @@ pub struct Waiting {
 }
 
 impl Waiting {
-    /// Records whether the walked window was answered by something else (see
-    /// [`Waiting::all_taken`]); the caller knows it from
-    /// [`Scan::Exhausted::answered`], which is why it is set after the fact
-    /// rather than threaded through [`mark_waiting`]'s six call sites.
-    #[must_use]
-    pub fn with_all_taken(mut self, all_taken: bool) -> Self {
-        self.all_taken = all_taken;
-        let mut slot = waiting_slot();
-        // `match` rather than a nested `if`: clippy's `collapsible_if` wants the
-        // two conditions joined, and let-chains are edition-gated here.
-        match slot.as_mut() {
-            Some(current) if current.first == self.first && current.port == self.port => {
-                current.all_taken = all_taken;
-            }
-            _ => {}
-        }
-        self
-    }
-
     /// The `{from}`–`{to}` text the sentences fill in; a single port when the
     /// window was never walked (`first == last`).
     pub fn range_text(&self) -> String {
@@ -792,18 +781,225 @@ impl Waiting {
     }
 }
 
-static WAITING: OnceLock<Mutex<Option<Waiting>>> = OnceLock::new();
+// ---------------------------------------------------------------------------
+// Whose wait is it: one entry per project root
+// ---------------------------------------------------------------------------
+//
+// The wait used to be one process-wide `Option<Waiting>`, which is wrong the
+// moment two projects are open: the second project's first refused round
+// overwrote the first project's state (attempts and all), its stop cleared the
+// first project's record, and both panels read the same slot — so two windows
+// showed one project's port window and one project's attempt count. The table
+// below files each wait under its project root, so a wait belongs to the project
+// that started it.
 
-fn waiting_slot() -> MutexGuard<'static, Option<Waiting>> {
-    let mutex = WAITING.get_or_init(|| Mutex::new(None));
+/// The key a wait is filed under: the project root, normalised.
+///
+/// Two spellings of the same root have to land on the same key, or the isolation
+/// is only half real: `F:\a\b` written by one host call and `f:/a/b/` by the next
+/// would be two entries, each showing half of the same project's state. See
+/// [`normalize_root`] for the rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WaitKey(String);
+
+impl WaitKey {
+    /// No project context: a call that serves no window (activation) or one whose
+    /// root cannot be read (`project.read` refused).
+    ///
+    /// A real key with real behaviour — a wait filed under it is read back only
+    /// by a call that also has no project — rather than "the one entry that
+    /// happens to be there".
+    pub const NONE: WaitKey = WaitKey(String::new());
+
+    /// The key of a project root, normalised (see [`normalize_root`]).
+    pub fn of_root(root: &str) -> Self {
+        Self(normalize_root(root))
+    }
+
+    /// The key of `project`; [`WaitKey::NONE`] when its root cannot be read.
+    ///
+    /// The read side degrades the same way ([`WaitKey::here`]), so a refused
+    /// `project.read` makes both sides fall back to the sentinel *together*
+    /// instead of leaving writes in one entry and reads in another.
+    pub fn of_project(project: &Project) -> Self {
+        match project.root() {
+            Ok(root) => Self::of_root(&root),
+            Err(_) => Self::NONE,
+        }
+    }
+
+    /// The key of the project of the window `ctx` serves.
+    pub fn of_ctx(ctx: &Invocation) -> Self {
+        ctx.project()
+            .map_or(Self::NONE, |project| Self::of_project(&project))
+    }
+
+    /// The key of the project of the window **this call** serves (API 1.18:
+    /// `host::invoking_project`, which unlike `project_of` tells overlapping
+    /// projects apart).
+    ///
+    /// This is what the read side uses: the panel state push and the drain that
+    /// follows a `capture-poll` are both calls the host makes on behalf of one
+    /// window, so "the waiting state" means *that* window's project's waiting
+    /// state. A call that serves no window reads the sentinel — nothing waiting —
+    /// rather than another project's.
+    pub fn here() -> Self {
+        host::invoking_project().map_or(Self::NONE, |project| Self::of_project(&project))
+    }
+
+    /// The normalised root, for log lines and tests. Empty for [`WaitKey::NONE`].
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this is the no-project sentinel.
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Normalises a project root into a table key.
+///
+/// 1. surrounding whitespace is dropped;
+/// 2. `\` becomes `/` (one separator);
+/// 3. runs of `/` collapse to one — except a UNC root's leading `//`;
+/// 4. one trailing `/` is dropped, but a bare root stays `/` (the empty string
+///    is [`WaitKey::NONE`], and `/` must not collapse into it);
+/// 5. a **Windows-shaped** root is lowercased: the host is case-insensitive
+///    there, so `F:\a\b` and `f:/a/b/` are the same project and must be the same
+///    key.
+///
+/// Step 5 is decided by the *shape* of the path (a `\`, a drive letter, or a
+/// UNC prefix), not by `cfg!(windows)`: a Unix root is case-**sensitive**, so
+/// folding `/home/Me/repo` and `/home/me/repo` together would merge two real
+/// projects — worse than the bug being fixed. Deciding by shape also lets the
+/// Windows rules be tested on a Linux build.
+pub fn normalize_root(root: &str) -> String {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let windows = trimmed.contains('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+        || trimmed.starts_with("//");
+    let slashed: String = trimmed
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
+    // `//server/share` is the one place two leading slashes carry meaning.
+    let (prefix, rest) = match slashed.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => ("", slashed.as_str()),
+    };
+    let mut out = String::with_capacity(slashed.len());
+    out.push_str(prefix);
+    let mut previous_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        out.push(ch);
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if windows { out.to_lowercase() } else { out }
+}
+
+/// One project's wait, plus when it was last written (the eviction order).
+#[derive(Debug, Clone)]
+struct Slot {
+    waiting: Waiting,
+    touched_ms: u64,
+}
+
+/// At most this many projects' waits are kept.
+///
+/// A safety net, not the main cleanup: a project that closes is reported by the
+/// host ([`on_project_closed`]) and its entry goes then. This bound only matters
+/// for a host that never delivers that event — it keeps the table finite without
+/// needing an expiry rule a *live* wait could trip over.
+pub const MAX_WAITED_PROJECTS: usize = 16;
+
+#[derive(Default)]
+struct Waits {
+    by_key: std::collections::BTreeMap<WaitKey, Slot>,
+}
+
+static WAITS: OnceLock<Mutex<Waits>> = OnceLock::new();
+
+fn waits_slot() -> MutexGuard<'static, Waits> {
+    let mutex = WAITS.get_or_init(|| Mutex::new(Waits::default()));
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The pending capture start, if the last dial was refused.
+/// The pending capture start of **this call's** project (see [`WaitKey::here`]).
+///
+/// The read side: the panel state push and everything that drains into it ask
+/// this, so a window is shown its own project's wait and never another's.
 pub fn waiting() -> Option<Waiting> {
-    waiting_slot().clone()
+    waiting_in(&WaitKey::here())
+}
+
+/// The pending capture start of `key`.
+pub fn waiting_in(key: &WaitKey) -> Option<Waiting> {
+    waits_slot()
+        .by_key
+        .get(key)
+        .map(|slot| slot.waiting.clone())
+}
+
+/// The pending capture start of `project`.
+pub fn waiting_for(project: &Project) -> Option<Waiting> {
+    waiting_in(&WaitKey::of_project(project))
+}
+
+/// Whether **any** project is waiting for the target application.
+///
+/// Only the retry ladder asks this (`capture::retry`): the beat is one
+/// process-wide timer (`retry::TIMER_ID`), so "is there anything to pace" is a
+/// whole-table question. Nothing the panel displays reads it — a display read
+/// that took "any entry" is exactly the defect this table fixes.
+pub fn any_waiting() -> bool {
+    !waits_slot().by_key.is_empty()
+}
+
+/// Writes `waiting` under `key`, evicting the least recently touched project
+/// when the table is full (see [`MAX_WAITED_PROJECTS`]).
+fn store_waiting(key: &WaitKey, waiting: Waiting) -> Waiting {
+    let touched_ms = log_panel::now_ms();
+    {
+        let mut waits = waits_slot();
+        if !waits.by_key.contains_key(key) && waits.by_key.len() >= MAX_WAITED_PROJECTS {
+            // Least recently touched first; the key breaks ties so the choice is
+            // deterministic (and therefore testable).
+            let oldest = waits
+                .by_key
+                .iter()
+                .min_by(|(left_key, left), (right_key, right)| {
+                    (left.touched_ms, *left_key).cmp(&(right.touched_ms, *right_key))
+                })
+                .map(|(oldest_key, _)| oldest_key.clone());
+            if let Some(oldest) = oldest {
+                waits.by_key.remove(&oldest);
+            }
+        }
+        waits.by_key.insert(
+            key.clone(),
+            Slot {
+                waiting: waiting.clone(),
+                touched_ms,
+            },
+        );
+    }
+    waiting
 }
 
 /// Records one round that found no agent, bumping the attempt counter.
@@ -817,15 +1013,25 @@ pub fn waiting() -> Option<Waiting> {
 /// Recording the wait is also what arms the retry ladder
 /// ([`retry::note_wait_began`]): this and [`mark_connecting`] are the only two
 /// places a wait begins, so the beat can never be missing while one exists.
+///
+/// `attempts` is the **project's** round counter: it reads back that project's
+/// previous entry, so two projects waiting at once each count their own rounds
+/// instead of continuing each other's.
+///
+/// `all_taken` used to be applied afterwards by a `with_all_taken` builder. It is
+/// an argument now because it is part of the same write — the builder existed to
+/// keep the call sites at five arguments, and they changed anyway when the key
+/// was added.
 pub fn mark_waiting(
+    key: &WaitKey,
     first: u16,
     next: u16,
     tried: Vec<u16>,
     exhausted: bool,
+    all_taken: bool,
     error: &BridgeError,
 ) -> Waiting {
-    let mut slot = waiting_slot();
-    let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts) + 1;
+    let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts) + 1;
     let waiting = Waiting {
         port: next,
         url: capture_url(next),
@@ -836,13 +1042,12 @@ pub fn mark_waiting(
         last: port_window_end(first),
         tried,
         exhausted,
-        all_taken: false,
+        all_taken,
     };
-    *slot = Some(waiting.clone());
-    // The ladder takes its own lock and calls into the host, so the waiting slot
-    // must be released first: holding one process-wide store across a host call
-    // is how a test deadlocks against `push_state`.
-    drop(slot);
+    // `store_waiting` releases the table before returning: the ladder takes its
+    // own lock and calls into the host, and holding one process-wide store across
+    // a host call is how a test deadlocks against `push_state`.
+    let waiting = store_waiting(key, waiting);
     retry::note_wait_began(attempts);
     waiting
 }
@@ -854,9 +1059,8 @@ pub fn mark_waiting(
 /// [`mark_waiting`] is what counts as attempt 1. Painting this before the probe
 /// is what makes the button settle in one host round-trip instead of after the
 /// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
-pub fn mark_connecting(first: u16) -> Waiting {
-    let mut slot = waiting_slot();
-    let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts);
+pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
+    let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts);
     let waiting = Waiting {
         port: first,
         url: capture_url(first),
@@ -869,8 +1073,7 @@ pub fn mark_connecting(first: u16) -> Waiting {
         exhausted: false,
         all_taken: false,
     };
-    *slot = Some(waiting.clone());
-    drop(slot);
+    let waiting = store_waiting(key, waiting);
     // The click's own frame is the moment a wait begins, so the first beat is
     // armed here rather than after the round: the retry then starts 2 s after the
     // click, which is what the page's ladder did.
@@ -878,13 +1081,55 @@ pub fn mark_connecting(first: u16) -> Waiting {
     waiting
 }
 
-/// Forgets the pending capture start (a successful dial, or `capture-stop`).
+/// Forgets `key`'s pending capture start (a successful dial, or `capture-stop`).
 ///
-/// Also cancels the retry ladder's pending beat — this is the one place a wait
-/// ends, so a stop cannot be followed by one more dial nobody asked for.
-pub fn clear_waiting() {
-    *waiting_slot() = None;
+/// The ladder's pending beat is cancelled only when **no** project is waiting any
+/// more: with two projects waiting, one project's stop must not cancel the beat
+/// that is pacing the other one. That is the second half of the defect this table
+/// fixes — the single slot's `clear_waiting()` used to end both.
+pub fn clear_waiting(key: &WaitKey) {
+    let emptied = {
+        let mut waits = waits_slot();
+        waits.by_key.remove(key);
+        waits.by_key.is_empty()
+    };
+    if emptied {
+        retry::note_wait_ended();
+    }
+}
+
+/// Forgets every project's wait.
+///
+/// Two callers, both deliberate and both process-wide on purpose: the test reset
+/// (a test must not inherit another test's entry) and `cache-clear` (the user
+/// asked to drop the runtime caches, and the pending starts are named in its
+/// output). No *automatic* path uses it — `capture-stop` forgets **its own**
+/// project's wait, which is the whole point of the table.
+pub fn clear_all_waiting() {
+    waits_slot().by_key.clear();
     retry::note_wait_ended();
+}
+
+/// A project closed: its wait goes with it, so the table does not keep an entry
+/// for a project the host has already forgotten.
+///
+/// Driven by the host's own event (`EventKind::ProjectClosed`, the project root)
+/// — there is no need to guess at read time. Returns whether anything was
+/// dropped, so the caller-side log line only appears when something was.
+pub fn on_project_closed(root: &str) -> bool {
+    let key = WaitKey::of_root(root);
+    if waiting_in(&key).is_none() {
+        return false;
+    }
+    clear_waiting(&key);
+    host::log(
+        LogLevel::Info,
+        &format!(
+            "-- capture: project closed, forgot its waiting capture start [{}]",
+            key.as_str()
+        ),
+    );
+    true
 }
 
 /// The capability the host named when refusing the dial, if the refusal was a
@@ -919,7 +1164,10 @@ fn retry_with(
     project: &Project,
     url_of: impl Fn(u16) -> String,
 ) -> Result<Option<Waiting>, BridgeError> {
-    let Some(current) = waiting() else {
+    // The tick paces **this project's** wait: with two projects open, dialling
+    // because the other one is waiting would be a dial nobody asked for.
+    let key = WaitKey::of_project(project);
+    let Some(current) = waiting_in(&key) else {
         return Ok(None);
     };
     // A tick runs under the command's own limit, so it has no budget of its own:
@@ -927,14 +1175,14 @@ fn retry_with(
     // click) is what ends the wait.
     match dial_scanning(project, current.first, current.port, url_of, || false) {
         Scan::Connected { .. } | Scan::AlreadyConnected => {
-            clear_waiting();
+            clear_waiting(&key);
             Ok(None)
         }
         Scan::Denied { capability } => {
             // The grant ledger does not change while the panel ticks, so waiting
             // would dress the refusal up as "the application is not up yet"
             // forever.
-            clear_waiting();
+            clear_waiting(&key);
             Err(BridgeError::Ws(WsError::Denied { capability }))
         }
         Scan::Paused { next, tried, last } => {
@@ -942,9 +1190,11 @@ fn retry_with(
             // own: the arm is here so the state machine stays total. If it ever
             // fires, the round's own refusal is the reason to show.
             Ok(Some(mark_waiting(
+                &key,
                 current.first,
                 next,
                 tried,
+                false,
                 false,
                 &last.unwrap_or_else(|| nothing_listening(next)),
             )))
@@ -956,10 +1206,15 @@ fn retry_with(
         } => {
             // A snapshot, not a verdict: the application may still be starting,
             // so the next tick starts over at the window's first port.
-            Ok(Some(
-                mark_waiting(current.first, current.first, tried, true, &last)
-                    .with_all_taken(!answered.is_empty()),
-            ))
+            Ok(Some(mark_waiting(
+                &key,
+                current.first,
+                current.first,
+                tried,
+                true,
+                !answered.is_empty(),
+                &last,
+            )))
         }
     }
 }
@@ -1024,12 +1279,43 @@ pub fn ensure_project_subscription() -> bool {
     }
 }
 
+/// Subscribes to `project-closed` once per process, so a closed project's wait
+/// entry is dropped when the host says the project is gone.
+///
+/// This is the cleanup the waiting table needs — the host really does report it
+/// (`EventKind::ProjectClosed` carries the project root, API 1.21), so the table
+/// does not have to guess from read patterns. A refusal is one WARN (an older
+/// host, or `events` withdrawn); the bound in [`MAX_WAITED_PROJECTS`] keeps the
+/// table finite either way.
+pub fn ensure_project_closed_subscription() -> bool {
+    let mut done = closed_subscribed();
+    if *done {
+        return false;
+    }
+    match host::subscribe(EventKind::ProjectClosed) {
+        Ok(()) => {
+            *done = true;
+            true
+        }
+        Err(error) => {
+            host::log(
+                LogLevel::Warn,
+                &format!("capture: project-closed subscription failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
 /// Asks the agent to stop, closes the socket and returns the final statistics.
 ///
 /// A pending wait is dropped too: `capture-stop` while the plugin was still
-/// dialling must stop the panel's retry loop, not leave it spinning.
-pub fn disconnect() -> Result<Stats, BridgeError> {
-    clear_waiting();
+/// dialling must stop the panel's retry loop, not leave it spinning. Only the
+/// caller's project's wait — see [`WaitKey`].
+pub fn disconnect(key: &WaitKey) -> Result<Stats, BridgeError> {
+    // Only `key`'s wait: the caller is one window, and with two projects open a
+    // stop in one of them must not forget the other one's pending start.
+    clear_waiting(key);
     let mut guard = slot();
     let Some(mut session) = guard.take() else {
         return Err(BridgeError::NotConnected);
@@ -1061,7 +1347,10 @@ pub fn disconnect() -> Result<Stats, BridgeError> {
 /// the previous test's project.
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
-    let _ = disconnect();
+    // Every project's wait, not one: the table is process-wide like the session,
+    // so a test must not inherit another test's project entry.
+    clear_all_waiting();
+    let _ = disconnect(&WaitKey::NONE);
     crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
@@ -1072,7 +1361,8 @@ pub(crate) fn reset_for_tests() {
 /// not for the lock.)
 #[cfg(test)]
 pub(crate) fn reset_capture_for_tests() {
-    let _ = disconnect();
+    clear_all_waiting();
+    let _ = disconnect(&WaitKey::NONE);
     crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
@@ -1453,6 +1743,13 @@ mod tests {
 
     fn project(host: &MockHost) -> Project {
         host.invocation().project().expect("the mock project")
+    }
+
+    /// The waiting-table key of the mock's current project — the same key the
+    /// production write side derives, so a test that seeds a wait and a read that
+    /// asks [`waiting`] (which resolves `WaitKey::here`) agree.
+    fn key(host: &MockHost) -> WaitKey {
+        WaitKey::of_project(&project(host))
     }
 
     /// Only `ports` answer the loopback probe; every other port refuses, which is
@@ -1880,10 +2177,13 @@ mod tests {
             BridgeError::AlreadyConnected
         );
 
-        let closed = disconnect().expect("disconnect");
+        let closed = disconnect(&key(&host)).expect("disconnect");
         assert!(!closed.connected);
         assert!(!Stats::current().connected);
-        assert_eq!(disconnect().unwrap_err(), BridgeError::NotConnected);
+        assert_eq!(
+            disconnect(&key(&host)).unwrap_err(),
+            BridgeError::NotConnected
+        );
     }
 
     #[test]
@@ -1957,7 +2257,7 @@ mod tests {
 
         // A pid belongs to one socket: stopping capture drops it, and the stats
         // `capture-stop` prints do not claim a process is still attached.
-        let closed = disconnect().expect("disconnect");
+        let closed = disconnect(&key(&host)).expect("disconnect");
         assert_eq!(closed.agent_pid, None);
         assert_eq!(agent_pid(), None);
         assert_eq!(Stats::current().agent_pid, None);
@@ -1972,7 +2272,7 @@ mod tests {
             .unwrap();
         poll_inner(1_000, &mut |_| {}).expect("poll");
         assert_eq!(agent_pid(), Some(111));
-        disconnect().expect("disconnect");
+        disconnect(&key(&host)).expect("disconnect");
 
         // The second session has not said hello yet: the old pid must not leak
         // into it, or the panel would name a process that is already gone.
@@ -2218,9 +2518,11 @@ mod tests {
         only_these_ports_answer(&host, &[]);
 
         mark_waiting(
+            &key(&host),
             DEFAULT_PORT,
             17892,
             vec![17890, 17891],
+            false,
             false,
             &nothing_listening(17891),
         );
@@ -2248,10 +2550,12 @@ mod tests {
         only_these_ports_answer(&host, &[17893]);
 
         mark_waiting(
+            &key(&host),
             DEFAULT_PORT,
             DEFAULT_PORT,
             Vec::new(),
             true,
+            false,
             &nothing_listening(DEFAULT_PORT),
         );
         assert!(
@@ -2371,5 +2675,263 @@ mod tests {
         assert_eq!(opts.time_prefix, "duration:");
         assert!(!opts.hibernate_enabled);
         assert!(!opts.jdbc_enabled);
+    }
+
+    // -- the waiting table: one entry per project (lane waiting-per-project) --
+
+    /// Two projects waiting at once keep their own state: the second start must
+    /// not overwrite the first one's port window or attempt count, which is what
+    /// the single process-wide slot did.
+    #[test]
+    fn two_projects_keep_their_own_waiting_state() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            17892,
+            vec![17890, 17891],
+            false,
+            false,
+            &nothing_listening(17891),
+        );
+        let a_first = waiting_in(&a).expect("project A waits");
+        assert_eq!(a_first.attempts, 1);
+
+        // Project B starts waiting: A's record must be untouched.
+        let b_first = mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(b_first.attempts, 1, "B counts its own first round");
+
+        let a_after = waiting_in(&a).expect("A still waits");
+        assert_eq!(a_after.port, 17892, "B's round overwrote A's port");
+        assert_eq!(a_after.attempts, 1, "B's round bumped A's attempts");
+        assert_eq!(a_after.tried, vec![17890, 17891]);
+        assert_eq!(
+            waiting_in(&b).map(|waiting| waiting.port),
+            Some(DEFAULT_PORT)
+        );
+
+        // And A's next round continues A's count, not B's.
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(waiting_in(&a).map(|waiting| waiting.attempts), Some(2));
+        assert_eq!(waiting_in(&b).map(|waiting| waiting.attempts), Some(1));
+    }
+
+    /// One project's stop forgets that project's wait and leaves the other one
+    /// waiting — and, because a wait still exists, does not cancel the beat that
+    /// is pacing it.
+    #[test]
+    fn clearing_one_project_leaves_the_other_waiting() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+        let refusal = nothing_listening(DEFAULT_PORT);
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        assert!(any_waiting());
+
+        clear_waiting(&b);
+        assert!(waiting_in(&b).is_none(), "B's stop forgot B");
+        assert!(waiting_in(&a).is_some(), "B's stop forgot A as well");
+        assert_eq!(
+            waiting_in(&a).map(|waiting| waiting.attempts),
+            Some(1),
+            "A's attempt count survived B's stop"
+        );
+
+        // The last one out still ends the ladder.
+        clear_waiting(&a);
+        assert!(!any_waiting());
+    }
+
+    /// `F:\a\b` and `f:/a/b/` are the same project, so they are the same key: a
+    /// wait filed under one spelling is read back under the other.
+    #[test]
+    fn the_same_root_spelled_differently_is_one_key() {
+        let _host = install();
+        let _guard = guard();
+        assert_eq!(normalize_root(r"F:\a\b"), "f:/a/b");
+        assert_eq!(normalize_root("f:/a/b/"), "f:/a/b");
+        assert_eq!(normalize_root("F:/A/B"), "f:/a/b");
+        assert_eq!(normalize_root(r" F:\a\b\ "), "f:/a/b");
+        // A Unix root is case-sensitive: folding it would merge two projects.
+        assert_eq!(normalize_root("/home/Me/repo/"), "/home/Me/repo");
+        // A bare root must not collapse into the sentinel.
+        assert_eq!(normalize_root("/"), "/");
+        assert_eq!(normalize_root("   "), "");
+
+        let written = WaitKey::of_root(r"F:\a\b");
+        mark_waiting(
+            &written,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        let read = WaitKey::of_root("f:/a/b/");
+        assert_eq!(read, written, "the two spellings are one key");
+        let seen = waiting_in(&read).expect("the wait is read back under the other spelling");
+        assert_eq!(seen.attempts, 1);
+        // And a second round through the *other* spelling bumps the same entry.
+        mark_waiting(
+            &read,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(
+            waiting_in(&written).map(|waiting| waiting.attempts),
+            Some(2),
+            "the second spelling started a second entry"
+        );
+    }
+
+    /// A project whose root cannot be read degrades to the sentinel on **both**
+    /// sides, so nothing is filed under (or read from) another project's entry.
+    #[test]
+    fn a_project_without_a_readable_root_falls_back_to_the_sentinel() {
+        // No `project.read`: `Project::root()` is refused.
+        let host = MockHost::install().with_capabilities(&["events"]);
+        let _guard = guard();
+        let project = project(&host);
+        assert_eq!(WaitKey::of_project(&project), WaitKey::NONE);
+
+        let real = WaitKey::of_root("/projects/a");
+        mark_waiting(
+            &real,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        mark_waiting(
+            &WaitKey::NONE,
+            DEFAULT_PORT,
+            17891,
+            Vec::new(),
+            false,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(
+            waiting_in(&real).map(|waiting| waiting.port),
+            Some(DEFAULT_PORT),
+            "the sentinel write reached a real project's entry"
+        );
+        assert_eq!(
+            waiting_in(&WaitKey::NONE).map(|waiting| waiting.port),
+            Some(17891)
+        );
+        // Clearing the sentinel leaves the real project alone.
+        clear_waiting(&WaitKey::NONE);
+        assert!(waiting_in(&real).is_some());
+    }
+
+    /// The host reports a closed project, and its wait entry goes with it — the
+    /// cleanup that keeps the table from holding projects the host has forgotten.
+    #[test]
+    fn closing_a_project_forgets_its_wait() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+        let refusal = nothing_listening(DEFAULT_PORT);
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+
+        assert!(on_project_closed("/projects/a"), "the entry was there");
+        assert!(waiting_in(&a).is_none(), "the closed project's wait stayed");
+        assert!(waiting_in(&b).is_some(), "closing A forgot B");
+        // A project that was not waiting is not news.
+        assert!(!on_project_closed("/projects/c"));
+    }
+
+    /// The table is bounded: a host that never delivers `project-closed` must not
+    /// let it grow one entry per project the user ever started capture in.
+    #[test]
+    fn the_waiting_table_is_bounded() {
+        let _host = install();
+        let _guard = guard();
+        let refusal = nothing_listening(DEFAULT_PORT);
+        let total = MAX_WAITED_PROJECTS + 2;
+        for index in 0..total {
+            let key = WaitKey::of_root(&format!("/projects/{index}"));
+            mark_waiting(
+                &key,
+                DEFAULT_PORT,
+                DEFAULT_PORT,
+                Vec::new(),
+                true,
+                false,
+                &refusal,
+            );
+        }
+        let kept = waits_slot().by_key.len();
+        assert!(
+            kept <= MAX_WAITED_PROJECTS,
+            "{kept} entries kept, the bound is {MAX_WAITED_PROJECTS}"
+        );
+        // The newest entry is always the one that was just written.
+        let newest = WaitKey::of_root(&format!("/projects/{}", total - 1));
+        assert!(waiting_in(&newest).is_some(), "the newest wait was evicted");
     }
 }
