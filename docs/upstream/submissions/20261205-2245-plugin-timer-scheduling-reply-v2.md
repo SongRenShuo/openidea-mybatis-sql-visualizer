@@ -1,6 +1,6 @@
 # 回复稿：#8195 定时调度原语（回 l0ng-ai 2026-12-05 22:31 的评论 / PR #8239）
 
-> 状态：**待发** —— 等维护者确认后由本仓 `gh issue comment 8195 --repo l0ng-ai/openidea` 发出
+> 状态：**已发** —— <https://github.com/l0ng-ai/openidea/issues/8195#issuecomment-7440206351>（2026-12-05 23:11 Asia/Shanghai）
 > 目标评论：<https://github.com/l0ng-ai/openidea/issues/8195#issuecomment-7439643059>
 > 取代：`20261205-1910-plugin-timer-scheduling-reply.md`（那版还在问 payload 形状 / 最小间隔 / cancel 语义，
 > PR #8239 已全部给出，不再问）

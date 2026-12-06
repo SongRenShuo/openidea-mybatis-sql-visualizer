@@ -9,7 +9,8 @@
 > 同 id 替换、`host::cancel_schedule(id)`、`Event::Timer(id)` 按调用所属窗口送达、无需额外能力；
 > 插件需声明 `engines.openidea = "^1.21"`，SDK 带 `MockHost::timers()` / `fire_timer(id)`。
 > 我们的下一步：等带它的 nightly 出来后把捕获重试切过去，再把 A/B 读数交回。
-> 回复稿见 `docs/upstream/submissions/20261205-2245-plugin-timer-scheduling-reply-v2.md`（待发）；
+> 回复稿 `docs/upstream/submissions/20261205-2245-plugin-timer-scheduling-reply-v2.md` **已发**
+> （[issuecomment-7440206351](https://github.com/l0ng-ai/openidea/issues/8195#issuecomment-7440206351)，2026-12-05 23:11 Asia/Shanghai）；
 > 旧回复稿 `20261205-1910-plugin-timer-scheduling-reply.md` 已作废
 > 运行实例：OpenIDEA `0.1.58-nightly.20261204`（Windows，WebView2）
 > 插件：MyBatis SQL Visualizer `songrenshuo.mybatis-sql-visualizer` `2026.12.5`（`engines.openidea = "^1.20"`）
