@@ -64,6 +64,11 @@ impl Plugin for Main {
             ));
         }
         crate::commands::capture_start::bootstrap();
+        // `run.output` (API 1.21): the Run console is the one capture source the
+        // user does not have to set up, so it is subscribed as early as the
+        // plugin exists. A refused grant or an older host is recorded for the
+        // panel, never returned as an error — the other paths still work.
+        crate::capture::run_output::ensure_subscription();
         Ok(())
     }
 
@@ -115,10 +120,19 @@ impl Plugin for Main {
     /// bridge drains at most 256 frames, reports host failures as a log line
     /// and never panics, so an event batch cannot fail activation.
     ///
+    /// `run-output` (API 1.21) is the zero-configuration source: the host hands
+    /// each console chunk over as `Event::Other` with the kind `run-output`, and
+    /// [`crate::capture::run_output`] puts the lines back together and appends
+    /// them to the same panel buffer the agent path writes, so the panel's
+    /// existing parser turns them into rows. Every other kind is left alone.
+    ///
     /// Every batch is also a chance to notice a project that was not there at
     /// activation (the bootstrap subscribes to `file-opened` for exactly that):
     /// it is idempotent per project, so `websocket-ready` traffic costs a lookup.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
+        // Idempotent: a subscription that could not land at activation (the
+        // grant arrived later) gets another try on the next batch.
+        crate::capture::run_output::ensure_subscription();
         for event in events {
             match event {
                 openidea_plugin::Event::WebSocketReady(_) => {
@@ -132,6 +146,7 @@ impl Plugin for Main {
                 }
                 _ => {}
             }
+            crate::capture::run_output::on_event(event);
         }
         crate::commands::capture_start::bootstrap();
     }
@@ -505,6 +520,47 @@ mod tests {
             .get(commands::CHANNEL)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// API 1.21: a `run-output` event reaching `handle_events` lands in the
+    /// panel buffer, so the panel's own parser (not a second one) turns it into
+    /// a row that the panel shows. This is the wiring guard: take the
+    /// `run_output::on_event` call out of `handle_events` and this goes red
+    /// while the module's own tests stay green.
+    #[test]
+    fn a_run_output_event_reaches_the_panel_through_handle_events() {
+        let _guard = crate::capture::bridge::test_guard();
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        crate::capture::run_output::reset_for_tests();
+        crate::views::log_panel::clear();
+        let mut plugin = Main;
+        let event = openidea_plugin::Event::Other {
+            kind: "run-output".to_owned(),
+            data: serde_json::json!({
+                "runId": "run-1",
+                "configId": "spring-boot",
+                "stream": "stdout",
+                "text": "2026-12-06 10:00:01.001 DEBUG 1 --- [main] c.e.Mapper.findById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n2026-12-06 10:00:01.002 DEBUG 1 --- [main] c.e.Mapper.findById : ==> Parameters: 42(Long)\n",
+            })
+            .to_string(),
+        };
+        Plugin::handle_events(&mut plugin, &[event], &host.invocation());
+        let analysis = crate::views::log_panel::snapshot();
+        assert_eq!(
+            analysis.entries.len(),
+            1,
+            "one statement, produced by the shared parser"
+        );
+        assert_eq!(
+            analysis.entries[0].sql,
+            "SELECT id FROM users WHERE id = 42"
+        );
+        assert!(
+            crate::capture::run_output::subscribed(),
+            "the batch subscribed to run-output"
+        );
+        crate::views::log_panel::clear();
+        crate::capture::run_output::reset_for_tests();
     }
 
     #[test]

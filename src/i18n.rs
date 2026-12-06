@@ -1418,6 +1418,36 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Grant the permission",
         "去授权",
     ),
+    // API 1.21: the Run console is a capture source of its own — the one the
+    // user does not have to set up (no logback file, no agent).
+    (
+        "view.logs.status.channel_run_console",
+        "Enhanced: Run console",
+        "增强捕获：运行控制台",
+    ),
+    // Why the console source is not feeding. Each is a state the plugin really
+    // reaches; none is an error dialog, because capture keeps working through
+    // the other paths.
+    (
+        "capture.run.denied",
+        "Run console capture is off: the run.output permission was declined. Grant it in Settings › Plugins, or keep using the log file or the agent.",
+        "运行控制台捕获未启用：run.output 权限被拒绝。可在「设置 › 插件」里授权，或继续用日志文件 / agent。",
+    ),
+    (
+        "capture.run.failed",
+        "Run console capture could not subscribe; this host may predate API 1.21. The log-file and agent paths still work.",
+        "运行控制台捕获订阅失败；本机宿主可能早于 API 1.21。日志文件与 agent 两条路径仍然可用。",
+    ),
+    (
+        "capture.run.waiting",
+        "Run console: subscribed, waiting for a run configuration to start. Output is only delivered for trusted projects.",
+        "运行控制台：已订阅，等待运行配置启动。仅受信任的工程才会投递输出。",
+    ),
+    (
+        "capture.run.receiving",
+        "Run console: reading the run output.",
+        "运行控制台：正在读取运行输出。",
+    ),
     // Stopping while nothing is attached but the plugin is still waiting: the
     // generic "no WebSocket is open" reads like a mistake, because the user did
     // start capture and is now stopping it.

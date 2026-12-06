@@ -180,6 +180,34 @@ fn agent_health_json() -> Value {
     }
 }
 
+/// The Run-console source, as the page reads it (API 1.21 `run.output`).
+///
+/// `reason` is a message key, not a sentence: the page already owns the label
+/// map, and one wording shared with the Output tab is what keeps the two from
+/// drifting. A state that cannot know the truth says so by staying `waiting`
+/// with the caveat in the sentence — the host never reports project trust, so
+/// "untrusted" is not a state this plugin can claim.
+fn run_console_json() -> Value {
+    let stats = crate::capture::run_output::stats();
+    json!({
+        "state": stats.state.map(|state| state.token()).unwrap_or("off"),
+        "reason": stats.state.and_then(|state| state.reason_key()),
+        "chunks": stats.chunks,
+        "lines": stats.lines,
+        // Chunks the host sent that are not the application's own output
+        // (`system` / `console` / `telemetry`): counted so an empty list is
+        // explainable, never parsed.
+        "skipped": stats.skipped,
+        // Chunks dropped because the agent channel is the higher-priority
+        // source and already reported the same statements.
+        "suppressed": stats.suppressed,
+        // Half lines held waiting for their newline, and lines that were
+        // flushed unterminated past the buffer bound.
+        "pending": stats.pending,
+        "longLines": stats.long_lines,
+    })
+}
+
 /// Builds the full push state (see the lane contract in `docs/registration/L17.md`).
 fn build_state() -> Value {
     let mut state = store();
@@ -517,10 +545,16 @@ fn build_state() -> Value {
                 Some(port) => json!(port),
                 None => Value::Null,
             },
-            // Lane W17: `agent` / `log` / `denied` — the channel capture is
-            // really on, and `capture_enhanced` the stored switch it comes from.
+            // Lane W17: `agent` / `run_console` / `log` / `denied` — the channel
+            // capture is really on, and `capture_enhanced` the stored switch it
+            // comes from.
             "capture_channel": capture_channel,
             "capture_enhanced": crate::capture::bridge::enhanced_enabled(),
+            // API 1.21 `run.output`: the zero-configuration source. `state` is
+            // `off` / `denied` / `failed` / `waiting` / `receiving`, and
+            // `reason` the message key that explains a state that is not
+            // feeding — the panel says why in words instead of erroring.
+            "run_console": run_console_json(),
             // The agent's own counters from its heartbeat (lane W2-1): the only
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
@@ -655,6 +689,16 @@ fn labels_base() -> Value {
         "statusChannelLog": t("view.logs.status.channel_log"),
         "statusChannelDenied": t("view.logs.status.channel_denied"),
         "statusChannelAction": t("view.logs.status.channel_action"),
+        // API 1.21: the third source. `run.output` reads the Run console, so the
+        // user does not have to export a logback file or install the agent.
+        "statusChannelRunConsole": t("view.logs.status.channel_run_console"),
+        // Why the console is not feeding, in the same words the Output tab uses
+        // (a refused grant, a failed subscription, and the trusted-project
+        // caveat the host never reports).
+        "runConsoleDenied": t("capture.run.denied"),
+        "runConsoleFailed": t("capture.run.failed"),
+        "runConsoleWaiting": t("capture.run.waiting"),
+        "runConsoleReceiving": t("capture.run.receiving"),
         // Lane W17: the optimistic label the page paints on click.
         "captureConnecting": t("view.logs.button.capture_connecting"),
         "statusAgentEventsPrefix": t("view.logs.status.agent_events_prefix"),
