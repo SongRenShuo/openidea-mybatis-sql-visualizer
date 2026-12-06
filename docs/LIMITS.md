@@ -302,3 +302,11 @@
    数据库连接参数，引擎拿不到 JDBC 连接；② 在命令内起 JVM 会被宿主 5 s 看门狗杀掉
    （`crashed (1), restarting in 1s: timed out after 5s`），已撤回；③ 设置项 `engine.javaPath`
    声明了但未接线。当前只有 MCP 的 `sqlv_explain`（由调用方自带连接参数）能走通。
+35. **inlay 列提示与列级诊断在生产不可达**（2026-12-06 登记）：`src/providers/inlay.rs` 的列提示与
+   `src/providers/diag.rs` 的列诊断都要经 `providers::set_column_lookup` 拿到「表 → 列」，
+   而该函数**没有任何生产调用方**——全仓只有 `inlay.rs:185` 的测试复位会调 `set_column_lookup(None)`。
+   结果是这两条能力只在单测里成立：真实工程里永远拿不到列名，提示与诊断一律不出现（也不会报错，
+   因为「没有 schema」被当成正常的缺省）。
+   这不是 bug，是**没接线**：`ColumnLookup` 是个裸函数指针 `fn(&str) -> Option<Vec<String>>`，
+   要接通得先有「进程级 schema 缓存 + 谁去填（`describe-table` 的结果？）+ 一个读缓存的函数」三件，
+   属新功能。当前替代做法：用「表结构」页签或 `sqlv_schema_context` 显式查列名。
