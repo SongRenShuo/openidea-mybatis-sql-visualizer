@@ -44,7 +44,10 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+# 1.21 只在 nightly（`v0.1.58-nightly.20261205`）里，所以本版装在 0.1.58-nightly
+# 宿主上，0.1.57 正式版加载不了——已接受（母计划 §零 方案 A），`2026.12.6` 暂不发行，
+# 等 `v0.1.58` 正式版一起发。已发布的 `2026.12.5` 不受影响。
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -74,7 +77,35 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# code.semantics (low risk, API 1.21): asks the running language server for
+# definitions, types, implementations, references and document outlines, so a
+# jump uses the IDE's own semantic model instead of the plugin's index. Trusted
+# projects only; refusing it leaves the disk re-read path working.
+# run.output (medium risk, API 1.21): subscribes to `run-output` and receives the
+# stdout/stderr of Run and Debug consoles, so capture needs neither a logback file
+# nor the agent. Trusted projects only; refusing it leaves both existing capture
+# paths working.
+# database.query (high risk, API 1.21): opens a table's data grid. The host gates
+# every plugin-issued SQL statement on this one grant, so it is listed as high
+# risk; this plugin only opens the grid and never runs a statement of its own.
+# Refusing it only disables opening the data grid.
+#
+# Deliberately not declared, though API 1.21 adds the API surface: `views.set-badge`
+# is not a capability at all. `host::set_view_badge` needs no grant — it only
+# requires the view to be declared in `[[contributes.views]]` (plugins/README.md
+# "set_view_badge … no capability required"), and a name the SDK's `Capability`
+# enum does not know makes the whole manifest fail to parse.
+optional = [
+    "clipboard",
+    "clipboard.read",
+    "process:java",
+    "net:127.0.0.1",
+    "editor.read",
+    "database.schema",
+    "code.semantics",
+    "run.output",
+    "database.query",
+]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -82,7 +113,8 @@ optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "edi
 # 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
 # 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.20`（0.1.57 起）。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.21`
+# （1.21 只在 0.1.58-nightly 里）。每条 1–500 字符（宿主 MAX_CAPABILITY_REASON）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
@@ -94,6 +126,9 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"code.semantics" = "Asks the running language server for definitions, types, implementations, references and document outlines, so a jump from a mapper XML statement to its Java method uses the IDE's own semantic model instead of the plugin's index. Refusing it falls back to reading the files from disk."
+"run.output" = "Subscribes to the stdout and stderr of the Run and Debug consoles in trusted projects, so the SQL your application logs is captured without pointing logback at a file or attaching the agent. Refusing it leaves both of those capture paths working."
+"database.query" = "Opens a table's data grid from the table you right-click in the Database tool window. The host gates every plugin-issued SQL statement on this one grant, which is why it is high risk; this plugin only opens the grid and never runs a statement of its own. Refusing it only disables opening the data grid."
 
 [[contributes.commands]]
 id = "render-xml"
