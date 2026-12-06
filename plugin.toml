@@ -109,7 +109,6 @@ optional = [
     "run.output",
     "database.query",
 ]
-
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
 # 也可以是贡献点派生的能力（`java.agent` ← `[[contributes.javaAgents]]`）——平台 PR #7101
@@ -629,6 +628,15 @@ languages = ["xml", "java"]
 # guesses without a schema.
 [[contributes.providers]]
 kinds = ["diagnostics"]
+languages = ["xml", "java"]
+
+# Cross-language rename (API 1.21, `rename-provider`): renaming a mapper method
+# also renames the XML statement id it binds to (and the reverse), and renaming a
+# `<resultMap id>` updates every `resultMap=`/`extends=`/`@ResultMap` reference in
+# the same namespace. It refuses rather than guesses when the pair is ambiguous,
+# the id collides, or a file is outside the writable project root.
+[[contributes.providers]]
+kinds = ["rename"]
 languages = ["xml", "java"]
 
 # MCP tools (L9). Every tool is pure text/JSON: none reads the project, starts a

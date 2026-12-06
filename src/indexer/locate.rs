@@ -72,13 +72,22 @@ const SEARCH_LIMIT: u32 = 20;
 /// a type no server describes — all of which leave the disk pass below exactly
 /// as it was.
 pub fn ensure_java(ctx: &Invocation, fqn: &str, near: &str) -> bool {
+    match ctx.project() {
+        Some(project) => ensure_java_in(&project, fqn, near),
+        None => false,
+    }
+}
+
+/// [`ensure_java`] against a project handle the caller already holds.
+///
+/// The rename provider runs outside a command, so it has no [`Invocation`]: it
+/// reaches the project through `host::project_of(doc.path)` and shares the same
+/// read-from-disk fallback through this entry point.
+pub fn ensure_java_in(project: &Project, fqn: &str, near: &str) -> bool {
     if java_resolves(fqn) {
         return true;
     }
-    let Some(project) = ctx.project() else {
-        return false;
-    };
-    if super::semantics::ensure_java(&project, fqn, near) && java_resolves(fqn) {
+    if super::semantics::ensure_java(project, fqn, near) && java_resolves(fqn) {
         return true;
     }
     let Some(rel) = relative_source(fqn) else {
@@ -86,18 +95,18 @@ pub fn ensure_java(ctx: &Invocation, fqn: &str, near: &str) -> bool {
     };
     // Tier 1: the standard layout, relative to the module `near` belongs to and
     // to the project root (a module-less layout).
-    for base in bases(&project, near) {
+    for base in bases(project, near) {
         for source in ["src/main/java", "src/test/java"] {
             let path = format!("{base}/{source}/{rel}");
-            if feed(&project, &path) && java_resolves(fqn) {
+            if feed(project, &path) && java_resolves(fqn) {
                 return true;
             }
         }
     }
     // Tier 2: the same relative path anywhere in the project (a non-standard
     // source root, or the interface in another module).
-    for path in glob(&project, &format!("**/{rel}")) {
-        if feed(&project, &path) && java_resolves(fqn) {
+    for path in glob(project, &format!("**/{rel}")) {
+        if feed(project, &path) && java_resolves(fqn) {
             return true;
         }
     }
@@ -108,34 +117,11 @@ pub fn ensure_java(ctx: &Invocation, fqn: &str, near: &str) -> bool {
 /// when the host's feed left it out. `near` is the interface file the caller
 /// already holds.
 pub fn ensure_xml(ctx: &Invocation, fqn: &str, near: &str) -> bool {
-    if xml_resolves(fqn) {
-        return true;
-    }
     let Some(project) = ctx.project() else {
         return false;
     };
-    let Some(simple) = fqn.rsplit('.').next().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    // Tier 1: MyBatis' two conventional homes for a mapper file — the `mapper`
-    // folder of the module's resources, and the package-shaped one.
-    let packaged = fqn.replace('.', "/") + ".xml";
-    for base in bases(&project, near) {
-        for candidate in [
-            format!("{base}/src/main/resources/mapper/{simple}.xml"),
-            format!("{base}/src/main/resources/{packaged}"),
-            format!("{base}/src/main/resources/{simple}.xml"),
-        ] {
-            if feed(&project, &candidate) && xml_resolves(fqn) {
-                return true;
-            }
-        }
-    }
-    // Tier 2: a mapper file named after the interface, wherever it lives.
-    for path in glob(&project, &format!("**/{simple}.xml")) {
-        if feed(&project, &path) && xml_resolves(fqn) {
-            return true;
-        }
+    if ensure_xml_in(&project, fqn, near) {
+        return true;
     }
     // Tier 3: a file named something else entirely. The namespace declaration is
     // the only thing that names it, so ask Find in Files. The host bounds this
@@ -153,6 +139,40 @@ pub fn ensure_xml(ctx: &Invocation, fqn: &str, near: &str) -> bool {
     };
     for hit in found.matches {
         if feed(&project, &hit.location.path) && xml_resolves(fqn) {
+            return true;
+        }
+    }
+    false
+}
+
+/// [`ensure_xml`] against a project handle the caller already holds (see
+/// [`ensure_java_in`]). The Find in Files tier needs a deadline, which only an
+/// [`Invocation`] carries, so it is skipped here; the two `find_files` tiers are
+/// the ones that answer for a conventional layout and they cost no search.
+pub fn ensure_xml_in(project: &Project, fqn: &str, near: &str) -> bool {
+    if xml_resolves(fqn) {
+        return true;
+    }
+    let Some(simple) = fqn.rsplit('.').next().filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    // Tier 1: MyBatis' two conventional homes for a mapper file — the `mapper`
+    // folder of the module's resources, and the package-shaped one.
+    let packaged = fqn.replace('.', "/") + ".xml";
+    for base in bases(project, near) {
+        for candidate in [
+            format!("{base}/src/main/resources/mapper/{simple}.xml"),
+            format!("{base}/src/main/resources/{packaged}"),
+            format!("{base}/src/main/resources/{simple}.xml"),
+        ] {
+            if feed(project, &candidate) && xml_resolves(fqn) {
+                return true;
+            }
+        }
+    }
+    // Tier 2: a mapper file named after the interface, wherever it lives.
+    for path in glob(project, &format!("**/{simple}.xml")) {
+        if feed(project, &path) && xml_resolves(fqn) {
             return true;
         }
     }

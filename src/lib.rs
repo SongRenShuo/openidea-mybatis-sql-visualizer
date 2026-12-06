@@ -180,6 +180,7 @@ register_plugin!(
     language_features,
     hover,
     project_view,
+    rename,
     mcp
 );
 
