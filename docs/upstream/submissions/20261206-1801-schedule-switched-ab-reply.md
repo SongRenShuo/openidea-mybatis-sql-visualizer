@@ -69,7 +69,7 @@
 - 拨号成功 → 等待态消失（agent 起来后约 8 s，落在 10 s 档的拍间隙里），状态栏显示 `agent 通道 · pid <pid>`
 - 之后**没有任何多余的拨号**：日志里只有 agent 发来的周期帧，没有新的 dial。拍子随等待态一起取消了
 
-## 5. 一个回归：从 `activate` 里 `schedule` 的那一拍，永远不投递
+## 5. 一个回归：从 `activate` 里 `schedule` 的那一拍，会被投成「无窗口 invocation」
 
 这条是我们这次最想请你们看的。
 
@@ -79,18 +79,27 @@
 2. **目标应用起来也接不上**。agent 在窗口首端口监听的情况下，45 秒 + 24 秒内 0 次拨号
 3. 用户点一次「停止捕捉」再点「开始捕捉」，**0.12 秒**就接上（同一时刻、同一个 agent）
 
-**我们认为的机制**（前两条有读数支撑，第三条是推断）：
+**机制**（已对着 `v0.1.58-nightly.20261205` / `593875bef` 的宿主源码逐跳核对，下面每条都能点开）：
 
-- `wit/events.wit` 对 `schedule` 的说明是 timer「arrives … in the window of the call that scheduled it」。而 `activate` 不属于任何窗口 —— 在它里面 `schedule`，没有窗口可以投递
-- 宿主**接受**了这次 `schedule`：日志里没有我们的 `schedule(...) refused` 行（被拒时我们会打一条 Warn），`cancel_schedule` 那条路径的宿主耗时也只有 22 ms，和正常情况一样。也就是说插件这边认为拍子已经 arm 好了，一直在等
-- 我们的兜底（面板 `ready` 时检查「有等待但没拍子就补 arm」）因此不触发，因为插件侧的状态是「已 arm」。这一半是我们的问题，我们会在插件侧修
+这套链路里**没有「接受但不投递」**，实际情况是**照常投递，但投成一条无窗口的 invocation**：
 
-**想请你们确认或考虑的**：
+1. `activate` 用的 invocation 是 `Invocation::default()`（`crates/ide-plugin/src/runtime.rs:2393`），而激活拿到的 `Context` 只有 `plugin-id / plugin-version / api-version / capabilities` 四项、不含窗口（`wit/types.wit:83-90`）；`start()` 的预激活也显式传 `None`（`crates/ide-host/src/plugins/mod.rs:3261`）。所以**在 `activate` 里调 `schedule`，client 必然是 `None`**
+2. `schedule` 把发起调用的 client 冻结进 `Timer`：`crates/ide-plugin/src/wit_host.rs:1910` + `crates/ide-host/src/plugins/api.rs:3874`
+3. 宿主接受这一拍（`api.rs:3864-3876` 仅在 client 已关闭或名额超 16 时报错）；到点由宿主自己的泵线程取出——`crates/ide-host/src/plugins/remote_host.rs:325` 无条件 spawn、`459-476` 每 250 ms 一拍，**与有没有窗口无关**——并以 `client=None` 入 `(plugin, None)` 队列（`mod.rs:2373-2384`）
+4. 交付时用这个 client 推导 `workspace_root`：`mod.rs:2686-2693`，`None` 时两者都是 `None`；插件侧 `invocation.project()` 因此返回 `none`（`wit_host.rs:1476-1482`）
 
-1. `schedule` 在无窗口的调用里（`activate`，或许还有不服务窗口的事件批次）被接受但不投递，这是预期行为吗？如果是，能否**返回错误**而不是 `Ok`？插件现在只能靠「永远等不到」来发现这件事
-2. 如果不是预期：是否可以投递到第一个打开的窗口？我们的等待态是进程级的，不绑定窗口，投到任意一个窗口都能推进
+**所以拍子确实到了插件**——「档位从 2 s 爬到 10 s 而 `attempts` 一直是 1」正是它到过的证据：每拍都进了我们的 `on_timer`、都升了档，但每次都在「先取工程」这一步返回，而那个错误被 `let _ =` 吞掉，没留日志。
 
-**没查到底的**：手工让面板发一次 `ready` 之后，档位显示会爬到 10 s，但我们的 `attempts` 计数不涨 —— 说明拍子这时开始投递了，但每拍的拨号在插件内部提前返回了。这部分是我们自己代码的问题（`on_timer` 里把拨号的失败吞掉了，没留日志），我们还在查，不占用你们的时间；如果查下来和 `Timer` 事件里拿到的 `Invocation` 有关，再来补充。
+**想请你们考虑的三点**：
+
+1. `wit/events.wit:96-105` 对 `schedule` 只承诺 timer「arrives … in the window of the call that scheduled it」，**对无窗口的调用完全未定义**。而宿主实际的做法是一致且有意的——`on-schedule` 的周期激活也是硬编码投到同一个 `(plugin, None)` 队列（`mod.rs:3010-3018`）。建议在文档里明确其一：
+   - 写明「无窗口的调用会被接受，并以 `client: None`、`workspace_root: None` 的 invocation 投递」；
+   - 或让 `Timer` 携带 arm 时的 `workspace_root`，使无窗口拍子仍能定位工程；
+   - 或直接拒收并返回可判定的错误，别让人靠「永远等不到」发现。
+2. `crates/ide-host/tests/integration/plugin_timers.rs` 的三条用例全部是 `client: Some("main")`，**无窗口 timer 没有任何测试覆盖**。这个场景现在只有口头语义。
+3. 附带一处（可独立提）：`flush_events_at` 在 `deliver` 之前就把队列 `remove` 掉了（`mod.rs:2585-2588`），而 `deliver` 在 `pending` 非空（`2682`）或 `ensure_active` 失败（`2685`）时静默 `return false` —— 这两条路径上的事件会被**永久丢弃且没有任何日志**。
+
+**我们自己这半边**：不该在 `activate` 里 arm（已改成把首拍留给第一次带窗口的面板调用，并加了陈旧补 arm），`on_timer` 的失败也改成落 Warn，不再静默。
 
 ## 6. 没覆盖到的
 
@@ -102,7 +111,7 @@
 ## 草稿说明（不随评论发出）
 
 - **待用户确认 ①**：是否连同 §5 的回归一起报。不报的话，删掉 §5 和 §6 第一条，§4 后直接收尾；但这样等于明知有一个与宿主语义有关的边界情况却不提，与上一条评论里「需要真实用例验的话我们可以当第一个」的承诺不太相称。**建议报**。
-- **待用户确认 ②**：§5 的措辞把问题拆成了「宿主接受了但不投递」和「插件兜底被自己的 `armed` 标志挡住」两半。前半句有读数（无 `refused` 日志、22 ms 耗时），但对「宿主内部为什么没投递」的解释是**读契约文本得出的**，没有宿主源码或日志佐证。如果希望更保守，把「我们认为的机制」第一条改成「我们猜测与……有关」。
+- **待用户确认 ②**：§5 的机制已从「读契约文本推断」升级为「对着宿主源码逐跳坐实」——`Invocation::default()`、`Timer.client` 冻结、250 ms 泵、`workspace_root` 由 client 推导、`invocation.project()` 返回 `none`，每一跳都有 file:line。所以原来那句「我们猜测」的保守措辞**已经不需要**；现在可以当事实陈述。注意别再写回「宿主接受但不投递」——那与我们自己的读数（档位爬到 10 s）矛盾。
 - **待用户确认 ③**：§4 的「约 8 s」只记到秒级精度（实为 7.3–8.3 s）。如果要进公开评论，数字是「约 8 秒」，不写小数。
 - 通篇没有提 D2 里 `attempts` 不涨的具体返回点，因为没查清；只说了「还在查」。
 - 本仓内的完整读数（含每条口径更正、作废的钩子、环境事件）在验收记录里，评论只放结论和可复现的事实。
