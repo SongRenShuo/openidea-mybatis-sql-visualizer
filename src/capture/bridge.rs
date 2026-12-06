@@ -48,6 +48,10 @@ pub const KEY_ALREADY_CONNECTED: &str = "capture.start.already_connected";
 pub const KEY_DENIED: &str = crate::capture::ws::KEY_DENIED;
 /// A capture start that could not dial yet: the panel waits and retries.
 pub const KEY_WAITING: &str = "capture.start.waiting";
+/// A capture that **had** connected and then lost its agent (the target
+/// application was killed). The panel goes back to waiting for it, on the same
+/// ladder a refused start uses (lane disconnect-rewait).
+pub const KEY_DISCONNECTED: &str = "capture.start.disconnected";
 /// An automatic start that spent its time budget before the dial and skipped
 /// this round on purpose (lane capture-budget). A wait, not a failure: the
 /// panel's 2 s tick dials for real.
@@ -474,6 +478,14 @@ pub enum BridgeError {
     },
     AlreadyConnected,
     NotConnected,
+    /// A socket that **had** connected went away while capture was running (lane
+    /// disconnect-rewait): the agent process was killed, so the drain answered
+    /// `closed` or failed. Not a refused dial — the target application was up and
+    /// is not any more — but the panel's answer is the same one: wait for it to
+    /// come back.
+    Disconnected {
+        port: u16,
+    },
 }
 
 impl BridgeError {
@@ -484,6 +496,7 @@ impl BridgeError {
             Self::Budget { .. } => KEY_BUDGET,
             Self::AlreadyConnected => KEY_ALREADY_CONNECTED,
             Self::NotConnected => KEY_NOT_CONNECTED,
+            Self::Disconnected { .. } => KEY_DISCONNECTED,
         }
     }
 
@@ -497,6 +510,11 @@ impl BridgeError {
             } => format!("auto start skipped: budget {elapsed_ms} ms > {budget_ms} ms"),
             Self::AlreadyConnected => "one capture WebSocket is already open".to_string(),
             Self::NotConnected => "no capture WebSocket is open".to_string(),
+            Self::Disconnected { port } => {
+                format!(
+                    "the capture socket on 127.0.0.1:{port} went away while capture was running"
+                )
+            }
         }
     }
 
@@ -522,6 +540,26 @@ struct Session {
     /// when the primary answered; different means the agent was found further
     /// along the window (lane capture-port-range) and the panel says so.
     port_first: u16,
+    /// The waiting-table key of the project whose start dialled this socket
+    /// (lane disconnect-rewait).
+    ///
+    /// A death is a fact about the **session**, not about whoever drains it, so
+    /// the wait a death puts back is filed under this key rather than under
+    /// [`WaitKey::here`]. The two differ in the case that matters: a
+    /// `websocket-ready` event served with no invoking window would file the wait
+    /// under [`WaitKey::NONE`], which the panel of the project that started
+    /// capture never reads — and the panel would show "capture off" again, which
+    /// is the defect this lane fixes.
+    key: WaitKey,
+    /// The socket died while capture was running and the return to the waiting
+    /// ladder has already been recorded.
+    ///
+    /// The dead session stays in the slot (its counters are what `capture-stop`
+    /// reports), so **every** following drain of it reports the death again —
+    /// the panel's 500 ms tick would re-record the wait and re-arm the ladder
+    /// each time, pushing the attempt count and the tier past anything the plan
+    /// pins. This is the latch that makes one death one record.
+    rewait_recorded: bool,
     url: String,
     /// Decoded frames (events + controls + malformed), cumulative.
     frames: u64,
@@ -685,6 +723,10 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
         port,
         // No scan (a direct dial) claims no deferral: the port is its own window.
         port_first: first.unwrap_or(port),
+        // The project that dialled owns the connection, so a death puts the wait
+        // back where that project's panel reads it (lane disconnect-rewait).
+        key: WaitKey::of_project(project),
+        rewait_recorded: false,
         url: endpoint.url.clone(),
         frames: 0,
         events: 0,
@@ -1490,7 +1532,11 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
 ///
 /// Lane capture-rearm: this is the "is there anything to re-arm?" half of the
 /// view-rebuild recovery. It is a *probe*, not a state change — it never records
-/// a wait, never pushes and never dials.
+/// a wait, never pushes and never dials. That is why it calls [`poll`] and not
+/// [`poll_and_rewait`] (lane disconnect-rewait): a probe that recorded a wait
+/// would make the re-arm's own gates 2 and 5 fight each other — gate 2 would skip
+/// the direct re-dial because gate 5 had just created a wait for the ladder to
+/// pick up 2 s later.
 pub fn verify_session() -> bool {
     if slot().is_none() {
         return false;
@@ -1502,6 +1548,121 @@ pub fn verify_session() -> bool {
         // to keep.
         Err(_) => false,
     }
+}
+
+// ---------------------------------------------------------------------------
+// A socket that had connected and then went away (lane disconnect-rewait)
+// ---------------------------------------------------------------------------
+//
+// The defect this replaces: the ladder covered "the first dial was refused" and
+// nothing else. A session that had connected and then lost its agent — the JVM
+// was killed, `taskkill`, the machine went to sleep — left **nothing** behind:
+// `Stats::connected` turned false, no wait existed (the successful dial had
+// cleared it), and every re-dial path in the plugin is gated on a wait
+// (`capture::retry::on_timer` and `capture_start::retry` both return early when
+// `waiting` is `None`). The panel therefore read 「增强：未开启」 — the same thing
+// it shows for "the user never asked for capture" — and never dialled again.
+//
+// The two facts a death needs to be acted on are both already available at the
+// drain that notices it: the session knows which project dialled it, and
+// `capture_start` already keeps the user's standing intent (`desired_running`,
+// lane capture-rearm). So the fix is a state transition, not a new mechanism:
+// the wait comes back, and the existing ladder paces it exactly as it paces a
+// refused click.
+
+/// The drain entry point for the callers that can put capture back: [`poll`]
+/// plus, when the socket went away while capture was running, the return to the
+/// waiting ladder.
+///
+/// [`poll`] itself stays a pure drain because [`verify_session`] uses it as a
+/// probe (see its doc). The three real drain sites — the panel's 500 ms
+/// `capture-poll` tick, the manual `capture-poll` command and
+/// `websocket-ready` — call this one instead.
+pub fn poll_and_rewait(now_ms: u64) -> Result<PollReport, BridgeError> {
+    let outcome = poll(now_ms);
+    let dead = match &outcome {
+        Ok(report) => report.closed,
+        // Nothing was open: not a death, just nothing to drain.
+        Err(BridgeError::NotConnected) => false,
+        // A failed drain is a socket that is gone (see `WsConsumer::poll`).
+        Err(_) => true,
+    };
+    if dead {
+        // Recorded before the caller sees the result, so the state frame its
+        // push builds already carries the wait.
+        rewait_after_disconnect();
+    }
+    outcome
+}
+
+/// Puts the panel back on the "waiting for the target application" ladder after
+/// a socket that had connected went away.
+///
+/// Two gates, in this order:
+///
+/// 1. **The user's intent** ([`crate::commands::capture_start::desired_running`]).
+///    `false` from a fresh process and after an explicit stop — and a stop must
+///    stay a stop, so "capture was on and the socket died" is the only case that
+///    re-waits. `capture-stop` clears the intent **before** it touches the
+///    session, so a stop and a death can never be read as one another.
+/// 2. **One record per death** ([`Session::rewait_recorded`]). The dead session
+///    stays in the slot — its frame counters are what `capture-stop` reports —
+///    so every following drain of it reports the death again; without the latch
+///    the panel's 500 ms tick would bump `attempts` and re-arm the ladder on
+///    every tick.
+///
+/// `mark_waiting` is what arms the first beat (through
+/// [`retry::note_wait_began`]): `attempts` starts over at 1 because the
+/// successful dial cleared the previous wait, so the tier resets to its first
+/// value and the next dial is 2 s away — the plan's "arm the first beat, then
+/// climb 2 → 4 → 8 → 10 s as before".
+fn rewait_after_disconnect() -> Option<Waiting> {
+    if !crate::commands::capture_start::desired_running() {
+        return None;
+    }
+    // Read what the wait needs out of the session, then drop the guard: the
+    // waiting table takes its own lock and `retry::note_wait_began` calls into
+    // the host (`schedule`), and holding the session lock across either is how a
+    // test deadlocks against `push_state`.
+    let (key, first, port) = {
+        let mut guard = slot();
+        let session = guard.as_mut()?;
+        if session.rewait_recorded || !session.consumer.is_closed() {
+            return None;
+        }
+        session.rewait_recorded = true;
+        (session.key.clone(), session.port_first, session.port)
+    };
+    // A call that serves no window arms a beat the host accepts and never
+    // delivers (`retry::defer_arm`): the first beat is then left to the panel's
+    // next windowed call, exactly as the automatic start does.
+    let windowless = host::invoking_project().is_none();
+    let _deferred = windowless.then(retry::defer_arm);
+    // The window starts over at its first port: the agent that comes back binds
+    // the first free port from there again, so resuming at the port it died on
+    // could miss it. `exhausted`/`all_taken` stay false — no scan ran, so nothing
+    // about the window is known.
+    let error = BridgeError::Disconnected { port };
+    let waiting = mark_waiting(&key, first, first, Vec::new(), false, false, &error);
+    // Two readers, one line each: the host log keeps the greppable marker (the
+    // WARN level is what the host persists), and the Output tab gets the
+    // localized sentence — **appended**, like the re-arm's own lines, because an
+    // automatic recovery must not wipe the block the user is reading
+    // (`common::emit` clears the channel first).
+    host::log(
+        LogLevel::Warn,
+        &format!(
+            "-- capture: socket lost (port {port}); waiting for the target application again \
+             [{}] attempt {}",
+            KEY_DISCONNECTED, waiting.attempts
+        ),
+    );
+    let body = crate::i18n::t(KEY_DISCONNECTED).replace("{port}", &waiting.range_text());
+    let _ = host::output_append(
+        crate::commands::common::CHANNEL,
+        &crate::commands::common::capped(&format!("-- capture: {body} [{KEY_DISCONNECTED}]\n")),
+    );
+    Some(waiting)
 }
 
 /// The agent's newest self-report, if a heartbeat has arrived.
@@ -1524,8 +1685,12 @@ pub fn agent_pid() -> Option<u32> {
 
 /// `websocket-ready` handler; never panics and never blocks. A stale event
 /// (no session, or a session that raced `capture-stop`) is silently ignored.
+///
+/// The drain is [`poll_and_rewait`], not [`poll`]: this is a real drain, and a
+/// socket that went away must put the panel back on the waiting ladder whichever
+/// of the three drain sites noticed it first (lane disconnect-rewait).
 pub fn on_websocket_ready(_ctx: &Invocation) -> Result<(), Error> {
-    match poll(log_panel::now_ms()) {
+    match poll_and_rewait(log_panel::now_ms()) {
         Ok(_) => Ok(()),
         Err(BridgeError::NotConnected) => Ok(()),
         Err(error) => {
@@ -2257,6 +2422,233 @@ mod tests {
         assert!(report.closed);
         assert!(!Stats::current().connected);
         assert!(Stats::current().last_error.is_some());
+    }
+
+    // -- a socket that had connected and then went away (lane disconnect-rewait)
+    //
+    // The defect: the ladder only covered "the first dial was refused". Killing
+    // the agent of a **connected** session left no wait behind, and every re-dial
+    // path is gated on a wait, so the panel read 「增强：未开启」 and never dialled
+    // again. These cases pin the two gates that decide what a death means.
+
+    /// The click's standing intent, which is what `capture-start` records before
+    /// it dials. Spelled out so a case says *why* the intent is true.
+    fn capture_was_wanted() {
+        crate::commands::capture_start::note_user_start();
+    }
+
+    /// The agent's process is killed: the mock forgets the connection, which is
+    /// what the host does when the peer goes away.
+    ///
+    /// `Stats::connected` is still `true` right after this — it is
+    /// `!consumer.is_closed()`, and only a drain turns that stale bit into an
+    /// answer (see [`verify_session`]) — so the death is *observed* by the next
+    /// drain, which is exactly the mechanism under test. Asserting the stale bit
+    /// keeps the case honest: nothing below could be "already known".
+    fn kill_the_agent(host: &MockHost, socket: u64) {
+        host.close_websocket(socket)
+            .expect("the mock knows the socket");
+        assert!(
+            Stats::current().connected,
+            "the death is only visible to a drain, not to the stats bit"
+        );
+    }
+
+    /// The defect itself. A live session, the user wants capture, the agent dies
+    /// — the panel must go back to waiting **and arm the first beat**, so the
+    /// next dial is 2 s away and the existing ladder paces the rest.
+    #[test]
+    fn a_session_that_dies_goes_back_to_waiting_and_arms_the_first_beat() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        assert!(Stats::current().connected, "the baseline is a live socket");
+
+        kill_the_agent(&host, socket);
+        let report = poll_and_rewait(1_000).expect("the drain answers");
+        assert!(report.closed, "the peer's close is reported");
+
+        let waiting = waiting_in(&key(&host)).expect("a death waits for the agent to come back");
+        assert_eq!(waiting.attempts, 1, "one death is one round");
+        assert_eq!(
+            waiting.last_key, KEY_DISCONNECTED,
+            "the reason has to be the death, not a refused dial: {:?}",
+            waiting.last_error
+        );
+        assert_eq!(
+            (waiting.first, waiting.port),
+            (17890, 17890),
+            "the window starts over at the port the session was opened for"
+        );
+        assert!(
+            !waiting.exhausted && !waiting.all_taken,
+            "no scan ran, so nothing about the window is known: {waiting:?}"
+        );
+        // The first beat, at the ladder's first tier: the tier reset because
+        // `attempts` started over at 1, which is what "arm the first beat" means.
+        assert_eq!(
+            host.timers().get(retry::TIMER_ID),
+            Some(&2000),
+            "the death did not arm the first beat: {:?}",
+            host.timers()
+        );
+        // And the Output tab says *why* the panel went back to waiting — the
+        // state frame alone only shows the wait.
+        let output = host
+            .output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            output.contains(KEY_DISCONNECTED),
+            "the Output does not name the cause: {output:?}"
+        );
+    }
+
+    /// The other half of the rule, and the one that must never regress: an
+    /// explicit stop outlives the death. `capture-stop` clears the intent
+    /// **before** it touches the session, so a stop whose socket was already gone
+    /// still counts as the decision.
+    #[test]
+    fn an_explicit_stop_keeps_a_dead_session_dead() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        // The click, then the death, then the stop: the stop is the later
+        // decision, and it wins.
+        crate::commands::capture_start::note_user_stop();
+        kill_the_agent(&host, socket);
+        let report = poll_and_rewait(1_000).expect("the drain answers");
+        assert!(report.closed);
+        assert!(
+            waiting_in(&key(&host)).is_none(),
+            "an explicit stop was turned into a retry ladder"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "a beat was armed after an explicit stop: {:?}",
+            host.timers()
+        );
+    }
+
+    /// The same rule through the real command, which is how a user stops: the
+    /// session is closed by `capture-stop` itself, and a poll afterwards finds
+    /// nothing to wait for.
+    #[test]
+    fn a_stop_click_leaves_nothing_for_a_later_poll_to_re_wait() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        crate::commands::capture_stop::run(&host.invocation(), None).expect("the stop runs");
+        let error = poll_and_rewait(1_000).expect_err("nothing is open any more");
+        assert_eq!(error, BridgeError::NotConnected);
+        assert!(waiting_in(&key(&host)).is_none());
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
+    }
+
+    /// The panel ticks every 500 ms, and the dead session stays in the slot (its
+    /// counters are what `capture-stop` reports), so every tick drains the same
+    /// corpse. One death is **one** record: otherwise `attempts` climbs and the
+    /// ladder is re-armed on every tick.
+    #[test]
+    fn a_dead_session_is_recorded_once_however_often_it_is_drained() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+
+        for _ in 0..3 {
+            let _ = poll_and_rewait(1_000);
+        }
+
+        let waiting = waiting_in(&key(&host)).expect("the death waits");
+        assert_eq!(waiting.attempts, 1, "each tick recorded another round");
+        assert_eq!(
+            host.timers().get(retry::TIMER_ID),
+            Some(&2000),
+            "the pending beat was re-armed (or pushed back) by a later tick: {:?}",
+            host.timers()
+        );
+    }
+
+    /// The ladder still climbs after a death: the wait a death records is an
+    /// ordinary wait, so the beats are 2 s → 4 s → 8 s → 10 s. Without this the
+    /// fix would only have to arm *one* beat to look right.
+    #[test]
+    fn the_ladder_climbs_from_the_tier_a_death_armed() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+        let _ = poll_and_rewait(1_000);
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let pending = host.timers();
+            let delay = *pending
+                .get(retry::TIMER_ID)
+                .unwrap_or_else(|| panic!("no beat armed: {pending:?}"));
+            seen.push(delay);
+            let event = host
+                .fire_timer(retry::TIMER_ID)
+                .expect("the beat was armed");
+            let openidea_plugin::Event::Timer(id) = event else {
+                panic!("fire_timer returned {event:?}");
+            };
+            retry::on_timer(&host.invocation(), &id).expect("the beat dials");
+        }
+        assert_eq!(
+            seen,
+            vec![2000, 4000, 8000, 10000],
+            "a death has to be paced by the same ladder as a refused click"
+        );
+        // The wait is still there — the target application has not come back.
+        assert!(waiting_in(&key(&host)).is_some());
+    }
+
+    /// No session at all is not a death: a poll that finds nothing must not
+    /// invent a wait (and must not arm anything).
+    #[test]
+    fn a_poll_with_no_session_records_nothing() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let error = poll_and_rewait(1_000).expect_err("nothing is open");
+        assert_eq!(error, BridgeError::NotConnected);
+        assert!(waiting_in(&key(&host)).is_none());
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
+    }
+
+    /// `poll` stays a pure drain — the re-arm's `verify_session` gate depends on
+    /// it (`verify_session` is documented as "never records a wait"). If the
+    /// side effect moved into `poll`, that gate would create the very wait it
+    /// then refuses to act on, and a rebuilt view would recover 2 s late.
+    #[test]
+    fn the_plain_drain_records_no_wait_even_when_the_socket_is_gone() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+
+        assert!(!verify_session(), "a dead socket does not answer");
+        assert!(
+            waiting_in(&key(&host)).is_none(),
+            "the probe recorded a wait: the re-arm's gates would fight each other"
+        );
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
     }
 
     // -- agent pid (P17) ---------------------------------------------------

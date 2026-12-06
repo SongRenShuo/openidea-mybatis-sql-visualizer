@@ -1386,6 +1386,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Capture started; waiting for the target application to start (port {port})",
         "已开始捕获，等待目标应用启动（端口 {port}）",
     ),
+    // Lane disconnect-rewait: the socket that had connected went away (the
+    // target application was killed). Same state as the sentence above — the
+    // panel waits on the same ladder — but a different cause, and a reader who
+    // is told "waiting for it to start" would go looking for a start that
+    // already happened.
+    (
+        "capture.start.disconnected",
+        "The capture connection went away; waiting for the target application to come back (port {port})",
+        "捕获连接已断开，正在等待目标应用重新启动（端口 {port}）",
+    ),
     (
         "capture.start.connected",
         "Connected to the target application (port {port})",
