@@ -759,8 +759,14 @@ pub(super) fn capture_stop(ctx: &Invocation) -> Result<(), Error> {
 /// on the transition into a non-empty queue; a wake lost while the plugin was
 /// idle leaves frames staged with nothing to wake us again. The page ticks this
 /// while capture is on, so the queue always drains.
+///
+/// Lane disconnect-rewait: this is the tick that usually **notices** the agent
+/// went away (the drain answers `closed` or fails), so it is also the one that
+/// puts the panel back on the waiting ladder — `poll_and_rewait` records the
+/// wait, and the `push_state` below is what makes the bar say
+/// 「等待目标应用启动」 instead of 「增强：未开启」.
 pub(super) fn capture_poll() -> Result<(), Error> {
-    match crate::capture::bridge::poll(super::now_ms()) {
+    match crate::capture::bridge::poll_and_rewait(super::now_ms()) {
         Ok(report) => {
             // Read the session's stored health, not this batch's: the heartbeat
             // may have been drained by `capture-start`'s own poll, and the tick
@@ -794,7 +800,13 @@ pub(super) fn capture_poll() -> Result<(), Error> {
                     }
                 }
             }
-            if report.fetched > 0 {
+            // A closed report is a state change on its own — `agent_connected`
+            // turned false and the wait came back — so it has to repaint even
+            // when the last drain of that socket carried no frame. Without this
+            // the bar kept claiming 「已收事件 N」 until the *next* tick's failed
+            // drain pushed, i.e. up to 500 ms of the panel saying something
+            // untrue.
+            if report.fetched > 0 || report.closed {
                 let _ = push_state();
             }
         }
@@ -1658,6 +1670,52 @@ mod tests {
         handle_panel_message(&host, "{\"op\":\"capture-poll\"}").unwrap();
         assert_eq!(host.view_messages().len(), pushed, "nothing to push");
         assert_eq!(host.output().get(common::CHANNEL), None, "no Output noise");
+    }
+
+    /// Lane disconnect-rewait, the wiring half: the panel's own 500 ms tick is
+    /// what usually notices the agent went away, and the frame it pushes has to
+    /// carry the wait — otherwise the bar falls back to 「增强：未开启」 and the
+    /// host-side state is right while the panel says the opposite.
+    #[test]
+    fn the_drain_tick_puts_a_dead_session_back_on_the_waiting_ladder() {
+        let (host, _guard) = test_host();
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_project_root(Some("/project"));
+        crate::capture::retry::reset_for_tests();
+        crate::commands::capture_start::note_user_start();
+        let project = host.invocation().project().expect("the mock project");
+        let socket = crate::capture::bridge::connect(
+            &project,
+            &format!("wss://127.0.0.1:17890{}", crate::capture::bridge::WS_PATH),
+        )
+        .expect("connect");
+        host.close_websocket(socket).expect("the agent is killed");
+
+        handle_panel_message(&host, "{\"op\":\"capture-poll\"}").unwrap();
+
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["agent_connected"], false,
+            "the socket is gone: {state}"
+        );
+        let waiting = &state["status"]["capture_waiting"];
+        assert!(
+            waiting.is_object(),
+            "the tick did not put the panel back on the ladder: {state}"
+        );
+        assert_eq!(
+            waiting["lastKey"],
+            crate::capture::bridge::KEY_DISCONNECTED,
+            "the state has to name the death as the cause: {waiting}"
+        );
+        assert_eq!(waiting["attempts"], 1, "{waiting}");
+        assert_eq!(waiting["port"], 17890, "{waiting}");
+        // The tier the bar renders (`retryMs`) is the one the death armed.
+        assert_eq!(
+            waiting["retryMs"],
+            crate::capture::retry::next_delay_ms(),
+            "{waiting}"
+        );
     }
 
     #[test]
