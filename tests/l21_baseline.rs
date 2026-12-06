@@ -424,7 +424,7 @@ fn the_sdk_tag_and_every_cli_tag_name_one_release() {
         });
         if calls_the_cli {
             assert!(
-                seen.iter().any(|seen_name| *seen_name == name),
+                seen.contains(&name),
                 "{name} runs the openidea-plugin CLI but no longer declares CLI_TAG; \
                  it would install an unpinned tool"
             );
