@@ -4,6 +4,8 @@
   "Performance Advice": "性能建议",
   "Generate CRUD": "生成 CRUD",
   "Describe Table": "描述表结构",
+  "Open in Query Console": "在查询控制台打开",
+  "View Table Data": "查看表数据",
   "Rollback Plan": "回滚计划",
   "Render SQL Log": "还原 SQL 日志",
   "Preview SQL": "预览 SQL",

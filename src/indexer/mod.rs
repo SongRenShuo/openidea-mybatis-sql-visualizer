@@ -47,6 +47,7 @@ mod java_methods;
 pub mod locate;
 pub(crate) mod scan;
 pub mod semantics;
+pub mod tree;
 mod xml;
 mod xml_statements;
 
@@ -274,6 +275,10 @@ pub fn clear_indexes() {
     // The `code.semantics` memo (lane L2) describes the same files: dropping it
     // with the indexes keeps the two from disagreeing about what is known.
     semantics::clear_cache();
+    // The warm-up's "already fed" and "warmed moments ago" memories describe
+    // these indexes too: keeping them would leave the rebuilt index empty for
+    // every folder the user had already expanded.
+    tree::forget();
 }
 
 /// What indexing has cost so far: documents handed in, their bytes, and the

@@ -17,7 +17,7 @@
 //! shortening (`c.e.m.mapper.UserMapper`). An ambiguous answer is `None` — the
 //! panel never picks one of several.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::XmlFacts;
 use super::java_methods::dotted_suffix_matches;
@@ -62,6 +62,11 @@ pub struct XmlStatementIndex {
     /// interface's jump to its XML needs the file even when the file holds no
     /// statement yet (T-D308 §1.C).
     namespaces: HashMap<String, Vec<String>>,
+    /// The paths that declare a `<mapper namespace>`: the Project tool window
+    /// pane groups exactly these (a `pom.xml` or a log config in the same folder
+    /// is not one), and a project-wide scan of `namespaces` per child would be
+    /// O(#namespaces) on every directory the pane paints.
+    mappers: HashSet<String>,
     skipped: usize,
 }
 
@@ -88,6 +93,23 @@ impl XmlStatementIndex {
     /// path over budget.
     pub fn skipped_files(&self) -> usize {
         self.skipped
+    }
+
+    /// True when `path` declares a `<mapper namespace>` (statements or not).
+    ///
+    /// The Project tool window pane ([`crate::providers::project_pane`]) asks
+    /// this per XML child, so it is a set lookup rather than a scan of every
+    /// namespace the project has.
+    pub fn is_mapper_file(&self, path: &str) -> bool {
+        self.mappers.contains(path)
+    }
+
+    /// True once [`MAX_FILES`] files contribute, so a new path would be refused.
+    ///
+    /// The project-tree warm-up ([`super::tree`]) asks this before reading a
+    /// file: a read the index is going to refuse is a read worth not spending.
+    pub fn at_capacity(&self) -> bool {
+        self.files.len() >= MAX_FILES
     }
 
     /// Indexes one mapper XML. Returns how many statements it added.
@@ -142,6 +164,7 @@ impl XmlStatementIndex {
             if !recorded.iter().any(|known| known == path) {
                 recorded.push(path.to_owned());
             }
+            self.mappers.insert(path.to_owned());
             // The file is registered before its statements so an interface's
             // jump to its mapper XML works while the slices are still running.
             self.files.entry(path.to_owned()).or_default();
@@ -192,6 +215,7 @@ impl XmlStatementIndex {
         let Some(slots) = self.files.remove(path) else {
             return 0;
         };
+        self.mappers.remove(path);
         self.namespaces.retain(|_, files| {
             files.retain(|known| known != path);
             !files.is_empty()

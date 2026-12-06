@@ -51,7 +51,7 @@ engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*", "on-event:websocket-ready"]
+activation = ["on-command:*", "on-event:websocket-ready", "on-event:project-tree-expanded"]
 
 # What the code may do. The user approves these when installing.
 # - project.read: render and check statements against the project's mapper XML and
@@ -76,7 +76,9 @@ required = ["project.read", "events", "storage"]
 # database.schema (medium risk, API 1.20): reads column/index/foreign-key/comment
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
-# Describe Table.
+# Describe Table. API 1.21 widens it: the same grant also covers opening the
+# IDE's Query Console prefilled from a table node, and the schema/table listings
+# the panes use.
 # code.semantics (low risk, API 1.21): asks the running language server for
 # definitions, types, implementations, references and document outlines, so a
 # jump uses the IDE's own semantic model instead of the plugin's index. Trusted
@@ -85,10 +87,11 @@ required = ["project.read", "events", "storage"]
 # stdout/stderr of Run and Debug consoles, so capture needs neither a logback file
 # nor the agent. Trusted projects only; refusing it leaves both existing capture
 # paths working.
-# database.query (high risk, API 1.21): opens a table's data grid. The host gates
-# every plugin-issued SQL statement on this one grant, so it is listed as high
-# risk; this plugin only opens the grid and never runs a statement of its own.
-# Refusing it only disables opening the data grid.
+# database.query (high risk, API 1.21): opens the IDE's native table data grid.
+# The host gates every plugin-issued SQL statement on this one grant, so it is
+# listed as high risk; this plugin only opens the grid, never runs a statement of
+# its own and never returns rows to the plugin. Refusing it only disables View
+# Table Data.
 #
 # Deliberately not declared, though API 1.21 adds the API surface: `views.set-badge`
 # is not a capability at all. `host::set_view_badge` needs no grant — it only
@@ -160,6 +163,22 @@ category = "MyBatis SQL Visualizer"
 [[contributes.commands]]
 id = "describe-table"
 title = "Describe Table"
+category = "MyBatis SQL Visualizer"
+
+# API 1.21：在 IDE 原生 Query Console 里打开，**把语句填进去但不执行**。
+# 四个菜单（table / source / schema / column）共用这一条命令，参数是宿主
+# 为各层级拼的 JSON（`tables` / `sources` / `schemas` / `columns`），不含
+# 连接配置与凭据。用户按不按 Run 由用户自己决定。
+[[contributes.commands]]
+id = "open-query-console"
+title = "Open in Query Console"
+category = "MyBatis SQL Visualizer"
+
+# API 1.21：打开 IDE 原生的表数据网格（`database.query`，high risk）。数据行
+# 由 IDE 渲染，不经过本插件；本命令不自己执行任何 SQL。
+[[contributes.commands]]
+id = "view-table-data"
+title = "View Table Data"
 category = "MyBatis SQL Visualizer"
 
 [[contributes.commands]]
@@ -383,6 +402,51 @@ submenu = "SQL Visualizer"
 [[contributes.menus]]
 menu = "database.table.context"
 command = "describe-table"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "view-table-data"
+
+# API 1.21 adds the other three levels. Which command fits where is decided by
+# what each level actually names:
+#  - a data source names no schema and no table, so only "open a console on it"
+#    applies (`open_console`'s sql/schema stay empty);
+#  - a schema is exactly `open_console`'s third argument, so the console opens
+#    switched to it;
+#  - a column names its table, so it can both fill in a one-column SELECT and
+#    open that table's data grid.
+# `describe-table` stays on the table menu: it reads a table's structure, and a
+# source or a schema is not one.
+[[contributes.menus]]
+menu = "database.source.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "view-table-data"
+
+# API 1.21: a pane in the Project tool window. It is a *projection* of the
+# native tree (the host paints its children), so it cannot list mapper
+# statements — only files. What it does: every directory that holds MyBatis
+# files gets one `MyBatis` folder gathering them (mapper XML the statement index
+# knows, plus `*Mapper.java` / `*Dao.java`). Clicking one opens it exactly as in
+# the native tree. `weight = 10` puts it after the built-in panes.
+[[contributes.projectViewPanes]]
+id = "sqlv-mybatis"
+title = "SQL Visualizer"
+weight = 10
 
 # The single plugin tool window: SQL Visualizer on the right rail, as the
 # IntelliJ plugin's SQL Logs tool window. Its five tabs carry the workbench too

@@ -4,6 +4,8 @@
   "Performance Advice": "Performance Advice",
   "Generate CRUD": "Generate CRUD",
   "Describe Table": "Describe Table",
+  "Open in Query Console": "Open in Query Console",
+  "View Table Data": "View Table Data",
   "Rollback Plan": "Rollback Plan",
   "Render SQL Log": "Render SQL Log",
   "Preview SQL": "Preview SQL",

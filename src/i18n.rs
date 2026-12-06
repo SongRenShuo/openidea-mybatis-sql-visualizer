@@ -2172,6 +2172,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The table's structure could not be read: tick `database.schema` in Settings › Plugins › Installed › Permissions (scroll down — it sits near the end of the list), and keep the data source connected in the Database tool window",
         "读不到这张表的结构：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.schema`（往下翻，它在列表靠后），并确认 Database 工具窗里的数据源已连接",
     ),
+    // Open in Query Console / View Table Data (API 1.21). Both are the same kind
+    // of answer as `db.schema.unavailable`: nothing was opened, so the message
+    // is the advice. The console one names its own grant; the grid one names the
+    // high-risk `database.query`, which is a different tick-box.
+    (
+        "db.schema.console-unavailable",
+        "The Query Console could not be opened: tick `database.schema` in Settings › Plugins › Installed › Permissions (scroll down — it sits near the end of the list), and keep the data source connected in the Database tool window",
+        "打不开查询控制台：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.schema`（往下翻，它在列表靠后），并确认 Database 工具窗里的数据源已连接",
+    ),
+    (
+        "db.schema.data-unavailable",
+        "The table data could not be opened: tick `database.query` in Settings › Plugins › Installed › Permissions (it is a high-risk grant, near the end of the list), and keep the data source connected in the Database tool window",
+        "打不开表数据：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.query`（这是高风险权限，在列表靠后），并确认 Database 工具窗里的数据源已连接",
+    ),
     // SQL → Java: the generator's own message keys. Without these the panel
     // printed the raw key (`gen.java.entity_required`) — seen in the live IDE
     // when the entity field was left empty.
