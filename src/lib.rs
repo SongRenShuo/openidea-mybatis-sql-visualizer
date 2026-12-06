@@ -120,8 +120,17 @@ impl Plugin for Main {
     /// it is idempotent per project, so `websocket-ready` traffic costs a lookup.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
         for event in events {
-            if matches!(event, openidea_plugin::Event::WebSocketReady(_)) {
-                let _ = crate::capture::bridge::on_websocket_ready(ctx);
+            match event {
+                openidea_plugin::Event::WebSocketReady(_) => {
+                    let _ = crate::capture::bridge::on_websocket_ready(ctx);
+                }
+                // API 1.21: our own `host::schedule` beat. The ladder owns the
+                // dial and the re-arm (lane L1), so this only routes the event;
+                // a `Timer` id we did not set is left alone.
+                openidea_plugin::Event::Timer(id) => {
+                    let _ = crate::capture::retry::on_timer(ctx, id);
+                }
+                _ => {}
             }
         }
         crate::commands::capture_start::bootstrap();
