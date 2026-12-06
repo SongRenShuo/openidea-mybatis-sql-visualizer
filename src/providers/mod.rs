@@ -31,6 +31,7 @@ pub mod hover;
 pub mod inject;
 pub mod inlay;
 pub mod nav;
+pub mod rename;
 pub(crate) mod sqltext;
 
 use openidea_plugin::host;

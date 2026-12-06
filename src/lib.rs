@@ -138,6 +138,7 @@ register_plugin!(
     diagnostics,
     language_features,
     hover,
+    rename,
     mcp
 );
 

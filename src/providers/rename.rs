@@ -1,0 +1,620 @@
+//! Cross-language rename for MyBatis mappers (API 1.21, `rename-provider`).
+//!
+//! MyBatis binds a mapper interface method to the XML statement that has the
+//! same `id` in the interface's namespace: `UserMapper.findById` runs
+//! `<select id="findById">` of `<mapper namespace="…UserMapper">`. So a rename
+//! that touches only one half leaves a program that fails at startup with
+//! `BindingException: Invalid bound statement`. That gap is what this provider
+//! closes — the IntelliJ edition has had it for years, this port did not.
+//!
+//! ## What can be renamed
+//!
+//! | caret on | edits |
+//! | --- | --- |
+//! | a method of a **mapper interface** | the method name, plus `<select\|insert\|update\|delete id>` in the XML of that namespace |
+//! | a statement `id` attribute in mapper XML | the `id`, plus the matching interface method |
+//! | a `<resultMap id>` attribute in mapper XML | the `<resultMap id>`, plus every `resultMap=`/`extends=`/`@ResultMap`/`@Results(id=)` that resolves to it in the same namespace |
+//!
+//! Nothing else is touched. The edits are the ranges the indexer recorded for
+//! those attribute values (and for the Java method name / `@ResultMap` string
+//! contents), so a `<select>` body that merely mentions `findById` in a comment
+//! or a SQL string literal stays exactly as it was — the "不误伤" case.
+//!
+//! ## Refuse, never guess
+//!
+//! A refactoring that half applies is worse than one that refuses, so every
+//! precondition is checked first and a failure returns [`Error::Invalid`] with
+//! the reason (no partial edits reach the host):
+//!
+//! * the new name must be a Java identifier;
+//! * the caret must be on one of the three symbol kinds above;
+//! * the document and every file the rename would edit must be a filesystem
+//!   path inside the **same writable project root** — a virtual/read-only
+//!   document (`jar://`, `jdt://`), a file in another project root, or a file
+//!   the project refuses to read are all refused;
+//! * the target id must be unique in the namespace (a second `<select
+//!   id="newName">`, `<sql id="newName">`, `<resultMap id="newName">` or a
+//!   same-named Java method is a conflict);
+//! * the declaration must be unique too (the same id declared twice in one
+//!   namespace makes every reference ambiguous);
+//! * an XML statement whose namespace has no reachable mapper interface is
+//!   refused, because renaming the `id` alone would leave the interface (and
+//!   any `<namespace>.<id>` string caller) behind.
+//!
+//! ## Budget
+//!
+//! `prepare_rename` runs on the editing path (50 ms soft / 500 ms hard) and only
+//! parses the document in hand. `rename` runs on the command budget and may read
+//! the counterpart files, exactly like `mapper_goto` does.
+
+use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
+use openidea_plugin::{Error, Position, Project, Range, TextEdit, host};
+
+use crate::indexer::{
+    JavaFacts, Named, XmlFacts, index_java, index_xml, java_methods, locate, xml_statements,
+};
+
+/// True when `path` is an absolute filesystem path (not a `jar://` / `jdt://`
+/// style virtual document). A virtual document is read-only by construction, so
+/// a rename that would edit it is refused up front.
+fn scheme_of(path: &str) -> Option<&str> {
+    let (scheme, _rest) = path.split_once("://")?;
+    if scheme.is_empty() || scheme.contains('/') || scheme.contains('\\') {
+        return None;
+    }
+    Some(scheme)
+}
+
+/// A legal Java identifier — the shape both a method name and a statement id
+/// bound to a method must have.
+pub fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' || c == '$' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+}
+
+/// `range.start <= at < range.end` (both halves are half-open positions).
+fn contains(range: Range, at: Position) -> bool {
+    range.start <= at && at < range.end
+}
+
+/// A refusal: the reason is a bilingual string from [`crate::i18n`].
+fn refuse(key: &str) -> Error {
+    Error::Invalid(crate::i18n::t(key))
+}
+
+fn refuse_with(key: &str, detail: &str) -> Error {
+    Error::Invalid(format!("{} {}", crate::i18n::t(key), detail))
+}
+
+/// What the caret is on.
+enum Target {
+    /// `index` into `facts.methods`.
+    Method { facts: JavaFacts, index: usize },
+    /// `index` into `facts.statements`.
+    Statement { facts: XmlFacts, index: usize },
+    /// `index` into `facts.result_maps`.
+    ResultMap { facts: XmlFacts, index: usize },
+}
+
+/// A resolved rename target: where it is, what it is called, what kind it is.
+struct Hit {
+    target: Target,
+    range: Range,
+    name: String,
+}
+
+/// The target under `at`, or `None` when the caret is not on one.
+fn target_in(doc: &Document, at: Position) -> Option<Hit> {
+    if crate::providers::is_java(&doc.path) {
+        let facts = index_java(&doc.path, &doc.text);
+        // Only mapper interfaces: a plain `@Mapper`-less class is not ours.
+        if !facts.is_mapper {
+            return None;
+        }
+        let index = facts
+            .methods
+            .iter()
+            .position(|m| contains(m.name.range, at))?;
+        let name = facts.methods[index].name.clone();
+        Some(Hit {
+            range: name.range,
+            name: name.name,
+            target: Target::Method { facts, index },
+        })
+    } else if crate::providers::is_xml(&doc.path) {
+        let facts = index_xml(&doc.path, &doc.text);
+        if let Some(index) = facts
+            .statements
+            .iter()
+            .position(|s| s.id.as_ref().is_some_and(|id| contains(id.range, at)))
+        {
+            let id = facts.statements[index].id.clone()?;
+            return Some(Hit {
+                range: id.range,
+                name: id.name,
+                target: Target::Statement { facts, index },
+            });
+        }
+        let index = facts
+            .result_maps
+            .iter()
+            .position(|rm| rm.id.as_ref().is_some_and(|id| contains(id.range, at)))?;
+        let id = facts.result_maps[index].id.clone()?;
+        Some(Hit {
+            range: id.range,
+            name: id.name,
+            target: Target::ResultMap { facts, index },
+        })
+    } else {
+        None
+    }
+}
+
+/// Edits grouped per file, in first-touch order.
+#[derive(Default)]
+struct Plan {
+    files: Vec<(String, Vec<TextEdit>)>,
+}
+
+impl Plan {
+    fn add(&mut self, path: &str, edit: TextEdit) {
+        if let Some(entry) = self.files.iter_mut().find(|(p, _)| p == path) {
+            entry.1.push(edit);
+            return;
+        }
+        self.files.push((path.to_owned(), vec![edit]));
+    }
+
+    fn count(&self) -> usize {
+        self.files.iter().map(|(_, edits)| edits.len()).sum()
+    }
+
+    /// Sorted, de-duplicated edits: the host applies them in order and rejects
+    /// overlapping ranges, so two paths to the same symbol must not both land.
+    fn finish(self) -> Vec<(String, Vec<TextEdit>)> {
+        self.files
+            .into_iter()
+            .filter_map(|(path, mut edits)| {
+                edits.sort_by_key(|e| (e.range.start, e.range.end));
+                edits.dedup_by(|a, b| a.range == b.range);
+                (!edits.is_empty()).then_some((path, edits))
+            })
+            .collect()
+    }
+}
+
+/// The project that holds `path`, or a refusal.
+fn project_of(path: &str) -> Result<Project, Error> {
+    host::project_of(path).ok_or_else(|| refuse("rename.no_project"))
+}
+
+/// Reads `path` — the document in hand when it is the current one, otherwise
+/// through the project that holds it.
+///
+/// This is also where the "writable project root" rule lives, because it is the
+/// first moment we touch the other file: a virtual/read-only document, a file in
+/// another project root, and a file the project refuses to read are three
+/// different refusals so the user learns which one bit. Ranges are always
+/// computed from the text this returns, never from a stale index range.
+fn read(root: &str, path: &str, current: &Document) -> Result<String, Error> {
+    if path == current.path {
+        return Ok(current.text.clone());
+    }
+    if scheme_of(path).is_some() {
+        return Err(refuse_with("rename.read_only", path));
+    }
+    let holder = project_of(path)?;
+    match holder.root() {
+        Ok(other) if other == root => {}
+        _ => return Err(refuse_with("rename.cross_root", path)),
+    }
+    holder
+        .read_file(path)
+        .map_err(|_| refuse_with("rename.unreadable", path))
+}
+
+/// A `<select|insert|update|delete id>` value as the XML declares it, with its
+/// edit range.
+fn statement_ids(facts: &XmlFacts) -> impl Iterator<Item = &Named> {
+    facts.statements.iter().filter_map(|s| s.id.as_ref())
+}
+
+/// Rename a mapper interface method and the statement it binds to.
+fn plan_method(
+    doc: &Document,
+    facts: &JavaFacts,
+    index: usize,
+    new_name: &str,
+    project: &Project,
+    root: &str,
+) -> Result<Plan, Error> {
+    let method = &facts.methods[index];
+    let old = method.name.name.clone();
+    // A sibling method already using the new name is a Java compile error.
+    if facts
+        .methods
+        .iter()
+        .enumerate()
+        .any(|(i, m)| i != index && m.name.name == new_name)
+    {
+        return Err(refuse_with("rename.conflict", new_name));
+    }
+    let namespace = facts
+        .fqn
+        .clone()
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+
+    let mut plan = Plan::default();
+    plan.add(
+        &doc.path,
+        TextEdit {
+            range: method.name.range,
+            text: new_name.to_owned(),
+        },
+    );
+
+    // The XML half. A mapper may have no XML at all (a `BaseMapper`-derived
+    // method or an annotation), in which case only the interface changes.
+    let mut paths = namespace_files(&namespace);
+    if paths.is_empty() {
+        locate::ensure_xml_in(project, &namespace, &doc.path);
+        paths = namespace_files(&namespace);
+    }
+    let mut declaring = 0usize;
+    for path in &paths {
+        let text = read(root, path, doc)?;
+        let xml = index_xml(path, &text);
+        // A `<select id="newName">` already present in this namespace collides.
+        if statement_ids(&xml).any(|id| id.name == new_name)
+            || xml.fragments.iter().any(|f| f.name == new_name)
+        {
+            return Err(refuse_with("rename.conflict", new_name));
+        }
+        let hits: Vec<&Named> = statement_ids(&xml).filter(|id| id.name == old).collect();
+        if hits.len() > 1 {
+            return Err(refuse_with("rename.ambiguous", &old));
+        }
+        if let Some(id) = hits.first() {
+            declaring += 1;
+            plan.add(
+                path,
+                TextEdit {
+                    range: id.range,
+                    text: new_name.to_owned(),
+                },
+            );
+        }
+    }
+    if declaring > 1 {
+        // The same id in two XML files of one namespace: MyBatis already treats
+        // that as a broken mapper, so there is no single statement to rename.
+        return Err(refuse_with("rename.ambiguous", &old));
+    }
+    Ok(plan)
+}
+
+/// Rename a statement id and the interface method it binds to.
+fn plan_statement(
+    doc: &Document,
+    facts: &XmlFacts,
+    index: usize,
+    new_name: &str,
+    project: &Project,
+    root: &str,
+) -> Result<Plan, Error> {
+    let statement = &facts.statements[index];
+    let old = statement
+        .id
+        .as_ref()
+        .map(|id| id.name.clone())
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+    let id_range = statement
+        .id
+        .as_ref()
+        .map(|id| id.range)
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+    let namespace = facts
+        .namespace
+        .as_ref()
+        .map(|ns| ns.name.clone())
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+
+    if statement_ids(facts).any(|id| id.name == new_name)
+        || facts.fragments.iter().any(|f| f.name == new_name)
+    {
+        return Err(refuse_with("rename.conflict", new_name));
+    }
+    if statement_ids(facts).filter(|id| id.name == old).count() > 1 {
+        return Err(refuse_with("rename.ambiguous", &old));
+    }
+
+    let java_path = interface_path(project, &namespace, &doc.path)?
+        .ok_or_else(|| refuse_with("rename.no_interface", &namespace))?;
+    let java_text = read(root, &java_path, doc)?;
+    let java = index_java(&java_path, &java_text);
+    let method = java
+        .methods
+        .iter()
+        .find(|m| m.name.name == old)
+        .ok_or_else(|| refuse_with("rename.unpaired", &old))?;
+
+    let mut plan = Plan::default();
+    plan.add(
+        &doc.path,
+        TextEdit {
+            range: id_range,
+            text: new_name.to_owned(),
+        },
+    );
+    plan.add(
+        &java_path,
+        TextEdit {
+            range: method.name.range,
+            text: new_name.to_owned(),
+        },
+    );
+    Ok(plan)
+}
+
+/// Rename a `<resultMap id>` and every reference to it in its namespace.
+fn plan_result_map(
+    doc: &Document,
+    facts: &XmlFacts,
+    index: usize,
+    new_name: &str,
+    project: &Project,
+    root: &str,
+) -> Result<Plan, Error> {
+    let result_map = &facts.result_maps[index];
+    let old = result_map
+        .id
+        .as_ref()
+        .map(|id| id.name.clone())
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+    let namespace = facts
+        .namespace
+        .as_ref()
+        .map(|ns| ns.name.clone())
+        .ok_or_else(|| refuse("rename.not_a_target"))?;
+
+    // Every XML of the namespace, the current document first.
+    let mut paths = namespace_files(&namespace);
+    if paths.is_empty() {
+        locate::ensure_xml_in(project, &namespace, &doc.path);
+        paths = namespace_files(&namespace);
+    }
+    if !paths.iter().any(|p| p == &doc.path) {
+        paths.insert(0, doc.path.clone());
+    }
+
+    let mut plan = Plan::default();
+    let mut declarations = 0usize;
+    for path in &paths {
+        let text = read(root, path, doc)?;
+        let xml = if path == &doc.path {
+            facts.clone()
+        } else {
+            index_xml(path, &text)
+        };
+        let local_new = local_name(&xml, new_name);
+        let local_old = local_name(&xml, &old);
+        // A second result map with the new name is a conflict.
+        if xml
+            .result_maps
+            .iter()
+            .any(|rm| rm.id.as_ref().is_some_and(|id| id.name == local_new))
+        {
+            return Err(refuse_with("rename.conflict", new_name));
+        }
+        let declares: Vec<&Named> = xml
+            .result_maps
+            .iter()
+            .filter_map(|rm| rm.id.as_ref())
+            .filter(|id| id.name == local_old)
+            .collect();
+        if declares.len() > 1 {
+            return Err(refuse_with("rename.ambiguous", &old));
+        }
+        if let Some(id) = declares.first() {
+            declarations += 1;
+            plan.add(
+                path,
+                TextEdit {
+                    range: id.range,
+                    text: rewrite_ref(id, &local_old, new_name),
+                },
+            );
+        }
+        // `resultMap=` references (statements, associations, collections, cases).
+        for reference in &xml.result_map_refs {
+            if reference_names(reference, &xml, &local_old) {
+                plan.add(
+                    path,
+                    TextEdit {
+                        range: reference.range,
+                        text: rewrite_ref(reference, &local_old, new_name),
+                    },
+                );
+            }
+        }
+        // `extends=` on another result map.
+        for rm in &xml.result_maps {
+            if let Some(extends) = &rm.extends
+                && reference_names(extends, &xml, &local_old)
+            {
+                plan.add(
+                    path,
+                    TextEdit {
+                        range: extends.range,
+                        text: rewrite_ref(extends, &local_old, new_name),
+                    },
+                );
+            }
+        }
+    }
+    if declarations == 0 {
+        return Err(refuse_with("rename.not_a_target", &old));
+    }
+    if declarations > 1 {
+        return Err(refuse_with("rename.ambiguous", &old));
+    }
+
+    // The Java side: `@Results(id = "old")` declares the same namespace id and
+    // `@ResultMap("old")` references it. Editing them keeps the pair together.
+    // A result map with no mapper interface has no Java `@ResultMap` side, so a
+    // missing interface is fine here; an ambiguous one is still refused.
+    if let Some(java_path) = interface_path(project, &namespace, &doc.path)? {
+        let java_text = read(root, &java_path, doc)?;
+        let java = index_java(&java_path, &java_text);
+        for method in &java.methods {
+            for id in &method.result_ids {
+                if id.name == old {
+                    plan.add(
+                        &java_path,
+                        TextEdit {
+                            range: id.range,
+                            text: new_name.to_owned(),
+                        },
+                    );
+                }
+            }
+            for reference in &method.result_maps {
+                if reference_names(reference, facts, &old) {
+                    plan.add(
+                        &java_path,
+                        TextEdit {
+                            range: reference.range,
+                            text: rewrite_ref(reference, &old, new_name),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(plan)
+}
+
+/// The namespace-local form of `name` in `facts`: a reference written
+/// `namespace.name` is matched on its `name` half.
+fn local_name(facts: &XmlFacts, name: &str) -> String {
+    match (name.rsplit_once('.'), facts.namespace.as_ref()) {
+        (Some((ns, local)), Some(namespace)) if ns == namespace.name => local.to_owned(),
+        _ => name.to_owned(),
+    }
+}
+
+/// True when `reference` names the result map id `local` of `facts`, either
+/// bare or with this namespace's prefix.
+fn reference_names(reference: &Named, facts: &XmlFacts, local: &str) -> bool {
+    local_name(facts, &reference.name) == local
+}
+
+/// The replacement text for a reference: keep a `namespace.` prefix, swap the id.
+fn rewrite_ref(reference: &Named, local_old: &str, new_name: &str) -> String {
+    match reference.name.rsplit_once('.') {
+        Some((prefix, id)) if id == local_old => format!("{prefix}.{new_name}"),
+        _ => new_name.to_owned(),
+    }
+}
+
+/// The XML files that declare `namespace`, from the in-process statement index,
+/// sorted so the edit order does not depend on hashing.
+fn namespace_files(namespace: &str) -> Vec<String> {
+    let index = xml_statements();
+    let mut files: Vec<String> = index
+        .files_for_namespace(namespace)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    drop(index);
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// The file of the mapper interface `namespace`, reading it from disk when the
+/// host's feed left it out. Two files declaring the same fully-qualified type is
+/// a broken project, and renaming through one of them would silently miss the
+/// other, so that is a refusal too.
+fn interface_path(project: &Project, namespace: &str, near: &str) -> Result<Option<String>, Error> {
+    let mut hits = interface_paths_indexed(namespace);
+    if hits.is_empty() {
+        locate::ensure_java_in(project, namespace, near);
+        hits = interface_paths_indexed(namespace);
+    }
+    match hits.as_slice() {
+        [only] => Ok(Some(only.clone())),
+        [] => Ok(None),
+        _ => Err(refuse_with("rename.ambiguous", namespace)),
+    }
+}
+
+/// Every indexed file whose top-level type is exactly `namespace`.
+fn interface_paths_indexed(namespace: &str) -> Vec<String> {
+    let java = java_methods();
+    let mut hits: Vec<String> = java
+        .class_location(namespace)
+        .into_iter()
+        .filter(|l| l.fqn == namespace)
+        .map(|l| l.file.clone())
+        .collect();
+    drop(java);
+    hits.sort();
+    hits.dedup();
+    hits
+}
+
+impl RenameProvider for crate::Main {
+    fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
+        let hit = target_in(doc, at)?;
+        Some(PrepareRename {
+            range: hit.range,
+            placeholder: Some(hit.name),
+        })
+    }
+
+    fn rename(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        new_name: &str,
+    ) -> Result<Vec<(String, Vec<TextEdit>)>, Error> {
+        let new_name = new_name.trim();
+        if !is_identifier(new_name) {
+            return Err(refuse("rename.bad_name"));
+        }
+        let hit = target_in(doc, at).ok_or_else(|| refuse("rename.not_a_target"))?;
+        if hit.name == new_name {
+            // Renaming to the same name: nothing to do, and nothing to refuse.
+            return Ok(Vec::new());
+        }
+        // A virtual document is read-only; refuse before touching any project.
+        if scheme_of(&doc.path).is_some() {
+            return Err(refuse_with("rename.read_only", &doc.path));
+        }
+        let project = project_of(&doc.path)?;
+        let root = project
+            .root()
+            .map_err(|_| refuse_with("rename.no_project", &doc.path))?;
+
+        let plan = match hit.target {
+            Target::Method { facts, index } => {
+                plan_method(doc, &facts, index, new_name, &project, &root)?
+            }
+            Target::Statement { facts, index } => {
+                plan_statement(doc, &facts, index, new_name, &project, &root)?
+            }
+            Target::ResultMap { facts, index } => {
+                plan_result_map(doc, &facts, index, new_name, &project, &root)?
+            }
+        };
+        if plan.count() == 0 {
+            return Err(refuse("rename.not_a_target"));
+        }
+        Ok(plan.finish())
+    }
+}

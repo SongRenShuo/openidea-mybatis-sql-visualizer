@@ -3042,6 +3042,60 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // falls back to the English text; the key is here so the string lives in
     // the one text table like every other caption.
     ("view.logs.tab.more", "All tabs", "全部页签"),
+    // L6 rename (API 1.21). Every refusal is one of these sentences: a rename
+    // that cannot be proven safe stops with a reason instead of applying half
+    // of a mapper pair. The detail (a path or an id) is appended by
+    // `providers::rename`; the sentence itself stays here.
+    (
+        "rename.bad_name",
+        "That is not a valid Java identifier.",
+        "这不是合法的 Java 标识符。",
+    ),
+    (
+        "rename.not_a_target",
+        "The caret is not on a mapper method, a statement id or a result map id.",
+        "光标不在 Mapper 方法名、statement id 或 resultMap id 上。",
+    ),
+    (
+        "rename.read_only",
+        "This document is read-only, so it cannot be renamed:",
+        "这是只读文档，不能重命名：",
+    ),
+    (
+        "rename.no_project",
+        "The file is not inside an open project:",
+        "该文件不在任何打开的工程里：",
+    ),
+    (
+        "rename.cross_root",
+        "Refusing to rename across project roots:",
+        "跨工程根，拒绝重命名：",
+    ),
+    (
+        "rename.unreadable",
+        "Could not read the file to update, so its ranges cannot be checked:",
+        "读不到要改的文件，无法核对编辑范围：",
+    ),
+    (
+        "rename.conflict",
+        "The new name is already declared in this namespace:",
+        "这个命名空间里已经有同名声明：",
+    ),
+    (
+        "rename.ambiguous",
+        "The declaration is ambiguous (declared more than once in the namespace):",
+        "声明不唯一（同一命名空间里声明了多次）：",
+    ),
+    (
+        "rename.unpaired",
+        "The mapper interface has no method with that name, so the pair cannot be kept in step:",
+        "Mapper 接口里没有该方法，无法让两者保持一致：",
+    ),
+    (
+        "rename.no_interface",
+        "No mapper interface was found for this namespace, so renaming the id alone would break its callers:",
+        "这个命名空间找不到 Mapper 接口，只改 id 会让调用方失效：",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
