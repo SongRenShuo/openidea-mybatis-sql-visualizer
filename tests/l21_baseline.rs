@@ -380,9 +380,9 @@ fn the_sdk_tag_and_every_cli_tag_name_one_release() {
         .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
         .collect();
     entries.sort();
-    for path in entries {
+    for path in &entries {
         let name = path.file_name().unwrap().to_string_lossy().to_string();
-        let text = std::fs::read_to_string(&path).expect("workflow");
+        let text = std::fs::read_to_string(path).expect("workflow");
         for raw in text.lines() {
             let line = strip_comment(raw).trim();
             if let Some(rest) = line.strip_prefix("CLI_TAG")
@@ -406,11 +406,29 @@ fn the_sdk_tag_and_every_cli_tag_name_one_release() {
             }
         }
     }
-    for required in ["build.yml", "market-refresh.yml", "release.yml"] {
-        assert!(
-            seen.iter().any(|name| name == required),
-            "{required} no longer declares CLI_TAG; the pin would silently stop moving"
-        );
+    // Only the workflows that actually run the CLI must keep the pin. A
+    // workflow may drop `CLI_TAG` when it stops calling the tool, so the rule
+    // is derived from what each file does rather than from a fixed list — but
+    // `build.yml` and `release.yml` build and check the package, so if either
+    // goes quiet the pin would silently stop moving. (`market-refresh.yml` used
+    // to install the CLI and never call it; it merged with plain Python all
+    // along, and on a nightly tag that unused download 404s.)
+    for path in &entries {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(path).expect("workflow");
+        let calls_the_cli = text.lines().any(|line| {
+            let line = strip_comment(line).trim();
+            line.starts_with("openidea-plugin ")
+                || line.contains("openidea-plugin build")
+                || line.contains("/usr/local/bin/openidea-plugin")
+        });
+        if calls_the_cli {
+            assert!(
+                seen.iter().any(|seen_name| *seen_name == name),
+                "{name} runs the openidea-plugin CLI but no longer declares CLI_TAG; \
+                 it would install an unpinned tool"
+            );
+        }
     }
 }
 
