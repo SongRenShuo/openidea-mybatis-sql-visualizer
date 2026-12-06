@@ -93,3 +93,36 @@ java -Dmpsv.capture.transport=ws -javaagent:<agent.jar>=port=17891;logLevel=info
 | 两个工程各自等各自的 agent（`capture_waiting` 是进程级单例） | 要两个工程同时等；这是**已知缺陷**，得改代码不是改验收 |
 | B1 有一次拨号 3.58 s（其余 1.4–1.5 s） | 一次性离群，没有可复现路径 |
 | 上游 #8379「新编辑器 gutter 图标 0 枚」 | 宿主侧 50 ms 预算问题，等上游 |
+
+## 两条车道的真机验收（23:20–23:40）
+
+合流后 master `904f7f0`，wasm `3,226,684 B`。门禁：fmt / clippy / lib 1873 / l11 701 / l16 619 / web 两项全绿。
+
+### 等待态按工程隔离（`lane/waiting-per-project`）
+
+单工程路径无回归：`capture.start (auto): dial took …`、`agent 通道 · 已收事件 1` 正常。
+两工程互不顶掉这条**没在真机上验**——需要同时开两个工程，本轮没做；由单测
+`two_projects_keep_their_own_waiting_state` / `clearing_one_project_leaves_the_other_waiting` 钉住。
+
+### 视图重连后自动恢复捕获（`lane/capture-rearm`）
+
+**A/B 没做出差别，这点必须记下来。**
+
+| 版本 | 重载面板 iframe 后 | 日志 |
+| --- | --- | --- |
+| 修后（`904f7f0`） | `agent 通道 · 已收事件 1`，捕获仍在 | `capture-start (rearm): skipped: the retry ladder is already dialling` |
+| 修前（`plugin.wasm.bak-before-rearm`） | **同样** `agent 通道 · 已收事件 1`，捕获仍在 | 无 `unknown WebSocket connection` |
+
+也就是说：**用 CDP 重载面板页复现不出 22:47 那个症状**。当时那条
+`capture: capture.ws.host_error … unknown WebSocket connection` 很可能是 IDE 把视图**销毁重建**
+（而不是页面 reload）造成的，路径不同。本轮没有构造出「视图销毁重建」的场景。
+
+结论：
+- 修复本身**没有被真机证明必要**，但也没有回归；它的六道闸在真机上确认会正确短路
+  （socket 还在答时 `skipped: the retry ladder is already dialling`）。
+- 那个原始症状仍是**未复现、未定级**的观察，不该在对外材料里说成「已修」。
+
+### 附带发现
+
+agent 进程被杀后，捕获**直接变成「增强：未开启」**，不会退回「等待目标应用启动」的重试阶梯。
+即重试阶梯只覆盖「一开始就没连上」，不覆盖「连上之后断了」。要不要补，另议。
