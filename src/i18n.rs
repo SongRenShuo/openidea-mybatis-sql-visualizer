@@ -1274,6 +1274,43 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Go to the Mapper XML statement",
         "跳转到 Mapper XML 语句",
     ),
+    // API 1.21 hover-card actions (`decorations.set-actionable`): the markdown
+    // title and the buttons on the card.
+    ("cards.hover.title", "SQL statement", "SQL 语句"),
+    ("cards.action.preview", "Preview SQL", "预览 SQL"),
+    (
+        "cards.action.goto",
+        "Go to Mapper / XML",
+        "跳转 Mapper / XML",
+    ),
+    ("cards.action.check", "Check SQL", "检查 SQL"),
+    // API 1.21 console links (`host::set-console-links`): the tooltip on a
+    // clickable console line, and the command's own failure titles.
+    (
+        "console.link.preparing.tooltip",
+        "Click to preview this statement",
+        "点击预览该语句",
+    ),
+    (
+        "console.link.parameters.tooltip",
+        "Click to fill this statement's values in",
+        "点击为该语句填入参数",
+    ),
+    (
+        "console_sql.no_line",
+        "Nothing to preview",
+        "没有可预览的内容",
+    ),
+    (
+        "console_sql.parameters_only",
+        "Click the Preparing line first",
+        "请先点击 Preparing 行",
+    ),
+    (
+        "console_sql.not_sql",
+        "Not a MyBatis SQL line",
+        "不是 MyBatis 的 SQL 行",
+    ),
     ("nav.goto.failed.title", "Jump failed", "跳转失败"),
     (
         "nav.goto.not_indexed",

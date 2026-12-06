@@ -943,7 +943,15 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // The packaged page asks for the state once its script is ready.
         "ready" | "page" => {
             let _ = push_state();
+            // The page only runs when the tool window is on screen, so this is
+            // also "the user is looking at the panel": clear the unseen-SQL badge
+            // (API 1.21, `views.set-badge`).
+            crate::views::badge::panel_shown();
         }
+        // Tool-window visibility from the page's own `visibilitychange`
+        // (`web/log-panel.html`): the badge counts only what arrives off screen.
+        "panel-visible" => crate::views::badge::panel_shown(),
+        "panel-hidden" => crate::views::badge::panel_hidden(),
         "filter" => logs::filter(&message)?,
         "toggle-pause" => logs::toggle_pause_op()?,
         "clear" => logs::clear_op()?,

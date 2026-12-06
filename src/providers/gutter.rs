@@ -91,6 +91,14 @@ pub const MAPPER_XML_SETTING: &str = "ui.gutter.mapperXml";
 
 impl LanguageFeatures for crate::Main {
     fn gutter_actions(&mut self, doc: &Document) -> Vec<GutterAction> {
+        // The actionable hover cards are pushed from here because this is the
+        // only hook that hands the plugin the visible document (see
+        // `providers::decorations`). It is independent of the gutter icons: it
+        // has its own memo and its own pushed-signature gate, so a request whose
+        // cards did not move costs no host call. Called first so a document
+        // without icons still gets its cards refreshed.
+        crate::providers::decorations::publish(doc);
+
         // Debug timing (`debug.timing`, off by default). The switch is read
         // and the clock started **before** any other work; on the disabled
         // path the one settings lookup below is the whole cost — no string is
@@ -624,7 +632,7 @@ pub(crate) const IBATIS_STATEMENT_TAGS: [&str; 6] = [
 /// roots whose statement rows carry a preview button. One substring each keeps a
 /// random `.xml` file at two `contains` calls, the same budget the `<mapper`
 /// check had.
-fn has_statement_root(text: &str) -> bool {
+pub(crate) fn has_statement_root(text: &str) -> bool {
     text.contains("<mapper") || text.contains("<sqlMap")
 }
 

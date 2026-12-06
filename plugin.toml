@@ -44,7 +44,7 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -74,7 +74,25 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# code.semantics (low risk, API 1.21): asks the IDE's own language server for
+# definitions, references and document symbols instead of reading files.
+# run.output (medium risk, API 1.21): takes program stdout/stderr straight from
+# the run console (trusted projects only), so no logback or agent setup is needed.
+# views.set-badge (low risk, API 1.21): puts a count on the tool window button.
+# database.query (medium risk, API 1.21): opens a table's data grid; it never
+# runs SQL of its own.
+optional = [
+    "clipboard",
+    "clipboard.read",
+    "process:java",
+    "net:127.0.0.1",
+    "editor.read",
+    "database.schema",
+    "code.semantics",
+    "run.output",
+    "views.set-badge",
+    "database.query",
+]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -82,7 +100,7 @@ optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "edi
 # 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
 # 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.20`（0.1.57 起）。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.21`（1.21 只在 nightly）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
@@ -94,6 +112,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"views.set-badge" = "Puts a number on the SQL Visualizer tool window button showing how many captured SQL statements you have not looked at yet. It carries a count only, never any statement text, and clearing your message queue is not involved. Refusing it leaves the panel exactly as it is, just without the number."
 
 [[contributes.commands]]
 id = "render-xml"
@@ -264,6 +283,17 @@ category = "MyBatis SQL Visualizer"
 [[contributes.keymaps]]
 command = "sql-to-java"
 key = "Alt+Shift+J"
+
+# Clickable SQL in the Run/Debug console (API 1.21 `host::set-console-links`).
+# The host matches a MyBatis `Preparing:` / `Parameters:` line and runs this
+# command with the console-link payload `{ text, line, argument }`; the command
+# pulls the SQL back out of the line and previews it. Nothing is captured or
+# stored by the link itself — it only turns a log line you already have into a
+# click.
+[[contributes.commands]]
+id = "console-sql"
+title = "Preview SQL from Console"
+category = "MyBatis SQL Visualizer"
 
 # Java agent (L7/L12): captures SQL from Application / Spring Boot / JAR
 # Application run configurations. Declaring it derives the high-risk java.agent

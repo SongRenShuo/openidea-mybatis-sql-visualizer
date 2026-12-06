@@ -25,6 +25,7 @@
 //! and no column is reported unknown.
 
 pub mod debug;
+pub mod decorations;
 pub mod diag;
 pub mod gutter;
 pub mod hover;

@@ -17,6 +17,7 @@ pub mod capture_status;
 pub mod capture_stop;
 pub mod check_sql;
 pub mod common;
+pub mod console_sql;
 pub mod describe_table;
 pub mod explain;
 pub mod generate_crud;
