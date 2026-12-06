@@ -46,6 +46,7 @@ mod java;
 mod java_methods;
 pub mod locate;
 pub(crate) mod scan;
+pub mod semantics;
 mod xml;
 mod xml_statements;
 
@@ -270,6 +271,9 @@ pub fn clear_indexes() {
     // The postponed pieces belong to the indexes just emptied: continuing them
     // would enter locations for files the cleared index does not know.
     budget::reset();
+    // The `code.semantics` memo (lane L2) describes the same files: dropping it
+    // with the indexes keeps the two from disagreeing about what is known.
+    semantics::clear_cache();
 }
 
 /// What indexing has cost so far: documents handed in, their bytes, and the

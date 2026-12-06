@@ -554,5 +554,6 @@
   "降级前的引擎重启次数（本版不可用）": "Engine restarts before degrading (unavailable in this build)",
   "本版不可用：引擎崩溃或健康检查失败后的重试次数（范围 0–20），超过即降级为纯文本。此项可保存但不生效。": "Not available in this build: the engine is not retried by this build. This can be saved but has no effect.",
   "引擎启动（spawn + 握手）的预算，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的启动超时；超时即降级为纯文本并写明原因。": "Budget for starting the engine (spawn + handshake), in milliseconds (500–600000). Uses the sidecar lifecycle start timeout; on timeout it degrades to plain text and says why.",
-  "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。": "Upper bound for one analysis request, in milliseconds (500–600000). Uses the sidecar lifecycle per-request budget; on timeout it degrades to plain text and says why."
+  "单次分析请求的等待上限，毫秒（范围 500–600000）。取 `sidecar::lifecycle` 的单请求预算；超时即降级为纯文本并写明原因。": "Upper bound for one analysis request, in milliseconds (500–600000). Uses the sidecar lifecycle per-request budget; on timeout it degrades to plain text and says why.",
+  "Asks the IDE's own language server for a document's symbols and definitions, so Go to Mapper lands without this plugin reading the file. Read-only, trusted projects only; when it is refused or the server is not running, the on-demand file read takes over.": "Asks the IDE's own language server for a document's symbols and definitions, so Go to Mapper lands without this plugin reading the file. Read-only, trusted projects only; when it is refused or the server is not running, the on-demand file read takes over."
 }
