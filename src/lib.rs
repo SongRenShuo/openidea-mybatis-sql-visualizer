@@ -62,7 +62,7 @@ impl Plugin for Main {
     /// ([`indexer::tree`]): the host pushes the folders the user already had
     /// expanded at subscribe time, so subscribing at activation — rather than
     /// waiting for the first expand — is what makes that first expand cheap.
-    fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+    fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
                 "boot epoch_ms={}",
@@ -75,7 +75,13 @@ impl Plugin for Main {
         // user does not have to set up, so it is subscribed as early as the
         // plugin exists. A refused grant or an older host is recorded for the
         // panel, never returned as an error — the other paths still work.
-        crate::capture::run_output::ensure_subscription();
+        //
+        // The activation context is handed in because it is the only signal a
+        // grant change produces: the host restarts the plugin when the user
+        // ticks `run.output` in Settings, so this runs again with the new
+        // grants and a pending retry backoff is dropped (see
+        // [`run_output::ensure_subscription_at_activate`]).
+        crate::capture::run_output::ensure_subscription_at_activate(ctx);
         // Console link rules (API 1.21): the host keeps them per plugin until it
         // stops, so one push here is enough. A refusal (an older host, or a rule
         // the host rejects) must not break activation — the console simply keeps
@@ -154,8 +160,10 @@ impl Plugin for Main {
     /// instead of a disk read. The folders of a whole batch are collected
     /// before any of them is warmed, so one batch is one pass.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
-        // Idempotent: a subscription that could not land at activation (the
-        // grant arrived later) gets another try on the next batch.
+        // Idempotent, and paced: a subscription that could not land at
+        // activation gets another try here only once its backoff elapsed
+        // (5 s → 30 s → 2 min), not once per batch — the grant arriving is
+        // reported by a fresh activation instead, which drops the backoff.
         crate::capture::run_output::ensure_subscription();
         for event in events {
             match event {
@@ -600,8 +608,14 @@ mod tests {
     /// while the module's own tests stay green.
     #[test]
     fn a_run_output_event_reaches_the_panel_through_handle_events() {
-        let _guard = crate::capture::bridge::test_guard();
+        // The lock first, then the host, then the bridge reset. `test_guard()`
+        // bundles the lock with a bridge reset, and that reset cancels a pending
+        // retry beat — a host call. With no host installed yet it panicked
+        // whenever an earlier test left a beat armed, which made the full
+        // suite flake.
+        let _lock = crate::views::test_state_lock();
         let host = MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        crate::capture::bridge::reset_capture_for_tests();
         crate::capture::run_output::reset_for_tests();
         crate::views::log_panel::clear();
         let mut plugin = Main;
