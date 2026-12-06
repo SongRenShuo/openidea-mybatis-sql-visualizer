@@ -3609,6 +3609,13 @@
 
       selectTab('logs', false);
       post({ op: 'ready' });
+      // Tool-window badge (API 1.21 `views.set-badge`): the plugin counts SQL
+      // captured while this page is off screen. `ready` above already told it we
+      // are on screen; this keeps that honest when the tool window or the IDE
+      // window is hidden and shown again.
+      document.addEventListener('visibilitychange', function () {
+        post({ op: document.visibilityState === 'hidden' ? 'panel-hidden' : 'panel-visible' });
+      });
     })();
   </script>
 </body>

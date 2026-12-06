@@ -1175,6 +1175,11 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
     }
+    // Tool-window badge (API 1.21): the statements this poll appended, counted
+    // the same way the panel counts rows. `note_entries` ignores them while the
+    // panel is on screen (see `views::badge`), so this is a no-op cost-wise when
+    // the user is watching, and one host call when they are not.
+    crate::views::badge::note_entries(report.entries);
     Ok(report)
 }
 

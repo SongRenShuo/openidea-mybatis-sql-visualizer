@@ -23,6 +23,7 @@ mod commands;
 // `register_plugin!` by the controller once a lane's registration is merged.
 pub mod analyze;
 pub mod capture;
+pub mod console;
 pub mod core;
 pub mod execute;
 pub mod i18n;
@@ -75,6 +76,15 @@ impl Plugin for Main {
         // plugin exists. A refused grant or an older host is recorded for the
         // panel, never returned as an error — the other paths still work.
         crate::capture::run_output::ensure_subscription();
+        // Console link rules (API 1.21): the host keeps them per plugin until it
+        // stops, so one push here is enough. A refusal (an older host, or a rule
+        // the host rejects) must not break activation — the console simply keeps
+        // its plain text.
+        if let Err(error) = crate::console::publish()
+            && crate::providers::debug::enabled()
+        {
+            crate::providers::debug::log(&format!("console links refused: {error}"));
+        }
         Ok(())
     }
 
@@ -120,6 +130,7 @@ impl Plugin for Main {
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
+            commands::console_sql::ID => commands::console_sql::run(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
