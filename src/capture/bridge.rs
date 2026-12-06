@@ -178,6 +178,9 @@ pub fn enhanced_enabled() -> bool {
 pub enum Channel {
     /// The agent socket is open.
     Agent,
+    /// No agent socket, but the Run console is subscribed (`run.output`, API
+    /// 1.21): the statements come from the console with no setup at all.
+    RunConsole,
     /// No agent socket; capture runs on the log-file fallback.
     Log,
     /// A dial was refused for a missing capability: the switch cannot take
@@ -190,15 +193,25 @@ impl Channel {
     pub fn token(self) -> &'static str {
         match self {
             Self::Agent => "agent",
+            Self::RunConsole => "run_console",
             Self::Log => "log",
             Self::Denied => "denied",
         }
     }
 }
 
-/// Connected wins, then a recorded denial, then the log fallback.
+/// The precedence rule: agent, then the Run console, then a recorded denial,
+/// then the log fallback.
+///
+/// The Run console sits above the denial because the two are different grants:
+/// a refused `net:127.0.0.1` says nothing about `run.output`, and capture is
+/// still live through the console in that case.
 pub fn channel() -> Channel {
-    channel_of(Stats::current().connected, denial().is_some())
+    channel_of(
+        Stats::current().connected,
+        crate::capture::run_output::subscribed(),
+        denial().is_some(),
+    )
 }
 
 /// The precedence rule itself, without touching the process-wide session slot.
@@ -206,9 +219,11 @@ pub fn channel() -> Channel {
 /// Kept separate so a test can pin "connected beats a stale denial" without
 /// reading a session another test may still hold (that read goes through the
 /// host socket handle and is not safe outside a live session).
-fn channel_of(connected: bool, denied: bool) -> Channel {
+fn channel_of(connected: bool, run_console: bool, denied: bool) -> Channel {
     if connected {
         Channel::Agent
+    } else if run_console {
+        Channel::RunConsole
     } else if denied {
         Channel::Denied
     } else {
@@ -1524,24 +1539,47 @@ mod tests {
         // socket handle (STATUS_STACK_BUFFER_OVERRUN in the full run).
         clear_denial();
         assert_eq!(
-            channel_of(false, denial().is_some()),
+            channel_of(false, false, denial().is_some()),
             Channel::Log,
-            "no socket and no denial: the log fallback"
+            "no socket, no console and no denial: the log fallback"
         );
         note_denial("net:127.0.0.1");
         assert_eq!(
-            channel_of(false, denial().is_some()),
+            channel_of(false, false, denial().is_some()),
             Channel::Denied,
             "a stored `true` without the grant is not \"enhanced capture is on\""
         );
         assert_eq!(Channel::Denied.token(), "denied");
         assert_eq!(
-            channel_of(true, denial().is_some()),
+            channel_of(true, false, denial().is_some()),
             Channel::Agent,
             "a live socket wins over a stale denial"
         );
+        assert_eq!(
+            channel_of(true, true, denial().is_some()),
+            Channel::Agent,
+            "the agent still wins over the Run console: it carries the parameters"
+        );
         clear_denial();
-        assert_eq!(channel_of(false, denial().is_some()), Channel::Log);
+        assert_eq!(channel_of(false, false, denial().is_some()), Channel::Log);
+    }
+
+    /// `run.output` and `net:127.0.0.1` are different grants: a refused dial
+    /// says nothing about the console, so a subscribed console is still a live
+    /// capture source and outranks the denial.
+    #[test]
+    fn the_run_console_outranks_a_refused_dial() {
+        assert_eq!(
+            channel_of(false, true, true),
+            Channel::RunConsole,
+            "the console is live even though the agent dial was refused"
+        );
+        assert_eq!(Channel::RunConsole.token(), "run_console");
+        assert_eq!(
+            channel_of(false, false, true),
+            Channel::Denied,
+            "without the console the denial is what the panel must say"
+        );
     }
 
     #[test]

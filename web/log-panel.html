@@ -2451,6 +2451,18 @@
         node.title = text;
       }
 
+      // API 1.21: the Run-console source's own explanation. The host sends a
+      // message key (`capture.run.*`), never a sentence, so the label map stays
+      // the one place the wording lives. An unknown key renders nothing rather
+      // than showing the key itself in a tooltip.
+      function runConsoleReason(key) {
+        if (key === 'capture.run.denied') { return L.runConsoleDenied || ''; }
+        if (key === 'capture.run.failed') { return L.runConsoleFailed || ''; }
+        if (key === 'capture.run.waiting') { return L.runConsoleWaiting || ''; }
+        if (key === 'capture.run.receiving') { return L.runConsoleReceiving || ''; }
+        return '';
+      }
+
       function updateStatus(state) {
         var s = state.status || {};
         var c = state.counts || {};
@@ -2550,12 +2562,23 @@
         var channel = s.capture_channel || 'log';
         var channelLabel = channel === 'agent'
           ? (L.statusChannelAgent || '')
-          : (channel === 'denied' ? (L.statusChannelDenied || '') : (L.statusChannelLog || ''));
+          : (channel === 'run_console'
+            ? (L.statusChannelRunConsole || '')
+            : (channel === 'denied' ? (L.statusChannelDenied || '') : (L.statusChannelLog || '')));
         if (channelLabel) { right = right ? (channelLabel + ' · ' + right) : channelLabel; }
         setText($('statusRight'), right);
         var rightNode = $('statusRight');
         rightNode.style.cursor = channel === 'denied' ? 'pointer' : '';
-        rightNode.title = channel === 'denied' ? (L.statusChannelAction || '') : '';
+        // API 1.21: the Run-console source explains itself on hover. `denied`
+        // keeps its "go grant it" title, which is a different promise.
+        var consoleState = s.run_console || null;
+        var consoleTitle = '';
+        if (channel === 'denied') {
+          consoleTitle = L.statusChannelAction || '';
+        } else if (consoleState && consoleState.reason) {
+          consoleTitle = runConsoleReason(consoleState.reason);
+        }
+        rightNode.title = consoleTitle;
       }
 
       // Tabs ----------------------------------------------------------------

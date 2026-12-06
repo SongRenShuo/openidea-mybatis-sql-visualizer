@@ -538,6 +538,7 @@
   "Java 可执行文件（本版不可用）": "Java 可执行文件（本版不可用）",
   "本版不可用：本版未读取该项：引擎固定用宿主授权的 java 启动（process:java 能力），自定义可执行文件需要为它单独授权 process:<路径>，本版没有这条链路。此项可保存但不生效。": "本版不可用：本版未读取该项：引擎固定用宿主授权的 java 启动（process:java 能力），自定义可执行文件需要为它单独授权 process:<路径>，本版没有这条链路。此项可保存但不生效。",
   "Reads the project's mapper XML and source files to render and check SQL. It never writes.": "读取工程内的 mapper XML 与源码来渲染和检查 SQL，从不写入工程文件。",
+  "Reads the stdout and stderr of run configurations in this project, so SQL is captured from the run console with no logback file and no Java agent to install. Only trusted projects deliver these events. Refusing it leaves the log-file and agent paths working.": "读取本工程运行配置的标准输出与标准错误，直接从运行控制台捕获 SQL，不必让 logback 写日志文件、也不必安装 Java agent。仅受信任的工程才会投递这些事件。拒绝它不影响日志文件与 agent 两条路径。",
   "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused.": "在捕获帧到达与文件变化时唤醒日志面板，而不是靠定时轮询。",
   "Keeps the SQL history tab's snapshots in the plugin's own store: at most 10 files of 512 KB, one per project, never in your source tree.": "把 SQL 历史页签的快照存在插件自己的存储里：每个工程最多 10 个文件、每个 512 KB，不写入你的源码树。",
   "Copies rendered SQL and exports the log list when you press copy or export. Refusing it only disables those two buttons.": "点复制或导出时，把渲染好的 SQL 与日志列表写进剪贴板；拒绝只会让这两个按钮不可用。",
