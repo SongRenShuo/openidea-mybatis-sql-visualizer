@@ -34,7 +34,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CLI_TAG: v0.1.57
+  CLI_TAG: v0.1.58-nightly.20261205
   PUBLISHER: songrenshuo
   # The official index the IDE ships with.
   OFFICIAL_INDEX: https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json

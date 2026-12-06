@@ -44,7 +44,7 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -74,7 +74,19 @@ required = ["project.read", "events", "storage"]
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
 # Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# API 1.21 additions, declared up front so the feature lanes do not each edit
+# this file (the merge is a union):
+# - code.semantics (low): ask the project's language server for definitions,
+#   references and document symbols instead of our own index.
+# - run.output (medium): read a run configuration's stdout/stderr so enhanced
+#   capture needs no logback file and no agent.
+# - database.query (high): open a table's data grid from the table menu. Declared
+#   only; nothing calls it yet, so no grant is requested until it does.
+# `views.set-badge` is deliberately absent: the tool-window badge is a *runtime*
+# API gate (`require_api("views.set-badge", 21)` in the host's `wit_host.rs`),
+# not a grant — `Capability::from_str` has no such name, so listing it here makes
+# the manifest invalid.
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "code.semantics", "run.output", "database.query"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
