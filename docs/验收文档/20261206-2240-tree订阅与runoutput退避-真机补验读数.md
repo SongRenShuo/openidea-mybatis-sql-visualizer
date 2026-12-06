@@ -41,23 +41,55 @@
 > 注意：降噪意味着后续的 5s / 30s 重试**在日志里看不到**。所以这条读数证明的是「不再刷屏」，
 > 不是「重试次数正确」——后者由单测钉住（`src/subscription.rs`）。
 
-## 本轮没验掉的
+## agent 起来后自动接上：已验（22:42–22:55 补）
 
-- **agent 起来后能否自动接上**。要验这个得让宿主以 `java.agent` 方式启动目标应用
-  （宿主负责注入 agent 与配置）。本轮试过两种手工路径都不成立：
-  - `jshell -J-javaagent:<jar>` 挂一个空 JVM → 12 秒内 `17890–17900` 无监听
-  - `java -javaagent:<jar> -jar jpa-jar-model-demo-1.0.0.jar`（Spring Boot 2.6.3 / JDK 17，确实起了，
-    监听 `8088` 并在跑 Hibernate 查询）→ agent **零日志、零监听**
-  - agent 清单是 `Premain-Class: cn.song.mybatisplus.sqlvis.agent.AgentShim`，加载了但没动作，
-    推测它需要宿主注入时带的参数。插件源码里没有 `javaagent` 字样（`grep -rn javaagent src/` 为空），
-    说明这段由宿主 `binaries.java.agent` 负责 —— 手工复现不了。
-  - **结论**：这项仍然待验，需要一个能从 IDE 里以 agent 方式启动的应用。
-- 顺带确认：本机没有 maven（`mvn` 不在 PATH，`~/.m2/wrapper` 无），`mybatis-plus-demo` 只有
-  `target/classes`（87 个 class）没有 fat jar，所以起不来。
+上一轮手工挂 agent 失败，原因是**两个前置条件都没给**。源码里两条都在：
+
+1. **agent 参数必须有 `port`**。`AgentMain.installOrThrow` 第一件事就是
+   `if (args.getPort() <= 0) return;` —— 不给端口就直接放弃挂载，**静默、零日志**。
+   参数格式见 `AgentArgs`：`port=17891;logLevel=info`（分号或逗号都容忍）。
+2. **传输模式必须切 ws**。默认走 `SenderLoop`，它是**客户端**（`new Socket(host, port)` 往外拨）；
+   而插件侧只支持 `WebSocket::connect`。所以 agent 必须 `-Dmpsv.capture.transport=ws`
+   （常量 `CaptureTransportMode.TRANSPORT_PROP`）才改成 `WsSenderLoop` 在 loopback 监听。
+
+用 `jpa-jar-model-demo-1.0.0.jar`（Spring Boot 2.6.3 / JDK 17）按这两条起：
+
+```
+java -Dmpsv.capture.transport=ws -javaagent:<agent.jar>=port=17891;logLevel=info -jar <demo.jar>
+```
+
+| 项 | 读数 | 结论 |
+| --- | --- | --- |
+| agent 监听 | `TCP 127.0.0.1:17891 LISTENING`（PID 17728） | pass |
+| 织入 | `catch-all: premain pass 1/5: matched=5 wove=5`；`首条事件已产出 op=executeQuery sqlLen=297` | pass |
+| **插件自动接上** | 面板 4 次采样（间隔 11 s）全部 `agent: true`、`capture_waiting: null` | **pass（未点任何按钮）** |
+| 帧流 | `capture.ws frame #8/#9/#10: cmd 2 (371 bytes)` | pass |
+| 端到端出数 | 点「启用增强捕获」后：`增强捕获：agent 通道 · 增强：已收事件 1 · pid 66128`，面板出现 SQL 文本 | pass |
+
+**结论**：`log.autoCaptureOnStart = true` 时，agent 晚到也能靠重试阶梯在 ≤10 s 内自动接上，
+不需要用户点任何东西。
+
+> 注意：`-javaagent:<jar>` 的 Windows 路径在 Git Bash 里会被 MSYS 改写，导致参数丢失。
+> 要用 PowerShell `Start-Process -ArgumentList` 起，或者用正斜杠路径。
+
+## 顺带发现（新，未修）
+
+面板 iframe 重载后，插件侧那条 WebSocket 连接变成 `unknown WebSocket connection`
+（`capture: capture.ws.host_error …`），**捕获随之停掉，且不会自动恢复** ——
+面板回到「增强：未开启」，必须手动点一次「启用增强捕获」。本轮就是踩到这条才多花了十几分钟。
+
+要不要修（视图重载后自动 re-arm）需要单独定，不在本轮范围内。
+
+## 本机 maven
+
+不是没有，是 `mvnd`：`D:\HuanJing\Maven\maven-mvnd-1.0.3\bin\mvnd`（不在 PATH 里）。
+本轮用现成 fat jar，没走构建。
 
 ## 仍然挂着的旧账（与本轮无关）
 
-- C4「关掉承载拍子的窗口，另一窗口靠 `ensure_armed` 兜底」—— 需要两个窗口
-- 两个工程各自等各自的 agent（`capture_waiting` 是进程级单例）—— 需要两个工程
-- B1 有一次拨号 3.58 s（其余 1.4–1.5 s）—— 原因未查
-- 上游 #8379「新编辑器 gutter 图标 0 枚」—— 我们这侧没修，等上游
+| 项 | 为什么还没做 |
+| --- | --- |
+| C4「关掉承载拍子的窗口，另一窗口靠 `ensure_armed` 兜底」 | 要两个窗口，本机只有单窗口 |
+| 两个工程各自等各自的 agent（`capture_waiting` 是进程级单例） | 要两个工程同时等；这是**已知缺陷**，得改代码不是改验收 |
+| B1 有一次拨号 3.58 s（其余 1.4–1.5 s） | 一次性离群，没有可复现路径 |
+| 上游 #8379「新编辑器 gutter 图标 0 枚」 | 宿主侧 50 ms 预算问题，等上游 |
