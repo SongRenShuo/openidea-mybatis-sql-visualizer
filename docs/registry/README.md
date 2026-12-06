@@ -129,3 +129,7 @@ Check SQL 与 Performance Advice 那 21 条规则对应 `linters`）。
 其中 `registry-entry.json` 与 `index.json` 的 `version` / `sha256` 仍在发版后按 CI 打印值回填——
 这两个文件现在按**下一版**（`^1.20`、三分类）预填，不代表已发布的 `2026.12.3` 包。
 
+> 2026-12-06：master 的清单已是 `engines.openidea = "^1.21"`（SDK `v0.1.58-nightly.20261205`），
+> 而已发布的 `2026.12.5` 是 `^1.20`。`registry-entry.json` / `index.json` 里这两个预填值**尚未跟着改**——
+> 改它们属于发行动作，要等用户同意，并且要先确认 `v0.1.58` 正式版已发（否则 `^1.21` 的包在 0.1.57 宿主上装不了）。
+
