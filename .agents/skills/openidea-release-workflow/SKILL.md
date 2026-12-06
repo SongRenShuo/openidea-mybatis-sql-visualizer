@@ -54,6 +54,14 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 
 ## 2 发版前置检查
 
+**先跑 `bash scripts/release-preflight.sh`。** 它把三件「只有人记得才会做」的事变成机械判定：
+`CHANGELOG.md` 的段名必须逐字等于版本号、`market/index.json` 里自己那一条的 `version`/`engine`/`digest`、
+以及 tag 是否已被占用。有 FAIL 就先修——还没到发版状态时它本来就会 FAIL，这是设计意图。
+
+> 这两条都是 2026-12-06 实际踩出来的：段名写成 `## [Unreleased — 2026.12.6]` 时 `release.yml`
+> 匹配不到，**Release 正文是空的且 CI 不报错**；`engine` 是**逐条**字段，只改 version 不改它，
+> 市场页会继续显示旧基线，用户装到低版本宿主上必失败。
+
 1. `git status --porcelain` 干净、在 master。**并行会话可能在这个工作树里切分支或留半截 merge**——先看
    `git branch --show-current` 与 `git status`，不在 master 或带 `UU` 冲突就换独立工作树，别在别人车道上提交。
 2. 两处版本号一致：`bash scripts/check-version-format.sh` 退出 0。
@@ -85,7 +93,8 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 
 两条用户口径：
 
-- 一条一行、一版 **≤8 条**（升级弹窗一眼看完）。
+- 一条一行。条数**不设硬上限**（2026-12-06 用户定，此前写的「≤8 条」已作废）；
+  但一条只说一件事，别把两处改动塞进一行。
 - `plugin.toml` 的 `change-notes` 是**详情页「新功能」**的内容，与 CHANGELOG 各自维护；改版时两处都要看。
 
 **拆段的坑**（2026-11-29 踩到）：首次发版时 `CHANGELOG.md` 只有一个 `[Unreleased]` 段，里面堆着已发布版本的功能清单。
