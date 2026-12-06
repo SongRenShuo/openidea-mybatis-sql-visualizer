@@ -46,6 +46,7 @@ mod java;
 mod java_methods;
 pub mod locate;
 pub(crate) mod scan;
+pub mod tree;
 mod xml;
 mod xml_statements;
 
@@ -270,6 +271,10 @@ pub fn clear_indexes() {
     // The postponed pieces belong to the indexes just emptied: continuing them
     // would enter locations for files the cleared index does not know.
     budget::reset();
+    // The warm-up's "already fed" and "warmed moments ago" memories describe
+    // these indexes too: keeping them would leave the rebuilt index empty for
+    // every folder the user had already expanded.
+    tree::forget();
 }
 
 /// What indexing has cost so far: documents handed in, their bytes, and the

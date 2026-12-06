@@ -22,7 +22,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CLI_TAG: v0.1.57
+  CLI_TAG: v0.1.58-nightly.20261205
 
 jobs:
   static:

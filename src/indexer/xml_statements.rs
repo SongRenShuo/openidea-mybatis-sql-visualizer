@@ -90,6 +90,14 @@ impl XmlStatementIndex {
         self.skipped
     }
 
+    /// True once [`MAX_FILES`] files contribute, so a new path would be refused.
+    ///
+    /// The project-tree warm-up ([`super::tree`]) asks this before reading a
+    /// file: a read the index is going to refuse is a read worth not spending.
+    pub fn at_capacity(&self) -> bool {
+        self.files.len() >= MAX_FILES
+    }
+
     /// Indexes one mapper XML. Returns how many statements it added.
     ///
     /// Re-adding the same path replaces that file's statements. A file that

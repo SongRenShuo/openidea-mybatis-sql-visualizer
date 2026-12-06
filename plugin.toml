@@ -44,11 +44,11 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*", "on-event:websocket-ready"]
+activation = ["on-command:*", "on-event:websocket-ready", "on-event:project-tree-expanded"]
 
 # What the code may do. The user approves these when installing.
 # - project.read: render and check statements against the project's mapper XML and
@@ -73,8 +73,22 @@ required = ["project.read", "events", "storage"]
 # database.schema (medium risk, API 1.20): reads column/index/foreign-key/comment
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
-# Describe Table.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema"]
+# Describe Table. API 1.21 widens it: the same grant also covers opening the
+# IDE's Query Console prefilled from a table node, and the schema/table listings
+# the panes use.
+# code.semantics (low risk, API 1.21): asks the Java language server for
+# definition/reference/symbol answers, so a jump no longer depends on our own
+# index having been fed. Refusing it keeps the index and the on-demand disk
+# read.
+# run.output (medium risk, API 1.21): reads the run console's stdout/stderr of
+# this plugin's run configurations in a trusted project. Refusing it leaves the
+# log-file and agent capture paths.
+# views.set-badge (low risk, API 1.21): puts the unread-SQL count on the tool
+# window's icon. Refusing it only hides the number.
+# database.query (high risk, API 1.21): opens the IDE's native table data grid
+# for a table node you right-click. It never runs SQL this plugin wrote and
+# never returns rows to the plugin; refusing it only disables View Table Data.
+optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "code.semantics", "run.output", "views.set-badge", "database.query"]
 
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -94,6 +108,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"database.query" = "Opens the IDE's own table data grid for a table you right-click in the Database tool window, so the rows are shown by the IDE and never pass through this plugin. It writes nothing and runs no SQL of its own. Refusing it only disables View Table Data."
 
 [[contributes.commands]]
 id = "render-xml"

@@ -56,6 +56,11 @@ impl Plugin for Main {
     /// project is mounted. [`commands::capture_start::bootstrap`] therefore keeps
     /// re-checking (here, in [`Self::run_command`] and in
     /// [`Self::handle_events`]) and starts capture at most once per project root.
+    ///
+    /// Also the one place `project-tree-expanded` is subscribed
+    /// ([`indexer::tree`]): the host pushes the folders the user already had
+    /// expanded at subscribe time, so subscribing at activation — rather than
+    /// waiting for the first expand — is what makes that first expand cheap.
     fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
@@ -63,6 +68,7 @@ impl Plugin for Main {
                 crate::providers::debug::epoch_ms()
             ));
         }
+        crate::indexer::tree::ensure_subscription();
         crate::commands::capture_start::bootstrap();
         Ok(())
     }
@@ -118,11 +124,20 @@ impl Plugin for Main {
     /// Every batch is also a chance to notice a project that was not there at
     /// activation (the bootstrap subscribes to `file-opened` for exactly that):
     /// it is idempotent per project, so `websocket-ready` traffic costs a lookup.
+    /// `project-tree-expanded` warms the indexes for the folders the user just
+    /// opened ([`indexer::tree`]): the host's own document feed covers a
+    /// fraction of a large project, so this is what makes the *next* jump a hit
+    /// instead of a disk read. The folders of a whole batch are collected
+    /// before any of them is warmed, so one batch is one pass.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
         for event in events {
             if matches!(event, openidea_plugin::Event::WebSocketReady(_)) {
                 let _ = crate::capture::bridge::on_websocket_ready(ctx);
             }
+        }
+        let folders = crate::indexer::tree::collect(events);
+        if !folders.is_empty() {
+            crate::indexer::tree::warm(ctx, &folders);
         }
         crate::commands::capture_start::bootstrap();
     }
@@ -145,6 +160,47 @@ register_plugin!(
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    /// The wiring, not the module: `handle_events` is what the host calls, and
+    /// `project-tree-expanded` must reach the index warm-up through it.
+    ///
+    /// Two indexes and two store sets are process-wide, so this test takes the
+    /// same lock every command-level index test takes.
+    #[test]
+    fn a_project_tree_expanded_event_warms_the_index() {
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/project"));
+        host.add_file(
+            "/project/src/main/java/com/acme/UserMapper.java",
+            "package com.acme; public interface UserMapper { int findById(int id); }",
+        );
+        assert_eq!(crate::indexer::index_stats().java_files, 0);
+
+        let mut plugin = Main;
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::Other {
+                kind: crate::indexer::tree::EVENT_KIND.into(),
+                data: r#"["/project/src/main/java/com/acme"]"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            1,
+            "the mapper interface the host's feed never sent is in the index now"
+        );
+        assert!(
+            host.logs()
+                .iter()
+                .any(|(level, line)| *level == openidea_plugin::LogLevel::Warn
+                    && line.starts_with("indexwarm:")),
+            "{:?}",
+            host.logs()
+        );
+    }
 
     #[test]
     fn routes_render_xml_to_its_command() {
