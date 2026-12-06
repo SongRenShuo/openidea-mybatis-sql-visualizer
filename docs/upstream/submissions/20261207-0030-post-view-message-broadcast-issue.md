@@ -1,6 +1,6 @@
 # `post_view_message` 没有 client 参数：同一个 view 的多个窗口只能收到同一份状态
 
-> 状态：**草稿，待确认**
+> 状态：**已提**（2026-12-07 00:36 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8420
 > 环境：OpenIDEA `0.1.58-nightly.20261205`，插件 API 1.21，Windows / WebView2
 
 ## 一句话
