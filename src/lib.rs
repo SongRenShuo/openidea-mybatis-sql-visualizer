@@ -36,6 +36,11 @@ pub mod notice;
 pub mod providers;
 pub mod settings;
 pub mod sidecar;
+// The retry guard the two `host::subscribe` callers share (`run-output` and
+// `project-tree-expanded`): how long a refusal buys, and when the same refusal
+// stops being news. Reachable from `capture` and `indexer` alike, so neither
+// owns the other's pacing.
+pub mod subscription;
 pub mod views;
 
 use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
@@ -62,6 +67,10 @@ impl Plugin for Main {
     /// ([`indexer::tree`]): the host pushes the folders the user already had
     /// expanded at subscribe time, so subscribing at activation — rather than
     /// waiting for the first expand — is what makes that first expand cheap.
+    /// The activation context is handed in for the same reason as
+    /// `run_output`'s below: a grant granted in Settings restarts the plugin, so
+    /// this runs again and the tree guard drops a pending retry backoff
+    /// ([`indexer::tree::ensure_subscription_at_activate`]).
     fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
@@ -69,7 +78,7 @@ impl Plugin for Main {
                 crate::providers::debug::epoch_ms()
             ));
         }
-        crate::indexer::tree::ensure_subscription();
+        crate::indexer::tree::ensure_subscription_at_activate(ctx);
         crate::commands::capture_start::bootstrap();
         // `run.output` (API 1.21): the Run console is the one capture source the
         // user does not have to set up, so it is subscribed as early as the

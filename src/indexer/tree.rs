@@ -52,16 +52,36 @@
 //! path past their cap and count it in `skipped_files`. The pass stops reading
 //! as soon as both are at their cap, so a warm-up cannot spend the host's I/O
 //! budget on files that would be refused.
+//!
+//! ## A refused subscription is paced, not retried per call
+//!
+//! The subscription can be refused — the kind is an `events`-family one and
+//! `events` is a required grant, so the host that says no is an old one, but a
+//! no is a no. [`ensure_subscription`] therefore records the refusal instead of
+//! only logging it: the next try waits a backoff (5 s → 30 s → 2 min, the last
+//! tier repeating) and the same reason is `Warn`ed once, then `Debug`ed, through
+//! the same [`crate::subscription`] guard `run-output` uses. Nothing here depends
+//! on the caller asking once per activation: a caller that asked once per event
+//! batch would leave the same one line.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use openidea_plugin::{Event, EventKind, Invocation, LogLevel, Project, host};
+use openidea_plugin::{Context, Error, Event, EventKind, Invocation, LogLevel, Project, host};
 
 use super::{excluded_path, index_source};
+use crate::subscription::Retry;
 
 /// The event kind the host names it by.
 pub const EVENT_KIND: &str = "project-tree-expanded";
+
+/// The capability the subscription needs.
+///
+/// `project-tree-expanded` is an `events`-family kind, and `events` is one of
+/// this plugin's *required* grants, so the only host that refuses it is one old
+/// enough not to know the kind — which is why this refusal is rarer than
+/// `run.output`'s, not why it needs a weaker guard.
+pub const CAPABILITY: &str = "events";
 
 /// The most folders one batch may warm.
 ///
@@ -120,11 +140,16 @@ pub struct WarmReport {
     pub files: usize,
 }
 
-/// The process-wide warm-up state: the one-shot subscription flag and the
+/// The process-wide warm-up state: the subscription guard and the
 /// per-folder "warmed at" clock.
 #[derive(Default)]
 struct Warm {
+    /// Subscribed for this process; a refusal leaves it `false`.
     subscribed: bool,
+    /// The refusals of that subscription: how many in a row, when the next try
+    /// is allowed, and the reason already reported at `Warn`. The ladder and the
+    /// dedupe are shared with `run-output`'s guard ([`crate::subscription`]).
+    retry: Retry,
     /// Folder → the unix millisecond it was warmed at.
     folders: HashMap<String, u128>,
     /// Files already read into an index this session.
@@ -148,21 +173,109 @@ fn state() -> MutexGuard<'static, Warm> {
 /// A refusal is one `Warn`, never a silent hole: a warm-up that does nothing
 /// must not look like a project with nothing to index — that is the exact
 /// confusion this module exists to end.
+///
+/// The guard holds on its own, so neither the pace nor the log depends on how
+/// often the caller asks: after a refusal the next try waits [`backoff_ms`]
+/// (5 s → 30 s → 2 min, the last tier repeating) and the same reason is `Warn`ed
+/// once, then `Debug`ed. Today the only caller is
+/// [`Plugin::activate`](crate::Main::activate), so a refusal costs one line per
+/// activation; should this ever be asked from
+/// [`handle_events`](crate::Main::handle_events) — once per event batch — the
+/// pace and the log stay the same.
+///
+/// [`backoff_ms`]: crate::subscription::backoff_ms
 pub fn ensure_subscription() -> bool {
-    let mut state = state();
-    if state.subscribed {
+    ensure_subscription_with(None, &real_clock, &real_dial)
+}
+
+/// [`ensure_subscription`] at activation, where `ctx` carries the grants this
+/// instance was built with.
+///
+/// That snapshot is the only signal a grant change produces: API 1.21 has no
+/// capability event, and `settings-changed` carries only this plugin's own
+/// setting keys. What the host does instead is stop and start the plugin when a
+/// grant is given or taken away in Settings › Plugins (`set_capability` calls
+/// `self.stop(&plugin)` then `self.start(&plugin)`,
+/// `crates/ide-host/src/plugins/mod.rs:1401-1403`), so the instance is dropped
+/// and `activate` runs again for a new one.
+///
+/// That restart is *not* enough on its own here: this module's state is
+/// process-wide (the indexes it feeds are), so the refusals the previous
+/// instance recorded survive it. The activation context is what lifts them — a
+/// snapshot that says `events` is granted drops the pending backoff, so the
+/// reactivation subscribes at once instead of waiting up to the last tier
+/// (2 min) for the tree warm-up to come alive.
+///
+/// A snapshot **without** the grant leaves the backoff alone: the grant may
+/// have arrived since the instance was built, so the snapshot is permission to
+/// skip the wait, never a reason to refuse a try that was due anyway.
+pub fn ensure_subscription_at_activate(ctx: &Context) -> bool {
+    ensure_subscription_with(Some(ctx.has(CAPABILITY)), &real_clock, &real_dial)
+}
+
+/// The backoff's time source: unix milliseconds. Injected so the ladder is
+/// tested by moving the clock rather than by waiting.
+type Clock<'a> = &'a dyn Fn() -> u64;
+
+fn real_clock() -> u64 {
+    crate::providers::debug::epoch_ms() as u64
+}
+
+/// Asks the host for the subscription. Injected for the same reason as the
+/// clock: the mock records only *successful* subscriptions, so the guard for
+/// "a refusal is not retried per call" has to count the attempts themselves.
+type Dial<'a> = &'a dyn Fn() -> Result<(), Error>;
+
+fn real_dial() -> Result<(), Error> {
+    host::subscribe(EventKind::ProjectTreeExpanded)
+}
+
+/// `grant_arrived` is what the activation context said about `events` (`None`
+/// outside activation).
+fn ensure_subscription_with(grant_arrived: Option<bool>, clock: Clock, dial: Dial) -> bool {
+    // Decided under the lock, dialled outside it: `handle_events` can be
+    // re-entered from another thread, and two readers that both saw a due retry
+    // would each dial the host.
+    let try_now = {
+        let mut state = state();
+        if state.subscribed {
+            return false;
+        }
+        if grant_arrived == Some(true) {
+            // The grant is here; a pending backoff has nothing left to pace.
+            state.retry.settle();
+        }
+        state.retry.due(clock())
+    };
+    if !try_now {
         return false;
     }
-    match host::subscribe(EventKind::ProjectTreeExpanded) {
+    match dial() {
         Ok(()) => {
+            let mut state = state();
             state.subscribed = true;
+            // A success ends the ladder: a later refusal starts at 5 s again.
+            state.retry.succeeded();
             true
         }
         Err(error) => {
-            host::log(
-                LogLevel::Warn,
-                &format!("indexwarm: {EVENT_KIND} subscription failed: {error}"),
-            );
+            let detail = error.to_string();
+            let (message, level) = {
+                let mut state = state();
+                let refusal = state.retry.refuse(&detail, clock());
+                // One `Warn` per reason: while the same reason keeps coming back
+                // the line drops to `Debug`, because it was already said. A new
+                // reason is news.
+                let message = if refusal.repeated {
+                    format!("indexwarm: {EVENT_KIND} subscription failed again: {detail}")
+                } else {
+                    format!("indexwarm: {EVENT_KIND} subscription failed: {detail}")
+                };
+                (message, refusal.level)
+            };
+            // A line, not a dialog: a refused grant is a documented state, and
+            // the warm-up simply does not happen.
+            host::log(level, &message);
             false
         }
     }
@@ -434,7 +547,10 @@ fn relative(root: &str, folder: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::subscription::RETRY_BACKOFF_MS;
     use openidea_plugin::mock::MockHost;
+    use std::cell::Cell;
+    use std::rc::Rc;
 
     /// A host with a project, the grants this module needs, and the index lock:
     /// both indexes are process-wide, so a test that clears and fills them is
@@ -703,9 +819,357 @@ mod tests {
         assert!(subscribed());
     }
 
-    /// Puts the process-wide subscription flag back to "never subscribed".
+    /// Puts the process-wide guard back to "never subscribed, nothing refused".
+    ///
+    /// The refusals have to go with the flag: they are process-wide too, so a
+    /// backoff left by one test would put the next test's first try off.
     fn reset_subscription() {
-        state().subscribed = false;
+        let mut state = state();
+        state.subscribed = false;
+        state.retry = Retry::new();
+    }
+
+    // -- the guard holds on its own, whatever the caller's pace --------------
+
+    /// Every subscription failure is logged under this prefix, at either level.
+    const FAILED_PREFIX: &str = "indexwarm:";
+
+    /// The log lines about the subscription failure, as `(level, message)`.
+    fn failure_logs(host: &MockHost) -> Vec<(LogLevel, String)> {
+        host.logs()
+            .into_iter()
+            .filter(|(_, line)| {
+                line.starts_with(FAILED_PREFIX) && line.contains("subscription failed")
+            })
+            .collect()
+    }
+
+    /// A host with no `events` grant, a fresh guard and a frozen clock.
+    ///
+    /// It holds [`crate::indexer::test_index_lock`] for as long as it lives: the
+    /// guard is one process-wide `static`, so two of these tests running at the
+    /// same time would reset and re-deny each other's state. (The mock host is
+    /// thread-local and does not help; the lock is what the rest of the crate
+    /// uses for its process-wide stores.)
+    struct Refused {
+        host: MockHost,
+        now: Rc<Cell<u64>>,
+        /// Held, never read: dropping it is what releases the lock.
+        _lock: crate::views::StateLockGuard,
+    }
+
+    impl Refused {
+        fn new() -> Self {
+            let lock = crate::indexer::test_index_lock();
+            let host = MockHost::install().with_capabilities(&["project.read"]);
+            reset_subscription();
+            Self {
+                host,
+                now: Rc::new(Cell::new(1_000_000)),
+                _lock: lock,
+            }
+        }
+
+        /// The injected clock: reads the frozen `now`.
+        fn clock(&self) -> impl Fn() -> u64 + use<> {
+            let now = self.now.clone();
+            move || now.get()
+        }
+
+        /// Advances the frozen clock and returns the new `now`.
+        fn advance(&self, ms: u64) -> u64 {
+            self.now.set(self.now.get() + ms);
+            self.now.get()
+        }
+    }
+
+    /// The defect this lane fixes, as a caller that asks far more often than
+    /// once per activation would: a guard that only remembered *success* would
+    /// dial the host and write the same `Warn` on every one of these ten calls.
+    ///
+    /// The attempt count is read from the injected `dial`, not inferred from the
+    /// mock's subscriptions (it records only successes) nor from the log (the
+    /// log line is itself what this lane changes).
+    #[test]
+    fn a_refused_subscription_is_not_retried_on_every_call() {
+        let refused = Refused::new();
+        let dials = Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::ProjectTreeExpanded)
+        };
+        for _ in 0..10 {
+            assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        }
+        assert_eq!(
+            dials.get(),
+            1,
+            "ten calls, one attempt: a refusal is a recorded state"
+        );
+        let logs = failure_logs(&refused.host);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].0, LogLevel::Warn);
+        assert!(!subscribed(), "a refusal is not a subscription");
+        {
+            let current = state();
+            assert_eq!(current.retry.failures(), 1, "one refusal was counted");
+            assert_eq!(
+                current.retry.retry_at(),
+                Some(1_000_000 + RETRY_BACKOFF_MS[0]),
+                "the next try waits the first tier"
+            );
+        }
+    }
+
+    /// The ladder: 5 s, then 30 s, then 2 min for the third and every later
+    /// refusal. The clock is moved to each tier's edge, so the retry moments are
+    /// values this test states rather than waits for.
+    #[test]
+    fn the_retry_backs_off_5s_30s_2min() {
+        let refused = Refused::new();
+        let dials = Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::ProjectTreeExpanded)
+        };
+        let attempt = || ensure_subscription_with(None, &refused.clock(), &dial);
+        let refused_at = |ms: u64| {
+            refused.advance(ms);
+            // Not yet: one millisecond short of the tier.
+            refused.now.set(refused.now.get() - 1);
+            assert!(!attempt(), "a retry fired before its tier elapsed");
+            refused.now.set(refused.now.get() + 1);
+        };
+
+        // 1st attempt at the frozen clock's start.
+        assert!(!attempt());
+        let first = refused.now.get();
+
+        refused_at(5_000);
+        assert!(!attempt(), "the 2nd attempt, 5 s after the 1st");
+        let second = refused.now.get();
+        assert_eq!(second - first, RETRY_BACKOFF_MS[0]);
+
+        refused_at(30_000);
+        assert!(!attempt(), "the 3rd attempt, 30 s after the 2nd");
+        let third = refused.now.get();
+        assert_eq!(third - second, RETRY_BACKOFF_MS[1]);
+
+        refused_at(120_000);
+        assert!(!attempt(), "the 4th attempt, 2 min after the 3rd");
+        assert_eq!(refused.now.get() - third, RETRY_BACKOFF_MS[2]);
+
+        // The last tier repeats: still 2 min, not more.
+        refused_at(120_000);
+        assert!(!attempt(), "the cap holds");
+        assert_eq!(dials.get(), 5);
+    }
+
+    /// A refusal that is not a denial — an older host that does not know the
+    /// kind — is paced exactly like a denied grant.
+    #[test]
+    fn a_failed_subscription_backs_off_like_a_refused_grant() {
+        let refused = Refused::new();
+        let dials = Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            Err(Error::Invalid(
+                "no event kind project-tree-expanded in this OpenIDEA".to_owned(),
+            ))
+        };
+        for _ in 0..10 {
+            assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        }
+        assert_eq!(dials.get(), 1);
+        assert_eq!(failure_logs(&refused.host).len(), 1);
+    }
+
+    /// The log stays quiet while the same reason comes back: the first refusal
+    /// is a `Warn`, a retry refused for the same reason drops to `Debug`, and a
+    /// new reason is `Warn` again.
+    #[test]
+    fn the_same_reason_is_reported_once_at_warn() {
+        let refused = Refused::new();
+        let dial = || host::subscribe(EventKind::ProjectTreeExpanded);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        refused.advance(RETRY_BACKOFF_MS[0]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        refused.advance(RETRY_BACKOFF_MS[1]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        let levels: Vec<LogLevel> = failure_logs(&refused.host)
+            .into_iter()
+            .map(|(level, _)| level)
+            .collect();
+        assert_eq!(levels, [LogLevel::Warn, LogLevel::Debug, LogLevel::Debug]);
+
+        // A new reason is news: back to `Warn`, and it becomes the one that is
+        // remembered.
+        refused.advance(RETRY_BACKOFF_MS[2]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &|| {
+            Err(Error::Invalid("host out of event slots".to_owned()))
+        }));
+        refused.advance(RETRY_BACKOFF_MS[2]);
+        assert!(!ensure_subscription_with(None, &refused.clock(), &|| {
+            Err(Error::Invalid("host out of event slots".to_owned()))
+        }));
+        let tail: Vec<LogLevel> = failure_logs(&refused.host)[3..]
+            .iter()
+            .map(|(level, _)| *level)
+            .collect();
+        assert_eq!(tail, [LogLevel::Warn, LogLevel::Debug]);
+    }
+
+    /// A subscription that landed is final: no later call dials again, whatever
+    /// it says — including an activation whose context carries the grant.
+    #[test]
+    fn a_live_subscription_is_never_dialled_again() {
+        let _lock = crate::indexer::test_index_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        reset_subscription();
+        let dials = Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::ProjectTreeExpanded)
+        };
+        assert!(
+            ensure_subscription_with(None, &real_clock, &dial),
+            "the first call subscribes"
+        );
+        for _ in 0..5 {
+            assert!(
+                !ensure_subscription_with(None, &real_clock, &dial),
+                "the rest are a flag read"
+            );
+        }
+        assert!(!ensure_subscription_with(Some(true), &real_clock, &dial));
+        assert_eq!(dials.get(), 1, "a live subscription is never re-dialled");
+        assert!(subscribed());
+        assert!(
+            host.subscriptions()
+                .contains(&EventKind::ProjectTreeExpanded),
+            "the host recorded the subscription"
+        );
+    }
+
+    /// The late grant. A refusal recorded by the previous instance survives the
+    /// host's stop→start (this guard is process-wide), so the activation
+    /// context is what lifts it: `events` in the snapshot drops the pending
+    /// backoff and the subscription is tried at once.
+    #[test]
+    fn a_granted_activation_subscribes_at_once_despite_the_backoff() {
+        let refused = Refused::new();
+        // Refused at activation, as on a host that withheld `events`.
+        let denied = Context {
+            capabilities: vec!["project.read".to_owned(), "storage".to_owned()],
+            ..Context::default()
+        };
+        assert!(!ensure_subscription_at_activate(&denied));
+        assert!(!subscribed());
+        // Well inside the first tier: an ordinary call stays put, and stays put
+        // by not dialling — the count is what tells "paced" from "tried again".
+        refused.advance(1_000);
+        assert!(!ensure_subscription());
+        assert_eq!(
+            state().retry.failures(),
+            1,
+            "the ordinary call stayed inside the tier instead of dialling again"
+        );
+
+        // The user grants `events`; the host stops and starts the plugin, so
+        // `activate` runs again with the grant in its context. The mock's
+        // ledger is what `host::subscribe` asks.
+        let _granted_host =
+            MockHost::install().with_capabilities(&["project.read", "events", "storage"]);
+        let granted = Context {
+            capabilities: vec![
+                "project.read".to_owned(),
+                "events".to_owned(),
+                "storage".to_owned(),
+            ],
+            ..Context::default()
+        };
+        assert!(
+            ensure_subscription_at_activate(&granted),
+            "a granted activation subscribes at once, backoff or not"
+        );
+        assert!(subscribed());
+        // And the ladder is forgotten: the next refusal starts at 5 s.
+        assert_eq!(state().retry.failures(), 0);
+        assert_eq!(state().retry.retry_at(), None);
+    }
+
+    /// The same recovery through `Plugin::activate`, which is the path the host
+    /// really takes after a grant change (`set_capability` → stop → start).
+    #[test]
+    fn a_reactivation_after_the_grant_subscribes_at_once() {
+        let _lock = crate::indexer::test_index_lock();
+        reset_subscription();
+        let mut plugin = crate::Main;
+        // Denied: the instance was built without the grant.
+        {
+            let host = MockHost::install().with_capabilities(&["project.read", "storage"]);
+            openidea_plugin::Plugin::activate(&mut plugin, &host.context("plugin")).unwrap();
+            assert!(!subscribed(), "a refusal is not a subscription");
+            assert!(
+                !host
+                    .subscriptions()
+                    .contains(&EventKind::ProjectTreeExpanded)
+            );
+        }
+        // Granted: the host rebuilt the instance, so `activate` runs again.
+        {
+            let host =
+                MockHost::install().with_capabilities(&["project.read", "events", "storage"]);
+            openidea_plugin::Plugin::activate(&mut plugin, &host.context("plugin")).unwrap();
+            assert!(
+                subscribed(),
+                "the backoff must not hold back a granted activation"
+            );
+            assert!(
+                host.subscriptions()
+                    .contains(&EventKind::ProjectTreeExpanded),
+                "the host recorded the subscription"
+            );
+        }
+    }
+
+    /// An activation whose context does **not** carry the grant is not a licence
+    /// to dial, and does not shorten the pending tier either.
+    #[test]
+    fn an_activation_without_the_grant_keeps_the_backoff() {
+        let refused = Refused::new();
+        let dials = Cell::new(0);
+        let dial = || {
+            dials.set(dials.get() + 1);
+            host::subscribe(EventKind::ProjectTreeExpanded)
+        };
+        assert!(!ensure_subscription_with(None, &refused.clock(), &dial));
+        assert_eq!(dials.get(), 1);
+
+        refused.advance(1_000);
+        assert!(!ensure_subscription_with(
+            Some(false),
+            &refused.clock(),
+            &dial
+        ));
+        assert_eq!(dials.get(), 1, "still inside the first tier");
+
+        // One millisecond short of the tier: still nothing.
+        refused.advance(RETRY_BACKOFF_MS[0] - 1_000 - 1);
+        assert!(!ensure_subscription_with(
+            Some(false),
+            &refused.clock(),
+            &dial
+        ));
+        assert_eq!(dials.get(), 1);
+        // The tier elapses: a try happens, whether or not activation asked.
+        refused.advance(1);
+        assert!(!ensure_subscription_with(
+            Some(false),
+            &refused.clock(),
+            &dial
+        ));
+        assert_eq!(dials.get(), 2);
     }
 
     #[test]
