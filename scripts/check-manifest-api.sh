@@ -23,6 +23,8 @@
 #   1.19  [capabilities.reasons] (#6830)
 #   1.20  capabilities: database.schema (Database table menus and schema inspection)
 #   1.20  contributes.runConfigTypes (custom Run/Debug configuration forms)
+#   1.21  capabilities: code.semantics (language server symbols), run.output (Run /
+#         Debug console output), database.query (SQL statements and the data grid)
 #   1.21  contributes.statusBar, settings `presentation` / `enumOptions` / `when`
 #         (not in a release yet as of 2026-12-04 — raising the floor for one of
 #         these means the plugin no longer installs on 0.1.57)
@@ -142,6 +144,14 @@ needed="$(
     sec == "capabilities" && /database\.schema/ {
       emit(20, "capabilities: database.schema")
     }
+    # The three grants API 1.21 adds. `views.set-badge` is deliberately absent:
+    # the docs name it next to these, but `set_view_badge` needs no capability
+    # and the `Capability` enum of the SDK has no such variant — declaring it
+    # fails the manifest parse instead, which is not this gate. (No apostrophes
+    # in this awk program: the whole script is one shell single-quoted string.)
+    sec == "capabilities" && /code\.semantics/ { emit(21, "capabilities: code.semantics") }
+    sec == "capabilities" && /run\.output/     { emit(21, "capabilities: run.output") }
+    sec == "capabilities" && /database\.query/ { emit(21, "capabilities: database.query") }
     # Dotted form at the top level of the manifest.
     /^[ \t]*contributes\.frames[ \t]*=/               { emit(16, "contributes.frames") }
     /^[ \t]*contributes\.markdownHover[ \t]*=/        { emit(16, "contributes.markdownHover") }

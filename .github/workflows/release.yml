@@ -24,7 +24,7 @@ env:
   # Exactly the release whose SDK the manifest targets: the CLI knows its own
   # release's extension points and API version, so packing with an older CLI
   # than the SDK tag in Cargo.toml would disagree with `build.yml`'s gate.
-  CLI_TAG: v0.1.57
+  CLI_TAG: v0.1.58-nightly.20261205
 
 jobs:
   package:
@@ -58,7 +58,7 @@ jobs:
           gunzip -c /tmp/openidea-plugin.gz > /usr/local/bin/openidea-plugin
           chmod +x /usr/local/bin/openidea-plugin
           openidea-plugin --version | tee /tmp/cli-version.txt
-          grep -F "0.1.57" /tmp/cli-version.txt
+          grep -F "0.1.58-nightly.20261205" /tmp/cli-version.txt
 
       # The tag is the release version verbatim (both are `2026.11.28`, no `v`):
       # a mismatch would publish one version under another's name and make every
