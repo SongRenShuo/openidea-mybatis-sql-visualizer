@@ -24,6 +24,7 @@ use openidea_plugin::{Error, EventKind, HttpRequest, Invocation, LogLevel};
 use serde_json::Value;
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
+use crate::capture::retry;
 use crate::capture::ws::{CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, WsConsumer, WsError};
 use crate::core::log::{LogEntry, ParseOptions, parse};
 use crate::settings;
@@ -797,6 +798,10 @@ pub fn waiting() -> Option<Waiting> {
 /// `exhausted` whether it walked the whole window. The URL is derived from `next`
 /// rather than passed in, so the recorded port and the recorded URL can never
 /// disagree.
+///
+/// Recording the wait is also what arms the retry ladder
+/// ([`retry::note_wait_began`]): this and [`mark_connecting`] are the only two
+/// places a wait begins, so the beat can never be missing while one exists.
 pub fn mark_waiting(
     first: u16,
     next: u16,
@@ -819,6 +824,11 @@ pub fn mark_waiting(
         all_taken: false,
     };
     *slot = Some(waiting.clone());
+    // The ladder takes its own lock and calls into the host, so the waiting slot
+    // must be released first: holding one process-wide store across a host call
+    // is how a test deadlocks against `push_state`.
+    drop(slot);
+    retry::note_wait_began(attempts);
     waiting
 }
 
@@ -845,12 +855,21 @@ pub fn mark_connecting(first: u16) -> Waiting {
         all_taken: false,
     };
     *slot = Some(waiting.clone());
+    drop(slot);
+    // The click's own frame is the moment a wait begins, so the first beat is
+    // armed here rather than after the round: the retry then starts 2 s after the
+    // click, which is what the page's ladder did.
+    retry::note_wait_began(attempts);
     waiting
 }
 
 /// Forgets the pending capture start (a successful dial, or `capture-stop`).
+///
+/// Also cancels the retry ladder's pending beat — this is the one place a wait
+/// ends, so a stop cannot be followed by one more dial nobody asked for.
 pub fn clear_waiting() {
     *waiting_slot() = None;
+    retry::note_wait_ended();
 }
 
 /// The capability the host named when refusing the dial, if the refusal was a

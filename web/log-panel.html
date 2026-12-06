@@ -1213,10 +1213,6 @@
       // `labels.sortOptions`; `time_asc` (capture order) is the default, like
       // the reference's `SortMode.TIME_ASC`.
       var sortMode = 'time_asc';
-      // Capture retry (lane A): the pending timeout that re-dials a capture
-      // start the agent refused (a ladder, see `syncCaptureRetry`), or null when
-      // nothing is waiting.
-      var captureRetryTimer = null;
       // Drain tick while the enhanced channel is on (see syncCapturePoll).
       var capturePollTimer = null;
 
@@ -1373,7 +1369,6 @@
         // The scroll-to-bottom tooltip names the follow state; the aria-label
         // (set in updateLabels) stays the action name.
         $('scrollEndBtn').title = follow ? (L.followOn || '') : (L.scrollEnd || '');
-        syncCaptureRetry(state);
         syncCapturePoll(state);
       }
 
@@ -1418,108 +1413,41 @@
         updateLabels();
       }
 
-      // Capture retry (lane A): the platform gives the plugin a WebSocket
-      // client only, so the plugin dials the agent and the target application
-      // has to be up first (the reference IDE side owns a listening socket).
-      // A refused start is a waiting state; this ticks `capture-retry` until
-      // the host clears it. `on-schedule` cannot do this: the host's shortest
-      // schedule is 60 s.
+      // Capture retry (lane A → lane L1, API 1.21): the platform gives the
+      // plugin a WebSocket client only, so the plugin dials the agent and the
+      // target application has to be up first (the reference IDE side owns a
+      // listening socket). A refused start is a waiting state and the host
+      // retries on a ladder: 2 s, 4 s, 8 s, then 10 s forever.
       //
-      // Lane capture-button: **one retry in flight at a time.** The tick used to
-      // post every 2 s whether or not the host had answered the previous one.
-      // A refused dial costs the host up to its handshake budget, so on a loaded
-      // host (measured: 1.1 s → 2.1 s per round trip) the queue grew and a click
-      // posted behind it waited tens of seconds — measured 22.4 s and 22.5 s for
-      // the Stop click against 1.6 s and 2.1 s with the tick held back, same
-      // shape, back to back. The host answers each retry with a state push, so
-      // the latch is cleared there ([`noteRetryAnswered`]); an answer that never
-      // comes expires, or a lost push would freeze the loop for good.
+      // **The ladder is not here any more.** It used to be a chained
+      // `setTimeout` in this file, because the host's only timer was
+      // `on-schedule` (60 s floor). API 1.21's `host::schedule` lets the plugin
+      // pace itself, and the tier moved to the host with it — see
+      // `src/capture/retry.rs`. Two measured reasons:
       //
-      // Lane capture-retry-backoff: the latch bounds *how many* retries are in
-      // the queue, not *how often* they are posted — a 2 s period still spends
-      // the host's handshake budget on every refusal while the user waits. The
-      // period is therefore a ladder: 2 s, 4 s, 8 s, then 10 s forever. It has
-      // to be a chained `setTimeout`, not `setInterval`: an interval's period is
-      // fixed when it is created, so a ladder on it could only be rebuilt (and
-      // rebuilding drops the in-flight beat the latch above depends on).
-      var captureRetryInFlight = false;
-      var captureRetryLatchTimer = null;
-      var RETRY_IN_FLIGHT_MS = 8000;
-      // The wait before the 1st, 2nd, 3rd … retry. The last tier repeats: the
-      // clamp in `captureRetryDelayMs` is the cap, so the page never grows the
-      // wait past 10 s (a target application that starts late must still be
-      // picked up in seconds, not minutes).
-      var CAPTURE_RETRY_BACKOFF_MS = [2000, 4000, 8000, 10000];
-      var captureRetryStep = 0;
-      function captureRetryDelayMs() {
-        return CAPTURE_RETRY_BACKOFF_MS[Math.min(captureRetryStep, CAPTURE_RETRY_BACKOFF_MS.length - 1)];
-      }
-      function noteRetryAnswered() {
-        // A push is the answer to the tick's last question, so the next beat may
-        // be posted. It does **not** touch the tier: measured on the real machine
-        // with two windows open, a push that arrives while no retry is in flight
-        // (the other window's tick, a file event) reset the ladder every round
-        // and the status bar showed 2 s ↔ 4 s forever, never 8 or 10. The tier is
-        // reset where a *new* wait begins instead — `syncCaptureRetry` on
-        // `attempts <= 1`, and `stopCaptureRetry` when the wait ends.
-        captureRetryInFlight = false;
-        if (captureRetryLatchTimer) { clearTimeout(captureRetryLatchTimer); captureRetryLatchTimer = null; }
-      }
-      // Leaving the waiting state stops the ladder and returns it to the first
-      // tier: the next wait is a new wait, not the continuation of an old one.
-      function stopCaptureRetry() {
-        if (captureRetryTimer) { clearTimeout(captureRetryTimer); captureRetryTimer = null; }
-        captureRetryStep = 0;
-      }
-      function scheduleCaptureRetry() {
-        if (captureRetryTimer) { clearTimeout(captureRetryTimer); }
-        captureRetryTimer = setTimeout(function () {
-          captureRetryTimer = null;
-          // Still unanswered: post nothing and keep the tier — the point of the
-          // latch is that a click never queues behind a dial the host has not
-          // finished.
-          if (captureRetryInFlight) { scheduleCaptureRetry(); return; }
-          captureRetryInFlight = true;
-          if (captureRetryLatchTimer) { clearTimeout(captureRetryLatchTimer); }
-          captureRetryLatchTimer = setTimeout(function () {
-            captureRetryLatchTimer = null;
-            captureRetryInFlight = false;
-          }, RETRY_IN_FLIGHT_MS);
-          post({ op: 'capture-retry' });
-          // Advance *after* posting: the tier names the wait that is now pending,
-          // which is what the status bar reports.
-          if (captureRetryStep < CAPTURE_RETRY_BACKOFF_MS.length - 1) { captureRetryStep++; }
-          scheduleCaptureRetry();
-          updateStatus(current || {});
-        }, captureRetryDelayMs());
-      }
-      function syncCaptureRetry(state) {
-        var waiting = !!(state.status && state.status.capture_waiting);
-        if (waiting) {
-          // A wait whose first round has not been answered yet is a *new* wait:
-          // that, and only that, returns the ladder to its first tier. Counting
-          // pushes here instead made two open windows reset each other forever.
-          var attempts = (state.status.capture_waiting.attempts || 0);
-          if (attempts <= 1) { captureRetryStep = 0; }
-          if (!captureRetryTimer) { scheduleCaptureRetry(); }
-        } else if (!waiting) {
-          // Unconditional on the timer: a wait that ended while a retry was in
-          // flight still has a tier to forget, or the *next* wait would start on
-          // an 8 s tier instead of 2 s.
-          stopCaptureRetry();
-          noteRetryAnswered();
-        }
+      // - the wait is one process-wide value on the host, but every window ran
+      //   its own copy of the tier, so a push caused by the *other* window's
+      //   retry reset this one: the bar flipped between 2 s and 4 s 21 times in
+      //   40 s and never reached 8 or 10 (2026-12-05 19:05);
+      // - "one retry in flight at a time" is structural there: the next beat is
+      //   armed only after the dial returned, so a click can never queue behind a
+      //   retry (measured 22.4 s / 22.5 s for the Stop click when it could).
+      //
+      // What is left here is rendering: `status.capture_waiting.retryMs` is the
+      // wait before the beat now pending, and the status bar names it.
+      function captureRetryDelayMs(waiting) {
+        var ms = waiting ? Number(waiting.retryMs) : 0;
+        return ms > 0 ? ms : 0;
       }
 
       // The Stop click's own frame: drop the wait locally first, so the button
-      // stops claiming capture is on *and* the retry ladder stops queueing dials
-      // behind the click that is about to be posted, then say what is happening.
-      // Every part of it is overridden by the host's next push.
+      // stops claiming capture is on, then say what is happening. The host's
+      // `capture-stop` cancels the pending retry beat itself. Every part of this
+      // is overridden by the host's next push.
       function stopOptimistically() {
         if (current && current.status) {
           current.status.capture_waiting = null;
         }
-        syncCaptureRetry(current || {});
         setCaptureStopping(true);
       }
 
@@ -2503,8 +2431,14 @@
           // it "still waiting" and "the page quietly stopped retrying" look the
           // same, and 10 s between dials reads as a hang. A walked window keeps
           // retrying too, so the tier is appended to both readings.
-          right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
-            .replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)));
+          // Lane L1: the tier comes from the host (`retryMs`), because the
+          // ladder does too. No value means an older host: say nothing rather
+          // than print "retry in 0 s".
+          var tierMs = captureRetryDelayMs(waiting);
+          if (tierMs > 0) {
+            right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
+              .replace('{secs}', String(Math.round(tierMs / 1000)));
+          }
         } else if (s.follow === false) {
           right = L.followOff || '';
         } else if (s.agent_connected) {
@@ -2997,10 +2931,6 @@
       function applyState(state) {
         current = state;
         L = state.labels || L;
-        // Lane capture-button: a push is also the answer to the retry tick's
-        // last question, so the tick may post its next one. Cleared here rather
-        // than in `syncCaptureRetry` because the answer is the push itself.
-        noteRetryAnswered();
         buildTypeMenu();
         updateLabels();
         syncFromState(state);

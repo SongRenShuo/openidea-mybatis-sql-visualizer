@@ -15,8 +15,12 @@
 //! [`bridge`] (lane L12) connects the transport to the commands and the panel:
 //! it owns the one live consumer, converts frames to panel text and drives the
 //! throttled refresh.
+//!
+//! [`retry`] (lane L1 / API 1.21) paces the retry of a refused capture start on
+//! the host's `schedule` instead of a page `setTimeout`.
 
 pub mod bridge;
 pub mod file_tail;
 pub mod refresh;
+pub mod retry;
 pub mod ws;

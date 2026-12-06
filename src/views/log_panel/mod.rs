@@ -418,6 +418,13 @@ fn build_state() -> Value {
                 // Whether "walked" means "something else holds every port" or
                 // "nothing answered at all": only the first is a busy window.
                 "allTaken": waiting.all_taken,
+                // Lane L1 (API 1.21): the wait before the next retry, in ms. The
+                // ladder lives in `capture::retry` now — `host::schedule` is a
+                // host function the page cannot call — so the page renders the
+                // tier instead of owning it. Keeping the tier in the page was the
+                // two-window bug: one wait, one process-wide value, but a copy of
+                // the tier per webview, and another window's push reset it.
+                "retryMs": crate::capture::retry::next_delay_ms(),
             })
         })
         .unwrap_or(Value::Null);
@@ -941,7 +948,10 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
     // dispatch.
     match op {
         // The packaged page asks for the state once its script is ready.
+        // Lane L1: it is also the point where a retry beat that died with its
+        // window is re-armed (see `capture::retry::ensure_armed`).
         "ready" | "page" => {
+            crate::capture::retry::ensure_armed();
             let _ = push_state();
         }
         "filter" => logs::filter(&message)?,
@@ -1036,12 +1046,20 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // carries, reachable from the status bar where the user was told.
         "open-permissions" => logs::open_permissions()?,
         "capture-stop" => logs::capture_stop(ctx)?,
-        // The page retries a refused capture start on its backoff ladder (lane A).
-        "capture-retry" => logs::capture_retry(ctx)?,
+        // `capture-retry` is gone (lane L1): the ladder is the host's own
+        // `schedule` beat now (`capture::retry`), so the page has nothing to
+        // tick. A refused start's next dial is an `Event::Timer`, not an op.
         // The page also ticks this while capture is on: the host's
         // `websocket-ready` fires per arriving frame, so a wake lost while the
-        // plugin was idle would leave staged frames unread.
-        "capture-poll" => logs::capture_poll()?,
+        // plugin was idle would leave staged frames unread. The 500 ms stays
+        // (plan §四): the frame wake is the real path and this is the fallback,
+        // so switching it to `schedule` would spend one of the 16 pending timers
+        // permanently for nothing. It is also a cheap place to notice a retry
+        // beat that died with its window.
+        "capture-poll" => {
+            crate::capture::retry::ensure_armed();
+            logs::capture_poll()?;
+        }
         // Follow (lane L26): the page reports a flip when the user scrolls
         // away from the bottom; "scroll to bottom" restores it.
         "follow" => logs::follow(&message)?,
@@ -3088,14 +3106,23 @@ mod tests {
             !page.contains("Icon').hidden"),
             "an SVG's `hidden` is not a property: toggle the attribute"
         );
-        // Lane A: a refused capture start waits for the target application and
-        // the page retries on a ladder (`on-schedule` has a 60 s floor); the
-        // tiers themselves are pinned by
-        // `capture_retry_backs_off_from_2s_to_a_10s_cap`.
-        assert!(page.contains("function syncCaptureRetry(state)"));
-        assert!(page.contains("post({ op: 'capture-retry' })"));
-        assert!(page.contains("captureRetryTimer"));
+        // Lane A → lane L1 (API 1.21): a refused capture start waits for the
+        // target application and the **host** retries on a ladder
+        // (`capture::retry`, driven by `host::schedule`); the page renders the
+        // tier from `status.capture_waiting.retryMs` and owns no timer. The tiers
+        // themselves are pinned by `the_ladder_asks_the_host_for_2_4_8_then_10_seconds`.
         assert!(page.contains("s.capture_waiting"));
+        assert!(live_line(page, "function captureRetryDelayMs(waiting) {"));
+        assert!(
+            !live_line(page, "captureRetryTimer = setTimeout("),
+            "the page is pacing the retry again: `host::schedule` is the only \
+             timer that survives a closed window, and a page-side tier is a \
+             second copy of a value the host already owns"
+        );
+        assert!(
+            !live_line(page, "post({ op: 'capture-retry' })"),
+            "the page posts `capture-retry`, which the host no longer dispatches"
+        );
         // The drain tick: the host's `websocket-ready` is one-shot per arriving
         // frame, so a lost wake would leave frames staged forever. The page ticks
         // a drain while the enhanced channel is on.
@@ -3118,8 +3145,10 @@ mod tests {
     /// 在用户眼里完全一样。两条守卫，都是后来改动很容易顺手删掉的那类：
     ///
     /// 1. 点击先画自己的一帧（`stopOptimistically` → 正在停止…）；
-    /// 2. 2 s 的重试 tick 同一时刻只允许**一个** retry 在飞，否则插件的命令队列
-    ///    会在点击前面堆起来（真机 A/B：22.4 s / 22.5 s 对 1.6 s / 2.1 s）。
+    /// 2. 「同一时刻只允许一个 retry 在飞」，否则插件的命令队列会在点击前面堆
+    ///    起来（真机 A/B：22.4 s / 22.5 s 对 1.6 s / 2.1 s）。lane L1 之后这条
+    ///    由宿主侧的结构保证（下一拍只在拨号返回后才 arm），页面里那份在飞闸
+    ///    已删——所以这里反向守「它不许回来」。
     #[test]
     fn capture_button_stop_answers_the_click_and_bounds_the_retry_tick() {
         let (_host, _guard) = test_host();
@@ -3139,20 +3168,19 @@ mod tests {
             "the click no longer drops the local wait, so the retry tick keeps \
              queueing dials behind the stop it just posted"
         );
-        // 2. 同一时刻只有一个 retry 在飞。（车道 capture-retry-backoff 之后，
-        //    到点但还在飞的那一拍改成「按当前档位再排一拍」，所以针跟着换了
-        //    形态——「在飞就不发」这条没变。）
+        // 2. 「同一时刻只有一个 retry 在飞」这条现在是**结构性**的（lane L1）：
+        //    下一拍只在 `capture_start::retry` 返回之后才 arm，所以页面里那份
+        //    在飞闸（`captureRetryInFlight` + 8 s 过期）连同它的页面定时器一起
+        //    删掉了。它自己的守卫在 `capture::retry`（真 `MockHost` 的
+        //    `timers()` 驱动）。这里拦的是「又搬回页面」。
         assert!(
-            live_line(
-                page,
-                "if (captureRetryInFlight) { scheduleCaptureRetry(); return; }"
-            ),
-            "the retry tick posts without a latch again: on a loaded host the \
-             command queue grows and a click posted behind it waits tens of seconds"
+            !page.contains("captureRetryInFlight"),
+            "the in-flight latch is back in the page: it belongs to the host's \
+             ladder, where the next beat can only be armed after the dial returned"
         );
         assert!(
-            live_line(page, "noteRetryAnswered();"),
-            "nothing clears the retry latch, so the tick would stop for good"
+            !page.contains("noteRetryAnswered"),
+            "the page is answering retry beats again"
         );
         // 标签文案在宿主侧，两种语言都得有；缺了按钮就只剩英文兜底。
         assert!(
@@ -3161,154 +3189,70 @@ mod tests {
         );
     }
 
-    /// 车道 capture-retry-backoff：等待态的重试从「固定 2 s 无条件投递」改成
-    /// 指数退避 2 → 4 → 8 → 10 s（封顶）。
+    /// 车道 capture-retry-backoff → lane L1（API 1.21）：退避阶梯从页面
+    /// `setTimeout` 搬到宿主 `host::schedule`，页面只剩渲染。
     ///
-    /// 上一车道（`e32b0c6`）的在飞闸只把「无限堆积」变成「同一时刻一个」，
-    /// **间隔仍是 2 s**：一次被拒拨号要花宿主握手预算（单程约 1.1 s），等待
-    /// 越久，被拒拨号的总数与用户点击抢的仍是同一条命令队列（真机 A/B：放行
-    /// 时点击到重绘 22.4 s / 22.5 s，抑制 retry 时 1.6 s / 2.1 s）。
+    /// 档位本身（2 → 4 → 8 → 10 封顶、同 id 替换、停止时 cancel、两窗口不串）
+    /// 由 `capture::retry` 的真 `MockHost` 用例钉住——那是唯一能看到「插件到底
+    /// 向宿主申请了多少毫秒」的地方，静态读页面里的字面量证明不了这件事。
     ///
-    /// 四条守卫，都是后来改动很容易顺手改回「恒定 2 s」的那类：
+    /// 这里守的是**分层**，也就是后来最容易糊回去的那几处：
     ///
-    /// 1. 档位表是 2/4/8/10，取档用 `min(step, len-1)` 封顶，发完升一档 ——
-    ///    推出来的序列必须是 2 → 4 → 8 → 10 → 10 → 10；
-    /// 2. 推送到达时把档位归 0，**只认外部推送**（答我们自己 tick 的那一帧不算：
-    ///    宿主每答一次 retry 都推帧，按「任一推送即归 0」实现退避恒等于 2 s，
-    ///    等于没做，见计划 §三）；
-    /// 3. 在飞时不发（上一车道的闸，本车道不许丢）；
-    /// 4. 退出等待态停表。
+    /// 1. 页面不许再排定时器：`host::schedule` 才是能跨窗口存活的那个，
+    ///    页面里的一份档位是宿主已有值的第二份副本（就是两窗口互踩的根因）；
+    /// 2. 页面不许再投 `capture-retry`（宿主已不派发这个 op）；
+    /// 3. 档位数字必须来自宿主（`retryMs`），旧宿主没有这个字段时**不说**，
+    ///    不能印出 "retry in 0 s"。
     #[test]
     fn capture_retry_backs_off_from_2s_to_a_10s_cap() {
         let (_host, _guard) = test_host();
         let page = PAGE;
 
-        // 1. 档位表 + 封顶 + 升档，三者缺一条就不是退避。
+        // 1. 页面不再拥有阶梯。
         assert!(
-            live_line(
-                page,
-                "var CAPTURE_RETRY_BACKOFF_MS = [2000, 4000, 8000, 10000];"
-            ),
-            "the retry ladder is gone: a fixed 2 s tick keeps spending the host's \
-             handshake budget while the user waits (measured 22.4 s / 22.5 s \
-             against 1.6 s / 2.1 s)"
+            !live_line(page, "captureRetryTimer = setTimeout("),
+            "the retry ladder is back in the page: a per-webview tier is a second \
+             copy of a value the host already owns, and it is what made two open \
+             windows reset each other (2 s ↔ 4 s, 21 times in 40 s)"
         );
         assert!(
-            live_line(
-                page,
-                "CAPTURE_RETRY_BACKOFF_MS[Math.min(captureRetryStep, \
-                 CAPTURE_RETRY_BACKOFF_MS.length - 1)]"
-            ),
-            "the ladder is not clamped, so the wait would keep growing past 10 s"
+            !page.contains("CAPTURE_RETRY_BACKOFF_MS"),
+            "the ladder tiers are still in the page; they live in \
+             `capture::retry::BACKOFF_MS` now"
         );
+        // 2. 也不再投 op。
         assert!(
-            live_line(
-                page,
-                "if (captureRetryStep < CAPTURE_RETRY_BACKOFF_MS.length - 1) { captureRetryStep++; }"
-            ),
-            "the tick no longer climbs the ladder: every wait stays on the first tier"
+            !live_line(page, "post({ op: 'capture-retry' })"),
+            "the page posts an op the host no longer dispatches"
         );
-        // 序列本身：把页面里的档位表读出来，按页面自己的「升一档 + 封顶」推一遍。
-        // 只钉字面量在不在，挡不住「表改了但取档不封顶」这类半改。
-        let ladder = ladder_from_page(page);
-        assert_eq!(
-            ladder,
-            vec![2000, 4000, 8000, 10000],
-            "the ladder tiers changed; the plan pins 2 s → 4 s → 8 s → 10 s (capped)"
-        );
-        let mut step = 0usize;
-        let mut sequence = Vec::new();
-        for _ in 0..6 {
-            sequence.push(ladder[step.min(ladder.len() - 1)]);
-            if step < ladder.len() - 1 {
-                step += 1;
-            }
-        }
-        assert_eq!(
-            sequence,
-            vec![2000, 4000, 8000, 10000, 10000, 10000],
-            "the waits must be 2 s → 4 s → 8 s → 10 s and then stay on 10 s"
-        );
-        // 链式 `setTimeout`：`setInterval` 的周期创建即固定，档位改不了。
+        // 3. 数字来自宿主。
         assert!(
-            live_line(page, "captureRetryTimer = setTimeout(function () {"),
-            "the tick went back to a fixed-period interval"
-        );
-        assert!(
-            !page.contains("}, 2000);"),
-            "a hard-coded 2 s period is still in the page"
+            live_line(page, "var ms = waiting ? Number(waiting.retryMs) : 0;"),
+            "the page stopped reading the host's tier (`retryMs`)"
         );
 
-        // 2. 档位归零只发生在「新一轮等待」，推送本身不清档位。
-        //    原判据是「没有 retry 在飞时的推送＝外来消息」，真机（两个窗口同开）证明
-        //    它站不住：另一个窗口的 tick 恰好就是这种推送，于是档位在 2 秒/4 秒之间
-        //    来回跳，40 s 内 21 次，永远上不到 8/10（2026-12-05 19:05 读数）。
-        assert!(
-            !live_line(page, "if (!captureRetryInFlight) { captureRetryStep = 0; }"),
-            "a push must not reset the ladder: another window's tick is exactly that kind of push"
-        );
-        assert!(
-            live_line(page, "if (attempts <= 1) { captureRetryStep = 0; }"),
-            "a new wait (attempts <= 1) is what returns the ladder to its first tier"
-        );
-
-        // 3. 在飞时不发。
-        assert!(
-            live_line(
-                page,
-                "if (captureRetryInFlight) { scheduleCaptureRetry(); return; }"
-            ),
-            "the tick posts while the previous retry is still unanswered"
-        );
-
-        // 4. 退出等待态停表（停的是 `setTimeout`，不是 `setInterval`：留一个
-        //    `clearInterval` 在这条分支上，退避链会自己接着跑，等待态已经结束
-        //    却还在拨号）。
-        assert!(
-            live_line(page, "          stopCaptureRetry();"),
-            "leaving the waiting state no longer stops the ladder"
-        );
-        assert!(
-            live_line(
-                page,
-                "if (captureRetryTimer) { clearTimeout(captureRetryTimer); captureRetryTimer = null; }"
-            ),
-            "the ladder's timer is cleared with something other than clearTimeout"
-        );
-
-        // 状态栏的档位句：文案在宿主侧，缺了只剩英文兜底。
+        // 状态栏的档位句：文案在宿主侧，缺了只剩英文兜底；**数字**也在宿主侧
+        // （lane L1 之后页面只渲染 `retryMs`），所以这里同时钉住「文案在」与
+        // 「页面读的是宿主给的档位、且没了就不写」。
         assert!(
             labels_json()["statusCaptureRetryNext"].is_string(),
             "the retry-tier label is missing from the host's label map"
         );
         assert!(
-            live_line(
-                page,
-                ".replace('{secs}', String(Math.round(captureRetryDelayMs() / 1000)))"
-            ),
+            live_line(page, "var tierMs = captureRetryDelayMs(waiting);"),
             "the status bar no longer names the tier it is waiting on"
         );
-    }
-
-    /// 从页面源码里把退避档位表读出来（`var CAPTURE_RETRY_BACKOFF_MS = [..]`）。
-    ///
-    /// Rust 侧不执行页面，静态 `contains` 只能证明「那几个数字还在文件里」；
-    /// 把数字读出来、再按页面的升档规则推一遍，才能钉住**序列**。
-    fn ladder_from_page(page: &str) -> Vec<u32> {
-        let head = "var CAPTURE_RETRY_BACKOFF_MS = [";
-        let line = page
-            .lines()
-            .find(|line| line.contains(head))
-            .expect("the retry ladder is not in the page");
-        let body = &line[line.find(head).expect("checked above") + head.len()..];
-        let body = &body[..body.find(']').expect("the ladder is not closed")];
-        body.split(',')
-            .map(|tier| {
-                tier.trim()
-                    .parse::<u32>()
-                    .expect("a ladder tier is not a plain number of milliseconds")
-            })
-            .collect()
+        assert!(
+            live_line(
+                page,
+                ".replace('{secs}', String(Math.round(tierMs / 1000)));"
+            ),
+            "the tier is no longer filled into the sentence"
+        );
+        assert!(
+            live_line(page, "if (tierMs > 0) {"),
+            "an absent tier would print \"retry in 0 s\" instead of saying nothing"
+        );
     }
 
     /// 命中针的那一行必须是**活代码**，而不是注释。

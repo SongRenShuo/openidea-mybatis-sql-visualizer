@@ -753,18 +753,6 @@ pub(super) fn capture_stop(ctx: &Invocation) -> Result<(), Error> {
     Ok(())
 }
 
-/// `capture-retry`: the page ticks this on a backoff ladder (2 s, 4 s, 8 s, then
-/// 10 s forever) while a refused capture start waits for the target application.
-/// A tick with nothing pending is a no-op, and a tick after `capture-stop` finds
-/// no waiting state at all.
-pub(super) fn capture_retry(ctx: &Invocation) -> Result<(), Error> {
-    if crate::capture::bridge::waiting().is_some() {
-        crate::commands::capture_start::retry(ctx)?;
-        let _ = push_state();
-    }
-    Ok(())
-}
-
 /// `capture-poll`: drain what the agent has already sent.
 ///
 /// The host emits `websocket-ready` per arriving frame, but that wake only fires
@@ -1502,11 +1490,24 @@ mod tests {
         assert!(host.view_messages().iter().any(|(view, _)| view == VIEW_ID));
     }
 
+    /// One beat of the retry ladder — the `timer` event the host delivers for
+    /// `capture::retry::TIMER_ID` (lane L1). Drives the same entry the plugin's
+    /// event handler uses, so the test covers the wiring, not a private copy.
+    fn fire_retry_beat(host: &openidea_plugin::mock::MockHost) {
+        let event = host
+            .fire_timer(crate::capture::retry::TIMER_ID)
+            .expect("a beat is armed while a start waits");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        crate::capture::retry::on_timer(&host.invocation(), &id).expect("the beat dials");
+    }
+
     #[test]
     fn capture_retry_ticks_only_while_a_start_is_waiting() {
-        // Lane A: the page ticks `capture-retry` (on the backoff ladder) while a
-        // refused start waits for the target application. The host must dial
-        // only while the wait exists, and `capture-stop` must end it.
+        // Lane A → lane L1: a refused start waits for the target application and
+        // the host retries it on a backoff ladder. The beat must dial only while
+        // the wait exists, and `capture-stop` must end both.
         let (host, _guard) = test_host();
         // The tick walks the port window (lane capture-port-range), so it needs
         // the loopback grant: without it the first probe is a *denial*, which
@@ -1515,11 +1516,19 @@ mod tests {
         host.set_project_root(Some("/project"));
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         let pushed = host.view_messages().len();
-        handle_panel_message(&host, "{\"op\":\"capture-retry\"}").unwrap();
+        // No wait, so no beat is armed — and a stray beat would dial nothing and
+        // push nothing (`capture::retry::on_timer` on an empty wait).
+        assert!(
+            host.timers().is_empty(),
+            "a beat was armed with nothing waiting: {:?}",
+            host.timers()
+        );
+        crate::capture::retry::on_timer(&host.invocation(), crate::capture::retry::TIMER_ID)
+            .unwrap();
         assert_eq!(
             host.view_messages().len(),
             pushed,
-            "a tick with nothing pending is a no-op"
+            "a beat with nothing pending is a no-op"
         );
 
         // Seed the wait directly: `capture-start` now probes the loopback port
@@ -1555,11 +1564,11 @@ mod tests {
             "the refusal reason is kept: {waiting}"
         );
 
-        handle_panel_message(&host, "{\"op\":\"capture-retry\"}").unwrap();
+        fire_retry_beat(&host);
         let state = state_of(&host);
         assert_eq!(
             state["status"]["capture_waiting"]["attempts"], 2,
-            "the tick dialled once more"
+            "the beat dialled once more"
         );
         assert_eq!(
             state["status"]["capture_waiting"]["exhausted"], true,
@@ -1595,7 +1604,14 @@ mod tests {
         assert_eq!(
             state["status"]["capture_waiting"],
             Value::Null,
-            "capture-stop ends the wait so the page stops ticking"
+            "capture-stop ends the wait so the ladder stops"
+        );
+        // Lane L1: and the pending beat goes with it. A stop that left the timer
+        // behind dialled once more after the click that cancelled it.
+        assert!(
+            host.timers().is_empty(),
+            "capture-stop left a retry beat armed: {:?}",
+            host.timers()
         );
     }
 
