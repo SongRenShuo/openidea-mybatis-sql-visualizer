@@ -50,7 +50,12 @@ sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
 # 外加增强捕获三处收口：端口兜底到 17890、WS 升级后须先收到 HELLO 才算连上、
 # 端口回退时状态栏不再说「被占用」。sha256 取 release.yml 这一轮的资产值，
 # GitHub / Gitee 两端下载实算一致。
+#
+# 2026-12-07 再发一次（同版本号第三轮，tag 已撤重打）：上一轮实包的 tag 停在 HEAD~1
+# （`92add84`），验收因此 fail 一条——包里 .xml 上仍给「检查 SQL / 性能建议」。这轮 tag
+# 指向 `e7bdc5b`（含 `e75ebc9` 导出弹层 stopPropagation 与 `ea34f8e` 菜单 when 收口 +
+# emit_showing），sha256 换成这一轮 CI 的值。
 [[versions]]
 version = "2026.12.7"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
-sha256 = "666c8fd45e1a64c2cfc1c725baa1c8181a550ced0ae9fe52832d9694e563aa5e"
+sha256 = "d7b024aa6cf637bc8a26789f2f8dff9b7deb0a15582d0ab894e10e6ae018aab2"
