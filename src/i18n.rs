@@ -1082,6 +1082,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Only the first matches are listed.",
         "只列出前若干条命中。",
     ),
+    // History files an older build wrote from a source file (lane
+    // history-sql-source). Hidden, not deleted — and said out loud, so the files
+    // that disappeared from the list are accounted for. `{n}` is the count.
+    (
+        "view.logs.tab.history.skipped",
+        "skipped {n} invalid file(s): an older version saved a source file as a log",
+        "已跳过 {n} 个无效历史文件：旧版本把源码文件当日志保存了",
+    ),
     // Two-level history (parity with HistorySqlLogPanel): files first, then the
     // statements of the opened file.
     (
@@ -1637,6 +1645,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.file.unreadable",
         "The file could not be read; check that the path is inside the project and is a text file",
         "文件读不出来，请确认路径在工程内，且是文本文件",
+    ),
+    // `capture-open-log` on a source file: the command reads logs, and a
+    // `.java` loaded as one used to be "parsed" into SQL (lane history-sql-
+    // source). The sentence names what to point it at instead, so the refusal
+    // is actionable rather than a bare "no".
+    (
+        "cmd.open_log.source_file",
+        "This is a source file, not an exported console log. SQL Logs reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point Capture › Open Log at the run console's output file instead.",
+        "这是一个源码文件，不是导出的控制台日志。「SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请把「捕捉 › 打开日志」指向应用运行时导出的日志文件。",
     ),
     (
         "cmd.project.missing",

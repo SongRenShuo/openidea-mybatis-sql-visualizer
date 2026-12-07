@@ -136,6 +136,14 @@ impl HibernateState {
                         self.buffer.push(' ');
                     }
                     self.buffer.push_str(after);
+                } else {
+                    // The block carried no SQL: stop collecting here, exactly as
+                    // the same-line shape does in [`Self::start_comment`]. Without
+                    // this the half-open block kept swallowing whatever followed
+                    // the comment — a Javadoc `*/` followed by a Java method body
+                    // became one "SQL" entry per comment (the `.java` files
+                    // opened as logs made nineteen of them).
+                    self.collecting = false;
                 }
             }
             return true;

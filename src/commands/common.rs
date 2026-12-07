@@ -388,6 +388,23 @@ pub fn fail_localized(err: CliError) -> Result<Option<String>, Error> {
     )
 }
 
+/// [`fail_localized`] for a refusal that has nothing to do with a permission:
+/// same shape (the key's sentence is the whole box, the detail stays in Output),
+/// but the ordinary failure title and no grant button.
+///
+/// The permission-shaped sibling above says "Permission needed" and offers
+/// "Open permissions" — right for a capability refusal, plainly wrong for, say,
+/// "this is a source file, not a log", which no permission can fix.
+pub fn fail_translated(err: CliError) -> Result<Option<String>, Error> {
+    report_titled_body(
+        &err.key,
+        &err.detail,
+        &t(&err.key),
+        &t("cmd.failed.title"),
+        &[],
+    )
+}
+
 /// Pushes `state` into the packaged page `view`, best-effort.
 ///
 /// The panel and the preview dialog are packaged pages: `refresh_view` alone does

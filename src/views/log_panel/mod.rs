@@ -874,6 +874,9 @@ fn labels_tabs() -> Value {
         "tabHistoryCountSuffix": t("view.logs.tab.history.count_suffix"),
         "tabHistorySource": t("view.logs.tab.history.source"),
         "tabHistoryTruncated": t("view.logs.tab.history.truncated"),
+        // `{n}` is the count; the sentence explains why those files are not in
+        // the list instead of leaving their absence unexplained.
+        "tabHistorySkipped": t("view.logs.tab.history.skipped"),
         "tabHistoryFilesEmpty": t("view.logs.tab.history.files_empty"),
         "tabHistoryEntriesEmpty": t("view.logs.tab.history.entries_empty"),
         "tabHistorySearchFiles": t("view.logs.tab.history.search_files"),
