@@ -111,6 +111,10 @@ tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的
 | （原版）否决 CDP/UIA：Swing 无 DOM | **不适用**。本仓 WebView2，CDP 是正解 |
 | （原版）数标记要**先滚动到对应行**，视口外的元素不存在 | 本仓同理且更狠：编辑器虚拟滚动，`querySelectorAll('.cm-plugin-gutter-action').length` 只数得到**当前屏幕**。判据要用「日志 `kind=gutter … actions=N`」对「滚动取样得到的最大 DOM 数」，两者混用会得出「插件算出 11 个、屏幕 0 个」的假结论 |
 | （原版）多模块工程里同名文件可能落在**另一个 module**，它的 PSI/索引不是当前工程 | 本仓：`mybatis-plus-sql-visualizer-demo` 下 `mybatis-plus-join-demo` 模块的文件，插件算得出 `actions=10` 但宿主一个都不画（疑似 20,000 图上限把它排在图外）。先确认文件属于哪个工程根，再判渲染 |
+| 视口外的元素不存在，先滚动 | 本仓工程树**虚拟化**：`getBoundingClientRect()` 可能给出视口外坐标（实测 `y=580` 而树容器 ~500 结束），右键落到别的节点。见 §7.6：`scrollIntoView` → 量 → `elementFromPoint` 校验 |
+| （原版）Swing 菜单要真实鼠标 | **同精神**：`el.click()` 能弹菜单但**不执行命令**；菜单项必须用 `Input.dispatchMouseEvent` 点，且用「状态是否变化」判命令跑没跑 |
+| 树节点单击只选中、双击才展开 | 本仓同理，且**双击是切换**：对已展开的节点再双击会收起，后续按 `data-tree-key` 找下一级全部落空 |
+| 命令产物可能不在当前视图 | 本仓 `host.output()` 落在编辑器区页签（`输出：…`），`emit` 不自动弹；点完没有任何变化 ≠ 命令失败，先看 §7.6 的页签比对 |
 
 其余本仓专属坑：切 tab 用 JS `.click()`（`aria-selected` 恒 false）；多窗口时 `cdp.targets()` 有多个 page，先按 `title` 选对窗口；`Page.captureScreenshot` 只能对 page 用。
 
@@ -141,6 +145,43 @@ tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的
 4. 从运行中的 JVM 里抠 `-cp` 直接复用最省事：
    `Get-CimInstance Win32_Process -Filter "Name='java.exe'" | ? {$_.CommandLine -match '<main class 关键字>'}`。
 5. 通过读数：面板出现 SQL 行（带 `[MySQL]`、真实 ms），底栏 `已收事件 N · pid <pid>`。
+
+## 7.6 工程树右键菜单（API 1.21 起可按文件类型收口）
+
+**判据不是「菜单项在不在」，而是「对这类文件，该出现的出现、不该出现的消失」。**
+
+### 前置
+
+工程树是**虚拟化**的（`transform: translateY`，只渲染约 50 行）。只调 `getBoundingClientRect()` 会拿到视口外坐标——2026-12-07 实测拿到 `y=580`，而树容器 ~500 就结束了，右键落到别的节点，读到的菜单自然「没有 SQL Visualizer」。
+
+### 标准动作
+
+```py
+# 1) 展开：双击是「切换」，先读 aria-expanded，false 才双击
+r = eval(fn('''(()=>{var e=[...document.querySelectorAll('[data-tree-key]')].find(x=>x.getAttribute('data-tree-key').endsWith('{suffix}'));e.scrollIntoView({{block:'center'}});var b=e.getBoundingClientRect();return JSON.stringify({{x:b.left+40,y:b.top+b.height/2,exp:e.getAttribute('aria-expanded')}})})()'''))
+if r['exp'] == 'false': dblclick(r)      # 已展开就不要再点，会收起
+time.sleep(1.1)
+
+# 2) 右键前：滚动 + 量 + elementFromPoint 校验命中同一个 data-tree-key
+# 3) 右键：Input.dispatchMouseEvent(button='right', buttons=2)
+# 4) 子菜单：先 mouseMoved 到 'SQL Visualizer' 项，再读最后一个 [role=menu] 的 [role=menuitem]
+```
+
+**必须用 `Input.dispatchMouseEvent`**：纯 JS 的 `click()/contextmenu/dispatchEvent` 能把菜单渲染出来、也能展开子菜单，但点菜单项**不会执行命令**（React 只认真实输入）。同理，命令有没有跑，要看「有没有出现预期的状态变化」（Output 页签弹出 / 通知 / 面板重绘），不能看「菜单关掉了」。
+
+### 期望值（2026.12.7 基线）
+
+| 右键对象 | 子菜单项 |
+|---|---|
+| `*.java` | 生成 CRUD、打开工作台（2） |
+| `*.xml` | 渲染 Mapper XML、检查 SQL、性能建议、打开工作台（4） |
+| `*.log` / `.txt` / `.out` | 打开捕获日志、还原 SQL 日志、打开工作台（3） |
+
+菜单项由 `plugin.toml` 的 `[[contributes.menus]]` + `when = "resourceExtname == .java"` 决定；键是**带点**的扩展名，客户端还注入 `resourceFilename` / `resourceIsDir` / `resourceSelectionCount`（宿主 `src/features/plugins/uiPoints.tsx`）。写错（如漏点）包加载时**语法校验会过、运行期恒假**，菜单静默消失——所以 `when` 的语义要靠求值矩阵用例钉住，不能靠字面量比对。
+
+### 命令结果可见性
+
+插件命令的产物常写 `host.output()`，落在**编辑器区的页签**（如 `输出：MyBatis SQL Visualizer`）。`emit` 只写不弹，用户点完毫无反应；要 `emit_showing` 才会切过去。验收时比对点击前后 `[role=tab]` 列表的差异，正文可在 `document.body.innerText` 里搜 `INSERT INTO`。
 
 ## 8 收尾
 
