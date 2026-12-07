@@ -34,7 +34,13 @@ sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
 # （`92add84`），包里 .xml 上仍给「检查 SQL / 性能建议」（命令对以 < 开头的文本一律拒）。
 # 这轮 tag 指向 `e7bdc5b`（含导出弹层 stopPropagation、菜单 when 去掉 .xml、
 # 四个工程树命令 emit → emit_showing），sha256 换成这一轮 CI 的值。
+#
+# 2026-12-07 第四次（同版本号，tag 已撤重打）：重命名 mapper 方法现在同步 `<resultMap>` 里
+# `<association>` / `<collection>` 的 `select="旧名"`（此前只改 Java 声明与 `<select id>`，
+# 引用留在旧名而命令报成功）——`2c6132c` 收集嵌套 select 引用并产出编辑，`fa81881` 让
+# `namespace_files` 先归一化分隔符再去重，同一 XML 只用一个路径键，编辑不再被拆到两个条目。
+# tag 指向 `e1f2807`，sha256 取这一轮 CI 的资产值，GitHub / Gitee 两端下载实算一致。
 [[versions]]
 version = "2026.12.7"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
-sha256 = "d7b024aa6cf637bc8a26789f2f8dff9b7deb0a15582d0ab894e10e6ae018aab2"
+sha256 = "630106f5417a2d6be3102f991ad3240cc471bc796800f36c7c47095ade0a8f4e"
