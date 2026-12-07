@@ -158,6 +158,27 @@ pub fn port_window_end(first: u16) -> u16 {
     port_window(first).last().copied().unwrap_or(first)
 }
 
+/// The candidates one scan actually tries: the configured window, then
+/// [`DEFAULT_PORT`] as a last resort.
+///
+/// The agent the host injects into a run configuration binds the port written
+/// in `[[contributes.javaAgents]] args` — a **static** `port=<n>`, which is
+/// [`DEFAULT_PORT`]. `capture.port` is a setting a user may move (17890 is a
+/// busy port on some machines), and the scan starts at the setting. Without the
+/// fallback, moving the setting by one makes the plugin probe 17891-17900 while
+/// the agent sits on 17890 — the panel then says "nothing is listening in
+/// 17891-17900" forever, and nothing points at the mismatch (2026-12-07).
+///
+/// Order is preserved so the user's setting still wins; the fallback only runs
+/// after its window is exhausted.
+pub fn probe_ports(first: u16) -> Vec<u16> {
+    let mut ports = port_window(first);
+    if !ports.contains(&DEFAULT_PORT) {
+        ports.push(DEFAULT_PORT);
+    }
+    ports
+}
+
 // ---------------------------------------------------------------------------
 // The enhanced-capture switch (lane W17)
 // ---------------------------------------------------------------------------
@@ -370,7 +391,7 @@ fn nothing_listening(port: u16) -> BridgeError {
     )))
 }
 
-/// Walks [`port_window`] from `from` and returns what stopped it.
+/// Walks [`probe_ports`] from `from` and returns what stopped it.
 ///
 /// `url_of` builds the dial URL for a candidate (production passes
 /// [`capture_url`]; the tests pass their `wss://` variant, because the mock host
@@ -397,7 +418,7 @@ pub fn dial_scanning(
     url_of: impl Fn(u16) -> String,
     mut out_of_time: impl FnMut() -> bool,
 ) -> Scan {
-    let window = port_window(first);
+    let window = probe_ports(first);
     let start = window.iter().position(|port| *port == from).unwrap_or(0);
     let mut tried: Vec<u16> = Vec::new();
     let mut answered: Vec<u16> = Vec::new();
@@ -2753,6 +2774,34 @@ mod tests {
         // wrapping to 0, which the agent refuses ("port must be 1-65535").
         assert_eq!(port_window(65532), vec![65532, 65533, 65534, 65535]);
         assert_eq!(port_window_end(65532), 65535);
+    }
+
+    /// The agent the host injects binds the manifest's **static** `port=`, which
+    /// is [`DEFAULT_PORT`]. A user who moves `capture.port` to 17891 (17890 is a
+    /// busy port on some machines) must still reach it — 2026-12-07 现场：面板
+    /// 一直说「17891-17900 内没有服务」，agent 其实就在 17890 上听着。
+    #[test]
+    fn the_scan_falls_back_to_the_declared_agent_port() {
+        let ports = probe_ports(17891);
+        assert_eq!(
+            ports.first().copied(),
+            Some(17891),
+            "the setting still goes first"
+        );
+        assert_eq!(
+            ports.last().copied(),
+            Some(DEFAULT_PORT),
+            "then the agent's own port"
+        );
+        assert_eq!(ports.len(), PORT_SPAN as usize + 1);
+
+        // A window that already covers it adds nothing.
+        assert_eq!(probe_ports(DEFAULT_PORT), port_window(DEFAULT_PORT));
+
+        // Below the default: the window runs 17880-17889, the fallback is 17890.
+        let below = probe_ports(17880);
+        assert_eq!(below.last().copied(), Some(17890));
+        assert_eq!(below.len(), PORT_SPAN as usize + 1);
     }
 
     /// The reported case: 17890 is taken by something that is not our agent, the
