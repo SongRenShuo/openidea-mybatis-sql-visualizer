@@ -44,3 +44,10 @@ sha256 = "62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39"
 version = "2026.12.6"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.6/songrenshuo.mybatis-sql-visualizer-2026.12.6.oiplugin"
 sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
+
+# 2026-12-07：正式版 `2026.12.7` 双端发布（SQL 历史改存已渲染条目、工程树右键按文件类型收口、生成 CRUD 接 Java 实体类）；
+# sha256 取 release.yml 这一轮的资产值，GitHub / Gitee 两端一致。
+[[versions]]
+version = "2026.12.7"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
+sha256 = "03eaee730006c3ad3233670896fa9dd902ca87e81276e9d9d0d5a2e1b3728f59"
