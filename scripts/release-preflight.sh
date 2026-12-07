@@ -148,7 +148,13 @@ fi
 # ---------- 4. tag 未被占用 ----------
 if git rev-parse --git-dir >/dev/null 2>&1; then
   if [ -n "$(git tag -l "$VERSION")" ]; then
-    bad "tag '$VERSION' 已存在——release.yml 会拒绝，或需要强制重打"
+    # 发版后复查时 tag 必然存在；只要它在当前 HEAD 的历史里就是正常状态。
+    # （发版后会再提交一次索引回填，HEAD 因此晚于 tag —— 用祖先判定，而不是相等。）
+    if git merge-base --is-ancestor "$VERSION" HEAD 2>/dev/null; then
+      ok "tag '$VERSION' 已存在且在当前历史里（发版后复查）"
+    else
+      bad "tag '$VERSION' 已存在但不在当前 HEAD 的历史里——别再打一次"
+    fi
   else
     ok "tag '$VERSION' 未被占用"
   fi

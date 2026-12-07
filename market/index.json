@@ -1186,7 +1186,7 @@
     {
       "id": "songrenshuo.mybatis-sql-visualizer",
       "name": "MyBatis SQL Visualizer",
-      "version": "2026.12.5",
+      "version": "2026.12.6",
       "description": "Write code without starting the app and still see the exact SQL the database will receive.\n\n- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in\n- Jump between a Mapper interface and its XML statements; hover a statement line to preview it\n- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection\n- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed\n- Five tabs and 12 read-only MCP tools\n\nWhen a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the \"log to SQL\" paste path working.\n",
       "descriptionLocales": {
         "zh-CN": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。\n\n- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数\n- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览\n- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测\n- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜\n- 五个页签、12 个只读 MCP 工具\n\n某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。\n"
@@ -1195,8 +1195,8 @@
         "songrenshuo"
       ],
       "publisher": "songrenshuo",
-      "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.5/songrenshuo.mybatis-sql-visualizer-2026.12.5.oiplugin",
-      "digest": "679e8d3830a986e52789c824557b4cd317eadd44bfbe6a2989ca1d85b1ea34fe",
+      "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.6/",
+      "digest": "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281",
       "capabilities": [
         "project.read",
         "events",
@@ -1207,9 +1207,12 @@
         "net:127.0.0.1",
         "editor.read",
         "database.schema",
+        "code.semantics",
+        "run.output",
+        "database.query",
         "java.agent"
       ],
-      "engine": "^1.20",
+      "engine": "^1.21",
       "categories": [
         "frameworks",
         "tools",
@@ -1220,7 +1223,7 @@
         "dark": null
       },
       "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-      "notes": "2026.12.5 — 新增 describe-table（F26）：Database 工具窗的表/视图节点右键读表结构，列、索引、外键、注释按宿主返回值原样列出；宿主没给的值标「未提供」不编造，集合到 4096 上限时标注\n2026.12.5 — 新增「SQL 转 Java」命令并绑定 Alt+Shift+J：编辑器选中或整篇 SQL 送进日志面板的「SQL 转 Java」页签\n2026.12.5 — 修自动捕获超过宿主 500 ms 预算被 timed out 杀掉：探针超时由 300 ms 收到 120 ms，自动启动再加 400 ms 总预算闸，超预算立刻显示「等待应用」而不是被清掉\n2026.12.5 — 修「自动开始监听」在工程出现时补启动、按工程去重、停止改按会话生效；亚毫秒耗时不再被抹成 0\n2026.12.5 — 修 Wrapper 预览：光标落在方法体内时改走该方法自己的 Wrapper 链，无注解的 Service 不再报「注解缺字符串值」，渲染说明不再塞进「未能还原的原因」\n2026.12.5 — describe-table 等可选能力被拒时，消息写清去哪里授权且只说一遍\n2026.12.5 — 快捷键设置页改成只读参考，并修掉 EXPLAIN 那一行的错事实\n2026.12.5 — 优化：冷启动探针预算收紧后，大工程首屏捕获由 316–343 ms 降到 125–138 ms，打开工程不再卡顿",
+      "notes": "2026.12.6 — 捕获重试改由宿主定时器 `schedule` 驱动（上游 l0ng-ai/openidea#8195）：面板不再自己轮询， 退避档位只保留一份，两个工程窗口同开也不再互相重置。\n2026.12.6 — 跳转优先问 IDE 的语言服务器（`code.semantics`）：重启后索引没回灌，也能从 mapper XML 跳到 Java 方法。 仅 XML→Java 一个方向；jar 内的 mapper 不支持（实测 `jdt://` 的结果落在工程根之外）。\n2026.12.6 — 运行控制台直接捕获（`run.output`）：应用日志里的 SQL 不配 logback、不挂 agent 就能进面板。 仅受信任工程；能力可拒，拒绝时其余捕获路径照常。\n2026.12.6 — 展开工程树目录时增量预热索引，缓解重启后大量文件没进索引。\n2026.12.6 — 语句 id 与方法名上带按钮的悬停卡（预览 / 跳转 / 检查）；运行控制台里的 `Preparing:` / `Parameters:` 行可点击还原。\n2026.12.6 — SQL Visualizer 工具窗按钮上显示未查看的 SQL 条数。\n2026.12.6 — Database 工具窗：表节点可「在查询控制台打开」「查看表数据」，并补上数据源 / schema / 列三级右键菜单。\n2026.12.6 — 跨语言重命名：改 Mapper 接口方法名会同步改 XML 里的 statement id 与 resultMap 引用 （只读 / 跨工程根 / id 冲突时拒绝并说明）。\n2026.12.6 — 重启后面板里四个「跳转」入口报未索引或没反应（P28）：「SQL 历史」两处接上按需回源； 日志行右键两处原本查不到就静默返回、且前端按钮直接置灰，现在按钮按「这一行有没有来源」启用， 确实找不到时在 Output 给出提示。",
       "downloads": null,
       "featured": false,
       "suggest": []
