@@ -16,6 +16,13 @@
 
 ### 修复
 
+- 重命名同步**跨 mapper** 的全限定嵌套引用：`OrderMapper.xml` 里
+  `<association select="com.acme.mapper.UserMapper.findById">` 这种指向别的 mapper 的全限定引用，之前只在本命名空间的 XML 里找，
+  改 `UserMapper.findById` 时它不会跟着改，于是 `OrderMapper` 的 `resultMap` 每行都在解析一个不存在的语句
+  （`BindingException: Invalid bound statement`）。现在会扫其它命名空间的 mapper（一次最多读 256 个文件，排序后截断——
+  限的是文件数而不是时钟，同一份重命名每次都命中同一批文件），只认**全限定且前缀逐字节等于本命名空间**的引用、只换尾段；
+  别的命名空间里的裸名（解析到它自己的命名空间）与缩写前缀一律不动，`refid` 照旧不碰；读不到的文件跳过，
+  不让一条过期的文件把整条 rename 拦死。
 - 重命名 mapper 方法时，`<resultMap>` 里 `<association>` / `<collection>` 的 `select="旧名"` 不跟着改，命令还报成功。
   根因一：`plan_method` / `plan_statement` 只收集语句 id 的**声明**、不收集**引用**，`XmlFacts` 里没有属性表，
   `select=` 从没被读出过；新增 `nested_select_refs` + `add_nested_select_edits`：裸名命中、
