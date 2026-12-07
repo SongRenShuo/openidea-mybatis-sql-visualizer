@@ -557,6 +557,14 @@ pub fn capabilities_text(name: &str) -> String {
 
 /// Guesses the input kind the way the IntelliJ panel does: a mapper fragment
 /// is anything that opens a `<mapper>` root or a statement tag.
+///
+/// Everything else is a statement, with one exception: Java wrapper code
+/// ([`sources::looks_like_java_fragment`]). The panel's input box takes a pasted
+/// chain as readily as a statement, and calling that a statement is how the
+/// defect this lane fixes started — the Java was echoed back as `sql` and
+/// labelled `exact`. The detection is content-based and never guesses from
+/// shape: a wrapper class token needs a construction or a call beside it, and a
+/// `::` needs a bean accessor on its right.
 pub fn detect_kind(text: &str) -> &'static str {
     for needle in [
         "<mapper", "<select", "<insert", "<update", "<delete", "<sql ",
@@ -565,21 +573,31 @@ pub fn detect_kind(text: &str) -> &'static str {
             return KIND_XML;
         }
     }
+    if sources::looks_like_java_fragment(text) {
+        return KIND_WRAPPER;
+    }
     KIND_SQL
 }
 
 /// Renders `text` (of `kind`, or auto-detected when `kind` is not one of the
-/// two known values) into the workbench model. Pure: no `host::` calls.
+/// three known values) into the workbench model. Pure: no `host::` calls.
+///
+/// A wrapper fragment that arrives here has no project index behind it — this
+/// entry is what the commands and the tests call — so it renders
+/// [`wrapper_unavailable`]: `unresolved`, with the reason and no SQL. The panel
+/// has a window and does the real render ([`wrapper_panel_model`]).
 pub fn render_input(text: &str, kind: &str, dialect_name: &str) -> WorkbenchModel {
     let kind = match kind {
-        KIND_SQL | KIND_XML => kind,
+        KIND_SQL | KIND_XML | KIND_WRAPPER => kind,
         _ => detect_kind(text),
     };
-    if kind == KIND_XML {
-        render_mapper(text, dialect_name)
-    } else {
-        plain_sql(text, dialect_name)
-    }
+    let mut model = match kind {
+        KIND_XML => render_mapper(text, dialect_name),
+        KIND_WRAPPER => wrapper_unavailable(text, dialect_name),
+        _ => plain_sql(text, dialect_name),
+    };
+    guard_confidence(&mut model);
+    model
 }
 
 /// Plain SQL is used verbatim: nothing is inferred, so the render is `exact`.
@@ -595,6 +613,48 @@ fn plain_sql(text: &str, dialect_name: &str) -> WorkbenchModel {
     };
     model.advice = advice_text(&sql, dialect_name);
     model
+}
+
+/// A Java wrapper fragment in a render path with no project index.
+///
+/// `render_input` is pure by contract, so it cannot look the entity class up;
+/// without a projection there is no field→column mapping and no SQL. The model
+/// therefore says what the text *is* and where it can be rendered, and carries
+/// no statement at all. What it must never do is what it used to: echo the Java
+/// back as `sql` and call that `exact`.
+fn wrapper_unavailable(text: &str, dialect_name: &str) -> WorkbenchModel {
+    let mut model = WorkbenchModel::new("", Vec::new(), dialect_name);
+    model.raw = text.to_string();
+    model.kind = KIND_WRAPPER.to_string();
+    model.confidence = "unresolved".to_string();
+    model.reason = reason_line(sources::KEY_FRAGMENT_INPUT, "");
+    model
+}
+
+/// One reason line in the form [`diagnostic_lines`] produces (`[key] text`), so
+/// the degradation strip, the "copy reason" action and the rendered reasons read
+/// the same. An empty `detail` shows the key's own text without the
+/// `text（detail）` parentheses `reason_body` would add around nothing.
+pub(crate) fn reason_line(key: &str, detail: &str) -> String {
+    let body = if detail.trim().is_empty() {
+        t(key)
+    } else {
+        crate::i18n::reason_body(key, detail)
+    };
+    format!("[{key}] {body}")
+}
+
+/// Downgrades a claim the model cannot back up.
+///
+/// `exact` means "this SQL is the statement the source describes". A render that
+/// produced no SQL cannot make that claim, so it is `unresolved` instead —
+/// whatever the branch that built it thought. The defect this closes was exactly
+/// this pair of fields disagreeing: `sql` holding the input verbatim (Java) and
+/// `confidence` saying `exact`.
+fn guard_confidence(model: &mut WorkbenchModel) {
+    if model.confidence == "exact" && model.sql.trim().is_empty() {
+        model.confidence = "unresolved".to_string();
+    }
 }
 
 /// A mapper fragment goes through [`MapperSet`]; only its first statement is
@@ -2017,11 +2077,11 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
             // document must not decide the new one's branches under the same
             // tree paths.
             forget_conditions();
-            render_input_state(input, kind);
+            render_input_state(input, kind, ctx);
         }
         "format" => {
             let input = message.get("text").and_then(Value::as_str).unwrap_or("");
-            format_input_state(input);
+            format_input_state(input, ctx);
         }
         // Refresh (lane L35b): re-run the render on what the input box holds.
         // The box is not always the source of truth (a hand-off from a command
@@ -2034,7 +2094,7 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
             } else {
                 input.to_string()
             };
-            render_input_state(&text, "");
+            render_input_state(&text, "", ctx);
         }
         "load-file" => load_file_state()?,
         // Statement switching (lane L45): the picker names an id from
@@ -2176,23 +2236,34 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
     Ok(())
 }
 
-fn render_input_state(input: &str, kind: &str) {
+/// Renders the input box and pushes the new state.
+///
+/// `ctx` is the view event's invocation. A wrapper fragment needs it: the entity
+/// class lives in the project index, so the panel routes the chain through the
+/// same analysis `preview-sql` runs ([`crate::commands::preview_sql::wrapper_model_from`]).
+/// Without a window (`handle_preview_message`, the dialog mount, tests) there is
+/// no index, and the render is the honest [`wrapper_unavailable`].
+fn render_input_state(input: &str, kind: &str, ctx: Option<&Invocation>) {
     let (dialect_name, _) = configured_dialect();
     let mut next = if input.trim().is_empty() {
         let mut empty = WorkbenchModel::new("", Vec::new(), &dialect_name);
         empty.raw = input.to_string();
-        empty
+        (empty, None)
     } else {
-        render_with_store(input, kind, &dialect_name)
+        render_with_store(input, kind, &dialect_name, ctx)
     };
-    next.dialect = dialect_name;
-    let status = status_for(&next);
+    next.0.dialect = dialect_name.clone();
+    let status = status_for(&next.0);
     // Lane L45: a mapper render keeps its document, so the picker can switch.
     // Inline SQL has no statements to switch between and clears the stash.
-    let mapper = (next.kind == KIND_XML).then(|| input.to_string());
-    let effective = condition_switches(&next);
-    set_model(next);
+    let mapper = (next.0.kind == KIND_XML).then(|| input.to_string());
+    let effective = condition_switches(&next.0);
+    let wrapper = next.1.take();
+    set_model(next.0);
     set_mapper_source(mapper);
+    // A wrapper render keeps its projection so a condition checkbox can
+    // re-render; `set_model` just cleared it, so it goes in after.
+    set_wrapper_context(wrapper);
     // `set_model` drops the switches (they belong to the previous document);
     // the render just computed the effective set, so put it back. Inline SQL
     // has none, which is the "defaults" state.
@@ -2219,21 +2290,82 @@ fn condition_switches(model: &WorkbenchModel) -> BTreeMap<String, bool> {
 /// The public [`render_input`] is stateless (commands use it); the panel's own
 /// renders keep whatever the reader switched, so a Refresh or a statement
 /// switch does not silently turn a branch back on.
-fn render_with_store(text: &str, kind: &str, dialect_name: &str) -> WorkbenchModel {
+///
+/// Returns the model and, for a wrapper render, the projection it used, so the
+/// caller can stash it for the condition checkboxes.
+fn render_with_store(
+    text: &str,
+    kind: &str,
+    dialect_name: &str,
+    ctx: Option<&Invocation>,
+) -> (WorkbenchModel, Option<WrapperContext>) {
     let switched = preview_store().conditions.clone();
     let kind = match kind {
-        KIND_SQL | KIND_XML => kind,
+        KIND_SQL | KIND_XML | KIND_WRAPPER => kind,
         _ => detect_kind(text),
     };
-    if kind == KIND_XML {
-        let policy = if switched.is_empty() {
-            ConditionSwitches::Defaults
-        } else {
-            ConditionSwitches::Page(&switched)
-        };
-        render_mapper_statement_with(text, None, dialect_name, policy)
-    } else {
-        plain_sql(text, dialect_name)
+    let (mut model, wrapper) = match kind {
+        KIND_XML => {
+            let policy = if switched.is_empty() {
+                ConditionSwitches::Defaults
+            } else {
+                ConditionSwitches::Page(&switched)
+            };
+            (
+                render_mapper_statement_with(text, None, dialect_name, policy),
+                None,
+            )
+        }
+        KIND_WRAPPER => wrapper_panel_model(text, dialect_name, ctx, &switched),
+        _ => (plain_sql(text, dialect_name), None),
+    };
+    guard_confidence(&mut model);
+    (model, wrapper)
+}
+
+/// The panel's wrapper render: the command's analysis when a window exists,
+/// [`wrapper_unavailable`] when it does not.
+///
+/// A render that has to honour a switched-off condition of the *same* chain
+/// reuses the projection the store kept, so a Refresh cannot silently turn a
+/// branch back on. Any other render (the Parse button, a new chain, the first
+/// render) asks the project index again, so an entity edited between two
+/// renders is read fresh.
+fn wrapper_panel_model(
+    text: &str,
+    dialect_name: &str,
+    ctx: Option<&Invocation>,
+    switched: &BTreeMap<String, bool>,
+) -> (WorkbenchModel, Option<WrapperContext>) {
+    // The label a wrapper render carries is the chain, not a file: the meta row
+    // shows no path for an editor source, so the model keeps an empty `source`.
+    let finish = |mut model: WorkbenchModel, context: Option<WrapperContext>| {
+        model.source = String::new();
+        (model, context)
+    };
+    let has_disabled = switched.values().any(|enabled| !*enabled);
+    if has_disabled && let Some(context) = wrapper_context().filter(|context| context.text == text)
+    {
+        let disabled = switched
+            .iter()
+            .filter(|(_, enabled)| !**enabled)
+            .map(|(id, _)| id.clone())
+            .collect::<std::collections::BTreeSet<String>>();
+        let model = wrapper_model(
+            &context.text,
+            &context.columns,
+            context.derived,
+            dialect_name,
+            &disabled,
+        );
+        return finish(model, Some(context));
+    }
+    match ctx {
+        Some(ctx) => {
+            let (model, context) = crate::commands::preview_sql::wrapper_model_from(ctx, text);
+            finish(model, context)
+        }
+        None => (wrapper_unavailable(text, dialect_name), None),
     }
 }
 
@@ -2392,12 +2524,25 @@ fn select_statement_state(id: &str) {
     set_status(status, true);
 }
 
-fn format_input_state(input: &str) {
+fn format_input_state(input: &str, ctx: Option<&Invocation>) {
     let (dialect_name, _) = configured_dialect();
+    if detect_kind(input) == KIND_WRAPPER {
+        // Java is not SQL: the formatter would rewrite the chain. Re-render so
+        // the panel shows what the wrapper analysis makes of it, and say why the
+        // text was left alone.
+        let (mut next, wrapper) = render_with_store(input, KIND_WRAPPER, &dialect_name, ctx);
+        next.dialect = dialect_name;
+        let effective = condition_switches(&next);
+        set_model(next);
+        set_mapper_source(None);
+        set_wrapper_context(wrapper);
+        preview_store().conditions = effective;
+        return set_status(t("view.workbench.status.format_wrapper_skipped"), true);
+    }
     if detect_kind(input) == KIND_XML {
         // A mapper document is not reformatted, but the re-render still has to
         // keep the reader's switches (C07).
-        let mut next = render_with_store(input, KIND_XML, &dialect_name);
+        let (mut next, _wrapper) = render_with_store(input, KIND_XML, &dialect_name, ctx);
         next.dialect = dialect_name;
         let effective = condition_switches(&next);
         set_model(next);
@@ -3124,6 +3269,9 @@ mod tests {
         // Lane L45: the display switches are process-wide too, so a test that
         // toggled them must not decide the next test's starting state.
         store.display = DisplayPrefs::default();
+        // A wrapper render keeps its projection beside the model; a leaked one
+        // would make a later `preview-conditions` op take the wrapper branch.
+        store.wrapper = None;
         drop(store);
         (host, guard)
     }
@@ -3324,6 +3472,145 @@ mod tests {
             "select id from user where id = ?"
         );
         assert_eq!(tab["model"]["tabs"]["raw"], text);
+    }
+
+    /// The entity the wrapper tests index; every column is declared with
+    /// `@TableField`, so a render of a mapped field can be `exact`.
+    const PANEL_ENTITY: &str = r#"
+@TableName("sys_user")
+public class User {
+    @TableId("id")
+    private Long id;
+
+    @TableField("status")
+    private String status;
+}
+"#;
+
+    fn panel_symbol(name: &str, path: &str) -> openidea_plugin::SymbolInfo {
+        openidea_plugin::SymbolInfo {
+            name: name.to_string(),
+            kind: "class".to_string(),
+            container: None,
+            location: openidea_plugin::Location {
+                path: path.to_string(),
+                range: openidea_plugin::Range::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn detect_kind_separates_a_statement_a_mapper_and_java_wrapper_code() {
+        assert_eq!(detect_kind("select 1"), KIND_SQL);
+        assert_eq!(detect_kind("<mapper namespace=\"a\"/>"), KIND_XML);
+        assert_eq!(
+            detect_kind("new LambdaQueryWrapper<User>().eq(User::getAge, 30)"),
+            KIND_WRAPPER
+        );
+        assert_eq!(detect_kind("wrapper.eq(User::getAge, 30)"), KIND_WRAPPER);
+        // Shape is not a signal: both are statements.
+        assert_eq!(detect_kind("SELECT * FROM t WHERE id IN (1, 2)"), KIND_SQL);
+        assert_eq!(detect_kind("SELECT '1'::int"), KIND_SQL);
+    }
+
+    /// The defect this lane fixes, end to end through the panel's op:
+    /// `new LambdaQueryWrapper<User>().eq(...)` pasted into the input box was
+    /// echoed back as `sql` and stamped `confidence = 精确`.
+    ///
+    /// Without a window there is no project index, so the honest answer is
+    /// `unresolved` with the "this is Java wrapper code" reason — never `exact`
+    /// and never the Java text in the SQL tab.
+    #[test]
+    fn a_pasted_wrapper_chain_is_never_reported_as_exact_sql() {
+        let (_host, _guard) = test_host();
+        let chain =
+            r#"new LambdaQueryWrapper<User>().eq(User::getAge, 30).like(User::getUsername, "ann")"#;
+        send(json!({ "op": "preview-render", "text": chain, "kind": "" }));
+        let current = model();
+        assert_eq!(current.kind, KIND_WRAPPER);
+        assert_eq!(current.confidence, "unresolved", "{}", current.reason);
+        assert!(
+            current.sql.trim().is_empty(),
+            "no SQL is invented: {:?}",
+            current.sql
+        );
+        assert_eq!(
+            current.raw, chain,
+            "the raw tab still shows what was pasted"
+        );
+        assert!(
+            current.reason.contains(sources::KEY_FRAGMENT_INPUT),
+            "the reason names the Java fragment: {}",
+            current.reason
+        );
+        // The old defect, checked from the payload the page reads: the SQL tab
+        // must not be the Java text and the badge must not be the exact one.
+        let state = tab();
+        assert_ne!(state["model"]["tabs"]["sql"], chain);
+        assert_eq!(state["model"]["confidence"], "unresolved");
+        assert_eq!(
+            state["status"]["text"],
+            t("view.workbench.status.unresolved")
+        );
+    }
+
+    /// The A path: when the panel runs inside a window and the project index
+    /// holds the entity, the chain is rendered by the same analysis
+    /// `preview-sql` uses — not refused.
+    #[test]
+    fn a_pasted_wrapper_chain_renders_when_the_project_resolves_the_entity() {
+        let (host, _guard) = test_host();
+        host.add_file("/project/entity/User.java", PANEL_ENTITY);
+        host.set_symbols(
+            "/project",
+            vec![panel_symbol("User", "/project/entity/User.java")],
+        );
+        let chain = r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A")"#;
+        handle_preview_message_with(
+            &json!({ "op": "preview-render", "text": chain, "kind": "" }),
+            Some(&host.invocation()),
+        )
+        .expect("the op is answered");
+        let current = model();
+        assert_eq!(current.kind, KIND_WRAPPER);
+        assert_eq!(current.confidence, "exact", "{}", current.reason);
+        assert!(current.sql.contains("sys_user"), "{}", current.sql);
+        assert!(current.sql.contains("status = 'A'"), "{}", current.sql);
+        // The projection is kept so a condition checkbox can re-render.
+        assert!(
+            wrapper_context().is_some(),
+            "the render keeps its projection for re-renders"
+        );
+    }
+
+    #[test]
+    fn a_render_with_no_sql_is_never_left_exact() {
+        // The guard itself: an `exact` claim with no statement behind it is
+        // downgraded, whatever branch produced the pair.
+        let mut hollow = WorkbenchModel::new("", Vec::new(), "MySQL");
+        hollow.kind = KIND_WRAPPER.to_string();
+        hollow.confidence = "exact".to_string();
+        hollow.sql.clear();
+        super::guard_confidence(&mut hollow);
+        assert_eq!(hollow.confidence, "unresolved");
+
+        // A render that did produce its statement keeps its claim.
+        let mut real = WorkbenchModel::new("select 1", Vec::new(), "MySQL");
+        real.confidence = "exact".to_string();
+        super::guard_confidence(&mut real);
+        assert_eq!(real.confidence, "exact");
+    }
+
+    #[test]
+    fn formatting_a_wrapper_chain_leaves_the_java_alone() {
+        let (_host, _guard) = test_host();
+        let chain = "new LambdaQueryWrapper<User>().eq(User::getAge, 30)";
+        send(json!({ "op": "preview-format", "text": chain }));
+        assert_eq!(model().raw, chain, "the chain is not reformatted as SQL");
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.format_wrapper_skipped")
+        );
     }
 
     #[test]

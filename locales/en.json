@@ -101,6 +101,7 @@
   "view.workbench.status.formatted": "Formatted.",
   "view.workbench.status.format_unchanged": "Formatting left the text unchanged.",
   "view.workbench.status.format_xml_skipped": "A mapper XML fragment is not SQL-formatted.",
+  "view.workbench.status.format_wrapper_skipped": "Java wrapper code is not SQL-formatted.",
   "view.workbench.status.format_unknown_dialect": "Unknown dialect: not formatted.",
   "view.workbench.status.loaded": "Loaded from {0}.",
   "view.workbench.status.load_no_project": "No open project to load a file from. {0}",

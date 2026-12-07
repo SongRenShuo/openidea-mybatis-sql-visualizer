@@ -64,6 +64,10 @@ pub const KEY_WRAPPER_NOTE: &str = "wrapper.render.note";
 pub const KEY_WRAPPER_CONDITION_RUNTIME: &str = "wrapper.condition_runtime";
 /// An update wrapper with no condition has nothing to render.
 pub const KEY_EMPTY_FRAGMENT: &str = "wrapper.empty_fragment";
+/// The text is a Java wrapper fragment, not a statement, and the render had no
+/// project index to resolve the entity with — so no SQL, and the reader is told
+/// where the chain *can* be rendered.
+pub const KEY_FRAGMENT_INPUT: &str = "wrapper.fragment_input";
 
 /// True when `key` explains a render that *did* happen instead of naming a
 /// reason it could not.
@@ -131,6 +135,52 @@ pub fn looks_like_wrapper(text: &str) -> bool {
     text.contains(WRAPPERS_FACTORY_DOT)
         || WRAPPER_NEW_TOKENS.iter().any(|token| text.contains(token))
         || has_call(text)
+}
+
+/// True when `text` is a Java wrapper fragment rather than a statement.
+///
+/// Two independent Java-only facts, either one sufficient:
+///
+/// 1. [`looks_like_wrapper`]: a MyBatis-Plus wrapper class *together with* a
+///    construction (`new …Wrapper`, `Wrappers.`) or at least one `.method(…)`
+///    call. The class name on its own is not enough, and that is what keeps a
+///    statement out: `select QueryWrapper from t` names a column, and
+///    `import …QueryWrapper;` is an import, so neither is a fragment.
+/// 2. A bean accessor method reference (`User::getAge`, `user::isActive`). Java
+///    has no other use for `::`; SQL's `::` is a cast whose right side is a
+///    *type* name (`'1'::int`, `x::text`), never `get…` / `is…` + a capital.
+///
+/// Neither signal is a shape heuristic — "contains `(`" would swallow
+/// `WHERE id IN (1, 2)`, "contains `::`" would swallow `SELECT '1'::int`; both
+/// of those are statements and stay statements here.
+///
+/// Deliberately *not* caught: a chain written on a bare variable with no class
+/// token and no accessor reference (`wrapper.eq("age", 30)`). Such a text names
+/// no entity class either, so the wrapper analyser could only report that it
+/// found nothing; it is recorded as a residual in the plan doc instead of being
+/// guessed at here.
+pub fn looks_like_java_fragment(text: &str) -> bool {
+    looks_like_wrapper(text) || has_bean_accessor_reference(text)
+}
+
+/// True when `text` carries a Java bean accessor method reference.
+fn has_bean_accessor_reference(text: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(found) = text[from..].find("::") {
+        let after = from + found + 2;
+        from = after;
+        // `User :: getAge` is legal Java, so the whitespace is not part of the
+        // signal.
+        let rest = text[after..].trim_start();
+        for prefix in ["get", "is"] {
+            if let Some(name) = rest.strip_prefix(prefix)
+                && name.chars().next().is_some_and(|ch| ch.is_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True when the document's root element is `<sqlMap>` (iBatis 2.x).
@@ -1275,6 +1325,41 @@ public interface UserMapper {
         assert!(!looks_like_wrapper(
             "/** uses LambdaQueryWrapper for queries */"
         ));
+    }
+
+    #[test]
+    fn java_fragment_detection_is_built_on_java_only_signals() {
+        // Positive: a class token *with* a construction or call.
+        assert!(looks_like_java_fragment(
+            r#"new LambdaQueryWrapper<User>().eq(User::getAge, 30)"#
+        ));
+        assert!(looks_like_java_fragment(
+            r#"Wrappers.<User>lambdaQuery().eq(User::getId, 1)"#
+        ));
+        // Positive: an accessor reference alone (a chain on a bare variable).
+        assert!(looks_like_java_fragment("wrapper.eq(User::getAge, 30)"));
+        assert!(looks_like_java_fragment("list.forEach(user::isActive)"));
+    }
+
+    #[test]
+    fn java_fragment_detection_does_not_fire_on_a_statement() {
+        // The weak features a shape rule would trip on: parentheses and `::`.
+        assert!(
+            !looks_like_java_fragment("SELECT * FROM t WHERE id IN (1, 2)"),
+            "a parenthesised IN list is not Java"
+        );
+        assert!(
+            !looks_like_java_fragment("SELECT '1'::int"),
+            "a PostgreSQL cast target is a type name, not a bean accessor"
+        );
+        assert!(!looks_like_java_fragment("select x::text from t"));
+        // The class name on its own is a column / an import, never a chain.
+        assert!(!looks_like_java_fragment("select QueryWrapper from t"));
+        assert!(!looks_like_java_fragment(
+            "import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;"
+        ));
+        assert!(!looks_like_java_fragment("SELECT * FROM users"));
+        assert!(!looks_like_java_fragment("select count(*) from t"));
     }
 
     #[test]

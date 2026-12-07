@@ -589,6 +589,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "mapper XML 片段不做 SQL 格式化。",
     ),
     (
+        "view.workbench.status.format_wrapper_skipped",
+        "Java wrapper code is not SQL-formatted.",
+        "Java Wrapper 代码不做 SQL 格式化。",
+    ),
+    (
         "view.workbench.status.format_unknown_dialect",
         "Unknown dialect: not formatted.",
         "方言未知，未格式化。",
@@ -2168,6 +2173,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.empty_fragment",
         "Nothing to render: the wrapper has no condition",
         "没有可渲染的内容：包装器没有条件",
+    ),
+    (
+        "wrapper.fragment_input",
+        "This is Java wrapper code, not SQL: open the chain in the editor and use Preview SQL, or click the gutter icon beside it",
+        "这是 Java Wrapper 代码，不是 SQL：请在编辑器里对该链用「预览 SQL」，或点击行号栏旁的 gutter 图标",
     ),
     // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
     // The three labels are the reference's texts verbatim: `default_true` says
