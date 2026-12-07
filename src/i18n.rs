@@ -2096,8 +2096,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "wrapper.column.derived",
-        "The table or some columns follow MyBatis-Plus defaults",
-        "表名或部分列名按 MyBatis-Plus 默认规则推导",
+        "The table name or some column names follow MyBatis-Plus defaults; fields without @TableField use default naming",
+        "表名或部分列名按 MyBatis-Plus 默认规则推导，未标注 @TableField 的字段按默认命名",
     ),
     (
         "wrapper.render.note",
