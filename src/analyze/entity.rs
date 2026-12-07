@@ -80,6 +80,11 @@ impl EntityModel {
             logic_delete: self.logic_delete_column.clone(),
             ..EntityIntercepts::default()
         };
+        // The projection carries the derived field names so the renderer's
+        // `wrapper.column.derived` note can name them, not just say "some
+        // columns". `EntityColumns.columns` holds no `declared` flag, so this
+        // is the only place the information is still available.
+        columns.derived_fields = self.derived_fields();
         for column in &self.columns {
             columns = columns.with_column(&column.field, &column.column, &column.sql_type);
         }

@@ -2034,11 +2034,28 @@ WHERE username = ?",
                 "SELECT * FROM sys_user
 WHERE age = 18"
             );
+            // The SQL rendered in full, so the derived-projection note is an
+            // explanation, not a "could not render" reason: it belongs under
+            // `notes`, never `reason`.
             assert!(
-                model["reason"]
+                model["notes"]
+                    .as_str()
+                    .is_some_and(|notes| notes.contains("wrapper.column.derived")),
+                "notes: {model}"
+            );
+            // It must name the field that fell back to default naming (`age`
+            // has no @TableField in DERIVED_ENTITY), not just say "some columns".
+            assert!(
+                model["notes"]
+                    .as_str()
+                    .is_some_and(|notes| notes.contains("age") && notes.contains("@TableField")),
+                "notes: {model}"
+            );
+            assert!(
+                !model["reason"]
                     .as_str()
                     .is_some_and(|reason| reason.contains("wrapper.column.derived")),
-                "{model}"
+                "reason must not carry the explanation key: {model}"
             );
         });
     }

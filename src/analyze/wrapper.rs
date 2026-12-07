@@ -77,6 +77,13 @@ pub struct EntityColumns {
     /// appends the same conditions the reference's statement injection does
     /// (`analyze::inject`), without touching the chain.
     pub intercepts: EntityIntercepts,
+    /// The Java field names that had no `@TableField`, so their column name was
+    /// derived from the field name (`analyze::entity::EntityModel::derived_fields`).
+    /// Empty when every column was declared — or when the projection was built
+    /// by hand (tests, MCP) without an entity model. The renderer reads it only
+    /// to name the derived fields in its `wrapper.column.derived` note; it does
+    /// not change the SQL.
+    pub derived_fields: Vec<String>,
 }
 
 impl EntityColumns {
@@ -89,6 +96,7 @@ impl EntityColumns {
             primary_key: None,
             unread_parents: Vec::new(),
             intercepts: EntityIntercepts::default(),
+            derived_fields: Vec::new(),
         }
     }
 
