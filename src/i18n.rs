@@ -1423,6 +1423,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "No agent answered on ports {first}–{last} (the whole window was tried): free a port in it, or move both `capture.port` and the agent's `port=` to another 10-port window",
         "端口 {first}–{last} 上都没有本插件的 agent（整个窗口已试过）：腾出窗口内任一端口，或把 `capture.port` 与 agent 的 `port=` 一起改到另一个 10 端口窗口",
     ),
+    // Lane agent-hello-gate: a candidate answered the WebSocket upgrade and then
+    // said nothing. "Connected" would be a lie — the socket is up and no
+    // statement will ever arrive on it — so this sentence names the difference:
+    // something **is** there, it simply is not this plugin's agent.
+    (
+        "capture.not_our_agent",
+        "Port {port} answers, but it never said HELLO: that listener is not this plugin's SQL capture agent",
+        "端口 {port} 上有服务在应答，但它没有回捕获握手（HELLO），不是本插件的 SQL 捕获 agent",
+    ),
     // Lane capture-budget: the automatic start skipped its dial on purpose
     // because the host's time budget was already spent. A wait, not a failure —
     // the panel's retry ladder finishes the job — so the text says which round
