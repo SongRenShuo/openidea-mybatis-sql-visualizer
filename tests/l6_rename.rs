@@ -229,6 +229,229 @@ fn providers_rename_result_map_rewrites_every_reference() {
     assert_eq!(new_java.matches("BaseMap").count(), 0, "{new_java}");
 }
 
+// --- nested queries: `<association select="…">` follows the statement id ------
+//
+// A `resultMap` can run another statement per row through the `select` attribute
+// of an `<association>` / `<collection>`. That value is a *reference* to a
+// statement id of the same namespace, so renaming the id has to carry it along —
+// otherwise the `resultMap` resolves a statement that no longer exists
+// (`BindingException: Invalid bound statement`, openidea-plugins#537).
+
+/// The maintainer's reproduction: the `resultMap` runs `findById` per row, and
+/// `findAll` uses that `resultMap`. Renaming the statement used to leave
+/// `select="findById"` behind.
+const NESTED_XML: &str = r#"<mapper namespace="com.acme.mapper.UserMapper">
+  <resultMap id="WithManager" type="com.acme.User">
+    <id column="id" property="id"/>
+    <association property="manager" javaType="com.acme.User"
+                 column="manager_id" select="findById"/>
+  </resultMap>
+  <select id="findById" resultType="com.acme.User">select 1</select>
+  <select id="findAll" resultMap="WithManager">select 2</select>
+</mapper>"#;
+
+/// The same reference written with this namespace's prefix: only the id segment
+/// may move.
+const NESTED_QUALIFIED_XML: &str = r#"<mapper namespace="com.acme.mapper.UserMapper">
+  <resultMap id="WithManager" type="com.acme.User">
+    <association property="manager" column="manager_id"
+                 select="com.acme.mapper.UserMapper.findById"/>
+  </resultMap>
+  <select id="findById" resultType="com.acme.User">select 1</select>
+</mapper>"#;
+
+/// A same-named id in **another** namespace: a different statement, which must
+/// keep its name when ours is renamed.
+const NESTED_FOREIGN_XML: &str = r#"<mapper namespace="com.acme.mapper.UserMapper">
+  <resultMap id="WithManager" type="com.acme.User">
+    <association property="manager" column="manager_id"
+                 select="com.other.OtherMapper.findById"/>
+  </resultMap>
+  <select id="findById" resultType="com.acme.User">select 1</select>
+</mapper>"#;
+
+/// The single-quoted spelling of the same attribute.
+const NESTED_SINGLE_QUOTED_XML: &str = r#"<mapper namespace="com.acme.mapper.UserMapper">
+  <resultMap id="WithManager" type="com.acme.User">
+    <collection property="roles" column="id" select='findById'/>
+  </resultMap>
+  <select id="findById" resultType="com.acme.User">select 1</select>
+</mapper>"#;
+
+/// The mock host with `xml` at the mapper path plus the shared interface, both
+/// fed to the indexes the way the host's document feed does.
+fn install_nested(xml: &str) -> MockHost {
+    let host = MockHost::install();
+    host.add_file(XML_PATH, xml);
+    host.add_file(JAVA_PATH, JAVA);
+    clear_indexes();
+    index_source(XML_PATH, xml);
+    index_source(JAVA_PATH, JAVA);
+    host
+}
+
+/// A mapper XML document built from `text`.
+fn xml_doc_of(text: &str) -> Document {
+    Document {
+        path: XML_PATH.into(),
+        language: "xml".into(),
+        version: 1,
+        text: text.into(),
+    }
+}
+
+/// The caret position at the start of the value of the first `name="value"` in
+/// `document` — `at` would land on whichever occurrence of the value comes
+/// first, and a nested query and a statement id share the same spelling.
+fn at_attribute(document: &Document, needle: &str) -> Position {
+    let start = document.text.find(needle).expect("attribute in text");
+    let value = start + needle.find('"').expect("a quoted value") + 1;
+    text::position(&document.text, value)
+}
+
+#[test]
+fn providers_rename_method_rewrites_a_nested_select_reference() {
+    let _guard = serial();
+    let _host = install_nested(NESTED_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    let new_java = apply(JAVA, edits_for(&edits, JAVA_PATH));
+    let new_xml = apply(NESTED_XML, edits_for(&edits, XML_PATH));
+
+    // The Java declaration and the statement id both moved…
+    assert!(
+        new_java.contains("com.acme.User loadById(Long id);"),
+        "{new_java}"
+    );
+    assert!(
+        new_xml.contains(r#"<select id="loadById" resultType="com.acme.User">"#),
+        "{new_xml}"
+    );
+    // …and the nested query the result map runs moved with them.
+    assert!(
+        new_xml.contains(r#"select="loadById""#),
+        "the association follows the statement:\n{new_xml}"
+    );
+    assert_eq!(
+        new_xml.matches("findById").count(),
+        0,
+        "no reference to the old id is left:\n{new_xml}"
+    );
+    // 不误伤: the result map id, the `resultMap=` that uses it, and the sibling
+    // statement are byte-for-byte unchanged.
+    assert!(
+        new_xml.contains(r#"<resultMap id="WithManager" type="com.acme.User">"#),
+        "{new_xml}"
+    );
+    assert!(
+        new_xml.contains(r#"<select id="findAll" resultMap="WithManager">"#),
+        "{new_xml}"
+    );
+}
+
+#[test]
+fn providers_rename_statement_id_rewrites_a_nested_select_reference() {
+    let _guard = serial();
+    let _host = install_nested(NESTED_XML);
+
+    let document = xml_doc_of(NESTED_XML);
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(
+            &document,
+            at_attribute(&document, r#"id="findById""#),
+            "loadById",
+        )
+        .expect("renaming a statement id applies");
+
+    let new_xml = apply(NESTED_XML, edits_for(&edits, XML_PATH));
+    let new_java = apply(JAVA, edits_for(&edits, JAVA_PATH));
+    assert!(
+        new_xml.contains(r#"<select id="loadById" resultType="com.acme.User">"#),
+        "{new_xml}"
+    );
+    assert!(
+        new_xml.contains(r#"select="loadById""#),
+        "the reference half of the pair follows the id:\n{new_xml}"
+    );
+    assert_eq!(new_xml.matches("findById").count(), 0, "{new_xml}");
+    assert!(new_java.contains("loadById(Long id);"), "{new_java}");
+}
+
+#[test]
+fn providers_rename_keeps_the_namespace_prefix_of_a_qualified_nested_select() {
+    let _guard = serial();
+    let _host = install_nested(NESTED_QUALIFIED_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    let new_xml = apply(NESTED_QUALIFIED_XML, edits_for(&edits, XML_PATH));
+    // Only the id segment is swapped; the prefix stays.
+    assert!(
+        new_xml.contains(r#"select="com.acme.mapper.UserMapper.loadById""#),
+        "the qualified reference keeps its namespace:\n{new_xml}"
+    );
+    assert_eq!(new_xml.matches("findById").count(), 0, "{new_xml}");
+    assert!(
+        new_xml.contains(r#"<select id="loadById" resultType="com.acme.User">"#),
+        "{new_xml}"
+    );
+}
+
+#[test]
+fn providers_rename_leaves_a_nested_select_into_another_namespace_alone() {
+    let _guard = serial();
+    let _host = install_nested(NESTED_FOREIGN_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    // One edit in the XML — the `<select id>` — and none for the foreign
+    // reference: `com.other.OtherMapper.findById` is a different statement.
+    assert_eq!(edits_for(&edits, XML_PATH).len(), 1, "{edits:?}");
+    let new_xml = apply(NESTED_FOREIGN_XML, edits_for(&edits, XML_PATH));
+    assert!(
+        new_xml.contains(r#"select="com.other.OtherMapper.findById""#),
+        "another namespace's statement keeps its name:\n{new_xml}"
+    );
+    assert!(
+        new_xml.contains(r#"<select id="loadById" resultType="com.acme.User">"#),
+        "{new_xml}"
+    );
+}
+
+#[test]
+fn providers_rename_rewrites_a_single_quoted_nested_select() {
+    let _guard = serial();
+    let _host = install_nested(NESTED_SINGLE_QUOTED_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    let new_xml = apply(NESTED_SINGLE_QUOTED_XML, edits_for(&edits, XML_PATH));
+    // The quotes are not part of the edit: `'` stays `'`.
+    assert!(
+        new_xml.contains(r#"select='loadById'"#),
+        "a single-quoted value is a reference too:\n{new_xml}"
+    );
+    assert_eq!(new_xml.matches("findById").count(), 0, "{new_xml}");
+}
+
 #[test]
 fn providers_prepare_rename_offers_the_symbol_range_and_placeholder() {
     let _guard = serial();

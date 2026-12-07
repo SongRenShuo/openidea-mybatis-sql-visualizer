@@ -11,14 +11,28 @@
 //!
 //! | caret on | edits |
 //! | --- | --- |
-//! | a method of a **mapper interface** | the method name, plus `<select\|insert\|update\|delete id>` in the XML of that namespace |
-//! | a statement `id` attribute in mapper XML | the `id`, plus the matching interface method |
+//! | a method of a **mapper interface** | the method name, plus `<select\|insert\|update\|delete id>` in the XML of that namespace, plus every nested-query `select=` that names it |
+//! | a statement `id` attribute in mapper XML | the `id`, plus the matching interface method, plus every nested-query `select=` that names it |
 //! | a `<resultMap id>` attribute in mapper XML | the `<resultMap id>`, plus every `resultMap=`/`extends=`/`@ResultMap`/`@Results(id=)` that resolves to it in the same namespace |
+//!
+//! A nested query is the `select` attribute of an `<association>` or a
+//! `<collection>`: `<association property="manager" select="findById"/>` runs the
+//! statement `findById` of this namespace for every row. Renaming the statement
+//! and leaving that value behind breaks the `resultMap` that owns it
+//! (`BindingException: Invalid bound statement`), so the reference follows the
+//! declaration. Only the id segment of the value is swapped: a value written
+//! `com.acme.UserMapper.findById` keeps its prefix, and a value that points into
+//! **another** namespace (`com.other.OtherMapper.findById`) is a different
+//! statement and is left alone. `<include refid>` is not a statement reference —
+//! it names a `<sql>` fragment — so it never takes part in a statement rename.
 //!
 //! Nothing else is touched. The edits are the ranges the indexer recorded for
 //! those attribute values (and for the Java method name / `@ResultMap` string
 //! contents), so a `<select>` body that merely mentions `findById` in a comment
-//! or a SQL string literal stays exactly as it was — the "不误伤" case.
+//! or a SQL string literal stays exactly as it was — the "不误伤" case. The
+//! nested-query values are read from the document text through the shared tag
+//! scanner, so a `select="findById"` written inside a comment or a CDATA body is
+//! not a reference either.
 //!
 //! ## Refuse, never guess
 //!
@@ -51,7 +65,7 @@ use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
 use openidea_plugin::{Error, Position, Project, Range, TextEdit, host};
 
 use crate::indexer::{
-    JavaFacts, Named, XmlFacts, index_java, index_xml, java_methods, locate, xml_statements,
+    JavaFacts, Named, XmlFacts, index_java, index_xml, java_methods, locate, scan, xml_statements,
 };
 
 /// True when `path` is an absolute filesystem path (not a `jar://` / `jdt://`
@@ -223,6 +237,65 @@ fn statement_ids(facts: &XmlFacts) -> impl Iterator<Item = &Named> {
     facts.statements.iter().filter_map(|s| s.id.as_ref())
 }
 
+/// Every nested-query reference of one mapper document: the `select` attribute
+/// value of an `<association>` / `<collection>`, with the range of the whole
+/// value.
+///
+/// The facts carry no attribute table, so this reads the tags with the shared
+/// scanner — which also means a `select="…"` inside a comment or a CDATA body is
+/// not a reference, and both quote styles (`"` and `'`) arrive the same way.
+/// Byte offsets are turned into UTF-16 positions by the same `scan::Positions` the
+/// indexer uses, so a value behind a Chinese comment still lands on the right
+/// column.
+fn nested_select_refs(text: &str) -> Vec<Named> {
+    let mut positions = scan::Positions::new(text);
+    let mut refs = Vec::new();
+    for element in scan::elements(text) {
+        if !matches!(element.name, "association" | "collection") {
+            continue;
+        }
+        let Some(select) = element.attr("select") else {
+            continue;
+        };
+        if select.value.is_empty() {
+            continue;
+        }
+        refs.push(Named {
+            name: select.value.to_owned(),
+            range: positions.range(select.value_start, select.value_end),
+        });
+    }
+    refs
+}
+
+/// Appends the edits that carry the nested-query references of `text` along with
+/// a statement `old` → `new_name`: a bare `select="old"` becomes
+/// `select="new_name"`, and `select="namespace.old"` keeps its prefix and swaps
+/// only the id. A reference into another namespace names somebody else's
+/// statement, so it produces no edit at all.
+fn add_nested_select_edits(
+    plan: &mut Plan,
+    path: &str,
+    text: &str,
+    facts: &XmlFacts,
+    old: &str,
+    new_name: &str,
+) {
+    let local_old = local_name(facts, old);
+    for reference in nested_select_refs(text) {
+        if !reference_names(&reference, facts, &local_old) {
+            continue;
+        }
+        plan.add(
+            path,
+            TextEdit {
+                range: reference.range,
+                text: rewrite_ref(&reference, &local_old, new_name),
+            },
+        );
+    }
+}
+
 /// Rename a mapper interface method and the statement it binds to.
 fn plan_method(
     doc: &Document,
@@ -288,6 +361,10 @@ fn plan_method(
                 },
             );
         }
+        // The reference side: an `<association>`/`<collection>` of this namespace
+        // that runs the statement by name follows the declaration, otherwise the
+        // `resultMap` owning it would resolve a statement that no longer exists.
+        add_nested_select_edits(&mut plan, path, &text, &xml, &old, new_name);
     }
     if declaring > 1 {
         // The same id in two XML files of one namespace: MyBatis already treats
@@ -357,6 +434,9 @@ fn plan_statement(
             text: new_name.to_owned(),
         },
     );
+    // The reference side: a nested query of this namespace that runs `old` by
+    // name follows the id it points at.
+    add_nested_select_edits(&mut plan, &doc.path, &doc.text, facts, &old, new_name);
     Ok(plan)
 }
 
