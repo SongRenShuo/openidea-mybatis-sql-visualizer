@@ -26,6 +26,18 @@
 //! statement and is left alone. `<include refid>` is not a statement reference —
 //! it names a `<sql>` fragment — so it never takes part in a statement rename.
 //!
+//! The reference surface crosses mapper files in the other direction too:
+//! `OrderMapper.xml` may run `UserMapper`'s statement by its fully qualified
+//! name (`<association select="com.acme.mapper.UserMapper.findById"/>`). Renaming
+//! `findById` has to carry that value along even though it lives in a file whose
+//! own `<mapper namespace>` is somebody else's — a rename that fixes
+//! `UserMapper.xml` and leaves `OrderMapper.xml` behind is the same half-applied
+//! refactoring, one file further out. Those files are found through the statement
+//! index ([`xml_statements`]) and scanned with the same tag scanner; only the
+//! **fully qualified** spelling counts there, because a bare `select="findById"`
+//! in `OrderMapper.xml` resolves against `OrderMapper`'s namespace and is that
+//! mapper's own statement.
+//!
 //! Nothing else is touched. The edits are the ranges the indexer recorded for
 //! those attribute values (and for the Java method name / `@ResultMap` string
 //! contents), so a `<select>` body that merely mentions `findById` in a comment
@@ -59,7 +71,11 @@
 //!
 //! `prepare_rename` runs on the editing path (50 ms soft / 500 ms hard) and only
 //! parses the document in hand. `rename` runs on the command budget and may read
-//! the counterpart files, exactly like `mapper_goto` does.
+//! the counterpart files, exactly like `mapper_goto` does. The cross-mapper pass
+//! is the one unbounded-looking read in this provider, so it is bounded by a
+//! file count ([`MAX_CROSS_NAMESPACE_FILES`]) rather than by a clock — the same
+//! rename has to touch the same files on every run — and a file that cannot be
+//! read is skipped instead of failing the rename.
 
 use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
 use openidea_plugin::{Error, Position, Project, Range, TextEdit, host};
@@ -296,6 +312,98 @@ fn add_nested_select_edits(
     }
 }
 
+/// How many **other** namespaces' mapper files one rename may read.
+///
+/// The statement index caps at 12 000 mapper files, and every one of them can
+/// carry a fully qualified reference to the statement being renamed, so an
+/// unbounded pass would read the whole project on one keystroke. The cap is a
+/// count, not a clock: the set of files read has to be the same on every run or
+/// the same rename would rewrite a different subset of references each time.
+/// Measured: 50 / 300 / 1000 other mappers cost 2.4 / 5.6 / 10.0 ms in process,
+/// and the 1000 case reads the same 256 files as the 300 case (plan doc §4).
+const MAX_CROSS_NAMESPACE_FILES: usize = 256;
+
+/// The mapper XML files of every namespace **except** `namespace`, normalised to
+/// `/` and de-duplicated, capped at [`MAX_CROSS_NAMESPACE_FILES`].
+///
+/// Normalisation happens **before** de-duplication for the reason `namespace_files`
+/// records: the host's feed spells paths with `/` while `locate` hands back `\`,
+/// so the same document can be indexed under two spellings and a string-level
+/// dedup keeps both. A cross-namespace reference would then be edited twice —
+/// the second time against a range the first edit already moved.
+fn cross_namespace_files(namespace: &str) -> Vec<String> {
+    let index = xml_statements();
+    let mut files: Vec<String> = index
+        .all_files()
+        .into_iter()
+        .map(|path| path.replace('\\', "/"))
+        .collect();
+    drop(index);
+    files.sort();
+    files.dedup();
+    // Our own namespace's files are scanned by the caller, with the rules that
+    // belong to a same-namespace reference (a bare `select="old"` is ours
+    // there). Excluding them keeps each file read once and each rule in one
+    // place.
+    let own = namespace_files(namespace);
+    files.retain(|path| !own.contains(path));
+    files.truncate(MAX_CROSS_NAMESPACE_FILES);
+    files
+}
+
+/// True when `reference` names the statement `old` of `namespace` **fully
+/// qualified**: the prefix is that namespace byte for byte and the last segment
+/// is `old`.
+///
+/// Only the qualified spelling counts here. A bare `select="old"` inside another
+/// mapper resolves against *that* mapper's namespace (MyBatis resolves an
+/// unqualified statement id against the mapper that declares the `resultMap`),
+/// so it names that namespace's statement — possibly one with the same id — and
+/// is not ours to touch. Spring's shortened spelling (`c.a.m.UserMapper.old`) is
+/// not accepted either: a rename that edits a prefix it did not verify byte for
+/// byte is a rename that can hit another project's mapper.
+fn cross_reference_names(reference: &Named, namespace: &str, old: &str) -> bool {
+    match reference.name.rsplit_once('.') {
+        Some((prefix, id)) => prefix == namespace && id == old,
+        None => false,
+    }
+}
+
+/// Appends the edits that carry the cross-mapper references to `old` along with
+/// the rename: `<association select="namespace.old">` in **any other** mapper's
+/// XML becomes `<association select="namespace.new_name">`, prefix untouched.
+///
+/// A file the project refuses to read (deleted between the index and the read,
+/// binary, outside this root) is skipped rather than fatal: the rename stays
+/// correct for every reference it could read, and a refusal here would make one
+/// stale file block a rename that has nothing to do with it.
+fn add_cross_namespace_edits(
+    plan: &mut Plan,
+    doc: &Document,
+    root: &str,
+    namespace: &str,
+    old: &str,
+    new_name: &str,
+) {
+    for path in cross_namespace_files(namespace) {
+        let Ok(text) = read(root, &path, doc) else {
+            continue;
+        };
+        for reference in nested_select_refs(&text) {
+            if !cross_reference_names(&reference, namespace, old) {
+                continue;
+            }
+            plan.add(
+                &path,
+                TextEdit {
+                    range: reference.range,
+                    text: rewrite_ref(&reference, old, new_name),
+                },
+            );
+        }
+    }
+}
+
 /// Rename a mapper interface method and the statement it binds to.
 fn plan_method(
     doc: &Document,
@@ -371,6 +479,12 @@ fn plan_method(
         // that as a broken mapper, so there is no single statement to rename.
         return Err(refuse_with("rename.ambiguous", &old));
     }
+    // The other half of the reference surface: another mapper's XML may run this
+    // statement by its fully qualified name, and that file is not one of
+    // `paths`. It has to be scanned before the plan is returned, or the rename
+    // reports success with a reference in a third file still pointing at an id
+    // that no longer exists (openidea-plugins#537, second review).
+    add_cross_namespace_edits(&mut plan, doc, root, &namespace, &old, new_name);
     Ok(plan)
 }
 
@@ -435,8 +549,14 @@ fn plan_statement(
         },
     );
     // The reference side: a nested query of this namespace that runs `old` by
-    // name follows the id it points at.
+    // name follows the id it points at…
     add_nested_select_edits(&mut plan, &doc.path, &doc.text, facts, &old, new_name);
+    // …and so does a fully qualified reference from another mapper's XML, which
+    // this document never holds. Sibling files of *this* namespace stay out of
+    // scope, exactly as before: this path edits the document in hand plus the
+    // interface, and reading the rest of the namespace would add a new refusal
+    // surface (an unreadable sibling) to a rename that works today.
+    add_cross_namespace_edits(&mut plan, doc, root, &namespace, &old, new_name);
     Ok(plan)
 }
 
@@ -701,5 +821,102 @@ impl RenameProvider for crate::Main {
             return Err(refuse("rename.not_a_target"));
         }
         Ok(plan.finish())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::{clear_indexes, index_source};
+
+    const OWN: &str = "<mapper namespace=\"com.acme.mapper.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>";
+
+    /// One mapper XML of another namespace, `n` statements and a fully
+    /// qualified reference to ours, so a cross-namespace pass has something to
+    /// find in every file it reads.
+    fn other_mapper(n: usize) -> String {
+        format!(
+            "<mapper namespace=\"com.acme.mapper.Mapper{n}\">\n  <resultMap id=\"R\">\n    <association property=\"u\" column=\"user_id\" select=\"com.acme.mapper.UserMapper.findById\"/>\n  </resultMap>\n  <select id=\"findById\">select 1</select>\n</mapper>"
+        )
+    }
+
+    /// The cross-mapper pass reads every *other* namespace's mapper, so it is
+    /// capped. The cap is a count and not a clock: the same rename has to touch
+    /// the same files on every run, and a wall-clock cut-off would rewrite a
+    /// different subset on a loaded machine.
+    #[test]
+    fn providers_rename_caps_the_cross_namespace_files_it_reads() {
+        let _guard = crate::views::test_state_lock();
+        clear_indexes();
+        index_source("/project/mapper/UserMapper.xml", OWN);
+        // The same document under the other separator spelling: the host's feed
+        // and `locate` disagree, so it must not count twice.
+        index_source(r"/project\mapper\UserMapper.xml", OWN);
+        let total = MAX_CROSS_NAMESPACE_FILES + 40;
+        for n in 0..total {
+            index_source(&format!("/project/mapper/Mapper{n}.xml"), &other_mapper(n));
+        }
+
+        let files = cross_namespace_files("com.acme.mapper.UserMapper");
+        assert_eq!(
+            files.len(),
+            MAX_CROSS_NAMESPACE_FILES,
+            "one rename reads at most the cap, never the whole project"
+        );
+        assert!(
+            files.iter().all(|path| !path.contains('\\')),
+            "paths are normalised before de-duplication: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|path| path.ends_with("UserMapper.xml")),
+            "our own namespace's files are the caller's business, not this pass's"
+        );
+        let mut sorted = files.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, files, "sorted and de-duplicated, deterministic");
+        clear_indexes();
+    }
+
+    /// Only the fully qualified spelling names our statement. A bare id in
+    /// another mapper resolves against *that* mapper's namespace, and a
+    /// shortened prefix was never verified byte for byte.
+    #[test]
+    fn providers_rename_only_matches_a_fully_qualified_cross_reference() {
+        let _guard = crate::views::test_state_lock();
+        let named = |name: &str| Named {
+            name: name.to_owned(),
+            range: Range::default(),
+        };
+        let namespace = "com.acme.mapper.UserMapper";
+        assert!(cross_reference_names(
+            &named("com.acme.mapper.UserMapper.findById"),
+            namespace,
+            "findById"
+        ));
+        assert!(
+            !cross_reference_names(&named("findById"), namespace, "findById"),
+            "a bare id is that mapper's own statement"
+        );
+        assert!(
+            !cross_reference_names(&named("c.a.m.UserMapper.findById"), namespace, "findById"),
+            "a shortened prefix is not this namespace byte for byte"
+        );
+        assert!(
+            !cross_reference_names(
+                &named("com.acme.mapper.UserMapper.findByIdX"),
+                namespace,
+                "findById"
+            ),
+            "the last segment has to be the id"
+        );
+        assert!(
+            !cross_reference_names(
+                &named("com.acme.mapper.UserMapperX.findById"),
+                namespace,
+                "findById"
+            ),
+            "a namespace that merely starts the same way is another mapper"
+        );
     }
 }

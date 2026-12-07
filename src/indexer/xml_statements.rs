@@ -288,6 +288,28 @@ impl XmlStatementIndex {
         (only.len() == 1).then(|| only[0])
     }
 
+    /// Every mapper XML file the index holds, sorted by path.
+    ///
+    /// [`Self::files_for_namespace`] answers "who declares *this* namespace";
+    /// the rename provider also needs "everybody else", because a statement id
+    /// can be referenced fully qualified from another mapper's XML
+    /// (`<association select="com.acme.mapper.UserMapper.findById">`). Those
+    /// references live in files this index has but no namespace query returns.
+    ///
+    /// Read-only on purpose: the fields stay what the jump and the panel
+    /// already rely on, so nothing that asserts on this struct's shape moves.
+    /// Paths are returned as fed (the caller normalises before de-duplicating).
+    pub fn all_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .namespaces
+            .values()
+            .flat_map(|files| files.iter().map(String::as_str))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// The mapper XML files that declare `namespace`, sorted by path.
     ///
     /// Used by the interface→XML jump: the interface's fully qualified name is
@@ -408,6 +430,40 @@ mod tests {
             index
                 .lookup_unique("com.example.mapper.UserMapper", "findById")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn all_files_lists_every_mapper_of_every_namespace_once() {
+        let mut index = XmlStatementIndex::new();
+        index.add_file("/project/UserMapper.xml", MAPPER);
+        index.add_file(
+            "/project/OrderMapper.xml",
+            r#"<mapper namespace="com.example.mapper.OrderMapper">
+  <select id="findOrders">select 2</select>
+</mapper>"#,
+        );
+        // A mapper with no statement is still a file a rename has to look at.
+        index.add_file(
+            "/project/EmptyMapper.xml",
+            r#"<mapper namespace="com.example.mapper.EmptyMapper"/>"#,
+        );
+        // A non-mapper XML contributes nothing (it is not skipped either).
+        index.add_file("/project/pom.xml", "<project/>");
+
+        assert_eq!(
+            index.all_files(),
+            vec![
+                "/project/EmptyMapper.xml",
+                "/project/OrderMapper.xml",
+                "/project/UserMapper.xml",
+            ],
+            "every namespace's file once, sorted, non-mappers excluded"
+        );
+        assert_eq!(
+            index.files_for_namespace("com.example.mapper.UserMapper"),
+            vec!["/project/UserMapper.xml"],
+            "the namespace query still answers one namespace only"
         );
     }
 

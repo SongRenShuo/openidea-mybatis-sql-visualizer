@@ -452,6 +452,294 @@ fn providers_rename_rewrites_a_single_quoted_nested_select() {
     assert_eq!(new_xml.matches("findById").count(), 0, "{new_xml}");
 }
 
+// --- cross-mapper nested queries: another mapper's fully qualified reference --
+//
+// `OrderMapper.xml` can run `UserMapper`'s statement by its fully qualified name
+// (`<association select="com.acme.mapper.UserMapper.findById"/>`). That value
+// lives in a file whose own `<mapper namespace>` is somebody else's, so the
+// same-namespace pass never sees it. Renaming the statement has to carry it
+// along too, or the rename is half applied one file further out
+// (openidea-plugins#537, second review).
+
+const CROSS_MAPPER_PATH: &str = "/project/src/main/resources/mapper/OrderMapper.xml";
+
+/// The maintainer's reproduction: `OrderMapper` reuses `UserMapper.findById`
+/// through a fully qualified `select=`, and spells `findById` in places a
+/// statement rename must not touch — its own `<select id="findById">` of a
+/// *different* namespace, a `refid=`, a `resultMap=`, a `parameterType=`, a
+/// comment.
+const CROSS_MAPPER_XML: &str = r#"<mapper namespace="com.acme.mapper.OrderMapper">
+  <sql id="cols">id, user_id</sql>
+  <!-- findById is UserMapper's, not ours -->
+  <resultMap id="WithUser" type="com.acme.Order">
+    <id column="id" property="id"/>
+    <association property="user" javaType="com.acme.User"
+                 column="user_id" select="com.acme.mapper.UserMapper.findById"/>
+  </resultMap>
+  <select id="findOrders" resultMap="WithUser" parameterType="java.lang.Long">
+    select <include refid="cols"/> from t_order where user_id = #{id}
+  </select>
+</mapper>"#;
+
+/// The single-quoted spelling of the same cross-mapper reference.
+const CROSS_MAPPER_SINGLE_QUOTED_XML: &str = r#"<mapper namespace="com.acme.mapper.OrderMapper">
+  <resultMap id="WithUser" type="com.acme.Order">
+    <collection property="orders" column="id"
+                select='com.acme.mapper.UserMapper.findById'/>
+  </resultMap>
+  <select id="findOrders" resultMap="WithUser">select 2</select>
+</mapper>"#;
+
+/// `findById` written **bare** in another namespace: MyBatis resolves it against
+/// `OrderMapper`, so it is that mapper's own statement — same spelling, different
+/// statement, and not ours to rename. `com.acme.OtherMapper.findById` is a third
+/// mapper's, and equally out of reach.
+const CROSS_MAPPER_BARE_XML: &str = r#"<mapper namespace="com.acme.mapper.OrderMapper">
+  <resultMap id="WithUser" type="com.acme.Order">
+    <association property="user" column="user_id" select="findById"/>
+    <association property="other" column="other_id" select="com.acme.OtherMapper.findById"/>
+  </resultMap>
+  <select id="findById" resultType="com.acme.Order">select 1</select>
+  <select id="findOrders" resultMap="WithUser">select 2</select>
+</mapper>"#;
+
+/// Both mappers in the host and in the index, the way the host's document feed
+/// leaves them: `user_xml` is the renamed namespace, `order_xml` the referencing
+/// one.
+fn install_cross(user_xml: &str, order_xml: &str) -> MockHost {
+    let host = MockHost::install();
+    host.add_file(XML_PATH, user_xml);
+    host.add_file(JAVA_PATH, JAVA);
+    host.add_file(CROSS_MAPPER_PATH, order_xml);
+    clear_indexes();
+    index_source(XML_PATH, user_xml);
+    index_source(JAVA_PATH, JAVA);
+    index_source(CROSS_MAPPER_PATH, order_xml);
+    host
+}
+
+/// The edits planned for `path`, or an empty slice when the plan does not carry
+/// that file at all — a file with no edit is dropped from the plan, and "the plan
+/// does not name this file" is exactly the negative the cross-mapper guard needs.
+fn maybe_edits_for<'a>(edits: &'a [(String, Vec<TextEdit>)], path: &str) -> &'a [TextEdit] {
+    edits
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, e)| e.as_slice())
+        .unwrap_or_default()
+}
+
+/// Every `select="…"` / `select='…'` value in `text`, in document order.
+///
+/// The assertions need "no reference to the old id is left" without counting a
+/// comment or a statement body that merely spells it — those are exactly the
+/// places a rename must *not* touch, and `<select id=` is not an attribute value
+/// so it does not collide with the `select=` split.
+fn select_values(text: &str) -> Vec<String> {
+    text.split("select=")
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let end = rest[1..].find(quote)? + 1;
+            Some(rest[1..end].to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn providers_rename_method_rewrites_a_cross_mapper_nested_select() {
+    let _guard = serial();
+    let _host = install_cross(XML, CROSS_MAPPER_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    // The other mapper's fully qualified reference follows, prefix byte for byte.
+    let new_order = apply(CROSS_MAPPER_XML, edits_for(&edits, CROSS_MAPPER_PATH));
+    assert!(
+        new_order.contains(r#"select="com.acme.mapper.UserMapper.loadById""#),
+        "the other mapper's reference follows the id:\n{new_order}"
+    );
+    assert_eq!(
+        select_values(&new_order),
+        vec!["com.acme.mapper.UserMapper.loadById".to_owned()],
+        "the only `select=` in the other mapper is the renamed one:\n{new_order}"
+    );
+    // 不误伤: the comment that spells the old id is prose, not a reference — it
+    // stays, which is the whole reason the reference scan is tag-shaped and not
+    // a `str::replace`.
+    assert!(
+        new_order.contains("<!-- findById is UserMapper's, not ours -->"),
+        "a comment is not a reference:\n{new_order}"
+    );
+    // The fragment, its `refid`, the `resultMap=` and `parameterType=` on
+    // the statement that owns the association, and the association's own
+    // attributes are untouched.
+    assert!(
+        new_order.contains(r#"<sql id="cols">id, user_id</sql>"#),
+        "{new_order}"
+    );
+    assert!(
+        new_order.contains(r#"select <include refid="cols"/> from t_order"#),
+        "{new_order}"
+    );
+    assert!(
+        new_order.contains(
+            r#"<select id="findOrders" resultMap="WithUser" parameterType="java.lang.Long">"#
+        ),
+        "{new_order}"
+    );
+    assert!(
+        new_order.contains(r#"column="user_id" select="com.acme.mapper.UserMapper.loadById""#),
+        "the column attribute next to it is not part of the edit:\n{new_order}"
+    );
+
+    // The declaring side still moves: Java method, statement id, and the plan
+    // names all three files (the reference file included).
+    let new_java = apply(JAVA, edits_for(&edits, JAVA_PATH));
+    let new_user = apply(XML, edits_for(&edits, XML_PATH));
+    assert!(
+        new_java.contains("com.acme.User loadById(Long id);"),
+        "{new_java}"
+    );
+    assert!(
+        new_user.contains(r#"<select id="loadById" resultMap="BaseMap">"#),
+        "{new_user}"
+    );
+    let files: Vec<&str> = edits.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        files.len(),
+        3,
+        "java + declaring mapper + referencing mapper: {files:?}"
+    );
+}
+
+#[test]
+fn providers_rename_statement_id_rewrites_a_cross_mapper_nested_select() {
+    let _guard = serial();
+    let _host = install_cross(XML, CROSS_MAPPER_XML);
+
+    // The XML side of the same rename (`plan_statement`).
+    let document = xml_doc_of(XML);
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(
+            &document,
+            at_attribute(&document, r#"id="findById""#),
+            "loadById",
+        )
+        .expect("renaming a statement id applies");
+
+    let new_order = apply(CROSS_MAPPER_XML, edits_for(&edits, CROSS_MAPPER_PATH));
+    assert!(
+        new_order.contains(r#"select="com.acme.mapper.UserMapper.loadById""#),
+        "the statement-id path carries the cross-mapper reference too:\n{new_order}"
+    );
+    assert_eq!(
+        select_values(&new_order),
+        vec!["com.acme.mapper.UserMapper.loadById".to_owned()],
+        "{new_order}"
+    );
+    let new_java = apply(JAVA, edits_for(&edits, JAVA_PATH));
+    assert!(new_java.contains("loadById(Long id);"), "{new_java}");
+}
+
+#[test]
+fn providers_rename_rewrites_a_single_quoted_cross_mapper_nested_select() {
+    let _guard = serial();
+    let _host = install_cross(XML, CROSS_MAPPER_SINGLE_QUOTED_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    let new_order = apply(
+        CROSS_MAPPER_SINGLE_QUOTED_XML,
+        edits_for(&edits, CROSS_MAPPER_PATH),
+    );
+    // The quotes are outside the edit range: `'` stays `'`.
+    assert!(
+        new_order.contains(r#"select='com.acme.mapper.UserMapper.loadById'"#),
+        "a single-quoted cross-mapper reference is a reference too:\n{new_order}"
+    );
+    assert_eq!(new_order.matches("findById").count(), 0, "{new_order}");
+}
+
+#[test]
+fn providers_rename_leaves_another_mappers_bare_select_alone() {
+    let _guard = serial();
+    let _host = install_cross(XML, CROSS_MAPPER_BARE_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("renaming a mapper method applies");
+
+    // Zero edits for that file: a bare `select="findById"` there names
+    // OrderMapper's own statement, and `com.acme.OtherMapper.findById` names a
+    // third mapper's. Neither is ours.
+    assert!(
+        maybe_edits_for(&edits, CROSS_MAPPER_PATH).is_empty(),
+        "the other mapper must keep both references: {:?}",
+        edits
+            .iter()
+            .map(|(path, e)| (path.as_str(), e.len()))
+            .collect::<Vec<_>>()
+    );
+    let new_order = apply(
+        CROSS_MAPPER_BARE_XML,
+        maybe_edits_for(&edits, CROSS_MAPPER_PATH),
+    );
+    assert_eq!(
+        new_order, CROSS_MAPPER_BARE_XML,
+        "the other mapper is byte-for-byte unchanged"
+    );
+    // The rename itself still applied on the declaring side.
+    let new_user = apply(XML, edits_for(&edits, XML_PATH));
+    assert!(
+        new_user.contains(r#"<select id="loadById" resultMap="BaseMap">"#),
+        "{new_user}"
+    );
+}
+
+#[test]
+fn providers_rename_skips_a_cross_mapper_file_it_cannot_read() {
+    let _guard = serial();
+    let host = MockHost::install();
+    host.add_file(XML_PATH, XML);
+    host.add_file(JAVA_PATH, JAVA);
+    clear_indexes();
+    index_source(XML_PATH, XML);
+    index_source(JAVA_PATH, JAVA);
+    // Indexed but not readable: the host feed saw it, the project will not hand
+    // it over (deleted between the two, a file outside this root). One stale
+    // file must not block a rename that is correct for everything else.
+    index_source(CROSS_MAPPER_PATH, CROSS_MAPPER_XML);
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("an unreadable third file does not refuse the rename");
+
+    let new_user = apply(XML, edits_for(&edits, XML_PATH));
+    assert!(
+        new_user.contains(r#"<select id="loadById" resultMap="BaseMap">"#),
+        "{new_user}"
+    );
+    assert!(
+        maybe_edits_for(&edits, CROSS_MAPPER_PATH).is_empty(),
+        "an unreadable file contributes no edit"
+    );
+}
+
 #[test]
 fn providers_prepare_rename_offers_the_symbol_range_and_placeholder() {
     let _guard = serial();
