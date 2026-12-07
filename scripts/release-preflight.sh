@@ -9,7 +9,12 @@
 #      只改 version 不改 engine，市场页会继续显示 `^1.20`，用户装到 1.20 宿主上必然失败。
 #
 # 用法：
-#   bash scripts/release-preflight.sh [--self-test]
+#   bash scripts/release-preflight.sh             # 发完包、回填索引之后再跑（索引差异必须为 0）
+#   bash scripts/release-preflight.sh --pre-tag   # 打 tag 之前跑（索引差异降级为 WARN）
+#   自测：bash scripts/release-preflight.test.sh  # 夹具仓库里逐条证明这些红/绿判得对
+#
+# （这里原本写着 `[--self-test]`，而脚本只认 `--pre-tag`——照着敲会拿到一次普通全
+#    PASS，误以为自证过了。自证在兄弟脚本 release-preflight.test.sh 里，不在这里。）
 #
 # 退出码：0 = 可以打 tag；1 = 有阻塞项（逐条打印原因）。
 #
@@ -96,7 +101,18 @@ if [ ! -f "$INDEX" ]; then
   bad "找不到 $INDEX"
 else
   # 用 python 读 JSON：bash 里解析 JSON 只会出错。
-  INDEX_REPORT="$(python - "$INDEX" "$VERSION" "$ENGINES" <<'PY'
+  # 挑解释器：CI 上通常只有 python3，Windows 本机的 python3 可能是裁剪版，`py` 是
+  # Windows 启动器。挑第一个真能 import json 的；一个都没有就判不了——判不了不能
+  # 当已校验，所以走下面的 error 分支（口径与 scripts/check-agent-approval.sh 一致）。
+  PY_JSON=""
+  for cand in python3 python py; do
+    if "$cand" -c 'import json' >/dev/null 2>&1; then PY_JSON="$cand"; break; fi
+  done
+
+  if [ -z "$PY_JSON" ]; then
+    INDEX_REPORT="error	没有能读 JSON 的 python（试过 python3 / python / py）"
+  else
+  INDEX_REPORT="$("$PY_JSON" - "$INDEX" "$VERSION" "$ENGINES" <<'PY'
 import json, sys
 
 # Windows 控制台默认 GBK，中文会被打成乱码；这里强制 UTF-8。
@@ -136,6 +152,7 @@ else:
         plugin_id, entry.get("version"), entry.get("engine"), (entry.get("digest") or "")[:12]))
 PY
 )" || INDEX_REPORT="error	无法解析 $INDEX"
+  fi
 
   case "$INDEX_REPORT" in
     ok*)      ok "market/index.json：${INDEX_REPORT#ok	}" ;;

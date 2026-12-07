@@ -185,6 +185,16 @@ jobs:
       - name: Engine pin check
         run: bash scripts/verify-engine.sh --pin-only
 
+      # Same shape, because the same rot happened: `scripts/release-preflight.sh`
+      # is the "did a human remember?" gate for the release itself — the CHANGELOG
+      # section name `release.yml`'s awk greps for, and the per-entry `engine` in
+      # `market/index.json`. Its usage comment promised `--self-test` while the
+      # script only parsed `--pre-tag`, so following the docs produced one plain
+      # all-PASS and no proof at all (there was no test file). The fixtures are
+      # what prove a `## [Unreleased — X]` heading or a stale `engine` is caught
+      # and that a well-formed repo is not reddened by mistake.
+      - run: bash scripts/release-preflight.test.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-wasm
