@@ -13,10 +13,10 @@
 //! parser changes, and a text that was once mis-read (a `.java` opened as a log,
 //! whose Javadoc blocks became "statements") cannot come back as SQL.
 //!
-//! Snapshots an older build wrote stored the raw text and re-parsed it on open.
-//! [`list_history_files`] handles them once, in place: a real log is migrated to
-//! the statement shape, and a source file is hidden — never silently deleted,
-//! and stated in the tab's status line (`skipped`).
+//! There is no older shape to read: a snapshot holds `entries` or it is not
+//! history. A value without statements is not listed, not opened and not
+//! migrated — the plugin has not been released, so no data of that shape exists
+//! in the wild.
 
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -26,14 +26,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::commands::common;
-use crate::core::log::source_file;
-use crate::core::log::{LogAnalysis, LogSources, SourceRef, parse_with_sources};
+use crate::core::log::{LogAnalysis, LogSources, SourceRef};
 use crate::i18n::t;
 use crate::indexer;
 
 use super::logs::try_open;
 use super::rows::{locate_java_source, locate_xml_source};
-use super::state::{ensure_parsed, parse_options, store};
+use super::state::{ensure_parsed, store};
 use super::{
     civil_from_days, format_epoch_ms, message_line, now_ms, push_state, sql_display_chars,
     truncate_chars,
@@ -123,15 +122,10 @@ struct HistoryFile {
     saved: String,
 }
 
-/// The first level, plus the snapshots the read-side gate hid.
+/// The first level.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct HistoryListing {
     files: Vec<HistoryFile>,
-    /// Snapshots an older build wrote from a source file. They stay in storage
-    /// (nothing is deleted behind the user's back) but are never listed, so the
-    /// page cannot show a Java method body as a statement again. The count
-    /// reaches the user through the tab's `skipped` field.
-    skipped: usize,
 }
 
 /// The two levels the reference panel uses.
@@ -156,8 +150,6 @@ pub(super) struct HistoryTab {
     /// Statements before the keyword filter (the file's own count).
     total: usize,
     truncated: bool,
-    /// History files hidden by the read-side gate ([`HistoryListing::skipped`]).
-    skipped: usize,
     /// Quick preview under the list (the reference's docked preview toggle).
     preview: bool,
     preview_line: Option<usize>,
@@ -196,9 +188,6 @@ struct StoredEntry {
 /// The reference's auto-saver writes `LogSqlEntry` records for the same reason —
 /// the history is a record of what the panel showed, and re-running the parser on
 /// open made the record depend on the current settings and on every parser fix.
-/// The one shape that still carries `text` is a snapshot an **older build** wrote
-/// (it stored the raw buffer and re-parsed it); [`list_history_files`] migrates
-/// those and hides the ones whose text was a source file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistorySnapshot {
     name: String,
@@ -210,14 +199,11 @@ struct HistorySnapshot {
     count: usize,
     #[serde(default)]
     entries: Vec<StoredEntry>,
-    /// The raw log text — **only** on snapshots an older build wrote. Read once
-    /// to migrate them; this build never writes it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    text: Option<String>,
 }
 
 impl HistorySnapshot {
-    /// True when the snapshot is in the current shape (rendered statements).
+    /// True when the snapshot holds statements — the only shape this build
+    /// reads (one without them is not history).
     fn is_current(&self) -> bool {
         !self.entries.is_empty()
     }
@@ -269,10 +255,6 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
         "entries": entries,
         "total": tab.total,
         "truncated": tab.truncated,
-        // Snapshots an older build wrote from a source file: hidden (not
-        // deleted), and stated in the list's status line so their absence is
-        // explained rather than mysterious.
-        "skipped": tab.skipped,
         "preview": tab.preview,
         "previewLine": tab.preview_line,
     })
@@ -342,7 +324,6 @@ fn save_history(source_name: Option<&str>) -> Option<String> {
         bytes: text.len(),
         count,
         entries,
-        text: None,
     };
     let encoded = serde_json::to_string(&snapshot).ok()?;
     if encoded.len() > HISTORY_MAX_BYTES {
@@ -476,24 +457,15 @@ fn saved_label(stamp: &str) -> String {
     }
 }
 
-/// The first level: every snapshot, with the older-shape ones gated.
+/// The first level: every stored snapshot that holds statements.
 ///
-/// A snapshot an older build wrote stored the raw buffer instead of statements,
-/// so this is the one place that still parses — **once**, to migrate it. Two
-/// outcomes:
-///
-/// - its text is a real log → the statements are written back at the same key in
-///   the current shape, and the file is listed (its history survives the upgrade;
-///   from then on it opens without the parser);
-/// - its text is a source file, or holds no statement → it is **hidden**, not
-///   deleted (`HistoryListing::skipped`), so no `.java` method body can come back
-///   as a "statement" and nothing is removed from the user's store behind their
-///   back.
+/// A key whose value is unreadable, or whose snapshot has no `entries`, is not a
+/// history file: it is skipped and **left where it is** (listing never writes and
+/// never deletes), so a value this build cannot read is simply not part of the
+/// list.
 fn list_history_files() -> HistoryListing {
     let prefix = history_prefix();
     let mut listing = HistoryListing::default();
-    // One settings read for every migration in this pass.
-    let mut options: Option<crate::core::log::ParseOptions> = None;
     for key in host::storage::keys(&prefix).unwrap_or_default() {
         let Some(id) = key.strip_prefix(&prefix).map(str::to_string) else {
             continue;
@@ -501,15 +473,11 @@ fn list_history_files() -> HistoryListing {
         let Some(encoded) = host::storage::get(&key).ok().flatten() else {
             continue;
         };
-        let Ok(mut snapshot) = serde_json::from_str::<HistorySnapshot>(&encoded) else {
+        let Ok(snapshot) = serde_json::from_str::<HistorySnapshot>(&encoded) else {
             continue;
         };
-        if !snapshot.is_current() {
-            let options = options.get_or_insert_with(parse_options);
-            if !migrate_snapshot(&key, &mut snapshot, options) {
-                listing.skipped += 1;
-                continue;
-            }
+        if snapshot.entries.is_empty() {
+            continue;
         }
         listing.files.push(HistoryFile {
             id,
@@ -521,58 +489,6 @@ fn list_history_files() -> HistoryListing {
     }
     listing.files.sort_by(|a, b| b.id.cmp(&a.id));
     listing
-}
-
-/// Rewrites an older snapshot in the current shape, at its own key.
-///
-/// `false` means "the text is a source file", "the text holds no statement" or
-/// "the store refused the write"; either way the caller hides the file, because a
-/// snapshot that cannot be opened must not sit in the list. Nothing is deleted:
-/// the hidden key stays where it was, so a user's real history is never dropped
-/// as a side effect of an upgrade.
-fn migrate_snapshot(
-    key: &str,
-    snapshot: &mut HistorySnapshot,
-    options: &crate::core::log::ParseOptions,
-) -> bool {
-    // Scoped so the borrow of `snapshot.text` ends before the snapshot itself is
-    // replaced below; the parse result owns its data.
-    let parsed = {
-        let Some(text) = snapshot
-            .text
-            .as_deref()
-            .filter(|text| !source_file::looks_like_source_text(text))
-        else {
-            return false;
-        };
-        parse_with_sources(text, options)
-    };
-    let entries = stored_entries(&parsed.analysis, &parsed.sources);
-    if entries.is_empty() {
-        return false;
-    }
-    let count = parsed
-        .analysis
-        .entries
-        .iter()
-        .filter(|entry| entry.has_sql())
-        .count();
-    let migrated = HistorySnapshot {
-        name: snapshot.name.clone(),
-        saved: snapshot.saved.clone(),
-        bytes: snapshot.bytes,
-        count,
-        entries,
-        text: None,
-    };
-    let Ok(encoded) = serde_json::to_string(&migrated) else {
-        return false;
-    };
-    if host::storage::set(key, &encoded).is_err() {
-        return false;
-    }
-    *snapshot = migrated;
-    true
 }
 
 /// The statements a pass over `analysis` renders, capped for storage.
@@ -608,9 +524,8 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
         return false;
     };
     // The snapshot holds the statements the panel had rendered: opening is a
-    // read, not a parse. A snapshot with none (an older build's source file, or
-    // a text with no statement) has nothing to open — and must not fall back to
-    // the parser, which is what used to resurrect the Java text.
+    // read, not a parse. A snapshot with none has nothing to open — and must not
+    // fall back to the parser, which is what used to resurrect the Java text.
     if !snapshot.is_current() {
         return false;
     }
@@ -626,7 +541,6 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
         entries,
         total,
         truncated,
-        skipped: listing.skipped,
         preview: state.history.preview,
         preview_line: None,
         ran: !keyword.trim().is_empty(),
@@ -736,7 +650,6 @@ fn run_history(keyword: &str) {
             let mut state = store();
             state.history.files = files;
             state.history.total = total;
-            state.history.skipped = listing.skipped;
         }
         HistoryLevel::Entries => filter_history(&keyword),
     }
@@ -854,7 +767,6 @@ pub(super) fn list() -> Result<(), Error> {
             level: HistoryLevel::Files,
             files: listing.files,
             total,
-            skipped: listing.skipped,
             keyword: keyword.clone(),
             ..HistoryTab::default()
         };
@@ -900,7 +812,6 @@ pub(super) fn refresh() -> Result<(), Error> {
         let mut state = store();
         state.history.files = listing.files;
         state.history.total = total;
-        state.history.skipped = listing.skipped;
     } else {
         let keyword = store().history.keyword.clone();
         filter_history(&keyword);
@@ -1200,9 +1111,10 @@ mod tests {
         out
     }
 
-    /// Writes a snapshot in the shape **an older build** wrote: the raw text and
-    /// no statements.
-    fn store_legacy(
+    /// Writes a snapshot that holds **no statements** — a value this build does
+    /// not treat as history. `text` is an unknown field to the reader, which is
+    /// the point: whatever a value carries, `entries` decides.
+    fn store_without_statements(
         host: &openidea_plugin::mock::MockHost,
         id: &str,
         name: &str,
@@ -1215,6 +1127,32 @@ mod tests {
             "bytes": text.len(),
             "count": count,
             "text": text,
+        });
+        openidea_plugin::host::storage::set(
+            &format!("{}{id}", history_prefix()),
+            &snapshot.to_string(),
+        )
+        .expect("the mock grants storage");
+        let _ = host;
+    }
+
+    /// Writes a snapshot in the shape this build writes: the rendered statements.
+    fn store_with_statements(
+        host: &openidea_plugin::mock::MockHost,
+        id: &str,
+        name: &str,
+        statements: &[(&str, usize)],
+    ) {
+        let entries: Vec<serde_json::Value> = statements
+            .iter()
+            .map(|(sql, line)| json!({ "line": line, "time": "-", "sql": sql }))
+            .collect();
+        let snapshot = json!({
+            "name": name,
+            "saved": "20261207-093000",
+            "bytes": 900,
+            "count": entries.len(),
+            "entries": entries,
         });
         openidea_plugin::host::storage::set(
             &format!("{}{id}", history_prefix()),
@@ -1281,48 +1219,48 @@ mod tests {
     }
 
     #[test]
-    fn an_older_snapshots_source_file_is_hidden_counted_and_kept() {
-        // What the user's machine really holds: `UserServiceImpl.java.log` saved
-        // by an older build. It must not be listed as a history file, must not be
-        // deletable by accident, and its absence must be stated.
+    fn a_snapshot_without_statements_is_not_listed_and_nothing_is_deleted() {
+        // `entries` decides what is history. A value that holds something else —
+        // the raw text an older shape carried, a text with no statement, a source
+        // file — is not a history file: it does not appear in the list, it does
+        // not open, and it is not rewritten or deleted on the way.
         let (host, _guard) = test_host();
-        host.set_locale("zh-CN");
         // One panel message sets this project's storage scope.
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
-        store_legacy(
+        store_without_statements(
             &host,
             "00000001",
             "UserServiceImpl.java.log",
             crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
             19,
         );
-        // A business log with no statement in it is hidden by the same gate.
-        store_legacy(
+        store_without_statements(
             &host,
             "00000002",
             "business.log",
             "nothing to see here\n",
             0,
         );
+        store_without_statements(&host, "00000003", "real-log.log", MIXED_LOG, 3);
 
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
         let tab = state_of(&host)["tabs"]["history"].clone();
         assert_eq!(tab["level"], "files", "{tab}");
         assert!(
             tab["files"].as_array().unwrap().is_empty(),
-            "no Java source is listed as a history file: {tab}"
+            "nothing without statements is listed as a history file: {tab}"
         );
         assert_eq!(tab["total"], 0);
-        assert_eq!(tab["skipped"], 2, "both are accounted for: {tab}");
-        // The sentence the page shows with the count.
-        let label = state_of(&host)["labels"]["tabHistorySkipped"]
-            .as_str()
-            .expect("the label")
-            .to_string();
-        assert!(label.contains("已跳过 {n} 个无效历史文件"), "{label}");
 
-        // Nothing was deleted behind the user's back.
-        assert_eq!(stored(&host).len(), 2, "the keys are still there");
+        // Nothing was deleted behind the user's back, and nothing was rewritten.
+        let snapshots = stored(&host);
+        assert_eq!(snapshots.len(), 3, "the keys are still there");
+        assert!(
+            snapshots
+                .iter()
+                .all(|(_, value)| value.get("entries").is_none()),
+            "listing does not migrate a value it cannot read: {snapshots:?}"
+        );
         // And the file cannot be opened into a list of Java "statements".
         handle_panel_message(&host, "{\"op\":\"history-open-file\",\"id\":\"00000001\"}").unwrap();
         let tab = state_of(&host)["tabs"]["history"].clone();
@@ -1330,44 +1268,32 @@ mod tests {
     }
 
     #[test]
-    fn an_older_snapshots_real_log_is_migrated_and_still_opens() {
-        // The other half of the upgrade: a genuine console log an older build
-        // saved keeps working. It is parsed once, here, and written back in the
-        // statement shape — from then on opening it is a read.
+    fn a_snapshot_with_statements_is_listed_and_opens_without_the_others() {
+        // The other half of the rule: a snapshot that holds statements is listed
+        // and opens with them, while a value without any sits in the same prefix
+        // and is simply not there.
         let (host, _guard) = test_host();
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
-        store_legacy(
+        store_without_statements(&host, "00000001", "real-log.log", MIXED_LOG, 3);
+        store_with_statements(
             &host,
-            "00000001",
+            "00000002",
             "sql-history-2026-12-04.sql",
-            MIXED_LOG,
-            3,
+            &[
+                ("SELECT id FROM users WHERE id = 1", 1),
+                ("DELETE FROM users WHERE id = 2", 3),
+                ("UPDATE account SET balance = 3", 5),
+            ],
         );
 
         handle_panel_message(&host, "{\"op\":\"history-list\"}").unwrap();
         let tab = state_of(&host)["tabs"]["history"].clone();
-        assert_eq!(tab["skipped"], 0, "{tab}");
         let files = tab["files"].as_array().unwrap();
         assert_eq!(files.len(), 1, "{tab}");
         assert_eq!(files[0]["count"], 3, "{tab}");
         assert_eq!(files[0]["name"], "sql-history-2026-12-04.sql");
 
-        // The key was rewritten in place: statements, no raw text.
-        let snapshots = stored(&host);
-        assert_eq!(snapshots.len(), 1, "same key, no duplicate: {snapshots:?}");
-        assert!(
-            snapshots[0].1.get("text").is_none(),
-            "migrated, not re-saved as text: {}",
-            snapshots[0].1
-        );
-        assert_eq!(
-            snapshots[0].1["entries"].as_array().unwrap().len(),
-            3,
-            "{}",
-            snapshots[0].1
-        );
-
-        // And it opens with the rendered statements.
+        // It opens with the statements it holds — no parser involved.
         let id = files[0]["id"].as_str().unwrap().to_string();
         handle_panel_message(
             &host,
@@ -1380,6 +1306,8 @@ mod tests {
             tab["entries"][0]["sql"], "SELECT id FROM users WHERE id = 1",
             "{tab}"
         );
+        // The other value is still untouched in the store.
+        assert_eq!(stored(&host).len(), 2, "nothing was deleted");
     }
 
     // -----------------------------------------------------------------------

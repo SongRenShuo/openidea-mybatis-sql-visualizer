@@ -57,8 +57,8 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 ///
 /// Two independent answers, cheapest first: the name (`UserServiceImpl.java`)
 /// and the text (a source file copied to `console.log`). Both come from
-/// [`source_file`], which the history listing and the MCP history search use
-/// too, so the three surfaces cannot disagree about what a log is.
+/// [`source_file`], the one judgement shared by everything that accepts a text
+/// as a log.
 fn not_a_log(path: &str, text: &str) -> Option<String> {
     if source_file::has_source_extension(path) {
         return Some(format!("{path}: source file extension"));
