@@ -120,11 +120,46 @@ pub fn emit(text: &str) -> Result<(), Error> {
 ///
 /// For the diagnostic commands the user runs on purpose to read something that
 /// has no other surface — the build number, the index stats, a cache clear's
-/// confirmation.
+/// confirmation, the CRUD statements of `generate-crud`. All of them are started
+/// from the project tree or Find Action, so raising the tab does not interrupt
+/// typing; a command that wrote the tab and left it behind looks like it did
+/// nothing at all (measured on a real IDE: click, no pixel changes).
 pub fn emit_showing(text: &str) -> Result<(), Error> {
     emit(text)?;
     host::output_reveal(CHANNEL)?;
+    #[cfg(test)]
+    reveal_trace::record(CHANNEL);
     Ok(())
+}
+
+/// The visible signal `emit_showing` produces, recorded for tests only.
+///
+/// The mock host does record the reveal (`revealed_output`,
+/// `sdk/rust/openidea-plugin/src/mock.rs:139`) but exposes no accessor for it, so
+/// without this a test could only assert the text that was written, not that
+/// anything was brought forward — and "wrote the tab, left it hidden" is exactly
+/// the defect this seam exists to keep from coming back. Per thread, like
+/// `LAST_NOTICE` above and for the same reason: every `#[test]` runs on its own
+/// thread, so parallel tests do not see each other's reveals. The plugin itself
+/// is one wasm thread, and the whole module is compiled out of a production
+/// build.
+#[cfg(test)]
+#[allow(dead_code)] // `tests/l11_*` / `l16_*` compile this file in without these tests
+pub(crate) mod reveal_trace {
+    std::thread_local! {
+        // `//`, not `///`: rustdoc does not document macro invocations, and a doc
+        // comment on one is an `unused_doc_comments` warning (`-D warnings`).
+        static SHOWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(channel: &str) {
+        SHOWN.with(|cell| cell.borrow_mut().push(channel.to_owned()));
+    }
+
+    /// Take what `emit_showing` revealed on this thread since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        SHOWN.with(|cell| std::mem::take(&mut *cell.borrow_mut()))
+    }
 }
 
 /// Truncate `text` to [`MAX_OUTPUT_BYTES`] on a character boundary and append a
