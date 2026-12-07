@@ -385,6 +385,85 @@ pub fn superclass_of(java: &str) -> Option<String> {
     Some(simple_name(qualified))
 }
 
+/// The name of the type this source declares: `public class User {` → `User`.
+///
+/// Same header scan as [`superclass_of`] (strings, comments, parentheses and
+/// type parameters are skipped, and the first `{` outside parentheses ends the
+/// header), so this reads exactly the declaration Java itself reads. Annotations
+/// in front of the type — `@TableName("sys_user")` with its argument list — are
+/// walked over rather than mistaken for the declaration.
+///
+/// The caller needs it to name the entity: `generate-crud` reads the class the
+/// file declares instead of the file's name, so a `User.java` holding
+/// `class SysUser` still derives `sys_user` the way MyBatis-Plus does.
+pub fn declared_type_name(java: &str) -> Option<String> {
+    let bytes = java.as_bytes();
+    let mut paren = 0i32;
+    let mut angle = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => index = skip_quoted(bytes, index, b'"'),
+            b'\'' => index = skip_quoted(bytes, index, b'\''),
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            // The body opened: the declaration is behind us.
+            b'{' if paren == 0 => break,
+            b'(' => {
+                paren += 1;
+                index += 1;
+            }
+            b')' => {
+                paren = (paren - 1).max(0);
+                index += 1;
+            }
+            b'<' => {
+                angle += 1;
+                index += 1;
+            }
+            b'>' => {
+                angle = (angle - 1).max(0);
+                index += 1;
+            }
+            _ => match header_word(java, index) {
+                Some(word @ ("class" | "interface" | "enum" | "record"))
+                    if paren == 0 && angle == 0 =>
+                {
+                    let mut cursor = index + word.len();
+                    while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                    }
+                    let start = cursor;
+                    while cursor < bytes.len()
+                        && (bytes[cursor].is_ascii_alphanumeric()
+                            || matches!(bytes[cursor], b'_' | b'$'))
+                    {
+                        cursor += 1;
+                    }
+                    return java
+                        .get(start..cursor)
+                        .map(str::to_string)
+                        .filter(|name| !name.is_empty());
+                }
+                Some(word) => index += word.len(),
+                None => index += 1,
+            },
+        }
+    }
+    None
+}
+
 /// The identifier starting at `index`, when a word starts there.
 fn header_word(java: &str, index: usize) -> Option<&str> {
     let bytes = java.as_bytes();
@@ -950,6 +1029,55 @@ class U {
         let no_literal = parse_entity("UserProfile", r#"@TableName(schema = "app") class U { }"#);
         assert_eq!(no_literal.table, "user_profile");
         assert!(!no_literal.table_declared);
+    }
+
+    #[test]
+    fn the_declared_type_name_is_the_one_java_reads() {
+        assert_eq!(
+            declared_type_name("public class User {\n}"),
+            Some("User".to_string())
+        );
+        assert_eq!(
+            declared_type_name(
+                "package a.b;\n\nimport x.Y;\n\n@TableName(\"t\")\npublic final class SysUser extends Base<User> implements Z {\n}"
+            ),
+            Some("SysUser".to_string())
+        );
+        assert_eq!(
+            declared_type_name("public record Point(int x, int y) { }"),
+            Some("Point".to_string())
+        );
+        assert_eq!(
+            declared_type_name("public enum Kind { A, B }"),
+            Some("Kind".to_string())
+        );
+        assert_eq!(
+            declared_type_name("@interface Marker { }"),
+            Some("Marker".to_string())
+        );
+        // An annotation's argument list is walked over, not mistaken for the
+        // declaration: `@TableName(value = "t_user")` has parentheses.
+        assert_eq!(
+            declared_type_name("@TableName(value = \"class Fake\") class Real { }"),
+            Some("Real".to_string())
+        );
+        // Comments and string literals do not declare anything.
+        assert_eq!(
+            declared_type_name("// class Ghost\n/* class AlsoGhost */\nclass Real { }"),
+            Some("Real".to_string())
+        );
+        assert_eq!(
+            declared_type_name("class S { String s = \"class Nope\"; }"),
+            Some("S".to_string())
+        );
+        // A type parameter bound is not a declaration.
+        assert_eq!(
+            declared_type_name("class Box<T extends Comparable<T>> { }"),
+            Some("Box".to_string())
+        );
+        // A body-less fragment declares nothing.
+        assert_eq!(declared_type_name(""), None);
+        assert_eq!(declared_type_name("package a.b;"), None);
     }
 
     #[test]

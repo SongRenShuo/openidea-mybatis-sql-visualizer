@@ -55,20 +55,12 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 
 /// Why this file is not a log, or `None` when it may be read as one.
 ///
-/// Two independent answers, cheapest first: the name (`UserServiceImpl.java`)
-/// and the text (a source file copied to `console.log`). Both come from
-/// [`source_file`], the one judgement shared by everything that accepts a text
-/// as a log.
+/// Both answers (the name and the text) come from [`source_file`], the one
+/// judgement shared by everything that accepts a text as a log — `render-log`
+/// and `open-workbench` call the same function, so the four commands cannot
+/// drift apart on what "this is source, not data" means.
 fn not_a_log(path: &str, text: &str) -> Option<String> {
-    if source_file::has_source_extension(path) {
-        return Some(format!("{path}: source file extension"));
-    }
-    if source_file::looks_like_source_text(text) {
-        return Some(format!(
-            "{path}: source signature (`package`/`import` lines plus a type declaration)"
-        ));
-    }
-    None
+    source_file::source_tell(path, text)
 }
 
 fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {

@@ -1647,6 +1647,35 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "This is a source file, not an exported console log. SQL Logs reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point Capture › Open Log at the run console's output file instead.",
         "这是一个源码文件，不是导出的控制台日志。「SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请把「捕捉 › 打开日志」指向应用运行时导出的日志文件。",
     ),
+    // `check-sql` / `perf-advice` on a source file: both used to analyse the
+    // Java text and report success (`class: UNKNOWN`, `score: 0 (low)`), which
+    // reads as "checked, nothing wrong". The sentence names the alternative, so
+    // the refusal is a next step rather than a bare "no".
+    (
+        "cmd.source_file.not_sql",
+        "This is a source file, not SQL text. Check SQL and Performance Advice read SQL statements or a `.sql` file: run them on the statement file, or use SQL Preview to render the SQL from a Wrapper first.",
+        "这是一个源码文件，不是 SQL 文本。「检查 SQL」和「性能建议」分析的是 SQL 语句或 `.sql` 文件：请在 SQL 文件上执行，或先用「SQL 预览」从 Wrapper 生成 SQL。",
+    ),
+    // The mapper XML case: the SQL *is* there, it just has to be rendered before
+    // a text-level check can read it. Saying "not SQL" would be wrong.
+    (
+        "cmd.mapper_xml.not_sql",
+        "This is a mapper XML, not SQL text: the SQL is inside it. Render it first (Render Mapper XML) and check the rendered statements.",
+        "这是一个 mapper XML，不是 SQL 文本：SQL 在它里面。请先用「渲染 Mapper XML」展开，再检查展开后的语句。",
+    ),
+    // `generate-crud` on a Java class that is not a MyBatis-Plus entity. The
+    // reference hides its action for exactly these classes (`isMpEntity`), so
+    // the refusal explains what would make it one instead of "invalid JSON".
+    (
+        "cmd.crud.not_entity",
+        "This is not a MyBatis-Plus entity class, so there is no table to generate from. Generate CRUD reads @TableName / @TableId / @TableField / @TableLogic / @Version; for a bare table description use the JSON form instead.",
+        "这不是 MyBatis-Plus 实体类，没有可生成的表。「生成 CRUD」读的是 @TableName / @TableId / @TableField / @TableLogic / @Version；只有表结构时请改用 JSON 形式。",
+    ),
+    (
+        "cmd.crud.no_fields",
+        "This entity has no field that maps to a column, so there is nothing to generate. Only instance fields become columns: static, transient and collection fields are skipped.",
+        "这个实体没有可映射成列的字段，无法生成。只有实例字段会成为列：static、transient 与集合字段会被跳过。",
+    ),
     (
         "cmd.project.missing",
         "No project is open in this window; open one before running this command",
@@ -1671,6 +1700,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "render_log.page_limited",
         "Only the first `logs.pageSize` entries are shown; raise logs.pageSize for more",
         "只显示前 `logs.pageSize` 条，想看更多请调大该设置",
+    ),
+    // `render-log` on a source file. It used to answer `entries: 0` — a report
+    // shaped like a successful read of a log with no SQL in it, so nobody could
+    // tell the file had never been a log.
+    (
+        "render_log.source_file",
+        "This is a source file, not an exported console log. Render SQL Log reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point it at the run console's output file instead.",
+        "这是一个源码文件，不是导出的控制台日志。「还原 SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请指向应用运行时导出的日志文件。",
+    ),
+    // `generate-crud` on an entity whose parent class the index could not hand
+    // over: the column list may be short, and silence would present it as whole.
+    (
+        "generate_crud.unread_parent",
+        "an ancestor class could not be read, so the columns it declares may be missing here",
+        "父类读不出来，它声明的列可能缺失",
+    ),
+    // `open-workbench` deliberately leaves the SQL box empty for a non-SQL file.
+    // The box has no way to say why, so Output does.
+    (
+        "open_workbench.not_sql",
+        "The SQL box was left empty: the file you picked is not SQL. Open Workbench shows SQL text — use Render Mapper XML or SQL Preview to turn an XML or a Wrapper into statements first.",
+        "SQL 输入框留空：选中的文件不是 SQL。「打开工作台」展示的是 SQL 文本——请先用「渲染 Mapper XML」或「SQL 预览」把 XML / Wrapper 变成语句。",
     ),
     (
         "render_xml.no_statements",

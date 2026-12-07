@@ -23,6 +23,12 @@
 // Linux refuses to normalise.
 #[path = "../src/commands/check_sql.rs"]
 pub mod check_sql;
+// `generate-crud` also takes a Java entity class, so this binary needs the
+// entity reader (`analyze::entity`) and the class lookup that finds an entity's
+// parent class. Both reach only `core` and `commands::common`, which are already
+// here; neither touches the view layer.
+#[path = "../src/commands/class_lookup.rs"]
+pub mod class_lookup;
 #[path = "../src/commands/common.rs"]
 pub mod common;
 #[path = "../src/commands/generate_crud.rs"]
@@ -40,13 +46,19 @@ mod commands {
     #![allow(dead_code, unused_imports)]
 
     pub use super::{
-        check_sql, common, generate_crud, perf_advice, render_log, render_xml, rollback_plan,
+        check_sql, class_lookup, common, generate_crud, perf_advice, render_log, render_xml,
+        rollback_plan,
     };
 
     pub const CHANNEL: &str = common::CHANNEL;
 }
 #[path = "../src/core/mod.rs"]
 mod core;
+// The entity reader `generate-crud` uses: `analyze::entity` reads
+// `@TableName`/`@TableId`/`@TableField`/`@TableLogic`/`@Version` and the
+// inheritance chain, and `analyze` as a whole reaches only `core`.
+#[path = "../src/analyze/mod.rs"]
+mod analyze;
 // The log parser options come from `settings::log_parse_options`, which
 // `render_log` now shares with the panel and the bridge; the settings module
 // only reaches `host::setting_*`, so it compiles into this binary without
