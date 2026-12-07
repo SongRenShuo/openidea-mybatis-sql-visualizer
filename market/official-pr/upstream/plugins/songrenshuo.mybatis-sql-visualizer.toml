@@ -23,3 +23,13 @@ sha256 = "62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39"
 version = "2026.12.6"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.6/songrenshuo.mybatis-sql-visualizer-2026.12.6.oiplugin"
 sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
+
+# 2026-12-07：正式版 `2026.12.7` 双端发布（同版本号重发——上一轮的 release 与 tag 已撤）；
+# 内容为 SQL 历史改存已渲染条目、工程树右键按文件类型收口、生成 CRUD 接 Java 实体类，
+# 外加增强捕获三处收口：端口兜底到 17890、WS 升级后须先收到 HELLO 才算连上、
+# 端口回退时状态栏不再说「被占用」。sha256 取 release.yml 这一轮的资产值，
+# GitHub / Gitee 两端下载实算一致。
+[[versions]]
+version = "2026.12.7"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
+sha256 = "666c8fd45e1a64c2cfc1c725baa1c8181a550ced0ae9fe52832d9694e563aa5e"
