@@ -7,15 +7,16 @@
 //! per Javadoc block (nineteen of them for a demo service impl), and those
 //! entries were then saved into "SQL history" as if they were SQL. The parser
 //! defect that produced them is fixed (`core::log::hibernate`), but a source
-//! file is still not a log, so the three places that accept a text say so
-//! **before** parsing:
+//! file is still not a log, so the place that accepts a text says so **before**
+//! parsing:
 //!
 //! - `capture-open-log` refuses to load it (the command says why, and the
-//!   buffer and the history stay untouched),
-//! - `SQL history` hides a snapshot whose stored text is source code (the
-//!   snapshots an older build wrote from those `.java` files),
-//! - `sqlv_history_search(source=storage)` skips the same snapshots, so the MCP
-//!   answer matches the panel instead of contradicting it.
+//!   buffer and the history stay untouched — so no source text ever becomes a
+//!   snapshot).
+//!
+//! The history read side no longer needs this judgement: a snapshot carries the
+//! rendered statements, and a stored value without statements is not history in
+//! either the panel or `sqlv_history_search(source=storage)`.
 //!
 //! The judgement is deliberately conservative — a shaped signature, not a
 //! heuristic guess — because the cost of a false positive is refusing a real

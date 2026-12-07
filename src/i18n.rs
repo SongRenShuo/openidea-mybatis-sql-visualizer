@@ -1082,14 +1082,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Only the first matches are listed.",
         "只列出前若干条命中。",
     ),
-    // History files an older build wrote from a source file (lane
-    // history-sql-source). Hidden, not deleted — and said out loud, so the files
-    // that disappeared from the list are accounted for. `{n}` is the count.
-    (
-        "view.logs.tab.history.skipped",
-        "skipped {n} invalid file(s): an older version saved a source file as a log",
-        "已跳过 {n} 个无效历史文件：旧版本把源码文件当日志保存了",
-    ),
     // Two-level history (parity with HistorySqlLogPanel): files first, then the
     // statements of the opened file.
     (
