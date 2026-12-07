@@ -63,6 +63,10 @@ pub const KEY_CONNECTED: &str = "capture.start.connected";
 pub const KEY_DEFERRED: &str = "capture.start.deferred";
 /// The whole port window was walked and none of it is this plugin's agent.
 pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
+/// Something accepted the WebSocket upgrade on a candidate port but never said
+/// `HELLO`, so it is not this plugin's agent (lane agent-hello-gate). A port
+/// that answers the probe and the upgrade is not the same thing as our agent.
+pub const KEY_NOT_OUR_AGENT: &str = "capture.not_our_agent";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
 pub const KEY_FILE_HINT: &str = "capture.status.file_hint";
 pub const KEY_OPEN_LOG_LIMITED: &str = "capture.open_log.page_limited";
@@ -299,6 +303,26 @@ pub fn clear_denial() {
 /// covers, and this value keeps the ordinary case far away from the line.
 pub const PROBE_TIMEOUT_MS: u32 = 120;
 
+/// How long a dialled socket has to say `HELLO` before the scan calls it a
+/// foreign peer and walks on (lane agent-hello-gate).
+///
+/// **250 ms, not 500.** The agent measured itself at `HELLO +17ms` after the
+/// connection opens (`sub-projects/sql-visualizer-agent/.../SenderLoop.java`),
+/// and the frame this side can actually see is the binary re-send it writes the
+/// moment our `CONFIG` arrives (`WsSenderLoop.runSession`) — one loopback round
+/// trip on top of that. 250 ms is more than ten times the real cost, and it has
+/// to stay far away from the host's **500 ms** kill line: this wait runs inside
+/// `capture-start`, whose own budget is
+/// [`crate::commands::capture_start::AUTO_START_BUDGET_MS`] (400 ms) *after* the
+/// probe has already spent up to [`PROBE_TIMEOUT_MS`]. A 500 ms wait would leave
+/// nothing for the rest of the round and turn the identity gate into the very
+/// crash this plugin already fought (lane capture-budget).
+pub const HELLO_WAIT_MS: u64 = 250;
+/// How often the identity wait polls the socket while it waits. Small enough
+/// that a real agent's hello is acted on in a few tens of milliseconds, large
+/// enough that the wait is a handful of host calls rather than a busy loop.
+pub const HELLO_POLL_MS: u64 = 25;
+
 /// A bounded "is anything listening on the agent's port" precheck.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Probe {
@@ -391,6 +415,208 @@ fn nothing_listening(port: u16) -> BridgeError {
     )))
 }
 
+// ---------------------------------------------------------------------------
+// The identity gate (lane agent-hello-gate)
+// ---------------------------------------------------------------------------
+//
+// A successful WebSocket **upgrade** is not "connected to our agent": it is
+// "something answered". A service that happens to serve WebSocket on `/mpsv`
+// upgrades too, and then the plugin sits on a socket that will never send a
+// frame — the panel says「已连接」and no SQL ever appears, which is worse than
+// "not connected" because it looks healthy. The only proof of identity this
+// protocol carries is `HELLO` (`cmd` 4), which our agent writes on attach.
+//
+// **Order, and why it cannot be the other way round.** The agent's first `HELLO`
+// is a *text* frame; the host hands a plugin only *binary* inbound frames (see
+// `capture::ws`), and the agent re-sends `HELLO` as binary the moment the first
+// binary frame from us arrives — our `CONFIG` (`WsSenderLoop.runSession`). So
+// the CONFIG must be out before the wait can succeed; waiting first would turn
+// every real agent into a false peer.
+
+/// What the identity wait decoded on its way to the `HELLO`.
+///
+/// Normally nothing (see the order note above: the first frame a real agent makes
+/// visible *is* the hello). A peer that says something before its hello must not
+/// cost the session those frames, so they are carried into the session counters
+/// and the panel instead of being dropped with the handshake.
+#[derive(Default)]
+struct Handshake {
+    events: Vec<CaptureEvent>,
+    controls: usize,
+    /// The consumer's cumulative malformed count at the end of the wait.
+    bad_frames: u64,
+    health: Option<crate::capture::ws::AgentHealth>,
+}
+
+/// How the identity wait ended.
+enum Hello {
+    /// The socket said `HELLO`: this is our agent.
+    Seen(Handshake),
+    /// The wait ended with no `HELLO`: an upgrade is not an agent. The frames it
+    /// did decode are dropped with the socket — a peer that is not ours keeps
+    /// nothing of value.
+    Silent,
+    /// The caller's budget ran out mid-wait. **Not a verdict about the peer** —
+    /// the round cannot afford the answer, so it is reported as the ordinary
+    /// "skipped this round" pause and the next tick asks again. Calling it
+    /// "not our agent" on a real agent would close a healthy socket.
+    OutOfBudget,
+}
+
+/// What [`confirm_agent`] decided, and what the scan does with it.
+enum Identity {
+    /// `HELLO` arrived: the socket is this plugin's agent and stays open.
+    Ours,
+    /// The upgrade went through but no `HELLO` came. The socket is already
+    /// closed and out of the slot; `reason` is what the round records.
+    Foreign(BridgeError),
+    /// Identity is unproven because the round ran out of time. The socket is
+    /// closed and out of the slot; the round reports a pause, not a verdict.
+    OutOfBudget,
+}
+
+/// Sleeps `ms` without spinning on the host target.
+///
+/// The shipped component is `wasm32-wasip2`, where `std::thread::sleep` is a
+/// wasi primitive this plugin has never exercised — and a panic inside a safety
+/// net is the worst place to find out. The wasm build therefore burns the same
+/// wall-clock time on `Instant` (already used by the budget code); the host
+/// target, tests included, really sleeps.
+fn pause(ms: u64) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Waits up to [`HELLO_WAIT_MS`] for `HELLO`, one frame at a time.
+///
+/// `poll(1, 1)` is deliberate: one drain request, one decode. Anything the wait
+/// does not decode stays in the consumer's queue for the session's own drain, so
+/// the gate cannot swallow the first statements of a session that turns out to
+/// be ours; what it *does* decode comes back in the [`Handshake`].
+fn await_hello(
+    consumer: &mut WsConsumer,
+    out_of_time: &mut impl FnMut() -> bool,
+) -> Result<Hello, WsError> {
+    let mut handshake = Handshake::default();
+    let started = std::time::Instant::now();
+    loop {
+        if consumer.saw_hello() {
+            return Ok(Hello::Seen(handshake));
+        }
+        let outcome = consumer.poll(1, 1)?;
+        handshake.events.extend(outcome.events);
+        handshake.controls += outcome.controls.len();
+        handshake.bad_frames = outcome.bad_frames;
+        if outcome.health.is_some() {
+            handshake.health = outcome.health;
+        }
+        if consumer.saw_hello() {
+            return Ok(Hello::Seen(handshake));
+        }
+        if outcome.closed {
+            return Ok(Hello::Silent);
+        }
+        // The caller's budget is read before the gate's own deadline: it is the
+        // line the host kills a plugin over, and it is smaller than the wait
+        // whenever the round already spent itself on probes.
+        if out_of_time() {
+            return Ok(Hello::OutOfBudget);
+        }
+        if started.elapsed().as_millis() as u64 >= HELLO_WAIT_MS {
+            return Ok(Hello::Silent);
+        }
+        pause(HELLO_POLL_MS);
+    }
+}
+
+/// Counts a handshake's frames into the session, exactly the way
+/// [`poll_inner`] counts a poll's.
+fn absorb_handshake(session: &mut Session, handshake: Handshake) {
+    let bad_delta = handshake.bad_frames.saturating_sub(session.bad_frames);
+    session.bad_frames = handshake.bad_frames;
+    session.frames += handshake.events.len() as u64 + handshake.controls as u64 + bad_delta;
+    session.events += handshake.events.len() as u64;
+    if let Some(health) = handshake.health {
+        session.health = Some(health);
+    }
+    // Read back through the consumer, which is the authority on identity: the
+    // hello that passed the gate is now the session's, so the panel can name the
+    // process straight away instead of on its next tick.
+    session.agent_pid = session.consumer.agent_pid();
+    if !handshake.events.is_empty() {
+        let mut text = String::new();
+        for event in &handshake.events {
+            text.push_str(&event_text(event));
+        }
+        log_panel::append_text(&text);
+    }
+}
+
+/// Closes a socket that turned out not to be this plugin's agent and forgets it.
+///
+/// The close is explicit rather than "drop the struct": the host keeps the
+/// connection alive until the plugin closes it, so a foreign peer would otherwise
+/// hold one of the eight connection slots. Taking the session out of the slot is
+/// the other half — leaving it there would make the next candidate's dial answer
+/// `AlreadyConnected` for a socket nobody wants.
+fn discard_session(session: &mut Option<Session>) {
+    let Some(mut session) = session.take() else {
+        return;
+    };
+    let _ = session.consumer.close();
+}
+
+/// Decides whether the session `connect_at` just stored is this plugin's agent.
+///
+/// A socket that fails the gate is closed and forgotten here, so the caller only
+/// ever sees a verdict: the scan's `Ok` arm cannot hand out a socket that has not
+/// said `HELLO`.
+fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity {
+    let mut guard = slot();
+    let verdict = {
+        // No session: the dial that just succeeded was taken down underneath us
+        // (a stop, another window). There is nothing to prove and nothing to
+        // report — the caller's socket read is already stale.
+        let Some(session) = guard.as_mut() else {
+            return Identity::Ours;
+        };
+        let started = std::time::Instant::now();
+        let verdict = await_hello(&mut session.consumer, out_of_time);
+        let elapsed = started.elapsed().as_millis() as u64;
+        match verdict {
+            Ok(Hello::Seen(handshake)) => {
+                absorb_handshake(session, handshake);
+                // The one reading that answers "how long does a real agent need
+                // to say hello" on any machine, out of the box.
+                host::log(
+                    LogLevel::Warn,
+                    &format!("capture: HELLO on 127.0.0.1:{port} after {elapsed} ms"),
+                );
+                Identity::Ours
+            }
+            Ok(Hello::Silent) => Identity::Foreign(BridgeError::NotOurAgent { port }),
+            Ok(Hello::OutOfBudget) => Identity::OutOfBudget,
+            // The socket died mid-handshake (`await_hello` marks the consumer
+            // closed): no identity, and the transport's own error is the honest
+            // reason to record.
+            Err(error) => Identity::Foreign(BridgeError::Ws(error)),
+        }
+    };
+    if !matches!(verdict, Identity::Ours) {
+        discard_session(&mut guard);
+    }
+    verdict
+}
+
 /// Walks [`probe_ports`] from `from` and returns what stopped it.
 ///
 /// `url_of` builds the dial URL for a candidate (production passes
@@ -403,9 +629,13 @@ fn nothing_listening(port: u16) -> BridgeError {
 /// 1. **Probe first, dial second.** A dial to a dead port burns the host's whole
 ///    WebSocket handshake budget (4.75 s at the default 5 s command limit), so a
 ///    candidate that answers nothing is never dialled.
-/// 2. **A listener is not necessarily our agent.** The probe can only prove that
-///    *something* speaks HTTP on that port; a refused dial means "not ours", so
-///    the scan moves on instead of reporting a fatal error.
+/// 2. **A listener is not necessarily our agent**, and neither is a peer that
+///    completes the WebSocket upgrade. The probe can only prove that *something*
+///    speaks HTTP on that port; a refused dial means "not ours", and so does a
+///    socket that upgrades but never says `HELLO` within [`HELLO_WAIT_MS`]
+///    (lane agent-hello-gate). Both move the scan on instead of reporting a
+///    fatal error — the second one used to be reported as **connected**, which is
+///    how the panel could say「已连接」over a socket that never carried a row.
 /// 3. **The budget is read before work starts**, at the two points where a cost
 ///    begins (a new probe, and the dial). The round's *first* candidate is exempt
 ///    from the probe gate: its probe is what tells "nothing is listening" from
@@ -451,11 +681,36 @@ pub fn dial_scanning(
                 }
                 match connect_at(project, &url_of(port), Some(first)) {
                     Ok(socket) => {
-                        return Scan::Connected {
-                            port,
-                            socket,
-                            tried,
-                        };
+                        // The upgrade went through; the identity gate decides
+                        // whether that socket is this plugin's agent (lane
+                        // agent-hello-gate). A peer that is not one has already
+                        // been closed and forgotten, and joins the same
+                        // "answered, not ours" trail a refused dial leaves.
+                        match confirm_agent(port, &mut out_of_time) {
+                            Identity::Ours => {
+                                return Scan::Connected {
+                                    port,
+                                    socket,
+                                    tried,
+                                };
+                            }
+                            Identity::Foreign(error) => {
+                                last = Some(error);
+                                tried.push(port);
+                                answered.push(port);
+                            }
+                            // Unproven, not foreign: the round ran out of time
+                            // mid-wait. Report the ordinary pause so the panel's
+                            // next tick re-dials instead of this round lying
+                            // about the peer.
+                            Identity::OutOfBudget => {
+                                return Scan::Paused {
+                                    next: port,
+                                    tried,
+                                    last,
+                                };
+                            }
+                        }
                     }
                     Err(BridgeError::AlreadyConnected) => return Scan::AlreadyConnected,
                     Err(error) => {
@@ -507,6 +762,16 @@ pub enum BridgeError {
     Disconnected {
         port: u16,
     },
+    /// A candidate accepted the WebSocket upgrade but never said `HELLO`, so it
+    /// is **not** this plugin's agent (lane agent-hello-gate).
+    ///
+    /// Distinguishable from a refused dial on purpose: `Ws(Host)` means nothing
+    /// completed the handshake (nothing is listening yet — the ordinary "start
+    /// the application" case), while this one means something **is** listening
+    /// and speaking WebSocket on the agent's path, and just is not ours.
+    NotOurAgent {
+        port: u16,
+    },
 }
 
 impl BridgeError {
@@ -518,6 +783,7 @@ impl BridgeError {
             Self::AlreadyConnected => KEY_ALREADY_CONNECTED,
             Self::NotConnected => KEY_NOT_CONNECTED,
             Self::Disconnected { .. } => KEY_DISCONNECTED,
+            Self::NotOurAgent { .. } => KEY_NOT_OUR_AGENT,
         }
     }
 
@@ -536,6 +802,10 @@ impl BridgeError {
                     "the capture socket on 127.0.0.1:{port} went away while capture was running"
                 )
             }
+            Self::NotOurAgent { port } => format!(
+                "127.0.0.1:{port} accepted the WebSocket upgrade but sent no HELLO within \
+                 {HELLO_WAIT_MS} ms, so it is not this plugin's agent"
+            ),
         }
     }
 
@@ -711,6 +981,12 @@ impl Stats {
 ///
 /// The window's first port is taken from the URL, i.e. a session opened here
 /// directly claims "no deferral".
+///
+/// **This is the transport seam, not the identity check.** It opens the socket
+/// and sends `CONFIG`; whether that socket is this plugin's agent is what
+/// [`dial_scanning`] asks with [`confirm_agent`] (lane agent-hello-gate). The
+/// production dials all go through the scan; this entry exists for the callers
+/// (and the tests) that want a socket without a window.
 pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
     connect_at(project, url, None)
 }
@@ -740,6 +1016,10 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
     };
     let endpoint = consumer.endpoint().clone();
     let port = endpoint.port.unwrap_or(DEFAULT_PORT);
+    // A real agent writes `HELLO` the moment the session opens; the mock host has
+    // no agent behind the socket, so a test's armed reply stands in for it here
+    // (a no-op in the shipped component).
+    deliver_test_attach(consumer.socket_id(), port);
     let session = Session {
         port,
         // No scan (a direct dial) claims no deferral: the port is its own window.
@@ -776,6 +1056,89 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
     *guard = Some(session);
     Ok(id)
 }
+
+// ---------------------------------------------------------------------------
+// Test seam for the identity gate
+// ---------------------------------------------------------------------------
+
+// The mock agent's `HELLO`, delivered when a test asks for it.
+//
+// The SDK's mock `WebSocket::connect` hands back a socket with an empty inbound
+// queue and **no process behind it**, so the frame a real agent writes on attach
+// never arrives on its own — and the identity gate would then call every mock
+// agent a foreign peer. A test arms this with a handle to its own `MockHost` and
+// the dial runs it the moment the socket exists. Everything the gate is made of
+// — the wait, the drain, the decode, `saw_hello` — still runs for real; only the
+// frame's origin is a stand-in, and in `cargo test` the mock is the only place a
+// frame can come from at all.
+/// What the armed reply is called with: the socket the dial opened, and the port
+/// it reached (a test draws the false peer by port).
+#[cfg(test)]
+type AttachReply = Box<dyn Fn(u64, u16)>;
+
+#[cfg(test)]
+thread_local! {
+    static ATTACH_REPLY: std::cell::RefCell<Option<AttachReply>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The mock's host handle, shared with the reply hook (the SDK's `MockHost` is
+/// not `Clone`, and it has no "current host" accessor).
+#[cfg(test)]
+type SharedMockHost = std::rc::Rc<openidea_plugin::mock::MockHost>;
+
+/// Arms that reply: a dial that reaches one of `ports` gets a `HELLO`.
+///
+/// `ports` empty means **every** port. That is how a test draws the line this
+/// lane is about: a port *not* in the list upgrades and says nothing, which is
+/// exactly the false peer (`/mpsv` served by somebody else). `pid` `None`
+/// reproduces an older agent's hello (a body with nothing usable in it) — the
+/// case the gate must accept, because identity is "a hello came", not "the hello
+/// knew its pid".
+///
+/// Arm it **after** taking the test lock: [`test_guard`] clears whatever a
+/// previous test left here.
+#[cfg(test)]
+pub(crate) fn the_mock_agent_says_hello_on(host: &SharedMockHost, ports: &[u16], pid: Option<u32>) {
+    let host = std::rc::Rc::clone(host);
+    let ports = ports.to_vec();
+    ATTACH_REPLY.with(|reply| {
+        *reply.borrow_mut() = Some(Box::new(move |socket: u64, port: u16| {
+            if !ports.is_empty() && !ports.contains(&port) {
+                return;
+            }
+            let body = match pid {
+                Some(pid) => format!("{{\"pid\":{pid}}}"),
+                None => "{}".to_string(),
+            };
+            let frame = crate::capture::ws::encode_envelope(crate::capture::ws::CMD_HELLO, &body);
+            // The mock refuses a socket that is already gone; a test that took
+            // the socket down has nothing to answer, and that is not an error.
+            let _ = host.push_websocket_message(socket, frame.as_bytes());
+        }));
+    });
+}
+
+/// [`the_mock_agent_says_hello_on`] for the ordinary case: the agent is there,
+/// so every port it could be on answers.
+#[cfg(test)]
+pub(crate) fn the_mock_agent_says_hello(host: &SharedMockHost, pid: Option<u32>) {
+    the_mock_agent_says_hello_on(host, &[], pid);
+}
+
+/// Runs the armed reply, if any (see [`the_mock_agent_says_hello_on`]).
+#[cfg(test)]
+fn deliver_test_attach(socket: u64, port: u16) {
+    ATTACH_REPLY.with(|reply| {
+        if let Some(reply) = reply.borrow().as_ref() {
+            reply(socket, port);
+        }
+    });
+}
+
+/// The shipped component has no agent to stand in for: nothing to deliver.
+#[cfg(not(test))]
+fn deliver_test_attach(_socket: u64, _port: u16) {}
 
 fn refresh_policy() -> RefreshPolicy {
     let interval = settings::get_i64(
@@ -1415,6 +1778,9 @@ pub(crate) fn reset_for_tests() {
     clear_all_waiting();
     let _ = disconnect(&WaitKey::NONE);
     crate::commands::capture_start::reset_auto_start_for_tests();
+    // A previous test's armed `HELLO` belongs to its own `MockHost`: leaving it
+    // here would make the next test's gate wait for a reply nothing delivers.
+    ATTACH_REPLY.with(|reply| *reply.borrow_mut() = None);
 }
 
 /// Resets the capture session **without** taking the test lock. For tests that
@@ -1941,6 +2307,7 @@ mod tests {
     use crate::core::log::Confidence;
     use openidea_plugin::mock::MockHost;
     use serde_json::json;
+    use std::rc::Rc;
 
     /// The same guard `views::test_state_lock` hands out: one lock for the
     /// capture session, the panel rows and the workbench model.
@@ -1956,6 +2323,15 @@ mod tests {
 
     fn install() -> MockHost {
         MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"])
+    }
+
+    /// [`install`] behind an `Rc`, for the tests that arm the mock agent's
+    /// `HELLO`: the reply hook outlives the call that arms it, so it needs a
+    /// handle of its own (the SDK mock has no "current host" accessor and
+    /// `MockHost` is not `Clone`). Everything else reads the same through
+    /// `Deref`.
+    fn install_shared() -> Rc<MockHost> {
+        Rc::new(install())
     }
 
     fn project(host: &MockHost) -> Project {
@@ -2808,8 +3184,10 @@ mod tests {
     /// agent is on 17891. The scan has to find it and remember where it started.
     #[test]
     fn a_taken_primary_defers_to_the_next_free_port() {
-        let host = install();
+        let host = install_shared();
         let _guard = guard();
+        // The agent that answers on 17891 says `HELLO`, as the real one does.
+        the_mock_agent_says_hello(&host, Some(4242));
         only_these_ports_answer(&host, &[17891]);
 
         let scan = dial_scanning(
@@ -2841,8 +3219,9 @@ mod tests {
     /// ending it — the `motty.exe` case, where the squatter may well speak HTTP.
     #[test]
     fn a_foreign_listener_is_skipped_instead_of_reported() {
-        let host = install();
+        let host = install_shared();
         let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
         only_these_ports_answer(&host, &[17890, 17891]);
 
         let scan = dial_scanning(
@@ -2871,6 +3250,200 @@ mod tests {
             }
             other => panic!("expected the scan to move on, got {other:?}"),
         }
+    }
+
+    // -- the identity gate (lane agent-hello-gate) --------------------------
+
+    /// The real-agent half: the socket that says `HELLO` **is** this plugin's
+    /// agent, and the scan reports it on the port it asked for — `tried` empty
+    /// means no candidate was skipped, which is what a false "not ours" would
+    /// break.
+    #[test]
+    fn an_agent_that_says_hello_is_connected_on_the_first_candidate() {
+        let host = install_shared();
+        let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, DEFAULT_PORT, "the agent is on the pinned port");
+                assert!(tried.is_empty(), "nothing was skipped: {tried:?}");
+            }
+            other => panic!("expected the agent to be found, got {other:?}"),
+        }
+        // The handshake's own frames belong to the session: the gate counts them
+        // and reads the identity straight through, so the panel can name the
+        // process without waiting for its next tick.
+        let stats = Stats::current();
+        assert!(stats.connected);
+        assert_eq!(stats.agent_pid, Some(4242), "the hello's pid survived");
+        assert_eq!(stats.frames, 1, "the hello is one frame, counted not lost");
+    }
+
+    /// The false connection this lane exists for: a service that serves WebSocket
+    /// on `/mpsv` **upgrades** and then never says a word. Before the gate the
+    /// scan called that "connected" and the panel sat on a socket that would never
+    /// carry a row; now the port joins `answered` (something *was* there) and the
+    /// scan walks on to the port that really answers as the agent.
+    #[test]
+    fn a_peer_that_upgrades_but_never_says_hello_is_answered_and_skipped() {
+        let host = install_shared();
+        let _guard = guard();
+        // The agent is on 17891. The socket on 17890 completes the upgrade (the
+        // mock accepts any `wss://127.0.0.1` dial) and stays silent.
+        the_mock_agent_says_hello_on(&host, &[17891], Some(4242));
+        only_these_ports_answer(&host, &[DEFAULT_PORT, 17891]);
+
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891, "the port that said hello");
+                assert_eq!(tried, vec![DEFAULT_PORT], "the silent peer was left behind");
+            }
+            other => panic!("expected the scan to move on to the agent, got {other:?}"),
+        }
+        // The false peer's socket was closed and taken out of the slot: the
+        // session that is open now is the one on 17891, with its own pid.
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17891));
+        assert_eq!(stats.port_first, Some(DEFAULT_PORT));
+        assert_eq!(stats.agent_pid, Some(4242));
+        // One socket per dial, and the false one is gone: the mock closed the
+        // first socket for us (see `discard_session`), so it cannot be read from.
+        let sockets = host.websockets();
+        assert!(
+            sockets.first().is_some_and(|socket| socket.closed),
+            "the silent peer's socket must be closed, not abandoned: {sockets:?}"
+        );
+    }
+
+    /// A window in which **everything** upgrades and nothing says hello: the
+    /// round has to end in `Exhausted` with `answered` full, and the reason has to
+    /// read "there is something there, it is not ours" — which is the opposite
+    /// reading of a free window ("nothing is listening yet", `answered` empty).
+    /// If those two collapsed into one sentence the user would be told to start an
+    /// application that is already up.
+    #[test]
+    fn a_window_of_false_peers_is_reported_as_answered_not_as_empty() {
+        let host = install_shared();
+        let _guard = guard();
+        // No `HELLO` anywhere: every port upgrades, none is the agent.
+        only_these_ports_answer(&host, &probe_ports(DEFAULT_PORT));
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        let taken = match scan {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => {
+                assert_eq!(
+                    answered,
+                    probe_ports(DEFAULT_PORT),
+                    "every port answered the upgrade, none said hello"
+                );
+                assert_eq!(tried, probe_ports(DEFAULT_PORT));
+                assert_eq!(
+                    last.message_key(),
+                    KEY_NOT_OUR_AGENT,
+                    "the reason names the false peer: {}",
+                    last.detail()
+                );
+                assert!(
+                    last.detail().contains("127.0.0.1:17899"),
+                    "and it names the last candidate: {}",
+                    last.detail()
+                );
+                assert!(
+                    crate::i18n::t(KEY_NOT_OUR_AGENT).contains("not this plugin's"),
+                    "the sentence says the listener is not ours"
+                );
+                assert!(!Stats::current().connected, "nothing was connected");
+                true
+            }
+            other => panic!("expected the window to be exhausted, got {other:?}"),
+        };
+        assert!(taken);
+
+        // The other reading of the same empty result: a window where nothing
+        // answers at all. Different key, different sentence, and no `answered`.
+        only_these_ports_answer(&host, &[]);
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Exhausted { answered, last, .. } => {
+                assert!(answered.is_empty(), "{answered:?}");
+                assert_eq!(last.message_key(), crate::capture::ws::KEY_HOST);
+                assert_ne!(
+                    crate::i18n::t(last.message_key()),
+                    crate::i18n::t(KEY_NOT_OUR_AGENT),
+                    "the two readings must not share a sentence"
+                );
+            }
+            other => panic!("expected the free window to be exhausted, got {other:?}"),
+        }
+    }
+
+    /// The budget is the line the host kills a plugin over, so the gate must not
+    /// spend it: a round that runs out of time mid-wait reports the ordinary pause
+    /// (`Paused`, the next tick re-dials) instead of either connecting on an
+    /// unproven socket or calling a possibly-real agent "not ours" and closing it.
+    #[test]
+    fn a_round_that_runs_out_of_time_mid_wait_pauses_without_a_verdict() {
+        let host = install_shared();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        // Both budget gates in front of the dial still say "go" (probe, then dial),
+        // and the line is crossed while the gate is waiting — which is the one
+        // place a wait can outlive the round.
+        let mut asked = 0_u32;
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || {
+                asked += 1;
+                asked > 2
+            },
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: DEFAULT_PORT,
+                tried: Vec::new(),
+                last: None,
+            },
+            "an unproven socket is a pause, not a verdict"
+        );
+        assert!(!Stats::current().connected, "and the socket was taken down");
+        assert!(
+            host.websockets().iter().all(|socket| socket.closed),
+            "an unproven socket must not be left open"
+        );
     }
 
     /// Nothing in the window answers: the whole window is walked (ten probes), the
@@ -3017,8 +3590,9 @@ mod tests {
     /// window began — that is what the panel compares to say "port moved".
     #[test]
     fn a_retry_that_lands_on_a_neighbour_records_where_the_window_started() {
-        let host = install();
+        let host = install_shared();
         let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
         only_these_ports_answer(&host, &[17893]);
 
         mark_waiting(

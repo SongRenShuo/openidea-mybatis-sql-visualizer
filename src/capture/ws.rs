@@ -852,6 +852,16 @@ pub struct WsConsumer {
     /// is one agent process, so a reconnect (a new `WsConsumer`) starts empty
     /// and cannot inherit the previous session's pid.
     agent_pid: Option<u32>,
+    /// Whether this socket has said `HELLO` (`cmd` 4) at all.
+    ///
+    /// Not `agent_pid.is_some()`: the hello of an older agent (or of a producer
+    /// this plugin did not write) may carry no usable pid, and "the pid is
+    /// unusable" must not read as "no hello arrived" — the identity gate
+    /// (`capture::bridge::dial_scanning`) is exactly a question about whether a
+    /// hello came, not about what it contained. Set once per socket and cleared
+    /// wherever the socket stops being that socket (see `poll` and `close`),
+    /// because a closed socket has announced nothing.
+    hello_seen: bool,
     /// Frames traced to the IDE log so far. The host forwards inbound frames to
     /// plugins only as **binary** messages (`crates/ide-host/src/plugins/
     /// websocket.rs`: `Message::Text` falls through to `_ => {}`), so a peer
@@ -881,6 +891,7 @@ impl WsConsumer {
             bad_frames: 0,
             closed: false,
             agent_pid: None,
+            hello_seen: false,
             traced: 0,
         })
     }
@@ -950,6 +961,10 @@ impl WsConsumer {
                     // The pid belonged to that socket: forget it here so a
                     // reader cannot name a process that is no longer attached.
                     self.agent_pid = None;
+                    // The hello belonged to it too: a closed socket has
+                    // announced nothing, and the identity gate must not read a
+                    // dead socket as proven.
+                    self.hello_seen = false;
                     return Err(WsError::from(error));
                 }
             };
@@ -962,6 +977,7 @@ impl WsConsumer {
                 // Same reason as the drain error above: a closed socket has no
                 // attached process to name.
                 self.agent_pid = None;
+                self.hello_seen = false;
                 break;
             }
             if !full || self.queue.len() >= MAX_QUEUED_FRAMES {
@@ -986,6 +1002,10 @@ impl WsConsumer {
                             // here is an honest "this agent does not say", not
                             // a reason to keep an older number alive.
                             self.agent_pid = pid;
+                            // The identity gate's answer, and independent of
+                            // the pid above: a hello this socket has said is
+                            // proven whether or not it knew its own pid.
+                            self.hello_seen = true;
                             // Still a control frame: the counters that count
                             // frames must not lose it.
                             outcome.controls.push(CMD_HELLO);
@@ -1048,6 +1068,7 @@ impl WsConsumer {
     pub fn close(&mut self) -> Result<(), WsError> {
         self.closed = true;
         self.agent_pid = None;
+        self.hello_seen = false;
         self.socket.close().map_err(WsError::from)
     }
 
@@ -1062,6 +1083,17 @@ impl WsConsumer {
     /// closed socket must never keep showing the last one it saw.
     pub fn agent_pid(&self) -> Option<u32> {
         if self.closed { None } else { self.agent_pid }
+    }
+
+    /// Whether this socket has said `HELLO`.
+    ///
+    /// The one fact that separates this plugin's agent from any other service
+    /// that happens to speak WebSocket on the same path: a successful upgrade
+    /// only proves *something* accepted the handshake. `false` before the first
+    /// hello, for a hello that carried no pid (identity is not pid-dependent,
+    /// see the field), and once the socket closed or was closed by us.
+    pub fn saw_hello(&self) -> bool {
+        self.hello_seen
     }
 
     pub fn queued(&self) -> usize {
@@ -1080,6 +1112,7 @@ impl WsConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
     use serde_json::json;
 
     fn canonical() -> String {
@@ -1666,5 +1699,88 @@ mod tests {
             WsError::from(Error::Failed("boom".to_owned())),
             WsError::Host("boom".to_owned())
         );
+    }
+
+    // -- `saw_hello`: the identity gate's answer (lane agent-hello-gate) ----
+    //
+    // A successful WebSocket upgrade only proves *something* accepted the
+    // handshake; `HELLO` is the only frame that proves it is this plugin's agent.
+    // These pin the fact itself — `capture::bridge::dial_scanning` then builds the
+    // scan's verdict on it.
+
+    /// A consumer on a mock socket plus the mock itself, so a test can make the
+    /// peer say things. The mock accepts any `wss://127.0.0.1` URL; production
+    /// dials `ws://`, which the mock refuses (the same reason every dial test in
+    /// `capture::bridge` passes its own scheme).
+    fn open(port: u16) -> (MockHost, WsConsumer) {
+        let host = MockHost::install().with_capabilities(&["project.read", "net:127.0.0.1"]);
+        let project = host.invocation().project().expect("the mock project");
+        let consumer = WsConsumer::connect(
+            &project,
+            &format!("wss://127.0.0.1:{port}/mpsv"),
+            Vec::new(),
+        )
+        .expect("the mock accepts the dial");
+        (host, consumer)
+    }
+
+    /// Pushes one `HELLO` with `body` and polls it in.
+    fn say_hello(host: &MockHost, consumer: &mut WsConsumer, body: &str) {
+        let frame = encode_envelope(CMD_HELLO, body);
+        host.push_websocket_message(consumer.socket_id(), frame.as_bytes())
+            .expect("the mock socket is open");
+        consumer.poll(1, HOST_DRAIN_LIMIT).expect("the mock drains");
+    }
+
+    #[test]
+    fn a_hello_proves_the_socket() {
+        let (host, mut consumer) = open(17890);
+        assert!(
+            !consumer.saw_hello(),
+            "an upgraded socket has said nothing yet"
+        );
+        say_hello(&host, &mut consumer, "{\"pid\":4242}");
+        assert!(consumer.saw_hello(), "the hello is the proof");
+        assert_eq!(consumer.agent_pid(), Some(4242));
+    }
+
+    /// The pid is a bonus, not the judgement: an older agent's hello (or a
+    /// producer that never fills the body in) still says "I am this plugin's
+    /// agent". Judging by `agent_pid.is_some()` is exactly the mistake this
+    /// assertion exists to keep out of the gate.
+    #[test]
+    fn a_hello_without_a_pid_still_proves_the_socket() {
+        let (host, mut consumer) = open(17891);
+        say_hello(&host, &mut consumer, "{}");
+        assert!(consumer.saw_hello(), "a pid-less hello is a hello");
+        assert_eq!(consumer.agent_pid(), None, "and it names no process");
+    }
+
+    /// A closed socket has announced nothing: both ways of closing (our own
+    /// `close`, and the peer's) must clear the proof, or a session that outlived
+    /// its socket would still read as our agent's.
+    #[test]
+    fn closing_the_socket_ourselves_forgets_the_hello() {
+        let (host, mut consumer) = open(17892);
+        say_hello(&host, &mut consumer, "{\"pid\":7}");
+        assert!(consumer.saw_hello());
+        consumer.close().expect("close");
+        assert!(!consumer.saw_hello(), "we closed it");
+        assert_eq!(consumer.agent_pid(), None);
+    }
+
+    #[test]
+    fn a_peers_close_forgets_the_hello_too() {
+        let (host, mut consumer) = open(17893);
+        say_hello(&host, &mut consumer, "{\"pid\":8}");
+        assert!(consumer.saw_hello());
+        host.close_websocket(consumer.socket_id())
+            .expect("the peer hangs up");
+        let outcome = consumer
+            .poll(1, HOST_DRAIN_LIMIT)
+            .expect("the drain answers");
+        assert!(outcome.closed, "the peer's close is reported");
+        assert!(!consumer.saw_hello(), "the peer closed it");
+        assert_eq!(consumer.agent_pid(), None);
     }
 }

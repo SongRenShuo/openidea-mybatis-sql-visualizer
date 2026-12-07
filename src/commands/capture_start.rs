@@ -412,6 +412,24 @@ fn connect_with(
                 range_busy_text(waiting.first, waiting.last),
                 bridge::KEY_RANGE_BUSY,
             );
+            // Lane agent-hello-gate: the window was not empty — something
+            // accepted the upgrade on the agent's path and never said `HELLO`.
+            // That reading is the opposite of "nothing is listening yet", and it
+            // is the one that sends a reader looking at the wrong application, so
+            // it is said in the user's language instead of only in the machine
+            // detail above (which is English on purpose).
+            if waiting.last_key == bridge::KEY_NOT_OUR_AGENT {
+                // The port named is one something really answered on (the first
+                // of them), not the window: "somebody is on 17890" is what the
+                // reader has to act on.
+                let port = answered.first().copied().unwrap_or(port);
+                let _ = writeln!(
+                    out,
+                    "-- capture-start: {} [{}]",
+                    t(bridge::KEY_NOT_OUR_AGENT).replace("{port}", &port.to_string()),
+                    bridge::KEY_NOT_OUR_AGENT,
+                );
+            }
             let _ = writeln!(
                 out,
                 "-- agent: start the JVM with `port={port}`; the panel retries on a 2 s → 10 s backoff [{}]",
@@ -956,6 +974,7 @@ fn rearm_note(body: &str) {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+    use std::rc::Rc;
 
     #[test]
     fn commands_capture_start_rejects_an_invalid_port() {
@@ -1468,7 +1487,10 @@ mod tests {
     /// record a wait, so the assertion is a *new socket id* and a live session.
     #[test]
     fn a_view_rebuild_re_dials_a_capture_socket_the_host_forgot() {
-        let host = auto_host();
+        // In an `Rc` because the re-dial is a **scan**: it goes through the
+        // identity gate, which needs the mock agent's `HELLO` (a real one writes
+        // it on attach; the mock has no agent behind the socket).
+        let host = Rc::new(auto_host());
         let _guard = bridge::test_guard();
         crate::capture::retry::reset_for_tests();
         port_answers(&host);
@@ -1483,6 +1505,8 @@ mod tests {
 
         host.close_websocket(first)
             .expect("the mock knows the socket");
+        // The JVM is still up, so the agent on the port says `HELLO` again.
+        bridge::the_mock_agent_says_hello(&host, Some(4242));
         rearm_with(&host.invocation(), rearm_url);
 
         let stats = bridge::Stats::current();
