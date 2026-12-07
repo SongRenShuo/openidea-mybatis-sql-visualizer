@@ -605,10 +605,15 @@ fn rewrite_ref(reference: &Named, local_old: &str, new_name: &str) -> String {
 /// sorted so the edit order does not depend on hashing.
 fn namespace_files(namespace: &str) -> Vec<String> {
     let index = xml_statements();
+    // One file, one key. The host's feed spells paths with `/` while `locate`
+    // hands back `\`, so an exact-string dedup kept the same document twice —
+    // and the plan then carried one half of a file's edits under each spelling
+    // (2026-12-07: the nested `select=` edit landed in the entry the host did
+    // not apply, so the rename reported success with the reference untouched).
     let mut files: Vec<String> = index
         .files_for_namespace(namespace)
         .into_iter()
-        .map(str::to_owned)
+        .map(|p| p.replace('\\', "/"))
         .collect();
     drop(index);
     files.sort();
