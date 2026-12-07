@@ -71,8 +71,14 @@ struct GenerateCrudInput {
 /// `.java` entity through [`generate_from_entity`].
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match generate(ctx, arg) {
+        // The statements have no other surface — they exist only in Output — and
+        // this command is started from the project tree or Find Action, so the
+        // tab is raised instead of quietly written: `emit` alone left a
+        // right-click looking like it had done nothing (the tab is an editor-area
+        // page that does not come forward by itself). Same surface as the sibling
+        // `describe-table` on the same submenu.
         Ok(text) => {
-            common::emit(&text)?;
+            common::emit_showing(&text)?;
             Ok(None)
         }
         // The two entity refusals are whole sentences in the key's translation;
@@ -352,13 +358,46 @@ mod tests {
         assert!(text.contains("DELETE FROM `user` WHERE `id` = ?"), "{text}");
     }
 
+    /// The result has to be *visible*, not merely written.
+    ///
+    /// Output is an editor-area page that the host does not raise on its own, so
+    /// `emit` alone left the user looking at an unchanged screen after a
+    /// right-click (measured on a real IDE). The visible signal is the reveal:
+    /// `emit_showing`, once, on this command's channel.
+    #[test]
+    fn a_successful_run_reveals_the_output_tab() {
+        let host = MockHost::install();
+        common::reveal_trace::take();
+        run(
+            &host.invocation(),
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .unwrap();
+        assert!(
+            text(&host).contains("-- generate-crud: user (mysql)"),
+            "the statements still go to Output"
+        );
+        assert_eq!(
+            common::reveal_trace::take(),
+            [common::CHANNEL.to_owned()],
+            "a successful run must bring the Output tab forward"
+        );
+    }
+
     #[test]
     fn a_missing_argument_and_no_selection_is_an_error() {
         let host = MockHost::install();
+        common::reveal_trace::take();
         let err = run(&host.invocation(), None).unwrap_err();
         assert!(
             matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
             "{err:?}"
+        );
+        // The refusal is already a notification box; raising a tab behind it
+        // would be a second, empty surface.
+        assert!(
+            common::reveal_trace::take().is_empty(),
+            "a refusal must not reveal the Output tab"
         );
     }
 

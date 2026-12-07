@@ -24,11 +24,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // `log.panel.empty` (lane A); the panel shows both in the muted status ink.
     // This build cannot read a run console (a platform limit), so the wording
     // names the two channels that really exist: the agent's enhanced capture
-    // (permission-gated) and manual pasting (permission-free).
+    // (permission-gated) and manual pasting (permission-free). The button it
+    // tells the reader to click is the toolbar's `view.logs.button.capture_start`
+    // ("Start capture" / 「开始捕捉」) — the earlier bare "Capture" named no
+    // control at all, the same defect as the stale menu path above.
     (
         "view.logs.empty.hint",
-        "Click Capture and start your application: enhanced capture connects automatically while the permission is granted. Without it, paste console logs into the \"Log to SQL\" tab — that restores SQL without any permission. For real parameters and exact timings, enable Enhanced Capture in Settings.",
-        "点「捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
+        "Click Start capture and start your application: enhanced capture connects automatically while the permission is granted. Without it, paste console logs into the \"Log to SQL\" tab — that restores SQL without any permission. For real parameters and exact timings, enable Enhanced Capture in Settings.",
+        "点「开始捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
     ),
     ("view.logs.paused", "Live refresh paused", "实时刷新已暂停"),
     ("view.logs.category.normal", "Normal", "普通"),
@@ -1642,10 +1645,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // `.java` loaded as one used to be "parsed" into SQL (lane history-sql-
     // source). The sentence names what to point it at instead, so the refusal
     // is actionable rather than a bare "no".
+    //
+    // It names the menu item by its manifest title (`plugin.toml` `Open Capture
+    // Log`, `locales/zh-CN.json` 「打开捕获日志」), not by a menu path: the old
+    // wording said 「捕捉 › 打开日志」 — a top-level menu that never existed and
+    // an item name that is not the one in the tree, so the reader could not
+    // follow it. `the_source_file_refusal_names_the_menu_item_it_points_at`
+    // reads both titles out of the manifest and the locale file, so a rename
+    // there fails here instead of shipping a sentence that points nowhere.
     (
         "cmd.open_log.source_file",
-        "This is a source file, not an exported console log. SQL Logs reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point Capture › Open Log at the run console's output file instead.",
-        "这是一个源码文件，不是导出的控制台日志。「SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请把「捕捉 › 打开日志」指向应用运行时导出的日志文件。",
+        "This is a source file, not an exported console log. SQL Logs reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point Open Capture Log at the run console's output file instead.",
+        "这是一个源码文件，不是导出的控制台日志。「SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请对应用运行时导出的日志文件执行「打开捕获日志」。",
     ),
     // `check-sql` / `perf-advice` on a source file: both used to analyse the
     // Java text and report success (`class: UNKNOWN`, `score: 0 (low)`), which
@@ -3319,6 +3330,96 @@ mod tests {
             assert!(!en.is_empty(), "empty English text for {key}");
             assert!(!zh.is_empty(), "empty Chinese text for {key}");
         }
+    }
+
+    /// The manifest's `title` for command `id`, exactly as the host shows it in
+    /// the menus. Read from `plugin.toml`, not copied into the test: a rename
+    /// there has to break the sentence that names it, not the test.
+    fn manifest_title(id: &str) -> String {
+        let manifest = include_str!("../plugin.toml");
+        let entry = format!("id = \"{id}\"");
+        let start = manifest
+            .find(&entry)
+            .unwrap_or_else(|| panic!("plugin.toml declares no command `{id}`"));
+        let rest = &manifest[start + entry.len()..];
+        let title = rest
+            .split_once("title = \"")
+            .unwrap_or_else(|| panic!("plugin.toml declares no title for `{id}`"))
+            .1;
+        title[..title.find('"').expect("the title is quoted")].to_string()
+    }
+
+    /// The language pack's translation of menu title `title`, exactly as the
+    /// host renders it. Read from `locales/zh-CN.json` for the same reason.
+    fn localized_title(title: &str) -> String {
+        let pack = include_str!("../locales/zh-CN.json");
+        let entry = format!("\"{title}\": \"");
+        let start = pack
+            .find(&entry)
+            .unwrap_or_else(|| panic!("locales/zh-CN.json has no translation for `{title}`"));
+        let rest = &pack[start + entry.len()..];
+        rest[..rest.find('"').expect("the translation is quoted")].to_string()
+    }
+
+    /// A refusal that tells the reader which menu item to use must name that
+    /// item the way the menu spells it.
+    ///
+    /// It used to say 「捕捉 › 打开日志」 / `Capture › Open Log`: 「捕捉」 is a
+    /// top-level menu this plugin never had, and the item itself is 「打开捕获日志」
+    /// (`Open Capture Log`). Read literally, the instruction led nowhere.
+    #[test]
+    fn the_source_file_refusal_names_the_menu_item_it_points_at() {
+        // Literals, not `crate::commands::capture_open_log::{ID, KEY_SOURCE_FILE}`:
+        // `tests/l11_commands.rs` and `tests/l16_arg_entry.rs` compile this file
+        // through `#[path]` into a binary that has no `commands` module, so the
+        // test must not reach across the crate. The constants are the same
+        // strings; if either is renamed, `manifest_title` fails loudly below.
+        let id = "capture-open-log";
+        let key = "cmd.open_log.source_file";
+        let en_title = manifest_title(id);
+        let zh_title = localized_title(&en_title);
+        let en = t_in("en", key);
+        let zh = t_in("zh-CN", key);
+        assert!(
+            en.contains(&en_title),
+            "the English refusal must name the menu item `{en_title}`: {en}"
+        );
+        assert!(
+            zh.contains(&zh_title),
+            "the Chinese refusal must name the menu item 「{zh_title}」: {zh}"
+        );
+        // The stale path, spelled out so a well-meaning edit cannot bring it
+        // back: neither language may point at a menu that does not exist.
+        for stale in ["Capture ›", "捕捉 ›"] {
+            assert!(
+                !en.contains(stale),
+                "stale menu path `{stale}` is back: {en}"
+            );
+            assert!(
+                !zh.contains(stale),
+                "stale menu path `{stale}` is back: {zh}"
+            );
+        }
+    }
+
+    /// The panel's empty-state hint tells the reader to click a button; the
+    /// button has to be one the toolbar actually has (`Start capture` /
+    /// 「开始捕获」), not a name nobody can find.
+    #[test]
+    fn the_empty_state_hint_names_a_button_the_toolbar_has() {
+        let button = "view.logs.button.capture_start";
+        let en_button = t_in("en", button);
+        let zh_button = t_in("zh-CN", button);
+        let en = t_in("en", "view.logs.empty.hint");
+        let zh = t_in("zh-CN", "view.logs.empty.hint");
+        assert!(
+            en.contains(&en_button),
+            "the hint must name the toolbar button `{en_button}`: {en}"
+        );
+        assert!(
+            zh.contains(&zh_button),
+            "the hint must name the toolbar button 「{zh_button}」: {zh}"
+        );
     }
 
     #[test]
