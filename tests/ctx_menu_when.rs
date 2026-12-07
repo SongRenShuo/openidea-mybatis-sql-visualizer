@@ -366,8 +366,11 @@ const EXTENSIONS: &[&str] = &[
 const EXPECTED: &[(&str, &[&str])] = &[
     ("generate-crud", &[".java", ".json"]),
     ("render-xml", &[".xml"]),
-    ("check-sql", &[".sql", ".xml"]),
-    ("perf-advice", &[".sql", ".xml"]),
+    // `.xml` is gone from both on purpose: the commands refuse text that starts
+    // with `<` (`cmd.mapper_xml.not_sql`), which is every mapper XML, so the menu
+    // entry could only ever land on an error (2026-12-07 acceptance）。
+    ("check-sql", &[".sql"]),
+    ("perf-advice", &[".sql"]),
     ("render-log", &[".log", ".txt", ".out"]),
     ("capture-open-log", &[".log", ".txt", ".out"]),
     (

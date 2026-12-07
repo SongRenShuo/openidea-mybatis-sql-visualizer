@@ -40,7 +40,7 @@ pub const KEY_SOURCE_FILE: &str = "render_log.source_file";
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match render(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            common::emit_showing(&text)?;
             Ok(None)
         }
         // A source file is refused in the user's language, the way

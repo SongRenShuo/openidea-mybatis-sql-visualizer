@@ -409,13 +409,18 @@ when = "resourceExtname == .xml"
 menu = "projectView.context"
 command = "check-sql"
 submenu = "SQL Visualizer"
-when = "resourceExtname == .sql || resourceExtname == .xml"
+# `.xml` used to be here, but the command refuses any text that starts with `<`
+# (`cmd.mapper_xml.not_sql`): a mapper XML is exactly that, so the entry could
+# only ever produce an error. Render the XML first, or paste its SQL.
+when = "resourceExtname == .sql"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "perf-advice"
 submenu = "SQL Visualizer"
-when = "resourceExtname == .sql || resourceExtname == .xml"
+# Same story as `check-sql` above: the command rejects `<…>` text, so `.xml`
+# could only produce the "this is XML, render it first" refusal.
+when = "resourceExtname == .sql"
 
 [[contributes.menus]]
 menu = "projectView.context"

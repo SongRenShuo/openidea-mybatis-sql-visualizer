@@ -34,7 +34,10 @@ pub const KEY_NO_STATEMENTS: &str = "render_xml.no_statements";
 pub fn run_with_arg(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match render(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            // `emit` alone writes the Output channel without bringing it up, so a
+            // right-click looked like it did nothing whenever Output was closed
+            // (2026-12-07 acceptance). Same call the CRUD/db commands already use.
+            common::emit_showing(&text)?;
             Ok(None)
         }
         Err(err) => common::fail(err),

@@ -35,7 +35,7 @@ pub const KEY_NO_SQL: &str = "check_sql.no_sql";
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match check(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            common::emit_showing(&text)?;
             Ok(None)
         }
         // A file that is not SQL text says so in the user's language; the path
