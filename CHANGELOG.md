@@ -16,6 +16,12 @@
 
 ### 修复
 
+- 「导出可见行集」的四个导出格式点不到：弹层一开就被同一次点击关上（点了之后 `#exportMenu` 立即 `hidden`）——
+  `click` 处理器调完 `openExportMenu()` 没 `stopPropagation()`，同一次点击继续冒泡到 document 的「关闭所有浮层」。现在弹层留得住。
+- 工程树右键 mapper XML 上的「检查 SQL」「性能建议」是死项：这两个命令对以 `<` 开头的文本一律拒
+  （`cmd.mapper_xml.not_sql`），而 mapper XML 必然以 `<` 开头，那两项在 XML 上只会报错；菜单 `when` 现在只留 `.sql`。
+- 工程树右键的「还原 mapper XML」「检查 SQL」「性能建议」「还原 SQL 日志」点完不置前：成功路径只写 Output，
+  Output 页签没开着时右键看起来毫无反应；现在与「生成 CRUD」「Describe Table」同口径（`emit_showing`）。
 - Wrapper 预览的提示把话说错：实体其实有 `@TableName` 和部分 `@TableField`，旧文案却说成「没有 `@TableName` / `@TableField`」；
   现在说清是「部分字段没有 `@TableField`，列名按默认命名」。
 - 上一条提示现在会列出**哪些**字段走了默认命名（前 6 个 + 「and N more」；只有表名是推导的时候改说表名），不再只说「部分列」。

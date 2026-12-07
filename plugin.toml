@@ -10,7 +10,10 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.7 — 修增强捕获连不上钉在 17890 的 agent：宿主按 [[contributes.javaAgents]] 的 args=port=17890 把 agent 钉在 17890，capture.port 改成 17891 后插件只扫 17891–17900，两边永远错开；现在窗口扫完会兜底再试 17890
+change-notes = """2026.12.7 — 修「导出可见行集」的格式弹层一开就被同一次点击关掉：click 里 openExportMenu() 后没 stopPropagation，同一次点击继续冒泡到 document 的「关闭所有浮层」，四个导出格式点不到；现在弹层留得住
+2026.12.7 — 工程树右键 mapper XML 上的「检查 SQL / 性能建议」是死项：这两个命令对以 < 开头的文本一律拒（cmd.mapper_xml.not_sql），而 mapper XML 必然如此；这两项的菜单 when 去掉 .xml，只留 .sql
+2026.12.7 — 修工程树右键「还原 mapper XML / 检查 SQL / 性能建议 / 还原 SQL 日志」点完不置前：成功路径 emit → emit_showing，与「生成 CRUD」「Describe Table」同口径（Output 没开着时不再看起来毫无反应）
+2026.12.7 — 修增强捕获连不上钉在 17890 的 agent：宿主按 [[contributes.javaAgents]] 的 args=port=17890 把 agent 钉在 17890，capture.port 改成 17891 后插件只扫 17891–17900，两边永远错开；现在窗口扫完会兜底再试 17890
 2026.12.7 — 修增强捕获把别家的 WebSocket 当成自己的 agent：WS 升级成功后 250 ms 内收不到 HELLO 就断开、继续扫下一个端口，并报 capture.not_our_agent（端口上有服务在应答，但没回捕获握手），与「没有服务在监听」是两句不同的话
 2026.12.7 — 修端口回退时状态栏把话说成占用：capture.port 高于清单钉的端口时旧文案说「{first} 被占用」，可那儿什么都没有；现在说「agent 在端口 {port} 上（{first} 上没有服务）」，Output 侧同步改用 capture.start.deferred.backward
 2026.12.7 — 「生成 CRUD」支持 Java 实体类（对齐原版）：读 @TableName / @TableId / @TableField / @TableLogic / @Version 与父类链上的字段，逻辑删除列与乐观锁列按注解指名的列出语句，不按 deleted / version 这类命名约定去猜
