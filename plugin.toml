@@ -10,7 +10,8 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.7 — 重命名同步「跨 mapper」的全限定嵌套引用：OrderMapper.xml 里 <association select="com.acme.mapper.UserMapper.findById"> 这种指向别的 mapper 的全限定引用，之前只在本命名空间的 XML 里找，改 UserMapper.findById 时它不会跟着改（OrderMapper 的 resultMap 每行都在解析一个不存在的语句）；现在会扫其它命名空间的 mapper（最多 256 个文件，排序后截断以保证确定性），只认全限定且前缀逐字节等于本命名空间的引用、只换尾段，别的命名空间里的裸名一律不动，读不到的文件跳过而不让整条 rename 失败
+change-notes = """2026.12.7 — 跨 mapper 扫描超过上限时拒绝整条重命名：以前按排序把其它命名空间的 mapper 截断到 256 个，第 257 个之后的文件不扫，带全限定引用的文件若恰好排在后面，重命名会报成功却漏改那条引用（运行期才 BindingException: Invalid bound statement）；现在其它命名空间的 mapper 文件总数超过 256 就直接取消本次重命名并说明原因，一条编辑都不产出，256 及以下照常工作
+2026.12.7 — 重命名同步「跨 mapper」的全限定嵌套引用：OrderMapper.xml 里 <association select="com.acme.mapper.UserMapper.findById"> 这种指向别的 mapper 的全限定引用，之前只在本命名空间的 XML 里找，改 UserMapper.findById 时它不会跟着改（OrderMapper 的 resultMap 每行都在解析一个不存在的语句）；现在会扫其它命名空间的 mapper（最多 256 个文件，排序后截断以保证确定性），只认全限定且前缀逐字节等于本命名空间的引用、只换尾段，别的命名空间里的裸名一律不动，读不到的文件跳过而不让整条 rename 失败
 2026.12.7 — 重命名 mapper 方法现在会同步 <resultMap> 里 <association>/<collection> 的 select="旧名"：此前只改 Java 声明与 <select id>，引用留在旧名而命令还报成功；裸名与本命名空间全限定都跟着改（只换尾段），异命名空间与 refid 不碰，另修同一 XML 因 / 与 \\ 两种分隔符路径被 plan 两次、编辑被拆到两个条目导致宿主只应用一条
 2026.12.7 — 修「导出可见行集」的格式弹层一开就被同一次点击关掉：click 里 openExportMenu() 后没 stopPropagation，同一次点击继续冒泡到 document 的「关闭所有浮层」，四个导出格式点不到；现在弹层留得住
 2026.12.7 — 工程树右键 mapper XML 上的「检查 SQL / 性能建议」是死项：这两个命令对以 < 开头的文本一律拒（cmd.mapper_xml.not_sql），而 mapper XML 必然如此；这两项的菜单 when 去掉 .xml，只留 .sql

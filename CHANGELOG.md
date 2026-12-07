@@ -16,6 +16,10 @@
 
 ### 修复
 
+- 跨 mapper 扫描超过上限时**拒绝整条重命名**：以前按排序把「其它命名空间的 mapper」截断到 256 个，
+  第 257 个之后的文件不扫——带全限定引用的文件若恰好排在后面，重命名会报成功却漏改那条引用
+  （运行期才 `BindingException: Invalid bound statement`）。现在其它命名空间的 mapper 文件总数
+  超过 256 就直接取消本次重命名并说明原因，一条编辑都不产出；256 及以下照常工作。
 - 重命名同步**跨 mapper** 的全限定嵌套引用：`OrderMapper.xml` 里
   `<association select="com.acme.mapper.UserMapper.findById">` 这种指向别的 mapper 的全限定引用，之前只在本命名空间的 XML 里找，
   改 `UserMapper.findById` 时它不会跟着改，于是 `OrderMapper` 的 `resultMap` 每行都在解析一个不存在的语句
