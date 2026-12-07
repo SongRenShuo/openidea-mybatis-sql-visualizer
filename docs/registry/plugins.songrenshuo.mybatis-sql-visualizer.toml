@@ -72,7 +72,14 @@ sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
 # 全限定且前缀逐字节等于本命名空间的引用、只换尾段，别的命名空间里的裸名一律不动，
 # 读不到的文件跳过而不让整条 rename 失败。tag 指向 `0421af4`，sha256 取这一轮 CI 的
 # 资产值（eb05c6ce…），GitHub / Gitee 两端下载实算一致。
+#
+# 2026-12-07 第六次（同版本号，tag 已撤重打）：带进 `53d17f2`（合入 `306d8e4`）的「跨 mapper
+# 扫描超上限时拒绝整条重命名」——上一版按排序把其它命名空间的 mapper 截断到 256 个，第 257
+# 个之后的文件不扫，带全限定引用的文件若恰好排在后面，重命名会报成功却漏改那条引用（运行期
+# 才 BindingException: Invalid bound statement）。现在其它命名空间的 mapper 文件总数超过
+# 256 就直接取消本次重命名并说明原因，一条编辑都不产出；256 及以下照常工作。tag 指向
+# `f753c1a`，sha256 取这一轮 CI 的资产值，GitHub / Gitee 两端下载实算一致。
 [[versions]]
 version = "2026.12.7"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
-sha256 = "eb05c6cebb127d29c10566a3a68115267d7efd6bb9b367ca355197ea2ed5425b"
+sha256 = "f529895f3390ab4fe1b7d364fbdec7aada11a1cb0728505ade18076ade2bd000"
