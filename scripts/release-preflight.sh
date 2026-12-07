@@ -19,12 +19,21 @@
 
 set -u
 
+# `--pre-tag`：打 tag 之前跑。索引里的 version/engine/digest 此刻**必然**还是上一版
+# （digest 只能等 CI 出包后才有），所以这组检查降级为 WARN，其余仍硬失败。
+# 发完包、回填索引之后，再不带参数跑一次，那时索引差异才必须为 0。
+PRE_TAG=0
+[ "${1:-}" = "--pre-tag" ] && PRE_TAG=1
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1
 
 fail=0
 ok()   { printf 'PASS  %s\n' "$1"; }
 bad()  { printf 'FAIL  %s\n' "$1"; fail=1; }
+warn() { printf 'WARN  %s\n' "$1"; }
+# 索引检查：打 tag 前只告警，回填后必须硬过。
+index_bad() { if [ "$PRE_TAG" -eq 1 ]; then warn "$1（--pre-tag：待发版后回填）"; else bad "$1"; fi; }
 
 # ---------- 读取版本与清单 ----------
 toml_version() {
@@ -130,9 +139,9 @@ PY
 
   case "$INDEX_REPORT" in
     ok*)      ok "market/index.json：${INDEX_REPORT#ok	}" ;;
-    bad*)     bad "market/index.json：${INDEX_REPORT#bad	}" ;;
-    missing*) bad "market/index.json：${INDEX_REPORT#missing	}" ;;
-    *)        bad "market/index.json：${INDEX_REPORT#error	}" ;;
+    bad*)     index_bad "market/index.json：${INDEX_REPORT#bad	}" ;;
+    missing*) index_bad "market/index.json：${INDEX_REPORT#missing	}" ;;
+    *)        index_bad "market/index.json：${INDEX_REPORT#error	}" ;;
   esac
 fi
 

@@ -22,7 +22,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CLI_TAG: v0.1.58-nightly.20261205
+  CLI_TAG: v0.1.58
 
 jobs:
   static:
@@ -104,15 +104,16 @@ jobs:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
 
-      # Exactly this release: the CLI pins the SDK tag (v0.1.58-nightly.20261205
-      # → plugin API 1.21) that `new` and `build` write into Cargo.toml, and that
-      # is the floor `plugin.toml` declares as `engines.openidea = "^1.21"`. A
-      # CLI built from `main` targets a newer API line, and no released IDE loads
+      # Exactly this release: the CLI pins the SDK tag (v0.1.58 → plugin API
+      # 1.21) that `new` and `build` write into Cargo.toml, and that is the
+      # floor `plugin.toml` declares as `engines.openidea = "^1.21"`. A CLI
+      # built from `main` targets a newer API line, and no released IDE loads
       # such a component.
       #
-      # Known blocker (P29 L0, 2026-12-06): nightly releases do not attach the
-      # `openidea-plugin-*` CLI asset, so this URL 404s until `v0.1.58` ships.
-      # The pin is still the right one — a 0.1.57 CLI refuses a ^1.21 manifest
+      # 2026-12-07: `v0.1.58` formal release is out and attaches
+      # `openidea-plugin-linux-x86_64.gz`, so the download below now succeeds
+      # (the P29 L0 blocker — nightly tags attach no CLI asset — is gone).
+      # The pin stays release-exact — a 0.1.57 CLI refuses a ^1.21 manifest
       # with "engines.openidea ... does not match this IDE's plugin API 1.20.0".
       # Nightly tags attach no `openidea-plugin-*` CLI asset (only formal
       # releases do; P29, 2026-12-06). Try the release download, then build the
