@@ -596,12 +596,48 @@ enum Projection {
 
 /// The wrapper route: read the entity class, then let the renderer decide.
 fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input {
+    let (class, projection) = wrapper_projection(ctx, text, source.as_deref());
+    Input::Wrapper {
+        text: text.to_string(),
+        source,
+        class,
+        projection,
+    }
+}
+
+/// Renders a wrapper fragment for a caller that is not the `preview-sql`
+/// command: the preview panel's own input box, where the reader pasted a chain
+/// instead of naming a file.
+///
+/// The analysis is the command's own — entity class from the text, projection
+/// from the project index, then [`workbench::wrapper_model`] — so the panel and
+/// the editor's gutter cannot disagree about the same chain. There is no source
+/// file to hint with (`None`), so a project that holds two `User` classes
+/// resolves by index order, exactly as `preview-sql` does for an inline chain.
+///
+/// Returns the model and, when a projection was read, the context the panel
+/// keeps so a condition checkbox can re-render without re-reading the entity.
+pub(crate) fn wrapper_model_from(
+    ctx: &Invocation,
+    text: &str,
+) -> (workbench::WorkbenchModel, Option<workbench::WrapperContext>) {
+    let dialect = dialect_name();
+    let (class, projection) = wrapper_projection(ctx, text, None);
+    let (model, _label, context) =
+        wrapper_model(text, None, class.as_deref(), &projection, &dialect);
+    (model, context)
+}
+
+/// The entity class a chain names and the field→column projection behind it.
+fn wrapper_projection(
+    ctx: &Invocation,
+    text: &str,
+    source: Option<&str>,
+) -> (Option<String>, Projection) {
     let class = sources::wrapper_entity_class(text);
     // The file the chain was written in decides which `User` is meant; without
     // a readable file the lookup keeps the index order it always had.
-    let hint = source
-        .as_deref()
-        .and_then(|path| ClassHint::read(ctx, path));
+    let hint = source.and_then(|path| ClassHint::read(ctx, path));
     let projection = match class.as_deref() {
         Some(class) => match read_class_chain(ctx, class, hint.as_ref()) {
             Projection::Read {
@@ -642,12 +678,7 @@ fn wrapper_input(ctx: &Invocation, text: &str, source: Option<String>) -> Input 
         // No class in the source: the renderer reports that itself.
         None => Projection::Unknown,
     };
-    Input::Wrapper {
-        text: text.to_string(),
-        source,
-        class,
-        projection,
-    }
+    (class, projection)
 }
 
 /// The field/column projection of `class`, with every ancestor the project

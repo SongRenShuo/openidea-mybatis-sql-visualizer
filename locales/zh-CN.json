@@ -101,6 +101,7 @@
   "view.workbench.status.formatted": "已格式化。",
   "view.workbench.status.format_unchanged": "格式化未改变文本。",
   "view.workbench.status.format_xml_skipped": "mapper XML 片段不做 SQL 格式化。",
+  "view.workbench.status.format_wrapper_skipped": "Java Wrapper 代码不做 SQL 格式化。",
   "view.workbench.status.format_unknown_dialect": "方言未知，未格式化。",
   "view.workbench.status.loaded": "已从 {0} 加载。",
   "view.workbench.status.load_no_project": "没有打开的项目，无法从工程加载文件。{0}",
