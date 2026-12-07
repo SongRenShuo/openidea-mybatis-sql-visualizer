@@ -10,7 +10,8 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.7 — 修「导出可见行集」的格式弹层一开就被同一次点击关掉：click 里 openExportMenu() 后没 stopPropagation，同一次点击继续冒泡到 document 的「关闭所有浮层」，四个导出格式点不到；现在弹层留得住
+change-notes = """2026.12.7 — 重命名 mapper 方法现在会同步 <resultMap> 里 <association>/<collection> 的 select="旧名"：此前只改 Java 声明与 <select id>，引用留在旧名而命令还报成功；裸名与本命名空间全限定都跟着改（只换尾段），异命名空间与 refid 不碰，另修同一 XML 因 / 与 \\ 两种分隔符路径被 plan 两次、编辑被拆到两个条目导致宿主只应用一条
+2026.12.7 — 修「导出可见行集」的格式弹层一开就被同一次点击关掉：click 里 openExportMenu() 后没 stopPropagation，同一次点击继续冒泡到 document 的「关闭所有浮层」，四个导出格式点不到；现在弹层留得住
 2026.12.7 — 工程树右键 mapper XML 上的「检查 SQL / 性能建议」是死项：这两个命令对以 < 开头的文本一律拒（cmd.mapper_xml.not_sql），而 mapper XML 必然如此；这两项的菜单 when 去掉 .xml，只留 .sql
 2026.12.7 — 修工程树右键「还原 mapper XML / 检查 SQL / 性能建议 / 还原 SQL 日志」点完不置前：成功路径 emit → emit_showing，与「生成 CRUD」「Describe Table」同口径（Output 没开着时不再看起来毫无反应）
 2026.12.7 — 修增强捕获连不上钉在 17890 的 agent：宿主按 [[contributes.javaAgents]] 的 args=port=17890 把 agent 钉在 17890，capture.port 改成 17891 后插件只扫 17891–17900，两边永远错开；现在窗口扫完会兜底再试 17890

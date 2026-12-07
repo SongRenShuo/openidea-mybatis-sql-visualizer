@@ -16,6 +16,14 @@
 
 ### 修复
 
+- 重命名 mapper 方法时，`<resultMap>` 里 `<association>` / `<collection>` 的 `select="旧名"` 不跟着改，命令还报成功。
+  根因一：`plan_method` / `plan_statement` 只收集语句 id 的**声明**、不收集**引用**，`XmlFacts` 里没有属性表，
+  `select=` 从没被读出过；新增 `nested_select_refs` + `add_nested_select_edits`：裸名命中、
+  本命名空间全限定只换尾段保留前缀、异命名空间（`com.other.OtherMapper.findById`）不动、
+  单引号与双引号同一条分支，`refid`（指向 `<sql>` 片段，不是语句）不碰。
+  根因二（真机复验才暴露）：宿主索引喂 `/` 路径、`locate` 回填 `\` 路径，`namespace_files` 的字符串去重挡不住，
+  同一 XML 进 plan 两次，两条编辑被拆到两个条目，宿主按路径落盘只应用了一条；
+  现在先把 `\` 归一成 `/` 再去重，一个文件只有一个键。
 - 「导出可见行集」的四个导出格式点不到：弹层一开就被同一次点击关上（点了之后 `#exportMenu` 立即 `hidden`）——
   `click` 处理器调完 `openExportMenu()` 没 `stopPropagation()`，同一次点击继续冒泡到 document 的「关闭所有浮层」。现在弹层留得住。
 - 工程树右键 mapper XML 上的「检查 SQL」「性能建议」是死项：这两个命令对以 `<` 开头的文本一律拒
