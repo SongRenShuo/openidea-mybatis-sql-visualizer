@@ -11,6 +11,7 @@ use std::time::Instant;
 use openidea_plugin::{Error, Invocation};
 
 use crate::commands::common::{self, CliError};
+use crate::core::log::source_file;
 use crate::core::log::{EntryClass, parse};
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -27,6 +28,9 @@ pub const PAGE_SIZE_SETTING: &str = "logs.pageSize";
 
 pub const KEY_NO_ENTRIES: &str = "render_log.no_entries";
 pub const KEY_PAGE_LIMITED: &str = "render_log.page_limited";
+/// The refusal of a source file (its sentence lives in the key's translation,
+/// hence [`common::fail_translated`]).
+pub const KEY_SOURCE_FILE: &str = "render_log.source_file";
 
 /// Dispatch entry.
 ///
@@ -39,6 +43,11 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
             common::emit(&text)?;
             Ok(None)
         }
+        // A source file is refused in the user's language, the way
+        // `capture-open-log` does it: the box carries the sentence, the path and
+        // what was detected stay in Output. No permission is involved, so this
+        // is not `fail_localized`'s permission-shaped box.
+        Err(err) if err.key == KEY_SOURCE_FILE => common::fail_translated(err),
         Err(err) => common::fail(err),
     }
 }
@@ -50,6 +59,14 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
+    // A source file is not a log. Without this the parser read `UserServiceImpl
+    // .java` as a log and the command answered `entries: 0` — a report that
+    // looks like a successful read of a log with no SQL in it. The judgement is
+    // the shared one (`source_file`), and it reads the *content* too, so a
+    // source file saved as `console.log` is refused as well.
+    if let Some(reason) = source_file::source_tell(path, &text) {
+        return Err(CliError::new(KEY_SOURCE_FILE, reason));
+    }
     let started = Instant::now();
     let options = crate::settings::log_parse_options();
     let analysis = parse(&text, &options);
@@ -289,5 +306,77 @@ mod tests {
         let text = text(&host);
         assert!(text.contains("entries: 50000"));
         assert_eq!(text.matches("\n#").count(), crate::settings::page_size());
+    }
+
+    // -----------------------------------------------------------------------
+    // A source file is not a log
+    // -----------------------------------------------------------------------
+    //
+    // This command had no such gate at all: a right-clicked `UserServiceImpl
+    // .java` came back as `entries: 0, unparsed: 38`, which is shaped exactly
+    // like a successful read of a log with no SQL in it.
+
+    #[test]
+    fn a_java_source_file_is_refused_by_its_name() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.add_file(
+            "/project/UserServiceImpl.java",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        let out = text(&host);
+        assert!(out.contains(KEY_SOURCE_FILE), "{out}");
+        assert!(
+            out.contains("UserServiceImpl.java: source file extension"),
+            "Output names the path and the tell: {out}"
+        );
+        // The silent success is gone.
+        assert!(!out.contains("entries: 0"), "{out}");
+        assert!(!out.contains(KEY_NO_ENTRIES), "{out}");
+        let boxed = host.notifications().pop().expect("a notification");
+        assert_eq!(boxed.title, "命令执行失败", "{boxed:?}");
+        assert!(
+            boxed
+                .body
+                .contains("这是一个源码文件，不是导出的控制台日志"),
+            "{boxed:?}"
+        );
+    }
+
+    /// The content half: the same Java saved as `console.log` cannot be told by
+    /// its name, and is still refused.
+    #[test]
+    fn source_text_behind_a_log_name_is_refused() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/console.log",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/console.log")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        assert!(text(&host).contains("console.log: source signature"));
+        assert!(!text(&host).contains("entries:"));
+    }
+
+    /// The gate must not turn into a whitelist: a real log and a saved `.sql`
+    /// keep working, suffix-less logs included.
+    #[test]
+    fn a_real_log_is_still_rendered() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/catalina.out",
+            "2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?\n\
+             2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)\n",
+        );
+        run(&host.invocation(), Some("/project/catalina.out")).unwrap();
+        assert!(text(&host).contains("entries: 1"), "{}", text(&host));
     }
 }

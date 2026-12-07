@@ -16,6 +16,7 @@ pub mod capture_start;
 pub mod capture_status;
 pub mod capture_stop;
 pub mod check_sql;
+pub mod class_lookup;
 pub mod common;
 pub mod console_sql;
 pub mod db_menu;

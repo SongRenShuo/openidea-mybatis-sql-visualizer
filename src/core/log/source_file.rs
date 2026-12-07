@@ -137,6 +137,42 @@ pub fn has_source_extension(path: &str) -> bool {
     extension_of(path).is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext.as_str()))
 }
 
+/// Why `text` read from `path` is a source file rather than the data a command
+/// accepts, or `None` when it may be read as one.
+///
+/// Two independent answers, cheapest first: the name (`UserServiceImpl.java`)
+/// and the text (a source file copied to `console.log`, which no suffix can
+/// tell apart from a log). The reason is what the Output tab prints, so it
+/// names the tell that fired instead of restating the refusal.
+///
+/// This is the gate every command that accepts a *file* runs before it believes
+/// the contents: `capture-open-log` and `render-log` read logs, and
+/// `open-workbench` fills the SQL input box — none of them should take source
+/// text. The refusal sentence itself belongs to the calling command (its key),
+/// because what the user should do instead differs per command.
+pub fn source_tell(path: &str, text: &str) -> Option<String> {
+    if has_source_extension(path) {
+        return Some(format!("{path}: source file extension"));
+    }
+    source_signature_tell(path, text)
+}
+
+/// [`source_tell`] without the name half: only the text is judged.
+///
+/// For the commands that legitimately accept *some* source extensions —
+/// `check-sql` / `perf-advice` declare `.xml` (a mapper) as an input — where a
+/// suffix test would refuse a file the menu was told to offer. The signature
+/// still catches the case that matters: Java text handed over as SQL, whatever
+/// the file is called.
+pub fn source_signature_tell(path: &str, text: &str) -> Option<String> {
+    if looks_like_source_text(text) {
+        return Some(format!(
+            "{path}: source signature (`package`/`import` lines plus a type declaration)"
+        ));
+    }
+    None
+}
+
 /// A type declaration at the start of a line: modifiers, then
 /// `class`/`interface`/`enum`/`record`/`@interface` and a name.
 fn declares_a_type(line: &str) -> bool {

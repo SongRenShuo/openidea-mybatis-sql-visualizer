@@ -357,45 +357,70 @@ vmOptions = ["-Dmpsv.capture.transport=ws"]
 # The host does not always fill `arg` for these entries — a file selected with
 # the left button and then right-clicked arrived with an empty `arg` and the
 # selection in `Invocation.selected_paths`, so every command here answered
-# `cmd.arg.missing` on a click that named a file. The seven entries that need a
-# value therefore read `arg` first and the selection second
-# (`common::arg_or_selected`); `open-workbench` is the eighth and keeps its
-# empty-argument form, which is how the workbench opens with an empty input box.
+# `cmd.arg.missing` on a click that named a file. Every entry that needs a value
+# therefore reads `arg` first and the selection second
+# (`common::arg_or_selected`).
+#
+# Each entry is gated by file type. Without a `when` the submenu showed all
+# eight on `pom.xml`, on a directory and on `UserServiceImpl.java` alike, and
+# four of them answered a click on Java source with a *silently successful*
+# report (`check-sql` printed `class: UNKNOWN`, `perf-advice` `score: 0 (low)`,
+# `render-log` `entries: 0`, and `open-workbench` put the whole source file into
+# the preview box marked `exact`) — worse than an error, because it reads as
+# "checked, nothing wrong". The commands themselves also refuse such input now
+# (a content judgement, so a `.sql` that really holds Java is refused too);
+# this list keeps the entries off the files they were never meant for.
+#
+# `resourceExtname` carries its leading dot (`.java`, not `java`) and is empty
+# for a directory, so a directory shows none of these. The literal is a bare
+# token: the client's tokenizer accepts `.` inside an identifier
+# (`src/platform/context.ts:58`) and an unquoted value that is not `true`/
+# `false`/a number is compared as the string it spells (`:121-123`). Quoting
+# would work too; bare is what the host's own `when` examples use.
+#
+# `rollback-plan` is deliberately absent: its argument is a JSON description
+# (`{"sql", "table", "columns", "pk", "dialect"}`), which no file type in the
+# project tree naturally is. It stays a command (palette, MCP `sqlv_rollback_plan`)
+# and lives where the reference puts it — a button in the preview window.
 [[contributes.menus]]
 menu = "projectView.context"
 command = "capture-open-log"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .log || resourceExtname == .txt || resourceExtname == .out"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "render-xml"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .xml"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "check-sql"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .sql || resourceExtname == .xml"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "perf-advice"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .sql || resourceExtname == .xml"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "generate-crud"
 submenu = "SQL Visualizer"
-
-[[contributes.menus]]
-menu = "projectView.context"
-command = "rollback-plan"
-submenu = "SQL Visualizer"
+when = "resourceExtname == .java || resourceExtname == .json"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "render-log"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .log || resourceExtname == .txt || resourceExtname == .out"
 
+# The one entry with no `when`: the workbench should open from anywhere. What
+# it must not do is pour a non-SQL file into the SQL input box — the command
+# leaves the box empty for a source file and says so in Output.
 [[contributes.menus]]
 menu = "projectView.context"
 command = "open-workbench"

@@ -18,7 +18,13 @@
    （`database.table.context`）与只读表结构（`database.describe-table`）开放给插件，本版据此提供
    **「Describe Table」**：右键表节点即可在 Output 面板看到列 / 索引 / 外键 / 注释的只读文本表。
    仍然做不到的是**在表节点上直接生成 CRUD 源码**：那需要写工程文件（`project.write`）并把结果落进
-   源码树，本版没有接；请在实体类上执行「生成 CRUD」，或把表结构贴进 `generate-crud`。
+   源码树，本版没有接。替代做法是**在实体类上执行「生成 CRUD」**：右键那个 `.java` →
+   「SQL Visualizer › Generate CRUD」（`.java` 上该子菜单只剩这一项，会被摊平成一项直接出现），
+   命令读实体自己的 `@TableName` / `@TableId` / `@TableField` / `@TableLogic` / `@Version`，
+   并把父类链上的字段一并合并；逻辑删除与乐观锁列按注解**指名的列**出语句，不按 `deleted`/`version`
+   这类命名约定去猜。普通 Java 类会被明确拒绝（提示「这不是 MyBatis-Plus 实体类」），不会生成猜表名的 SQL。
+   没有实体类时，把表结构按 JSON 贴进 `generate-crud`（`{"table","columns","pk","dialect"}`）。
+   已知差异：`@TableId(type = IdType.AUTO)` 的自增信息本版没读，所以 `INSERT` 的列清单会包含自增主键列。
    另两处仍受平台限制：结构只能读**已连接**的数据源（插件不替你连接），且每个元数据集合最多 4096 项
    （到达上限时输出会标注「可能还有更多」）。
 7. **F95 平台方言注册（DM 等 5 个方言）**：平台没有方言注册扩展点，新增方言无法让 IDE 自带的 SQL 功能认识；这些方言仅在插件自己的校验里生效（插件自带解析器）。

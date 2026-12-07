@@ -38,6 +38,9 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
             common::emit(&text)?;
             Ok(None)
         }
+        // A file that is not SQL text says so in the user's language; the path
+        // and the tell that fired stay in Output.
+        Err(err) if common::is_not_sql_text(&err) => common::fail_translated(err),
         Err(err) => common::fail(err),
     }
 }
@@ -47,6 +50,14 @@ fn check(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let (sql, source) = common::sql_arg(ctx, Some(&arg))?;
     if sql.trim().is_empty() {
         return Err(CliError::new(KEY_NO_SQL, "the SQL text is empty"));
+    }
+    // A file must actually hold SQL. Without this a Java file handed over by the
+    // context menu was "checked" and reported `class: UNKNOWN` / `findings: 0`
+    // — a clean-looking report over source code.
+    if let Some(path) = &source
+        && let Some((key, reason)) = common::not_sql_text(path, &sql)
+    {
+        return Err(CliError::new(key, reason));
     }
     let dialect = common::configured_dialect();
     let report = analyze_text(&sql, &dialect);
@@ -292,5 +303,101 @@ mod tests {
         let err = run(&host.invocation(), Some("@/project/empty.sql")).unwrap_err();
         assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_NO_SQL)));
         assert!(text(&host).contains(KEY_NO_SQL));
+    }
+
+    // -----------------------------------------------------------------------
+    // A file must actually hold SQL
+    // -----------------------------------------------------------------------
+    //
+    // The project-tree entry used to hand this command whatever was
+    // right-clicked, and the Java text was "analysed" into a clean-looking
+    // report: `class: UNKNOWN`, `findings: 0`. That reads as "checked, nothing
+    // wrong", so nobody looked twice.
+
+    #[test]
+    fn a_java_source_file_is_refused_instead_of_reported_as_unknown() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.add_file(
+            "/project/UserServiceImpl.java",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_SOURCE_NOT_SQL)),
+            "{err:?}"
+        );
+        let out = text(&host);
+        assert!(out.contains(common::KEY_SOURCE_NOT_SQL), "{out}");
+        assert!(
+            out.contains("UserServiceImpl.java: source signature"),
+            "Output names the file and the tell: {out}"
+        );
+        // The silent success is gone: no report line at all.
+        assert!(!out.contains("class: UNKNOWN"), "{out}");
+        assert!(!out.contains("findings: 0"), "{out}");
+        let notices = host.notifications();
+        let boxed = notices.last().expect("a notification");
+        assert_eq!(boxed.title, "命令执行失败", "{boxed:?}");
+        assert!(
+            boxed.body.contains("这是一个源码文件，不是 SQL 文本"),
+            "{boxed:?}"
+        );
+    }
+
+    /// The gate is on the **content**: a file named `x.sql` that really holds
+    /// Java is refused too, so the extension alone is never the argument.
+    #[test]
+    fn java_text_behind_a_sql_name_is_refused() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/statements.sql",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/statements.sql")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_SOURCE_NOT_SQL)),
+            "{err:?}"
+        );
+        assert!(text(&host).contains("statements.sql: source signature"));
+        assert!(!text(&host).contains("class: UNKNOWN"));
+    }
+
+    /// A mapper XML is not "unknown SQL" — the SQL is in it, it just has to be
+    /// rendered first. The menu offers this command on `.xml`, so the refusal
+    /// has to say that rather than print `class: UNKNOWN`.
+    #[test]
+    fn a_mapper_xml_is_refused_with_the_rendering_hint() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.add_file(
+            "/project/UserMapper.xml",
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <!DOCTYPE mapper PUBLIC \"-//mybatis.org//DTD Mapper 3.0//EN\" \"http://mybatis.org/dtd/mybatis-3-mapper.dtd\">\n\
+             <mapper namespace=\"com.example.UserMapper\">\n\
+               <select id=\"selectById\">SELECT id FROM user WHERE id = #{id}</select>\n\
+             </mapper>\n",
+        );
+        let err = run(&host.invocation(), Some("/project/UserMapper.xml")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MAPPER_XML_NOT_SQL)),
+            "{err:?}"
+        );
+        let out = text(&host);
+        assert!(out.contains("UserMapper.xml: XML document"), "{out}");
+        assert!(!out.contains("class: UNKNOWN"), "{out}");
+        let boxed = host.notifications().pop().expect("a notification");
+        assert!(boxed.body.contains("这是一个 mapper XML"), "{boxed:?}");
+    }
+
+    /// The gate must not refuse what it is for.
+    #[test]
+    fn a_real_sql_file_is_still_checked() {
+        let host = MockHost::install();
+        host.add_file("/project/check.sql", "SELECT id FROM user WHERE id = 1");
+        run(&host.invocation(), Some("/project/check.sql")).unwrap();
+        let out = text(&host);
+        assert!(out.contains("class: QUERY"), "{out}");
+        assert!(out.contains("source: /project/check.sql"), "{out}");
     }
 }

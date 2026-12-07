@@ -20,6 +20,7 @@ use serde::de::DeserializeOwned;
 
 use crate::core::r#gen::{ColumnSpec, GenError, TableSpec};
 use crate::core::log::EntryClass;
+use crate::core::log::source_file;
 use crate::core::perf::{Finding, FindingSummary, Severity};
 use crate::i18n::{reason_body, t};
 
@@ -39,6 +40,12 @@ pub const KEY_FILE_UNREADABLE: &str = "cmd.file.unreadable";
 pub const KEY_NO_PROJECT: &str = "cmd.project.missing";
 pub const KEY_JSON_INVALID: &str = "cmd.json.invalid";
 pub const KEY_OUTPUT_TRUNCATED: &str = "cmd.output.truncated";
+/// A source file handed to a command that reads SQL text (`check-sql`,
+/// `perf-advice`).
+pub const KEY_SOURCE_NOT_SQL: &str = "cmd.source_file.not_sql";
+/// A mapper XML handed to a command that reads SQL *text*. The XML is SQL, but
+/// not in the form those commands parse: it has to be rendered first.
+pub const KEY_MAPPER_XML_NOT_SQL: &str = "cmd.mapper_xml.not_sql";
 
 /// The marker on the one host-log line a degraded view push writes.
 ///
@@ -574,6 +581,46 @@ pub fn json_arg<T: DeserializeOwned>(ctx: &Invocation, arg: Option<&str>) -> Res
         arg.to_string()
     };
     serde_json::from_str(&text).map_err(|e| CliError::new(KEY_JSON_INVALID, e.to_string()))
+}
+
+/// Why `text` read from `path` is not SQL text, or `None` when it may be
+/// analysed by `check-sql` / `perf-advice`.
+///
+/// Both commands used to accept **any** file and report success on it: Java
+/// source came back as `class: UNKNOWN` / `score: 0 (low)` with `findings: 0`,
+/// which reads as "checked, nothing wrong" — worse than an error, because
+/// nobody looks twice at a clean report. The judgement is on the **content**, so
+/// a `.sql` that really holds Java is refused too.
+///
+/// Two tells, both narrow on purpose:
+///
+/// - the source signature ([`source_file::source_signature_tell`]) — the
+///   shared, deliberately conservative one (`package`/`import` lines plus a type
+///   declaration). The extension half is **not** used here: `.xml` is an input
+///   these commands declare (a mapper), and a suffix test would refuse a file
+///   the menu was told to offer.
+/// - an XML document (the text starts with `<`). SQL never does, so this cannot
+///   refuse a statement, and it is the honest answer for a mapper: the SQL is in
+///   there, but it has to be rendered before it can be checked.
+///
+/// Anything else is analysed as before. In particular plain prose typed into the
+/// palette still gets the historical `recognized: false` report — that is the
+/// caller's own text, not a file we claimed to read.
+pub fn not_sql_text(path: &str, text: &str) -> Option<(&'static str, String)> {
+    if let Some(reason) = source_file::source_signature_tell(path, text) {
+        return Some((KEY_SOURCE_NOT_SQL, reason));
+    }
+    if text.trim_start().starts_with('<') {
+        return Some((KEY_MAPPER_XML_NOT_SQL, format!("{path}: XML document")));
+    }
+    None
+}
+
+/// True when `err` is [`not_sql_text`]'s refusal, i.e. a refusal whose advice
+/// already lives in the key's translation and whose box should carry that
+/// sentence alone ([`fail_translated`]) rather than a raw detail.
+pub fn is_not_sql_text(err: &CliError) -> bool {
+    err.key == KEY_SOURCE_NOT_SQL || err.key == KEY_MAPPER_XML_NOT_SQL
 }
 
 /// The configured dialect name (`dialect.default`), or an empty string when unset.
