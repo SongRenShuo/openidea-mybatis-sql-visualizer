@@ -1,13 +1,15 @@
 {
-  "_status": "ready: 2026.12.5 已由 release.yml 构建并双端发布；download/digest 已回填，待真机验收后提 PR。",
+  "_status": "ready: 2026.12.6 已由 release.yml 构建并双端发布；download/digest 为实包值。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
-  "version": "2026.12.5",
+  "version": "2026.12.6",
   "description": "Renders MyBatis mapper XML, annotation SQL, iBatis 2.x, MyBatis-Plus wrappers and SQL logs into executable SQL, and checks a statement before it reaches a database. Every result carries exact/partial/unresolved confidence; unresolved never produces SQL.",
-  "authors": ["songrenshuo"],
+  "authors": [
+    "songrenshuo"
+  ],
   "publisher": "songrenshuo",
-  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.5/songrenshuo.mybatis-sql-visualizer-2026.12.5.oiplugin",
-  "digest": "62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39",
+  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.6",
+  "digest": "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281",
   "capabilities": [
     "project.read",
     "events",
@@ -20,8 +22,12 @@
     "database.schema",
     "java.agent"
   ],
-  "engine": "^1.20",
-  "categories": ["frameworks", "tools", "linters"],
+  "engine": "^1.21",
+  "categories": [
+    "frameworks",
+    "tools",
+    "linters"
+  ],
   "icon": null,
   "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
   "notes": "Requires re-approving capabilities if the plugin was linked before this version: the manifest now declares events as required."
