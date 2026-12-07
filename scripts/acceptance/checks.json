@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.6",
+  "version": "2026.12.7",
   "note": "17 项来自 docs/验收文档/20261203-1030-2026.12.3-正式版-真机验收记录.md。mode=auto 的项由 run_checks.py 跑；其余交人工。B 组自动项前提：目标文件已是重启后的「启动首屏文档」（见 gutter.py firstscreen）。",
   "mcp": {
     "project": ""
@@ -18,7 +18,7 @@
         "设置 › 插件 › 从文件安装，选 CI 出的 .oiplugin",
         "设置 › 插件，找到 MyBatis SQL Visualizer"
       ],
-      "expect": "显示 2026.12.6；id = songrenshuo.mybatis-sql-visualizer；无「预发布」标记",
+      "expect": "显示 2026.12.7；id = songrenshuo.mybatis-sql-visualizer；无「预发布」标记",
       "evidence": ".local/acceptance/<ts>/A1-plugin-page.png"
     },
     {
@@ -31,10 +31,10 @@
       "depends_on": ["A1"],
       "steps": [
         "先装 2026.12.3-beta.1（或上一个正式版），改一个设置值、生成一条历史、授权一次",
-        "从文件装入 2026.12.6",
+        "从文件装入 2026.12.7",
         "核对版本、设置值、历史快照、权限授权"
       ],
-      "expect": "版本变为 2026.12.6；设置/历史/授权都保留。从未装过 beta 记 n/a",
+      "expect": "版本变为 2026.12.7；设置/历史/授权都保留。从未装过 beta 记 n/a",
       "evidence": ".local/acceptance/<ts>/A2-before.png + A2-after.png"
     },
     {
@@ -46,7 +46,7 @@
       "release_only": true,
       "depends_on": ["A1"],
       "steps": ["完全重启 IDE", "再打开设置 › 插件页"],
-      "expect": "仍为 2026.12.6；无重复条目；无「加载失败」",
+      "expect": "仍为 2026.12.7；无重复条目；无「加载失败」",
       "evidence": ".local/acceptance/<ts>/A3-after-restart.png"
     },
     {
