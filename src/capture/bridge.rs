@@ -61,6 +61,10 @@ pub const KEY_CONNECTED: &str = "capture.start.connected";
 /// The agent was found further along the port window (lane capture-port-range):
 /// the port the manifest pins was taken, so the connection is on a neighbour.
 pub const KEY_DEFERRED: &str = "capture.start.deferred";
+
+/// The same "the port moved" line for the **other** direction: the scan started
+/// above the manifest's port and fell back down to it (nothing was taken).
+pub const KEY_DEFERRED_BACKWARD: &str = "capture.start.deferred.backward";
 /// The whole port window was walked and none of it is this plugin's agent.
 pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
 /// Something accepted the WebSocket upgrade on a candidate port but never said

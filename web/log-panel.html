@@ -2463,7 +2463,15 @@
           var movedFrom = Number(s.capture_port_first);
           var movedTo = Number(s.capture_port);
           if (movedFrom > 0 && movedTo > 0 && movedTo !== movedFrom) {
-            right += ' · ' + (L.statusCaptureShifted || 'Port moved to {port} ({first} was taken)')
+            // Two directions, two sentences: the scan can land above the setting
+            // (that port was taken) or below it (the window was empty and the
+            // agent sat on its own pinned port). Saying "was taken" in the second
+            // case names a busy port that is not busy.
+            var fellBack = movedTo < movedFrom;
+            var moved = fellBack
+              ? (L.statusCaptureFellBack || 'Agent is on {port} (nothing answered on {first})')
+              : (L.statusCaptureShifted || 'Port moved to {port} ({first} was taken)');
+            right += ' · ' + moved
               .replace('{port}', String(movedTo))
               .replace('{first}', String(movedFrom));
           }

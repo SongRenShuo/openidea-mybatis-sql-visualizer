@@ -765,6 +765,16 @@ fn connected_text(port: u16) -> String {
 
 /// The localized "the agent was found further along the window" sentence.
 fn deferred_text(first: u16, port: u16) -> String {
+    // Two directions, two sentences. `port < first` is the fallback: the window
+    // above the setting was walked with nothing answering, and the scan went on
+    // to the port the agent manifest pins — nothing was "taken" there, so the
+    // forward sentence would be a lie (2026-12-07: the bar read
+    // "已顺延到端口 17890（17891 被占用）" with 17891 empty).
+    if port < first {
+        return t(bridge::KEY_DEFERRED_BACKWARD)
+            .replace("{first}", &first.to_string())
+            .replace("{port}", &port.to_string());
+    }
     t(bridge::KEY_DEFERRED)
         .replace("{first}", &first.to_string())
         .replace("{last}", &bridge::port_window_end(first).to_string())
@@ -1684,5 +1694,22 @@ mod tests {
         host.set_setting(AUTO_SETTING, "true");
         assert!(bootstrap(), "the switch is on and a project is open");
         assert!(desired_running(), "an automatic start is an intent too");
+    }
+
+    /// The sentence has to follow the direction the scan moved. `port > first`
+    /// means the window's first port was busy; `port < first` means the window
+    /// was empty and the fallback met the agent — claiming "was taken" there
+    /// names a busy port that is not busy (2026-12-07 field report).
+    #[test]
+    fn the_deferral_sentence_matches_which_way_the_scan_moved() {
+        let _host = MockHost::install();
+        let forward = deferred_text(17891, 17893);
+        assert!(forward.contains("17893"), "{forward}");
+        assert!(forward.contains("taken by something else"), "{forward}");
+
+        let back = deferred_text(17891, 17890);
+        assert!(back.contains("17890") && back.contains("17891"), "{back}");
+        assert!(back.contains("fell back to"), "{back}");
+        assert!(!back.contains("taken by something else"), "{back}");
     }
 }

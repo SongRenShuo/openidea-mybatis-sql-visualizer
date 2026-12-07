@@ -143,6 +143,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Port moved to {port} ({first} was taken)",
         "已顺延到端口 {port}（{first} 被占用）",
     ),
+    // The other direction: `capture.port` sits **above** the port the manifest
+    // pins, so the scan walks its own window first and only then falls back down
+    // to the agent's port. Saying "{first} was taken" here would be a lie — the
+    // window was empty, not busy (2026-12-07 field report: the bar read
+    // "已顺延到端口 17890（17891 被占用）" while nothing was on 17891).
+    (
+        "view.logs.status.capture_fell_back",
+        "Agent is on {port} (nothing answered on {first})",
+        "agent 在端口 {port} 上（{first} 上没有服务）",
+    ),
     (
         "view.logs.status.capture_exhausted",
         "Ports {first}–{last} are all taken",
@@ -1417,6 +1427,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.start.deferred",
         "Port {first} is taken by something else, so capture moved to {port} (the agent takes the first free port in {first}–{last})",
         "端口 {first} 被别的进程占用，已顺延到 {port}（agent 会在 {first}–{last} 里取第一个空闲端口）",
+    ),
+    // The same move in the other direction: the scan started above the port the
+    // manifest pins and fell back down to it. Nothing was taken; the window was
+    // simply empty.
+    (
+        "capture.start.deferred.backward",
+        "Nothing answered on {first}, so capture fell back to {port} (the port the agent manifest pins)",
+        "端口 {first} 上没有服务，已回退到 {port}（agent 清单里钉的端口）",
     ),
     (
         "capture.start.range_busy",

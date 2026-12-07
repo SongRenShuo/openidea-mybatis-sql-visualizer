@@ -678,6 +678,7 @@ fn labels_base() -> Value {
         // Lane capture-port-range: the two window states — a session on a
         // neighbour of the pinned port, and the whole window walked.
         "statusCaptureShifted": t("view.logs.status.capture_shifted"),
+        "statusCaptureFellBack": t("view.logs.status.capture_fell_back"),
         "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
         "statusCaptureWindowIdle": t("view.logs.status.capture_window_idle"),
         // P16: the gear's answer while the host builds the settings window
