@@ -44,6 +44,10 @@ jobs:
       # while the host rejects the whole package once it knows the key.
       - run: bash scripts/check-manifest-api.test.sh
       - run: bash scripts/check-manifest-api.sh
+      # Lesson ids are cited from code comments and experience notes; a
+      # duplicate or a gap makes those citations lie. Cheap to run, so it sits
+      # with the other guards.
+      - run: python3 scripts/check-lessons-ids.py
       # The two version numbers (plugin.toml, Cargo.toml) must agree and stay on
       # the YYYY.M.D date scheme. Nothing else checks this: the host only reads
       # plugin.toml, so `openidea-plugin check` stays green with a stale version
