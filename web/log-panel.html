@@ -3552,7 +3552,15 @@
         var row = ctxRow;
         if (act === 'copy-sql') { post({ op: 'copy-line', line: ctxLine }); }
         else if (act === 'copy-time') { post({ op: 'copy-time', line: ctxLine }); }
-        else if (act === 'export') { openExportMenu(); return; }
+        else if (act === 'export') {
+          // The format popup opens under this very click; the document-level
+          // "close every layer" handler would shut it again on the same bubble,
+          // so the menu died before a format could be picked (2026-12-07
+          // acceptance: `#exportMenu.hidden` was true right after the click).
+          event.stopPropagation();
+          openExportMenu();
+          return;
+        }
         else if (act === 'jump-java') { post({ op: 'jump-java', line: ctxLine }); }
         else if (act === 'jump-xml') { post({ op: 'jump-xml', line: ctxLine }); }
         else if (act === 'focus-method' && row) { setFocus('method', row.focus_key); }
