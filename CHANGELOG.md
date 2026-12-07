@@ -33,6 +33,15 @@
 - `.log` 拒收文案指向真实菜单名「打开捕获日志」，空态提示指向真实按钮名「开始捕捉」。
 - 工程树右键的「SQL Visualizer」子菜单对**任何**文件都显示 8 项（`pom.xml`、目录、Java 源码上一样多）：
   现在按文件类型显示——Java 类 2 项、mapper XML 4 项、SQL 文件 3 项、日志文件 3 项；`pom.xml` 与目录只剩「打开工作台」。
+- 增强捕获连不上钉在 17890 的 agent：宿主按 `plugin.toml` 里 `[[contributes.javaAgents]]` 的 `args="port=17890"`
+  把 agent 钉在 17890，而 `capture.port` 是用户可以挪的设置；把它改成 17891 后插件只扫 17891–17900，
+  两边永远错开，面板一直说「没有服务在监听」。现在窗口扫完会兜底再试一次 `DEFAULT_PORT`（17890）。
+- 增强捕获把别家的 WebSocket 当成自己的 agent：端口上有服务完成 WS 升级，不代表它就是本插件的 agent；
+  现在升级成功后 250 ms 内收不到 `HELLO` 就断开、继续扫下一个端口，并报 `capture.not_our_agent`
+  （「端口上有服务在应答，但没回捕获握手」）——与「没有服务在监听」是两句不同的话。
+- 端口回退时状态栏把话说成占用：`capture.port` 高于清单钉的端口时，扫完窗口回退下去，
+  旧文案说「{first} 被占用」，可那个端口上什么都没有；现在说「agent 在端口 {port} 上（{first} 上没有服务）」，
+  Output 侧同步改用 `capture.start.deferred.backward`。
 
 ### 优化
 
