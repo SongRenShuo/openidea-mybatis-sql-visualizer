@@ -932,3 +932,196 @@ fn providers_rename_fixture_indexes_the_expected_statements() {
     assert_eq!(stats.xml_statements, 2, "findById and touch");
     assert_eq!(stats.java_methods, 2, "findById and touch");
 }
+
+// --- the cross-mapper scan cap: refuse a truncated scan, never a partial edit -
+//
+// openidea-plugins#537, third review. The cross-mapper pass reads at most
+// `MAX_CROSS_NAMESPACE_FILES` (256) other-namespace mappers. The maintainer's
+// reproduction pads the project with 256 irrelevant other mappers and puts the
+// one that carries the fully qualified reference **last** in sort order, so the
+// cap cuts exactly that file. The old code truncated the list, renamed anyway,
+// and left the reference on the old id — `BindingException: Invalid bound
+// statement` at runtime. Now a truncated scan refuses the whole rename before
+// any edit is produced.
+
+/// The referencing mapper's path. `ZOrder…` sorts after every `A*` path, so it
+/// is the last file and therefore the one a truncating cap cuts off.
+const Z_ORDER_PATH: &str = "/project/src/main/resources/mapper/ZOrderMapper.xml";
+
+/// One irrelevant other-namespace mapper: it never names `UserMapper.findById`.
+fn irrelevant_mapper(n: usize) -> String {
+    format!(
+        "<mapper namespace=\"com.acme.mapper.A{n:03}\"><select id=\"x{n}\">select 1</select></mapper>"
+    )
+}
+
+/// One other-namespace mapper that runs `UserMapper.findById` by its fully
+/// qualified name through an `<association select=…>`.
+fn referencing_mapper(namespace: &str) -> String {
+    format!(
+        "<mapper namespace=\"{namespace}\"><resultMap id=\"R\"><association property=\"u\" column=\"user_id\" select=\"com.acme.mapper.UserMapper.findById\"/></resultMap><select id=\"findOrders\" resultMap=\"R\">select 2</select></mapper>"
+    )
+}
+
+/// Installs and indexes the fixture plus each `(path, text)` other mapper, the
+/// way the host's document feed leaves them.
+fn install_many_others(others: &[(String, String)]) -> MockHost {
+    let host = MockHost::install();
+    host.add_file(XML_PATH, XML);
+    host.add_file(JAVA_PATH, JAVA);
+    clear_indexes();
+    index_source(XML_PATH, XML);
+    index_source(JAVA_PATH, JAVA);
+    for (path, text) in others {
+        host.add_file(path, text);
+        index_source(path, text);
+    }
+    host
+}
+
+/// `count` irrelevant other-namespace mappers at `A000Mapper.xml` … plus the one
+/// referencing mapper at `ZOrderMapper.xml` (last in sort order).
+fn many_others(count: usize) -> Vec<(String, String)> {
+    let mut others: Vec<(String, String)> = (0..count)
+        .map(|n| {
+            (
+                format!("/project/src/main/resources/mapper/A{n:03}Mapper.xml"),
+                irrelevant_mapper(n),
+            )
+        })
+        .collect();
+    others.push((
+        Z_ORDER_PATH.to_owned(),
+        referencing_mapper("com.acme.mapper.ZOrder"),
+    ));
+    others
+}
+
+/// The maintainer's reproduction: 257 other-namespace mappers (256 irrelevant +
+/// the referencing one, sorted last) exceed the 256 cap. Both entry points must
+/// refuse, and no edit may reach the host.
+#[test]
+fn providers_rename_refuses_when_the_cross_mapper_scan_hits_the_cap() {
+    let _guard = serial();
+    // 256 irrelevant A-files + 1 referencing ZOrder = 257 other mappers; the
+    // referencing file sorts last, so it is the one the cap would have cut.
+    let _host = install_many_others(&many_others(256));
+
+    let document = java_doc();
+    let mut plugin = Main;
+    // The editing path has no error channel (`Option`): a rename that `rename`
+    // would refuse is not offered at all.
+    assert!(
+        plugin
+            .prepare_rename(&document, at(&document, "findById(Long"))
+            .is_none(),
+        "prepare_rename must not offer a rename whose cross-mapper scan is truncated"
+    );
+    // `rename` refuses with the real count and the cap, and produces zero edits.
+    match plugin.rename(&document, at(&document, "findById(Long"), "loadById") {
+        Ok(edits) => panic!("a truncated scan must produce zero edits, got {edits:?}"),
+        Err(err) => {
+            let message = format!("{err}");
+            assert!(
+                message.contains("257"),
+                "the reason carries the real count: {message}"
+            );
+            assert!(
+                message.contains("256"),
+                "the reason carries the cap: {message}"
+            );
+            assert!(
+                matches!(err, openidea_plugin::Error::Invalid(_)),
+                "a refusal is an Error::Invalid: {err:?}"
+            );
+        }
+    }
+}
+
+/// The boundary: exactly 256 other-namespace mappers (the referencing one still
+/// last) is at the cap, not over it — the scan is complete and the reference
+/// follows the rename.
+#[test]
+fn providers_rename_scans_up_to_the_cap_and_still_applies() {
+    let _guard = serial();
+    // 255 irrelevant A-files + 1 referencing ZOrder = exactly 256.
+    let _host = install_many_others(&many_others(255));
+
+    let document = java_doc();
+    let mut plugin = Main;
+    // A scan that fits under the cap is still offered…
+    assert!(
+        plugin
+            .prepare_rename(&document, at(&document, "findById(Long"))
+            .is_some(),
+        "a scan at the cap is not truncated, so the rename is offered"
+    );
+    // …and applies.
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("exactly at the cap the rename applies");
+
+    // The referencing mapper (last in sort order, within the cap) was read and
+    // its fully qualified reference follows.
+    let new_order = apply(
+        &referencing_mapper("com.acme.mapper.ZOrder"),
+        edits_for(&edits, Z_ORDER_PATH),
+    );
+    assert!(
+        new_order.contains(r#"select="com.acme.mapper.UserMapper.loadById""#),
+        "the last-in-order referencing mapper is scanned at the cap:\n{new_order}"
+    );
+    assert_eq!(
+        new_order.matches("findById").count(),
+        0,
+        "no reference to the old id is left:\n{new_order}"
+    );
+
+    // The declaring side moved too.
+    let new_user = apply(XML, edits_for(&edits, XML_PATH));
+    assert!(
+        new_user.contains(r#"<select id="loadById" resultMap="BaseMap">"#),
+        "{new_user}"
+    );
+}
+
+/// Our own namespace's XML files are the caller's business, not the
+/// cross-namespace pass's. A pile of them (300, well over the cap) must not count
+/// against the limit, so the one other-namespace reference still applies.
+#[test]
+fn providers_rename_does_not_count_own_namespace_files_against_the_cap() {
+    let _guard = serial();
+    let host = MockHost::install();
+    host.add_file(XML_PATH, XML);
+    host.add_file(JAVA_PATH, JAVA);
+    clear_indexes();
+    index_source(XML_PATH, XML);
+    index_source(JAVA_PATH, JAVA);
+    // 300 sibling XMLs of *our own* namespace: if they counted, the scan would
+    // already be over the 256 cap and the rename would be refused.
+    for n in 0..300 {
+        let path = format!("/project/src/main/resources/mapper/UserExtra{n:03}.xml");
+        let text = format!(
+            "<mapper namespace=\"com.acme.mapper.UserMapper\"><select id=\"x{n}\">select 1</select></mapper>"
+        );
+        host.add_file(&path, &text);
+        index_source(&path, &text);
+    }
+    // The only other-namespace file, and it references ours.
+    host.add_file(Z_ORDER_PATH, &referencing_mapper("com.acme.mapper.ZOrder"));
+    index_source(Z_ORDER_PATH, &referencing_mapper("com.acme.mapper.ZOrder"));
+
+    let document = java_doc();
+    let mut plugin = Main;
+    let edits = plugin
+        .rename(&document, at(&document, "findById(Long"), "loadById")
+        .expect("own-namespace files do not count against the cross-namespace cap");
+    let new_order = apply(
+        &referencing_mapper("com.acme.mapper.ZOrder"),
+        edits_for(&edits, Z_ORDER_PATH),
+    );
+    assert!(
+        new_order.contains(r#"select="com.acme.mapper.UserMapper.loadById""#),
+        "the one other-namespace reference follows:\n{new_order}"
+    );
+}

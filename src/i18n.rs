@@ -3304,6 +3304,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "No mapper interface was found for this namespace, so renaming the id alone would break its callers:",
         "这个命名空间找不到 Mapper 接口，只改 id 会让调用方失效：",
     ),
+    // openidea-plugins#537, third review: the cross-mapper pass reads at most
+    // `MAX_CROSS_NAMESPACE_FILES` other-namespace mappers. If there are more, a
+    // fully qualified reference in the file just past the cap would keep the old
+    // id and only fail at runtime, so the whole rename is refused. The numbered
+    // detail (real count + cap) is appended by `providers::rename`.
+    (
+        "rename.scan_truncated",
+        "Refusing the rename: the other namespaces hold more mapper files than this pass may scan, so a fully qualified reference could be left on the old name.",
+        "拒绝重命名：其它命名空间的 mapper 文件数超过本次扫描上限，可能把全限定引用留在旧名上。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

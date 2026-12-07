@@ -70,12 +70,16 @@
 //! ## Budget
 //!
 //! `prepare_rename` runs on the editing path (50 ms soft / 500 ms hard) and only
-//! parses the document in hand. `rename` runs on the command budget and may read
-//! the counterpart files, exactly like `mapper_goto` does. The cross-mapper pass
-//! is the one unbounded-looking read in this provider, so it is bounded by a
-//! file count ([`MAX_CROSS_NAMESPACE_FILES`]) rather than by a clock — the same
-//! rename has to touch the same files on every run — and a file that cannot be
-//! read is skipped instead of failing the rename.
+//! parses the document in hand; to keep from offering a rename that `rename`
+//! would refuse, it also counts the cross-namespace files from the in-process
+//! index (a listing — no file reads). `rename` runs on the command budget and
+//! may read the counterpart files, exactly like `mapper_goto` does. The
+//! cross-mapper pass is the one unbounded-looking read in this provider, so it
+//! is bounded by a file count ([`MAX_CROSS_NAMESPACE_FILES`]) rather than by a
+//! clock — the same rename has to touch the same files on every run. A file that
+//! cannot be read is skipped, but when the **count** of other-namespace files
+//! exceeds the cap the whole rename is refused: a reference sitting in the file
+//! just past the cap would otherwise keep the old id and only fail at runtime.
 
 use openidea_plugin::providers::{Document, PrepareRename, RenameProvider};
 use openidea_plugin::{Error, Position, Project, Range, TextEdit, host};
@@ -323,15 +327,30 @@ fn add_nested_select_edits(
 /// and the 1000 case reads the same 256 files as the 300 case (plan doc §4).
 const MAX_CROSS_NAMESPACE_FILES: usize = 256;
 
+/// The other namespaces' mapper files a rename must scan, plus how many there
+/// really were before the cap was applied.
+///
+/// [`files`](Self::files) is what the pass reads; [`total`](Self::total) is the
+/// full count. A caller that finds `total > files.len()` knows the cap cut a
+/// reference off the end and refuses the rename rather than ship an edit set
+/// that silently misses it (openidea-plugins#537, third review).
+struct CrossScan {
+    /// The files to read, sorted, de-duplicated and capped.
+    files: Vec<String>,
+    /// How many other-namespace files there were before the cap.
+    total: usize,
+}
+
 /// The mapper XML files of every namespace **except** `namespace`, normalised to
-/// `/` and de-duplicated, capped at [`MAX_CROSS_NAMESPACE_FILES`].
+/// `/` and de-duplicated, capped at [`MAX_CROSS_NAMESPACE_FILES`], together with
+/// the pre-cap total so the caller can refuse a truncated scan.
 ///
 /// Normalisation happens **before** de-duplication for the reason `namespace_files`
 /// records: the host's feed spells paths with `/` while `locate` hands back `\`,
 /// so the same document can be indexed under two spellings and a string-level
 /// dedup keeps both. A cross-namespace reference would then be edited twice —
 /// the second time against a range the first edit already moved.
-fn cross_namespace_files(namespace: &str) -> Vec<String> {
+fn cross_namespace_files(namespace: &str) -> CrossScan {
     let index = xml_statements();
     let mut files: Vec<String> = index
         .all_files()
@@ -347,8 +366,51 @@ fn cross_namespace_files(namespace: &str) -> Vec<String> {
     // place.
     let own = namespace_files(namespace);
     files.retain(|path| !own.contains(path));
+    // Count before truncating: the caller has to know a reference was cut off.
+    let total = files.len();
     files.truncate(MAX_CROSS_NAMESPACE_FILES);
-    files
+    CrossScan { files, total }
+}
+
+/// Refuses the rename when the cross-namespace scan would be truncated.
+///
+/// A full scan past the cap was not performed, so a fully qualified reference in
+/// the file just past [`MAX_CROSS_NAMESPACE_FILES`] would keep the old id and
+/// only blow up at runtime (`BindingException: Invalid bound statement`). Rather
+/// than apply a half-set of edits, the whole rename stops here — before any edit
+/// is planned. The message carries the real count and the cap so the reader can
+/// tell "the scan was cut" from "there was nothing to change".
+fn refuse_if_scan_truncated(scan: &CrossScan) -> Result<(), Error> {
+    if scan.total <= MAX_CROSS_NAMESPACE_FILES {
+        return Ok(());
+    }
+    let detail = if crate::i18n::is_chinese() {
+        format!(
+            "其它命名空间有 {} 个 mapper，超过上限 {}；本次重命名已取消。",
+            scan.total, MAX_CROSS_NAMESPACE_FILES
+        )
+    } else {
+        format!(
+            "{} mapper files in other namespaces; cap {}; the rename was cancelled.",
+            scan.total, MAX_CROSS_NAMESPACE_FILES
+        )
+    };
+    Err(refuse_with("rename.scan_truncated", &detail))
+}
+
+/// Whether the rename this [`Hit`] starts would be refused for a truncated
+/// cross-namespace scan. Only the method and statement paths run that scan; a
+/// result-map rename never leaves its namespace, so it is never truncated.
+fn scan_would_truncate(hit: &Hit) -> bool {
+    let namespace = match &hit.target {
+        Target::Method { facts, .. } => facts.fqn.as_deref().map(str::to_owned),
+        Target::Statement { facts, .. } => facts.namespace.as_ref().map(|ns| ns.name.clone()),
+        Target::ResultMap { .. } => return false,
+    };
+    let Some(namespace) = namespace else {
+        return false;
+    };
+    cross_namespace_files(&namespace).total > MAX_CROSS_NAMESPACE_FILES
 }
 
 /// True when `reference` names the statement `old` of `namespace` **fully
@@ -382,11 +444,12 @@ fn add_cross_namespace_edits(
     doc: &Document,
     root: &str,
     namespace: &str,
+    files: &[String],
     old: &str,
     new_name: &str,
 ) {
-    for path in cross_namespace_files(namespace) {
-        let Ok(text) = read(root, &path, doc) else {
+    for path in files {
+        let Ok(text) = read(root, path, doc) else {
             continue;
         };
         for reference in nested_select_refs(&text) {
@@ -394,7 +457,7 @@ fn add_cross_namespace_edits(
                 continue;
             }
             plan.add(
-                &path,
+                path,
                 TextEdit {
                     range: reference.range,
                     text: rewrite_ref(&reference, old, new_name),
@@ -428,6 +491,13 @@ fn plan_method(
         .fqn
         .clone()
         .ok_or_else(|| refuse("rename.not_a_target"))?;
+
+    // Refuse up front if the cross-mapper pass would be truncated: a fully
+    // qualified reference in the file just past the cap would keep the old id
+    // and only fail at runtime. The check runs before any edit is added, so a
+    // truncated scan leaves the plan empty (openidea-plugins#537, third review).
+    let scan = cross_namespace_files(&namespace);
+    refuse_if_scan_truncated(&scan)?;
 
     let mut plan = Plan::default();
     plan.add(
@@ -483,8 +553,17 @@ fn plan_method(
     // statement by its fully qualified name, and that file is not one of
     // `paths`. It has to be scanned before the plan is returned, or the rename
     // reports success with a reference in a third file still pointing at an id
-    // that no longer exists (openidea-plugins#537, second review).
-    add_cross_namespace_edits(&mut plan, doc, root, &namespace, &old, new_name);
+    // that no longer exists (openidea-plugins#537, second review). `scan` was
+    // taken up front, so a truncated set was already refused.
+    add_cross_namespace_edits(
+        &mut plan,
+        doc,
+        root,
+        &namespace,
+        &scan.files,
+        &old,
+        new_name,
+    );
     Ok(plan)
 }
 
@@ -523,6 +602,11 @@ fn plan_statement(
         return Err(refuse_with("rename.ambiguous", &old));
     }
 
+    // Same up-front refusal as `plan_method`: a truncated cross-mapper scan
+    // means a reference would keep the old id, so no edit is produced at all.
+    let scan = cross_namespace_files(&namespace);
+    refuse_if_scan_truncated(&scan)?;
+
     let java_path = interface_path(project, &namespace, &doc.path)?
         .ok_or_else(|| refuse_with("rename.no_interface", &namespace))?;
     let java_text = read(root, &java_path, doc)?;
@@ -555,8 +639,17 @@ fn plan_statement(
     // this document never holds. Sibling files of *this* namespace stay out of
     // scope, exactly as before: this path edits the document in hand plus the
     // interface, and reading the rest of the namespace would add a new refusal
-    // surface (an unreadable sibling) to a rename that works today.
-    add_cross_namespace_edits(&mut plan, doc, root, &namespace, &old, new_name);
+    // surface (an unreadable sibling) to a rename that works today. `scan` was
+    // taken up front, so a truncated set was already refused.
+    add_cross_namespace_edits(
+        &mut plan,
+        doc,
+        root,
+        &namespace,
+        &scan.files,
+        &old,
+        new_name,
+    );
     Ok(plan)
 }
 
@@ -776,6 +869,13 @@ fn interface_paths_indexed(namespace: &str) -> Vec<String> {
 impl RenameProvider for crate::Main {
     fn prepare_rename(&mut self, doc: &Document, at: Position) -> Option<PrepareRename> {
         let hit = target_in(doc, at)?;
+        // The editing path has no error channel (`Option`, not `Result`), so a
+        // rename that `rename` would refuse for a truncated cross-mapper scan is
+        // simply not offered here — better than lighting up a rename that will
+        // then stop with the numbered reason.
+        if scan_would_truncate(&hit) {
+            return None;
+        }
         Some(PrepareRename {
             range: hit.range,
             placeholder: Some(hit.name),
@@ -857,7 +957,12 @@ mod tests {
             index_source(&format!("/project/mapper/Mapper{n}.xml"), &other_mapper(n));
         }
 
-        let files = cross_namespace_files("com.acme.mapper.UserMapper");
+        let scan = cross_namespace_files("com.acme.mapper.UserMapper");
+        assert_eq!(
+            scan.total, total,
+            "the pre-cap total is reported so the caller can refuse a truncated scan"
+        );
+        let files = scan.files;
         assert_eq!(
             files.len(),
             MAX_CROSS_NAMESPACE_FILES,
