@@ -1186,7 +1186,7 @@
     {
       "id": "songrenshuo.mybatis-sql-visualizer",
       "name": "MyBatis SQL Visualizer",
-      "version": "2026.12.7",
+      "version": "2026.12.6",
       "description": "Write code without starting the app and still see the exact SQL the database will receive.\n\n- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in\n- Jump between a Mapper interface and its XML statements; hover a statement line to preview it\n- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection\n- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed\n- Five tabs and 12 read-only MCP tools\n\nWhen a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the \"log to SQL\" paste path working.\n",
       "descriptionLocales": {
         "zh-CN": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。\n\n- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数\n- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览\n- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测\n- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜\n- 五个页签、12 个只读 MCP 工具\n\n某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。\n"
@@ -1195,8 +1195,8 @@
         "songrenshuo"
       ],
       "publisher": "songrenshuo",
-      "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin",
-      "digest": "03eaee730006c3ad3233670896fa9dd902ca87e81276e9d9d0d5a2e1b3728f59",
+      "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.6/songrenshuo.mybatis-sql-visualizer-2026.12.6.oiplugin",
+      "digest": "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281",
       "capabilities": [
         "project.read",
         "events",
@@ -1223,7 +1223,7 @@
         "dark": null
       },
       "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-      "notes": "2026.12.7 — 「生成 CRUD」支持 Java 实体类（对齐原版）：读 `@TableName` / `@TableId` / `@TableField` / `@TableLogic` / `@Version` 与父类链上的字段，逻辑删除列与乐观锁列按注解指名的列出语句，不按 `deleted` / `version` 这类命名约定去猜。\n2026.12.7 — 修 Wrapper 预览的提示把话说错：实体其实有 `@TableName` 和部分 `@TableField`，旧文案却说成「没有」；现在说清是「部分字段没有 `@TableField`，列名按默认命名」，并列出哪些字段走了默认命名（前 6 个 + 「and N more」）。\n2026.12.7 — 上一条提示从「未能还原的原因」挪到「说明」：SQL 已完整渲染出来，不该看起来像失败（置信度仍是 `partial`，没变）。\n2026.12.7 — 修 SQL 历史里出现 Java 源码：日志的多行注释块关闭后，后面的正文曾被整段吞成一条「SQL」，一个真实的 `UserServiceImpl.java` 因此「解析」出 19 条假 SQL（现为 0 条）。\n2026.12.7 — 修「捕捉 › 打开日志」把 `.java` 当日志读：读入后、解析前直接拒绝并说明该指向应用导出的日志文件，缓冲区与 SQL 历史都不再被源码污染。\n2026.12.7 — 修「还原 SQL 日志」「检查 SQL」「性能建议」「打开工作台」对源码静默成功：不再报 `entries: 0` / `class: UNKNOWN` / `score: 0 (low)`，也不再整份源码塞进预览框标成「精确」，改为说明这不是 SQL 文本。\n2026.12.7 — 面板输入框里的 Wrapper 链现在真渲染出 SQL（此前被标成精确）；渲染不了时降级为「未解析」并提示去编辑器预览。\n2026.12.7 — 生成 CRUD 成功后自动切到 Output 页签，不再静默；对普通 Java 类提示「这不是 MyBatis-Plus 实体类」而不是 `cmd.json.invalid`。\n2026.12.7 — 工程树右键按文件类型收口：Java 类 2 项、mapper XML 4 项、SQL 与日志文件各 3 项（改前一样 8 项）；`rollback-plan` 移出工程树，命令面板与 MCP 照旧可用。\n2026.12.7 — SQL 历史改存已渲染的 SQL 条目：打开即读，不再每次开页重新解析；MCP 的 `sqlv_history_search` 与面板共用同一份判定。\n2026.12.7 — 已知限制：从 2026.12.6 升级上来时，机器上已有的旧格式 SQL 历史不再出现在列表里（文件未删，界面不再提示跳过）。\n2026.12.7 — 已知限制：`@TableId(type = IdType.AUTO)` 的自增信息本版没读，`INSERT` 的列清单仍会包含自增主键列。",
+      "notes": "2026.12.6 — 捕获重试改由宿主定时器 `schedule` 驱动（上游 l0ng-ai/openidea#8195）：面板不再自己轮询， 退避档位只保留一份，两个工程窗口同开也不再互相重置。\n2026.12.6 — 跳转优先问 IDE 的语言服务器（`code.semantics`）：重启后索引没回灌，也能从 mapper XML 跳到 Java 方法。 仅 XML→Java 一个方向；jar 内的 mapper 不支持（实测 `jdt://` 的结果落在工程根之外）。\n2026.12.6 — 运行控制台直接捕获（`run.output`）：应用日志里的 SQL 不配 logback、不挂 agent 就能进面板。 仅受信任工程；能力可拒，拒绝时其余捕获路径照常。\n2026.12.6 — 展开工程树目录时增量预热索引，缓解重启后大量文件没进索引。\n2026.12.6 — 语句 id 与方法名上带按钮的悬停卡（预览 / 跳转 / 检查）；运行控制台里的 `Preparing:` / `Parameters:` 行可点击还原。\n2026.12.6 — SQL Visualizer 工具窗按钮上显示未查看的 SQL 条数。\n2026.12.6 — Database 工具窗：表节点可「在查询控制台打开」「查看表数据」，并补上数据源 / schema / 列三级右键菜单。\n2026.12.6 — 跨语言重命名：改 Mapper 接口方法名会同步改 XML 里的 statement id 与 resultMap 引用 （只读 / 跨工程根 / id 冲突时拒绝并说明）。\n2026.12.6 — 重启后面板里四个「跳转」入口报未索引或没反应（P28）：「SQL 历史」两处接上按需回源； 日志行右键两处原本查不到就静默返回、且前端按钮直接置灰，现在按钮按「这一行有没有来源」启用， 确实找不到时在 Output 给出提示。",
       "downloads": null,
       "featured": false,
       "suggest": []

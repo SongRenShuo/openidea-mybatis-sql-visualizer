@@ -1,15 +1,15 @@
 {
-  "_status": "ready: 2026.12.7 已由 release.yml 构建并双端发布；download/digest 为实包值。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
+  "_status": "ready: 2026.12.6 已由 release.yml 构建并双端发布；download/digest 为实包值。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
-  "version": "2026.12.7",
+  "version": "2026.12.6",
   "description": "Renders MyBatis mapper XML, annotation SQL, iBatis 2.x, MyBatis-Plus wrappers and SQL logs into executable SQL, and checks a statement before it reaches a database. Every result carries exact/partial/unresolved confidence; unresolved never produces SQL.",
   "authors": [
     "songrenshuo"
   ],
   "publisher": "songrenshuo",
-  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin",
-  "digest": "03eaee730006c3ad3233670896fa9dd902ca87e81276e9d9d0d5a2e1b3728f59",
+  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.6",
+  "digest": "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281",
   "capabilities": [
     "project.read",
     "events",
@@ -30,5 +30,5 @@
   ],
   "icon": null,
   "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-  "notes": "No capability changes: upgrading from 2026.12.6 does not re-prompt for permissions. Java source is no longer parsed as a log or as SQL history (a real service file yielded 19 fake statements, now 0). The Project view context menu is now shown per file type (Java class 2 items, mapper XML 4, SQL and log files 3). Generate CRUD now reads Java entity classes: @TableName / @TableId / @TableField / @TableLogic / @Version, with the logical-delete and optimistic-lock columns taken from the columns the annotations name. The SQL history now stores rendered statements and reads them back without re-parsing. Known limitation: SQL history snapshots written by 2026.12.6 no longer appear in the list (the files are untouched, and the UI no longer reports how many were skipped)."
+  "notes": "Requires re-approving capabilities if the plugin was linked before this version: the manifest now declares events as required."
 }
