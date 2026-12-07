@@ -2930,6 +2930,12 @@
         if (tab.truncated) {
           count += (count ? ' · ' : '') + (L.tabHistoryTruncated || '');
         }
+        // Snapshots an older build wrote from a source file are hidden, not
+        // deleted: the status line accounts for them so their absence from the
+        // list is explained.
+        if (tab.skipped > 0) {
+          count += (count ? ' · ' : '') + (L.tabHistorySkipped || '').replace('{n}', String(tab.skipped));
+        }
         setText($('histCount'), count.replace(/\s+/g, ' ').trim());
 
         var pane = $('histPreviewPane');

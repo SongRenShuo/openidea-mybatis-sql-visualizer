@@ -16,8 +16,10 @@
 //! `scanned_sources` — so a caller cannot mistake "nothing in the text I passed"
 //! for "nothing in the history".
 //!
-//! Matching is a case-insensitive substring test per line; `limit` caps the
-//! returned lines and `truncated` reports whether more matches existed.
+//! Matching is a case-insensitive substring test per line — per **stored
+//! statement** on the current snapshot shape, since the history keeps rendered
+//! statements rather than the text they came from (lane history-sql-source).
+//! `limit` caps the returned hits and `truncated` reports whether more existed.
 
 use openidea_plugin::Invocation;
 use serde::Deserialize;
@@ -136,8 +138,38 @@ fn search_storage(args: &Args, ctx: Option<&Invocation>) -> String {
     let needle = args.query.to_lowercase();
     let mut matches = Vec::new();
     let mut total_matches = 0usize;
+    let mut total_statements = 0usize;
     for snapshot in &snapshots {
-        for (index, line) in snapshot.text.lines().enumerate() {
+        // The current shape: one hit per stored statement, reported with the log
+        // line it came from and where in the code it originated.
+        for entry in &snapshot.entries {
+            total_statements += 1;
+            if entry.sql.to_lowercase().contains(&needle) {
+                total_matches += 1;
+                if matches.len() < args.limit {
+                    matches.push(json!({
+                        "file": snapshot.name,
+                        "saved": snapshot.saved,
+                        "line_no": entry.line,
+                        "text": entry.sql,
+                        "source": entry.location,
+                        "kind": "statement",
+                    }));
+                }
+            }
+        }
+        // An older build's snapshot stores the log text instead: its lines are
+        // the only thing there is to match.
+        if snapshot.has_entries() {
+            continue;
+        }
+        for (index, line) in snapshot
+            .text
+            .as_deref()
+            .unwrap_or_default()
+            .lines()
+            .enumerate()
+        {
             if line.to_lowercase().contains(&needle) {
                 total_matches += 1;
                 if matches.len() < args.limit {
@@ -146,6 +178,7 @@ fn search_storage(args: &Args, ctx: Option<&Invocation>) -> String {
                         "saved": snapshot.saved,
                         "line_no": index + 1,
                         "text": line,
+                        "kind": "line",
                     }));
                 }
             }
@@ -161,6 +194,9 @@ fn search_storage(args: &Args, ctx: Option<&Invocation>) -> String {
             // How many snapshots were actually read: 0 says "no history saved
             // yet" instead of pretending the search covered something.
             "snapshots": snapshots.len(),
+            // Statements the read snapshots hold (the current shape only; an
+            // older snapshot's lines are not statements).
+            "statements": total_statements,
             "total_matches": total_matches,
             "returned": returned,
             "truncated": total_matches > returned,
@@ -235,6 +271,80 @@ mod tests {
         assert_eq!(matches[0]["file"], "new.log", "newest snapshot first");
         assert_eq!(matches[0]["line_no"], 1);
         assert_eq!(matches[1]["file"], "old.log");
+    }
+
+    #[test]
+    fn storage_searches_the_stored_statements_of_the_current_shape() {
+        // What this build writes: rendered statements, no raw text. A hit is one
+        // statement (not one line of a console dump) and names where it came
+        // from.
+        let host = MockHost::install();
+        let key = format!(
+            "{}{id}",
+            history_store::prefix(&history_store::scope_key("/project")),
+            id = "00000001"
+        );
+        let snapshot = json!({
+            "name": "sql-history-2026-12-07.sql",
+            "saved": "20261207-093000",
+            "bytes": 900,
+            "count": 2,
+            "entries": [
+                {
+                    "line": 3,
+                    "time": "10:00:00.100",
+                    "duration_ms": 4.0,
+                    "source": {"class_name": "c.s.UserMapper", "class_simple": "UserMapper", "method": "selectById"},
+                    "location": "UserMapper.java:12",
+                    "sql": "SELECT id, name FROM user WHERE id = 1"
+                },
+                {"line": 8, "sql": "UPDATE user SET name = 'bob' WHERE id = 2"}
+            ]
+        });
+        openidea_plugin::host::storage::set(&key, &snapshot.to_string()).expect("storage");
+
+        let response = call_with(&host, json!({ "source": "storage", "query": "user" }));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["data"]["snapshots"], 1);
+        assert_eq!(response["data"]["statements"], 2);
+        assert_eq!(response["data"]["total_matches"], 2);
+        let matches = response["data"]["matches"].as_array().expect("matches");
+        assert_eq!(matches[0]["kind"], "statement");
+        assert_eq!(matches[0]["line_no"], 3, "the statement's log line");
+        assert_eq!(matches[0]["text"], "SELECT id, name FROM user WHERE id = 1");
+        assert_eq!(matches[0]["source"], "UserMapper.java:12");
+        assert_eq!(matches[1]["line_no"], 8);
+        // The rendered statement is what is searched: the placeholder form of the
+        // same query is not in the store.
+        let response = call_with(&host, json!({ "source": "storage", "query": "id = ?" }));
+        assert_eq!(response["data"]["total_matches"], 0, "{response}");
+    }
+
+    #[test]
+    fn storage_does_not_report_the_source_file_an_older_build_saved() {
+        // `sqlv_history_search` and the panel must give one answer about what
+        // history exists: the `.java` snapshots are hidden in both.
+        let host = MockHost::install();
+        let prefix = history_store::prefix(&history_store::scope_key("/project"));
+        let source = json!({
+            "name": "UserServiceImpl.java.log",
+            "saved": "20261205-093000",
+            "bytes": 10379,
+            "count": 19,
+            "text": crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        });
+        openidea_plugin::host::storage::set(&format!("{prefix}00000001"), &source.to_string())
+            .expect("storage");
+        let response = call_with(
+            &host,
+            json!({ "source": "storage", "query": "LambdaQueryWrapper" }),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(
+            response["data"]["total_matches"], 0,
+            "no Java source is history: {response}"
+        );
+        assert_eq!(response["data"]["snapshots"], 0, "{response}");
     }
 
     #[test]
