@@ -40,7 +40,15 @@ sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
 # 引用留在旧名而命令报成功）——`2c6132c` 收集嵌套 select 引用并产出编辑，`fa81881` 让
 # `namespace_files` 先归一化分隔符再去重，同一 XML 只用一个路径键，编辑不再被拆到两个条目。
 # tag 指向 `e1f2807`，sha256 取这一轮 CI 的资产值，GitHub / Gitee 两端下载实算一致。
+#
+# 2026-12-07 第五次（同版本号，tag 已撤重打）：带进 `6bad549` 的「重命名同步跨 mapper 的
+# 全限定嵌套 select 引用」——`OrderMapper.xml` 里
+# `<association select="com.acme.mapper.UserMapper.findById">` 这类指向别的 mapper 的
+# 全限定引用此前只在本命名空间里找，改 `UserMapper.findById` 时不会跟着改；现在扫其它
+# 命名空间的 mapper（最多 256 个文件，排序后截断），只认前缀逐字节等于本命名空间的全限定
+# 引用、只换尾段，裸名与缩写前缀一律不动，读不到的文件跳过而不让整条 rename 失败。
+# tag 指向 `0421af4`，sha256 取这一轮 CI 的资产值（eb05c6ce…），两端下载实算一致。
 [[versions]]
 version = "2026.12.7"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
-sha256 = "630106f5417a2d6be3102f991ad3240cc471bc796800f36c7c47095ade0a8f4e"
+sha256 = "eb05c6cebb127d29c10566a3a68115267d7efd6bb9b367ca355197ea2ed5425b"
