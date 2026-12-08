@@ -1678,6 +1678,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "这条命令需要参数",
     ),
     ("cmd.failed.title", "Command failed", "命令执行失败"),
+    // The progress title while a whole log is read, parsed and pushed in one
+    // command (the work runs inside a task so the host does not meter it
+    // against one call's fuel).
+    (
+        "capture.open_log.task",
+        "Opening capture log",
+        "正在打开捕获日志",
+    ),
     // The three size refusals answer with this instead of the line above:
     // nothing broke, the file is just bigger than one call can take.
     (
@@ -1717,13 +1725,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.file.host_limit",
         "This file is larger than the 16 MiB the IDE lets a plugin read in one go, so it was not opened. That ceiling belongs to the IDE, not to the plugin. Select just the part you need in the editor and run the command on that, or export the log in time ranges and open one range at a time.",
         "这个文件超过了 IDE 允许插件单次读取的 16 MiB，所以没有打开。这个上限是 IDE 定的，插件改不了。请在编辑器里只截取需要的那一段再对它执行命令；如果是日志，按时间段分段导出，一次打开其中一段。",
-    ),
-    // Fits the host's read ceiling but not one call's CPU budget: parsing it
-    // whole burns the fuel and the host treats that as a crash.
-    (
-        "cmd.file.too_big_for_call",
-        "This file is too large for the plugin to parse in one step: the IDE gives each call a CPU budget, and a file this size runs past it, which the IDE treats as a crash — it restarts the plugin and every index and the log panel go with it. Export the log in smaller ranges, or open just the part you need.",
-        "这个文件太大，插件没法在一次调用里解析完：IDE 给每次调用有 CPU 上限，这么大的文件会超，IDE 会当成崩溃重启插件，索引和 SQL 日志面板都会跟着丢。请按时间段分段导出日志，或只打开需要的那一段。",
     ),
     // `capture-open-log` on a source file: the command reads logs, and a
     // `.java` loaded as one used to be "parsed" into SQL (lane history-sql-

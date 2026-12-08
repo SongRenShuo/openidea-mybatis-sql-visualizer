@@ -64,27 +64,6 @@ pub const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 /// in the same Output tab as the counts.
 pub const HOST_NAV_MAX_FILES: usize = 20_000;
 
-/// How much text one plugin call may parse.
-///
-/// The host meters a plugin call in fuel (5e9 per call) and treats running out
-/// as a crash: the instance is reclaimed and every index plus the panel buffer
-/// goes with it. Parsing a 12.1 MiB exported log in one `capture-open-log` does
-/// exactly that (host log 2026-12-08 08:13:05, `exceeded its CPU budget
-/// (5000000000 fuel per call)`), so the size that may be parsed *in one call* is
-/// far below the memory ceiling.
-///
-/// **Measured** (2026-12-08, real IDE, real host fuel, `capture-open-log` on a
-/// generated MyBatis log): 1,056,632 bytes passed and left `panel text 1.0 MiB`;
-/// 1,584,679 bytes crashed with this very error; 2.1 MiB, 4.2 MiB and 12.1 MiB
-/// crashed too. So the ceiling sits between 1.0 and 1.5 MiB — far below the
-/// memory gate and far below the 4 MiB this constant first guessed.
-///
-/// The cost does not look linear (1 MiB is nowhere near a fifth of the 5e9
-/// budget for a plain line scan), so the gate is a stop-gap: real logs of 5-50
-/// MiB need the parse split across calls rather than a bigger number here.
-/// `docs/开发计划/20261208-1630-T-单次命令解析大日志撞CPU预算-开发计划.md` §五.
-pub const MAX_PARSE_BYTES: usize = 1024 * 1024;
-
 /// The size the host names in its own refusal, when its error says so.
 ///
 /// The platform's wording is `...: file is larger than 16 MiB` (its
@@ -112,9 +91,6 @@ pub const KEY_FILE_UNREADABLE: &str = "cmd.file.unreadable";
 /// sends the user looking at the path ("is it inside the project? is it text?")
 /// when the answer is "it is too big".
 pub const KEY_FILE_HOST_LIMIT: &str = "cmd.file.host_limit";
-/// The file fits the host's read ceiling but not one call's CPU budget: parsing
-/// it whole would burn the host's fuel and be treated as a crash.
-pub const KEY_FILE_TOO_BIG_FOR_CALL: &str = "cmd.file.too_big_for_call";
 pub const KEY_NO_PROJECT: &str = "cmd.project.missing";
 pub const KEY_JSON_INVALID: &str = "cmd.json.invalid";
 pub const KEY_OUTPUT_TRUNCATED: &str = "cmd.output.truncated";
@@ -425,9 +401,7 @@ fn failure_title(key: &str) -> String {
         KEY_MISSING_ARG | KEY_EMPTY_ARG | KEY_NO_ARG_SELECTION => "cmd.arg.title",
         // A refusal, not a defect: the title says what happened to the file
         // instead of telling the user the command broke.
-        KEY_FILE_TOO_LARGE | KEY_FILE_HOST_LIMIT | KEY_FILE_TOO_BIG_FOR_CALL => {
-            "cmd.file.too_big.title"
-        }
+        KEY_FILE_TOO_LARGE | KEY_FILE_HOST_LIMIT => "cmd.file.too_big.title",
         _ => "cmd.failed.title",
     })
 }
@@ -449,7 +423,6 @@ fn failure_level(key: &str) -> NotificationLevel {
             | "nav.goto.not_indexed"
             | KEY_FILE_TOO_LARGE
             | KEY_FILE_HOST_LIMIT
-            | KEY_FILE_TOO_BIG_FOR_CALL
     ) {
         NotificationLevel::Warning
     } else {
@@ -520,11 +493,7 @@ pub fn fail(err: CliError) -> Result<Option<String>, Error> {
             &t("cmd.permission.title"),
             &[grant_action()],
         ),
-        None if matches!(
-            err.key.as_str(),
-            KEY_FILE_TOO_LARGE | KEY_FILE_HOST_LIMIT | KEY_FILE_TOO_BIG_FOR_CALL
-        ) =>
-        {
+        None if matches!(err.key.as_str(), KEY_FILE_TOO_LARGE | KEY_FILE_HOST_LIMIT) => {
             fail_translated(err)
         }
         None => report(&err.key, &err.detail),
@@ -661,30 +630,6 @@ fn read_refusal(path: &str, len: usize) -> Option<CliError> {
         ));
     }
     None
-}
-
-/// Refuses `len` bytes when one call cannot parse that much.
-///
-/// The host meters a plugin call in fuel (5e9 per call) and treats running out
-/// as a crash — instance reclaimed, every index and the panel buffer lost. The
-/// memory gate above cannot see that: 12 MiB is nowhere near 256 MiB and still
-/// burns the whole budget in one `capture-open-log`
-/// (host log 2026-12-08 08:13:05, `exceeded its CPU budget`).
-///
-/// Only the commands that parse a whole text call this: the read gate is about
-/// heap, this one is about CPU, and they are different ceilings on purpose.
-pub fn ensure_parseable(path: &str, len: usize) -> Result<(), CliError> {
-    if len <= MAX_PARSE_BYTES {
-        return Ok(());
-    }
-    Err(CliError::new(
-        KEY_FILE_TOO_BIG_FOR_CALL,
-        format!(
-            "{path}: {:.1} MiB > {:.1} MiB (one call)",
-            crate::mem::mib(len),
-            crate::mem::mib(MAX_PARSE_BYTES)
-        ),
-    ))
 }
 
 /// Read `path` (absolute or project-relative) through `Project::read_file`.
@@ -1040,11 +985,7 @@ mod tests {
     #[test]
     fn a_size_refusal_is_a_warning_with_a_title_about_the_file() {
         let _host = MockHost::install();
-        for key in [
-            KEY_FILE_TOO_LARGE,
-            KEY_FILE_HOST_LIMIT,
-            KEY_FILE_TOO_BIG_FOR_CALL,
-        ] {
+        for key in [KEY_FILE_TOO_LARGE, KEY_FILE_HOST_LIMIT] {
             assert_eq!(failure_level(key), NotificationLevel::Warning, "{key}");
             assert_eq!(
                 failure_title(key),
@@ -1189,23 +1130,6 @@ mod tests {
         assert_eq!(host_size_refusal("/p/x.log: no such file"), None);
         assert_eq!(host_size_refusal("/p/x.log: permission denied"), None);
         assert_eq!(host_size_refusal("larger than MiB"), None);
-    }
-
-    /// One call cannot parse more than [`MAX_PARSE_BYTES`], and that ceiling is
-    /// below the memory one on purpose: 12 MiB is far from 256 MiB and still
-    /// burns the host's whole per-call fuel.
-    #[test]
-    fn the_parse_ceiling_bites_before_the_read_ceiling() {
-        const { assert!(MAX_PARSE_BYTES < MAX_READ_BYTES) };
-        // Measured on a real host, not guessed: 1 MiB passed, 1.5 MiB crashed.
-        const { assert!(MAX_PARSE_BYTES == 1024 * 1024) };
-        assert!(ensure_parseable("/p/a.log", MAX_PARSE_BYTES).is_ok());
-        let err = match ensure_parseable("/p/a.log", MAX_PARSE_BYTES + 1) {
-            Ok(()) => panic!("one byte over the limit has to be refused"),
-            Err(err) => err,
-        };
-        assert_eq!(err.key, KEY_FILE_TOO_BIG_FOR_CALL);
-        assert!(err.detail.contains("1.0 MiB"), "{}", err.detail);
     }
 
     #[test]

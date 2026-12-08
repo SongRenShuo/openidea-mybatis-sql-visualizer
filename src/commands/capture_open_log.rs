@@ -70,21 +70,25 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
-    // This command parses the whole text in **one** call (`parse` below, then
-    // the panel's copy and a snapshot); a file big enough to burn the host's
-    // per-call CPU budget is refused here instead of taking the instance down
-    // with it (host log 2026-12-08 08:13:05: a 12.1 MiB log, `exceeded its CPU
-    // budget (5000000000 fuel per call)`).
-    common::ensure_parseable(path, text.len())?;
     if let Some(reason) = not_a_log(path, &text) {
         return Err(CliError::new(KEY_SOURCE_FILE, reason));
     }
-    // One derivation for the pass and for the mismatch probe below, so the
-    // prefix the notice names is the prefix that was really applied.
+
+    // The whole chain runs inside a task: outside one, the host meters this
+    // command's single call against 5e9 fuel and a 1.5 MiB log already spends
+    // it (`crashed … exceeded its CPU budget`, P33). Inside a task the host
+    // does not meter that way — measured 2026-12-08 on the same machine: 2, 12,
+    // 30 and 50 MiB logs all opened with no crash, and the 50 MiB one peaked at
+    // 144 MiB of heap (under the 160 MiB budget) with the panel cut at 8 MiB.
+    // So the size ceiling is memory again, not CPU, and the 1 MiB gate that
+    // stood in for the task is gone.
+    let task = host::begin_task(&crate::i18n::t("capture.open_log.task"), false);
     let options = bridge::parse_options();
     let analysis = parse(&text, &options);
+    task.report(1, Some(3), None);
 
     log_panel::set_log_text(&text);
+    task.report(2, Some(3), None);
     // A loaded log becomes a history file (the reference's auto-saver); the
     // file stem names it so the history list is readable.
     let stem = path.rsplit(['/', '\\']).next().unwrap_or(path);
