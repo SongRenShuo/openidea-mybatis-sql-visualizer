@@ -74,6 +74,11 @@ mod i18n;
 // reaches only `core`, `i18n` and `settings`, all of which are in this binary.
 #[path = "../src/notice.rs"]
 mod notice;
+// `common::read_file` asks the heap water-mark whether a whole file may be
+// taken (`mem::admit`), and this binary compiles that source through `#[path]`
+// too: the module it calls has to be here or the read gate does not build.
+#[path = "../src/mem.rs"]
+mod mem;
 
 use openidea_plugin::mock::MockHost;
 
