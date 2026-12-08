@@ -33,6 +33,22 @@ fn report(stats: &indexer::IndexStats) -> String {
         stats.xml_statements,
         stats.xml_skipped
     );
+    // The IDE's navigation graph is capped on its side (20,000 files) and it
+    // stops sending documents past the cap without saying so. Print both numbers
+    // so "why is this file not navigable" is answered by the same reading that
+    // answers "how big is the index".
+    let seen = stats.java_files + stats.xml_files;
+    let _ = writeln!(
+        out,
+        "-- navigation: IDE cap {} files, this project reached {}{}",
+        common::HOST_NAV_MAX_FILES,
+        seen,
+        if seen >= common::HOST_NAV_MAX_FILES {
+            " — files past the cap never reach the plugin"
+        } else {
+            ""
+        }
+    );
     let _ = writeln!(
         out,
         "-- cost: {} documents, {:.1} MiB read, {:.0} ms total, {:.1} ms slowest document, {:.1} ms average",
@@ -102,6 +118,12 @@ mod tests {
         assert!(text.contains("2 documents"), "{text}");
         assert!(text.contains("MiB read"), "{text}");
         assert!(text.contains("slowest document"), "{text}");
+        // The IDE's navigation cap is named in the same reading: a project over
+        // it loses navigation for its newest files and this is where that shows.
+        assert!(
+            text.contains("-- navigation: IDE cap 20000 files, this project reached 2"),
+            "{text}"
+        );
         assert!(!text.contains("beyond the index budget"), "{text}");
         // The heap reading closes every report: it is the line the memory plan's
         // P0 item 4 added, and it must stay last so `tail -1` reads it.

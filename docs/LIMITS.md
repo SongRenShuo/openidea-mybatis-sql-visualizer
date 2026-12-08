@@ -340,6 +340,14 @@
    想看当前占用：命令面板执行**「内存读数」**（`memory-stats`），它报当前堆、峰值与三个 store 的用量。
 38. **SQL 日志面板内存里只保留最新 8 MiB 文本**：更早的行按整行丢弃，状态里会标出「已截断」——
    不静默。已保存的 SQL 历史文件不受影响，仍在盘上；面板的「清空」也可以随时把缓冲释放掉。
-39. **两个索引有内存预算**：Java 方法索引 64 MiB、mapper XML 语句索引 24 MiB（都是按堆估算）。
+39. **IDE 的导航索引最多覆盖 20,000 个文件（宿主上限，插件改不了）**：宿主自己的导航图
+   `crates/ide-host/src/plugins/navigation.rs:15` 写着 `const MAX_FILES: usize = 20_000`，第 20,001 个
+   不重复路径会被它以 `navigation file limit reached` 拒掉——**静默拒绝**，不写日志，只给用户一句
+   「插件导航索引未完成」。后果：文件数超过 2 万（只数 java/xml 这类被 `extensions` 选中的）之后，
+   新加入的文件**根本不会送到插件**，那些文件的「跳转 Java / 跳转 Mapper XML」不可用。
+   `index-stats` 现在会打一行 `-- navigation: IDE cap 20000 files, this project reached N`，
+   到了上限再补一句「files past the cap never reach the plugin」。这不是本仓的 `max_files`
+   （那条只限制我们自己的位置索引，与宿主导航无关）。
+40. **两个索引有内存预算**：Java 方法索引 64 MiB、mapper XML 语句索引 24 MiB（都是按堆估算）。
    预算满时新文件不进索引（`index-stats` 会报 `skipped` 计数），表现是那部分文件的「跳转 Java /
    跳转 Mapper XML」不可用，而不是插件崩溃。

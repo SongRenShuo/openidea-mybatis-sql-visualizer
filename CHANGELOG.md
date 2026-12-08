@@ -54,6 +54,9 @@
 
 ### 工具与门禁（不进 `plugin.toml` 的 change-notes）
 
+- `index-stats` 多一行 `-- navigation: IDE cap 20000 files, this project reached N`：宿主的导航图最多
+  20,000 个文件，超了它就**静默**不再把文档送给插件（只弹一句「插件导航索引未完成」），
+  那批新文件因此没有「跳转 Java / Mapper XML」。这行读数让这个问题能在同一处看到答案（`LIMITS` §39）。
 - `scripts/package-digest`：从 `plugin.toml` 推出声明文件集并复算内容摘要，带自测（`scripts/package-digest/test.sh`）。
 - `scripts/check-market-digest.sh`：索引 `digest` 不得等于登记表的 `sha256`（那是压缩包哈希）。
 - `scripts/check-market-caps.sh`：索引条目的 `capabilities` 必须等于清单的 required ∪ optional ∪ 派生（上游 `l0ng-ai/openidea#8720`）。

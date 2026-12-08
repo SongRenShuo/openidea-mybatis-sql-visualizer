@@ -52,6 +52,18 @@ pub const MAX_OUTPUT_BYTES: usize = 200 * 1024;
 /// trap that kills the instance.
 pub const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
 
+/// The IDE's own ceiling on its navigation graph, in files.
+///
+/// Not ours and not adjustable from here: `crates/ide-host/src/plugins/
+/// navigation.rs:15` declares `const MAX_FILES: usize = 20_000`, and `:317`
+/// answers `navigation file limit reached` for the next unique path — silently,
+/// with only an "index incomplete" toast to the user. Past that point the host
+/// stops handing documents to `documentIndexers`, so the newest files of a
+/// bigger project have no navigation at all, whatever the plugin does. Reported
+/// by `index-stats` so a "why can't I jump to this file" question has an answer
+/// in the same Output tab as the counts.
+pub const HOST_NAV_MAX_FILES: usize = 20_000;
+
 /// How much text one plugin call may parse.
 ///
 /// The host meters a plugin call in fuel (5e9 per call) and treats running out
