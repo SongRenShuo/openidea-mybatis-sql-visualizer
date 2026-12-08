@@ -297,8 +297,6 @@ function check(name, ok, detail) {
 }
 
 async function run() {
-  await mkdir(outDir, { recursive: true });
-
   let browser = null;
   let shell = null;
   let panel = null;
@@ -473,6 +471,12 @@ async function hostLogTail(lines = 80) {
 }
 
 // ---------------------------------------------------------------- main
+
+// Evidence is written unconditionally after the try/finally — including when
+// launch/prepare throws before run() ever starts. Create the directory here so
+// a failing setup cannot be masked by a second ENOENT on host.log.tail.txt or
+// report.json. run() must not be the only owner of this mkdir.
+await mkdir(outDir, { recursive: true });
 
 const started = Date.now();
 let fatal = null;

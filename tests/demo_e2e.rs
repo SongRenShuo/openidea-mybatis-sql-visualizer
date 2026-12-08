@@ -55,6 +55,55 @@ fn entity_columns(rel: &str, class: &str) -> (analyze::EntityColumns, bool) {
     (model.columns(), !model.fully_declared())
 }
 
+/// `joinKindsAndOverloads` 有两条链；`method_chain_at` 按契约对多链方法返回
+/// None，先走它，再按方法跨度内的链根依次取 `wrapper_chain_at`。
+fn chains_of_multi(java: &str, signature: &str) -> Vec<String> {
+    let at = java
+        .find(signature)
+        .unwrap_or_else(|| panic!("找不到方法签名: {signature}"));
+    if let Some(chain) = sources::method_chain_at(java, at + signature.len() / 2) {
+        return vec![chain];
+    }
+    let (start, end) =
+        sources::method_span_at(java, at).unwrap_or_else(|| panic!("找不到方法体: {signature}"));
+    sources::wrapper_chain_starts(java)
+        .into_iter()
+        .filter(|root| *root >= start && *root < end)
+        .map(|root| {
+            sources::wrapper_chain_at(java, root)
+                .unwrap_or_else(|| panic!("{signature} 的链根 {root} 无法定位"))
+        })
+        .collect()
+}
+
+/// MPJ 主表 + 两个副表的真实投影：副表必须挂到 `related`，否则联表列无映射。
+fn mpj_projection() -> (analyze::EntityColumns, bool) {
+    let user = entity::parse_entity_chain(
+        "UserDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/UserDO.java",
+        )],
+    );
+    let address = entity::parse_entity_chain(
+        "AddressDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/AddressDO.java",
+        )],
+    );
+    let area = entity::parse_entity_chain(
+        "AreaDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/AreaDO.java",
+        )],
+    );
+    let derived = !user.fully_declared();
+    let columns = user
+        .columns()
+        .with_related(address.columns())
+        .with_related(area.columns());
+    (columns, derived)
+}
+
 #[test]
 fn n1_xml_dynamic_where_renders_three_conditions() {
     let xml = read("mybatis-plus-demo/src/main/resources/mapper/UserMapper.xml");
@@ -357,6 +406,366 @@ fn n11_wrapper_update_injects_version_and_stays_fragment_only() {
         "keys: {:?}",
         out.output.message_keys
     );
+}
+
+#[test]
+fn n14_mpj_join_kinds_and_aliases_from_real_service() {
+    let java = read(
+        "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/service/impl/MpjFullCoverageServiceImpl.java",
+    );
+    let chains = chains_of_multi(&java, "public List<UserDTO> joinKindsAndOverloads");
+    assert_eq!(chains.len(), 2, "方法内应有两条真实链");
+    let (columns, derived) = mpj_projection();
+
+    // 第一条链：innerJoin / rightJoin，默认别名 t / addressDO / areaDO。
+    let out = sources::wrapper_render_detailed(&chains[0], &columns, derived, mysql());
+    for frag in [
+        "FROM \"user\" t",
+        "INNER JOIN user_address addressDO",
+        "RIGHT JOIN area areaDO",
+        "addressDO.tel",
+        "areaDO.id = addressDO.area_id",
+        "WHERE t.sex = 1",
+    ] {
+        assert!(
+            out.output.sql.contains(frag),
+            "缺片段 {frag:?}\nSQL: {}\nkeys: {:?}",
+            out.output.sql,
+            out.output.message_keys
+        );
+    }
+    // 真实读数：UserDO 的字段没写 @TableField，派生列命名使 exact 降为 partial。
+    assert_eq!(out.output.confidence, xml::Confidence::Partial);
+    assert!(
+        out.output
+            .message_keys
+            .iter()
+            .any(|k| k == "wrapper.column.derived"),
+        "keys: {:?}",
+        out.output.message_keys
+    );
+    assert!(out.params.is_empty(), "常量条件应全部内联");
+
+    // 第二条链：别名重载（addr / a），真实调用里的 rightAlias 形态。
+    let overloaded = sources::wrapper_render_detailed(&chains[1], &columns, derived, mysql());
+    for frag in [
+        "LEFT JOIN user_address addr",
+        "RIGHT JOIN area a",
+        "addr.tel",
+        "WHERE t.id = 1",
+    ] {
+        assert!(
+            overloaded.output.sql.contains(frag),
+            "缺片段 {frag:?}\nSQL: {}",
+            overloaded.output.sql
+        );
+    }
+}
+
+#[test]
+fn n16_real_ibatis2_mapper_matches_corpus_shape() {
+    let xml = read("ibatis2-demo/src/main/resources/sqlmap/User.xml");
+    let model = core::ibatis::parse(&xml).expect("User.xml 解析失败");
+    assert_eq!(model.namespace.as_deref(), Some("User"));
+    assert!(model.issues.is_empty(), "issues: {:?}", model.issues);
+
+    let by_id = core::ibatis::render(&xml, "selectById", &json!({"id": 7}));
+    assert_eq!(by_id.confidence, xml::Confidence::Exact, "{}", by_id.sql);
+    assert!(by_id.sql.contains("ID = ?"), "SQL: {}", by_id.sql);
+    assert_eq!(by_id.params, vec![json!(7)]);
+    assert!(by_id.message_keys.is_empty(), "{:?}", by_id.message_keys);
+
+    let conditions = core::ibatis::render(
+        &xml,
+        "selectByCondition",
+        &json!({"id": 7, "username": "ad", "status": 1, "age": 20}),
+    );
+    assert_eq!(conditions.confidence, xml::Confidence::Exact);
+    for frag in [
+        "ID = ?",
+        "USER_NAME LIKE '%ad%'",
+        "STATUS = ?",
+        "AGE > ?",
+        "ORDER BY ID",
+    ] {
+        assert!(
+            conditions.sql.contains(frag),
+            "缺片段 {frag:?}\nSQL: {}",
+            conditions.sql
+        );
+    }
+    assert_eq!(conditions.params, vec![json!(7), json!(1), json!(20)]);
+
+    let iterate =
+        core::ibatis::render(&xml, "selectByIterate", &json!({"ids": ["X1", "X2", "X3"]}));
+    assert_eq!(iterate.confidence, xml::Confidence::Exact);
+    assert!(iterate.sql.contains("ID = ?"), "SQL: {}", iterate.sql);
+    assert_eq!(iterate.sql.matches('?').count(), 3, "SQL: {}", iterate.sql);
+    assert_eq!(iterate.params, vec![json!("X1"), json!("X2"), json!("X3")]);
+
+    let included = core::ibatis::render(&xml, "selectByInclude", &json!({"status": 1}));
+    assert!(
+        included.sql.contains("AND AGE >= 18"),
+        "SQL: {}",
+        included.sql
+    );
+    assert_eq!(included.params, vec![json!(1)]);
+
+    // 语料同口径：prepend 原文拼接、不补空格；真夹具特意保留了粘连形态。
+    let no_space = core::ibatis::render(
+        &xml,
+        "selectPrependNoSpace",
+        &json!({"id": 7, "username": "ad"}),
+    );
+    assert_eq!(no_space.confidence, xml::Confidence::Exact);
+    assert!(
+        no_space.sql.contains("ANDUSER_NAME = ?"),
+        "SQL: {}",
+        no_space.sql
+    );
+
+    // 真夹具没有未知标签；从真语句注入 <foo>，核对语料的「保留内容 + 告警」口径。
+    let injected = xml.replace("WHERE ID = #id#", "WHERE <foo>ID = #id#</foo>");
+    assert_ne!(injected, xml, "夹具结构变了：selectById 的 WHERE 找不到");
+    let degraded = core::ibatis::render(&injected, "selectById", &json!({"id": 7}));
+    assert_eq!(degraded.confidence, xml::Confidence::Partial);
+    assert!(degraded.sql.contains("ID = ?"), "SQL: {}", degraded.sql);
+    assert_eq!(degraded.params, vec![json!(7)]);
+    assert!(
+        degraded
+            .message_keys
+            .iter()
+            .any(|k| k == core::ibatis::KEY_UNKNOWN_TAG),
+        "keys: {:?}",
+        degraded.message_keys
+    );
+}
+
+#[test]
+fn n18_check_sql_flags_only_first_unbounded_update() {
+    let sql = read("mybatis-plus-demo/src/main/resources/db/demo-check-sql.sql");
+    let out = core::perf::check(&sql, "mysql");
+    assert_eq!(out.statements.len(), 2, "statements: {:#?}", out.statements);
+    assert!(out.is_multi_statement());
+    assert_eq!(out.keyword, "UPDATE");
+    assert!(out.unbounded_write);
+    assert_eq!(out.unbounded_statements, vec![1]);
+    assert!(!out.destructive, "文件里没有 DROP / TRUNCATE");
+
+    let first = &out.statements[0];
+    assert_eq!(first.index, 1);
+    assert_eq!(first.keyword, "UPDATE");
+    assert!(
+        first.sql.contains("UPDATE user SET status = 0"),
+        "SQL: {}",
+        first.sql
+    );
+    assert!(
+        first
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "missing_where" && f.message_key == "perf.missing_where"),
+        "findings: {:?}",
+        first.findings
+    );
+
+    let second = &out.statements[1];
+    assert_eq!(second.index, 2);
+    assert_eq!(second.keyword, "SELECT");
+    assert!(
+        second.sql.contains("FROM user WHERE status = 1"),
+        "SQL: {}",
+        second.sql
+    );
+    assert!(
+        !second.findings.iter().any(|f| f.rule_id == "missing_where"),
+        "第 2 条有 WHERE，不应报 missing_where: {:?}",
+        second.findings
+    );
+
+    let missing = out
+        .findings
+        .iter()
+        .find(|f| f.rule_id == "missing_where")
+        .expect("missing_where 汇总缺失");
+    assert_eq!(missing.message_key, "perf.missing_where");
+    assert_eq!(missing.count, 1);
+    assert_eq!(missing.statements, vec![1]);
+}
+
+/// 校准探针（N14）：`cargo test --test demo_e2e probe_mpj_join -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints MPJ join SQL, asserts nothing"]
+fn probe_mpj_join() {
+    let java = read(
+        "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/service/impl/MpjFullCoverageServiceImpl.java",
+    );
+    let sig = "public List<UserDTO> joinKindsAndOverloads";
+    let at = java.find(sig).expect("签名缺失");
+    println!(
+        "=== method_chain_at(signature): {:?}",
+        sources::method_chain_at(&java, at + sig.len() / 2)
+    );
+    println!(
+        "=== method_span_at: {:?}",
+        sources::method_span_at(&java, at)
+    );
+    let span = sources::method_span_at(&java, at).expect("方法体缺失");
+    for root in sources::wrapper_chain_starts(&java)
+        .into_iter()
+        .filter(|r| *r >= span.0 && *r < span.1)
+    {
+        println!(
+            "=== chain root {root}: {:?}",
+            sources::wrapper_chain_at(&java, root)
+        );
+    }
+
+    let user_model = entity::parse_entity_chain(
+        "UserDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/UserDO.java",
+        )],
+    );
+    let address_model = entity::parse_entity_chain(
+        "AddressDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/AddressDO.java",
+        )],
+    );
+    let area_model = entity::parse_entity_chain(
+        "AreaDO",
+        &[&read(
+            "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/entity/AreaDO.java",
+        )],
+    );
+    let derived = !user_model.fully_declared();
+    let columns = user_model
+        .columns()
+        .with_related(address_model.columns())
+        .with_related(area_model.columns());
+    println!(
+        "=== projections: user table={} derived={} related={:?}",
+        columns.table,
+        derived,
+        columns
+            .related
+            .iter()
+            .map(|c| (c.class_name.as_str(), c.table.as_str()))
+            .collect::<Vec<_>>()
+    );
+    for root in sources::wrapper_chain_starts(&java)
+        .into_iter()
+        .filter(|r| *r >= span.0 && *r < span.1)
+    {
+        let chain = sources::wrapper_chain_at(&java, root).expect("链定位失败");
+        let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
+        println!(
+            "=== MPJ chain @ {root}\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nunsupported: {:?}\n",
+            out.output.sql,
+            out.output.confidence,
+            out.output.message_keys,
+            out.params,
+            out.chain.unsupported
+        );
+    }
+}
+
+/// 校准探针（N16）：`cargo test --test demo_e2e probe_ibatis -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints iBatis 2 SQL, asserts nothing"]
+fn probe_ibatis() {
+    let xml = read("ibatis2-demo/src/main/resources/sqlmap/User.xml");
+    let model = core::ibatis::parse(&xml).expect("iBatis sqlMap 解析失败");
+    println!(
+        "=== namespace: {:?}; statement ids: {:?}; model issues: {:?}",
+        model.namespace,
+        model.statements.keys().collect::<Vec<_>>(),
+        model.issues
+    );
+    for (id, params) in [
+        ("selectAll", json!({})),
+        ("selectById", json!({"id": 7})),
+        ("selectByInclude", json!({"status": 1})),
+        ("selectAdvancedSyntax", json!({"id": 7})),
+        ("selectOrderBy", json!({"orderColumn": "ID"})),
+        ("selectEscapes", json!({})),
+        (
+            "selectByCondition",
+            json!({"id": 7, "username": "ad", "status": 1, "age": 20}),
+        ),
+        ("selectByIterate", json!({"ids": ["X1", "X2", "X3"]})),
+        ("selectPrependNoSpace", json!({"id": 7, "username": "ad"})),
+        ("insertUser", json!({"id": 7, "username": "u", "age": 18})),
+        ("updateUser", json!({"id": 7, "username": "u"})),
+        ("deleteUser", json!({"value": 7})),
+    ] {
+        let out = core::ibatis::render(&xml, id, &params);
+        println!(
+            "=== {id} {params}\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nnotes: {:?}\n",
+            out.sql,
+            out.confidence,
+            out.message_keys,
+            out.params,
+            out.reason_lines()
+        );
+    }
+    let other = read("ibatis2-demo/src/main/resources/sqlmap/AccountType.xml");
+    let out = core::ibatis::render(
+        &other,
+        "qAccountTypeByAccountType",
+        &json!({"accountType": "A"}),
+    );
+    println!(
+        "=== AccountType qAccountTypeByAccountType\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\n",
+        out.sql, out.confidence, out.message_keys, out.params
+    );
+    // 真实 User.xml 没有未知标签；从真实语句注入一个，核对语料的降级告警口径。
+    let injected = xml.replace("WHERE ID = #id#", "WHERE <foo>ID = #id#</foo>");
+    let out = core::ibatis::render(&injected, "selectById", &json!({"id": 7}));
+    println!(
+        "=== selectById + injected <foo>\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nnotes: {:?}\n",
+        out.sql,
+        out.confidence,
+        out.message_keys,
+        out.params,
+        out.reason_lines()
+    );
+}
+
+/// 校准探针（N18）：`cargo test --test demo_e2e probe_check_sql -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints check-sql SQL, asserts nothing"]
+fn probe_check_sql() {
+    let sql = read("mybatis-plus-demo/src/main/resources/db/demo-check-sql.sql");
+    let out = core::perf::check(&sql, "mysql");
+    println!("=== input: {sql}");
+    println!(
+        "=== class: {:?} keyword: {} multi: {} unbounded: {:?} destructive: {:?}",
+        out.class,
+        out.keyword,
+        out.is_multi_statement(),
+        out.unbounded_statements,
+        out.destructive_statements
+    );
+    for stmt in &out.statements {
+        println!(
+            "=== statement #{} class={:?} keyword={} sql={:?}",
+            stmt.index, stmt.class, stmt.keyword, stmt.sql
+        );
+        for finding in &stmt.findings {
+            println!(
+                "  finding: id={} key={} severity={:?} detail={}",
+                finding.rule_id, finding.message_key, finding.severity, finding.detail
+            );
+        }
+    }
+    for f in &out.findings {
+        println!(
+            "=== summary: id={} key={} count={} statements={:?} detail={}",
+            f.rule_id, f.message_key, f.count, f.statements, f.detail
+        );
+    }
 }
 
 #[test]
