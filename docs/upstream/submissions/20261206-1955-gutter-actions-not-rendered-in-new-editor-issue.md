@@ -1,6 +1,12 @@
 # gutter 动作图标在「新打开的编辑器」里不渲染，且 stale / 派发失败都静默
 
 > 状态：**已提**（2026-12-06 20:34 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8379
+> **已修复（2026-12-07，进 `0.1.59-nightly.20261207`）**：第 1 点 PR
+> [#8391](https://github.com/l0ng-ai/openidea/pull/8391)（merge `a1aa9eb`，`plugin_language_visuals` 报
+> `lateGutterActions`，编辑器在越过 `edit_hard` 后 1 s 重问、每轮最多 3 次）；第 2 点 PR
+> [#8450](https://github.com/l0ng-ai/openidea/pull/8450)（merge `252ea5c`，陈旧动作在行内提示「正在按编辑后的
+> 文本更新」，命令失败也在行内报错）；第 3 点维护者确认本来就有（使动作变陈旧的那次编辑会触发刷新）。
+> 两个 merge sha 对 `v0.1.59-nightly.20261207` 的 `compare` 均 `behind_by=0`。
 > 环境：OpenIDEA `0.1.58-nightly.20261205`（Windows，WebView2），插件 `songrenshuo.mybatis-sql-visualizer` `2026.12.6`，插件 API 1.21
 > 工程：多模块工程根（31,074 个 java+xml）
 > 相关：`#8056` / `#8087`（merge `494d1a9b`）同族，但本条在该构建上仍复现

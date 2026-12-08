@@ -90,9 +90,9 @@ java -Dmpsv.capture.transport=ws -javaagent:<agent.jar>=port=17891;logLevel=info
 | 项 | 为什么还没做 |
 | --- | --- |
 | C4「关掉承载拍子的窗口，另一窗口靠 `ensure_armed` 兜底」 | 要两个窗口，本机只有单窗口 |
-| 两个工程各自等各自的 agent（`capture_waiting` 是进程级单例） | 要两个工程同时等；这是**已知缺陷**，得改代码不是改验收 |
+| 两个工程各自等各自的 agent（`capture_waiting` 是进程级单例） | ~~已知缺陷，得改代码~~ **口径已改（2026-12-08）**：等待态的存储早已按工程根分表（`WaitKey` / `waiting_in(root)`），卡的是读侧——`post_view_message` 当时是广播，A 窗口推的状态 B 窗口也收到。上游 [PR #8425](https://github.com/l0ng-ai/openidea/pull/8425) 已改成按调用窗口投递（`0.1.59-nightly.20261207` 起），复测见 `20261208` 那份验收记录。**仍单例的是捕获会话本身**（`LIMITS.md` §25）：一次只盯一个应用 |
 | B1 有一次拨号 3.58 s（其余 1.4–1.5 s） | 一次性离群，没有可复现路径 |
-| 上游 #8379「新编辑器 gutter 图标 0 枚」 | 宿主侧 50 ms 预算问题，等上游 |
+| 上游 #8379「新编辑器 gutter 图标 0 枚」 | **已修（2026-12-07，进 `0.1.59-nightly.20261207`）**：第 1 点 PR [#8391](https://github.com/l0ng-ai/openidea/pull/8391)（迟到后 1 s 重问、最多 3 次）、第 2 点 PR [#8450](https://github.com/l0ng-ai/openidea/pull/8450)（陈旧/失败在行内提示）。本行原记「宿主侧 50 ms 预算问题，等上游」，待 `20261208` 复测记录补读数 |
 
 ## 两条车道的真机验收（23:20–23:40）
 

@@ -1,0 +1,11 @@
+[package]
+name = "package-digest"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# 独立的小工具，不并进插件那个 crate 的 workspace。
+[workspace]
+
+[dependencies]
+blake3 = "1.8"

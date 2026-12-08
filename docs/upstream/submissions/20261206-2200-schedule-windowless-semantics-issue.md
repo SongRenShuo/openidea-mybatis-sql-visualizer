@@ -1,6 +1,13 @@
 # `events.schedule` 对「无窗口的调用」语义未定义：`activate` 里 arm 的 timer 会以 `workspace_root = None` 投回插件
 
 > 状态：**已提**（2026-12-06 22:14 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8390
+> **已定稿（2026-12-07，进 `0.1.59-nightly.20261207`）**：维护者裁定**保持现有行为**，PR
+> [#8550](https://github.com/l0ng-ai/openidea/pull/8550)（merge `52498b4`）把语义写进 `wit/events.wit`
+> 的 `schedule` 注释并补了宿主测试：`schedule` 冻结发起调用时的上下文——窗口命令/事件里 arm 的到点按那个
+> 窗口投递（`client`、`project()` 都有），无窗口调用（`lifecycle.activate`、`scheduled`、另一个无窗口的
+> timer）里 arm 的是**全局 timer**，到点 `client` 与 `workspace-root` 都是 `none`，即使开着工程窗口。
+> 不拒绝无窗口 timer（插件本身是全局的）；要按工程定时就在窗口命令或 `project-opened` 里 arm。
+> 本仓口径：`sqlv.capture-retry` 由窗口命令 arm，因此到点仍带工程上下文，无需改动。
 > 环境：OpenIDEA `0.1.58-nightly.20261205`（提交 `593875bef`，Windows / WebView2），插件 API 1.21
 > 前情：`#8195` 已按 COMPLETED 关闭（`#8239` 实现了 `schedule` / `cancel_schedule`）。这条**不是**要求重开，
 > 是那个 API 落地后暴露出来的一个**语义缺口**——功能本身工作正常，缺的是「调用不服务于任何窗口时会发生什么」的定义。

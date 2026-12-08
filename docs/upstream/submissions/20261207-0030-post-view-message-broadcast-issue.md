@@ -1,6 +1,11 @@
 # `post_view_message` 没有 client 参数：同一个 view 的多个窗口只能收到同一份状态
 
 > 状态：**已提**（2026-12-07 00:36 Asia/Shanghai）→ https://github.com/l0ng-ai/openidea/issues/8420
+> **已修复（2026-12-07，进 `0.1.59-nightly.20261207`）**：PR
+> [#8425](https://github.com/l0ng-ai/openidea/pull/8425)（merge `3dd6c76`）按本 issue 的方案 (a) 在宿主层
+> 落地——`HostApi::post_view_message` 加 `client: Option<&str>`，与 `open_terminal` / `reveal` / `set-badge`
+> 同一套投递：窗口命令/事件里推送只到那个窗口的 view，无窗口上下文（`activate`、后台任务）仍按广播发。
+> 签名没变（`views.wit` 只补注释），API 1.21 的包不受影响；`behind_by=0`。`docs/LIMITS.md` §36 据此销账。
 > 环境：OpenIDEA `0.1.58-nightly.20261205`，插件 API 1.21，Windows / WebView2
 
 ## 一句话
