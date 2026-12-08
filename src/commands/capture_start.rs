@@ -66,10 +66,15 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// (`crashed (1), restarting in 1s: timed out after 500ms` in its log), and
 /// [`bootstrap`] is reached from all three of those entry points. The probe is
 /// the one stage whose cost the plugin cannot bound — a measured 343 ms against
-/// a 300 ms request — so the chain adds up what it has spent after the probe and
-/// **skips the dial** instead of gambling on the rest: one round without a
-/// connection costs the panel's 2 s `capture-retry` tick, while an overrun costs
-/// the plugin.
+/// a 300 ms request — so the chain adds up what it has spent and stops instead
+/// of gambling on the rest: one round without a connection costs the panel's 2 s
+/// `capture-retry` tick, while an overrun costs the plugin.
+///
+/// Read at both points where a cost begins, and nowhere else: **before every
+/// candidate of the one-shot walk** ([`anyone_listening`] — ten candidates, the
+/// biggest single spend) and **in front of the dial**
+/// ([`bridge::dial_scanning`]). Both refusals stay off the Output tab and say
+/// their own line in the host log.
 ///
 /// 400 ms leaves the probe's 120 ms, the first frame and one state push inside
 /// the host's 500 ms. A click is not gated: it runs under the command's own 5 s
@@ -284,7 +289,9 @@ fn connect_with(
     // automatic start's budget gate (lane capture-budget) moved inside the scan,
     // to the two points where a cost begins: the probe of a *new* candidate and
     // the dial. Losing one round is what the panel's 2 s tick absorbs;
-    // overrunning the host's 500 ms kill line is what costs the plugin.
+    // overrunning the host's 500 ms kill line is what costs the plugin. (The
+    // one-shot walk [`anyone_listening`] carries the same gate, read before every
+    // candidate.)
     let scan = bridge::dial_scanning(project, port, port, url_of, || {
         clock.spent_budget().is_some()
     });
@@ -595,19 +602,24 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
     if !crate::settings::auto_capture_on_start() {
         return false;
     }
+    // Wake on the first file of a project being opened, and **before** the
+    // project is looked up — the order is the point, not a detail: `activate`
+    // normally runs before any window has a project mounted, so the common path
+    // returns "no project" a few lines below. With the subscription after that
+    // lookup, the wake-up it exists for is never armed on the one path that
+    // needs it (the host has no project-open event, and no project means no
+    // `run.output` either), so "the project is already running, opening it just
+    // connects" would depend on some unrelated event arriving first.
+    let _ = bridge::ensure_project_subscription();
     let Ok(project) = auto_project() else {
         // No project open: nothing to probe and nothing to say. The switch says
         // "listen when the project *runs*", so a missing project is not a failure
-        // — the next activation, or the run itself, picks it up. (Lane W47 wrote
-        // `-- capture-start (auto): no project` into the Output tab here, which
-        // on a real machine fired on every IDE start, before any window had a
-        // project, and read as an error the user could not act on.)
+        // — the `file-opened` subscription above, or the run itself, picks it up.
+        // (Lane W47 wrote `-- capture-start (auto): no project` into the Output
+        // tab here, which on a real machine fired on every IDE start, before any
+        // window had a project, and read as an error the user could not act on.)
         return false;
     };
-    // Wake on the first file of a project being opened: the host has no
-    // project-open event, and a window that already shows the panel would
-    // otherwise only notice the project when it runs.
-    let _ = bridge::ensure_project_subscription();
 
     let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
     if suppressed() {
@@ -625,20 +637,43 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
     let Ok(port) = resolve_port(None) else {
         return false;
     };
-    if !anyone_listening(port) {
-        host::log(
-            LogLevel::Warn,
-            &format!(
-                "-- capture-start (auto): passive for {key}, nothing listening on the agent port"
-            ),
-        );
-        // Passive mode means "the project's run will tell us". Without the
-        // console channel there is no such signal, so the honest thing is to say
-        // it once instead of leaving a switch that can never fire (plan §4.6,
-        // R1). The other two capture paths still work, so this is a note, not an
-        // error.
-        report_no_run_signal();
-        return false;
+    match anyone_listening(port, clock) {
+        Listening::Somebody => {}
+        Listening::Nobody => {
+            host::log(
+                LogLevel::Warn,
+                &format!(
+                    "-- capture-start (auto): passive for {key}, nothing listening on the agent port"
+                ),
+            );
+            // Passive mode means "the project's run will tell us". Without the
+            // console channel there is no such signal, so the honest thing is to
+            // say it once instead of leaving a switch that can never fire (plan
+            // §4.6, R1). The other two capture paths still work, so this is a
+            // note, not an error.
+            report_no_run_signal();
+            return false;
+        }
+        Listening::OutOfBudget => {
+            // The probe did **not** run, so it has no conclusion to give about
+            // the port — this is deliberately not the "nothing listening" line
+            // above, which would be a claim the chain never earned.
+            //
+            // The one-shot mark goes back too: nothing was probed, so "this root
+            // has had its probe" is not true yet, and a later activation or event
+            // batch still gets the one T2 depends on.
+            forget_probed(&key);
+            host::log(
+                LogLevel::Warn,
+                &format!(
+                    "-- capture-start (auto): probe budget spent for {key} at t+{} ms (budget {} ms), passive",
+                    clock.elapsed_ms(),
+                    clock.budget().unwrap_or(AUTO_START_BUDGET_MS),
+                ),
+            );
+            report_no_run_signal();
+            return false;
+        }
     }
     clock.mark("settings");
     start_chain(&project, port, clock, "auto")
@@ -664,21 +699,59 @@ fn report_no_run_signal() {
     host::log(LogLevel::Warn, line.trim_end());
 }
 
+/// What the one-shot port probe found.
+///
+/// Three answers rather than a `bool` because two of them lead to the same
+/// decision — stay passive — but must not read the same in the host log: "the
+/// window was walked and nobody answered" is a conclusion about the port, and
+/// "the budget ran out first" is the absence of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listening {
+    /// Something answered in the window: the application is already up.
+    Somebody,
+    /// Every candidate in the window was probed and nothing answered.
+    Nobody,
+    /// The chain's budget was already spent when the next candidate came up, so
+    /// the probe stopped where it stood and never finished the window.
+    OutOfBudget,
+}
+
 /// Whether **anything** answers anywhere in the agent's port window.
 ///
 /// The window, not the first port: the agent binds the first free one from there
 /// (lane capture-port-range), so "the application is up" means "something answers
 /// in the window it would have bound". A denial counts as "go and look" — the
 /// chain itself says it in the user's language and points at the grant.
-fn anyone_listening(first: u16) -> bool {
-    bridge::port_window(first)
-        .into_iter()
-        .any(|port| !matches!(bridge::probe_agent_port(port), bridge::Probe::NotListening))
+///
+/// `clock` is the automatic start's budget, and the gate is read **before every
+/// candidate** (plan R6, lane capture-budget): this walk is the one stage whose
+/// cost the plugin cannot bound — ten candidates at [`bridge::PROBE_TIMEOUT_MS`]
+/// each is 1.2 s, against the host's **500 ms** line for an activation or an
+/// event batch, which is how this plugin already crashed once. Spending the
+/// budget mid-window is not a failure: passive mode is "wait for the run", and
+/// the next activation or event batch starts the one-shot over.
+fn anyone_listening(first: u16, clock: &Clock) -> Listening {
+    for port in bridge::port_window(first) {
+        if clock.spent_budget().is_some() {
+            return Listening::OutOfBudget;
+        }
+        if !matches!(bridge::probe_agent_port(port), bridge::Probe::NotListening) {
+            return Listening::Somebody;
+        }
+    }
+    Listening::Nobody
 }
 
 /// Marks `key` probed; `false` when that was already the case.
 fn mark_probed(key: &str) -> bool {
     auto_start_slot().probed.insert(key.to_owned())
+}
+
+/// Un-marks `key`: the one-shot probe was about to run and did not (the budget
+/// was spent before the first candidate), so the root has **not** had its probe
+/// yet.
+fn forget_probed(key: &str) {
+    auto_start_slot().probed.remove(key);
 }
 
 /// A run began: the first console chunk of `run_id` starts capture for `root`.
@@ -1546,22 +1619,25 @@ mod tests {
     /// machine. The plugin must skip the dial, say why, and leave the rest to the
     /// panel's 2 s tick instead of risking the host's 500 ms kill line.
     ///
-    /// Unchanged by this lane: an application that *is* up still gets the click's
-    /// chain, budget and all.
+    /// Driven through [`connect`] rather than [`bootstrap_with`], because the
+    /// bootstrap now stops one stage earlier when the clock is already over the
+    /// line (the probe gate,
+    /// `an_over_budget_auto_start_probes_no_port_at_all`). This case is the other
+    /// half of the same rule: a chain that reaches the scan with a spent budget
+    /// must not dial. An application that *is* up still gets the click's chain,
+    /// budget and all.
     #[test]
-    fn an_auto_start_over_budget_skips_the_dial_and_waits() {
+    fn an_over_budget_chain_skips_the_dial_and_waits() {
         let host = auto_host();
         let _guard = bridge::test_guard();
+        // Something answers, so the round gets past the probe and reaches the
+        // gate that is in front of the dial.
         port_answers(&host);
-        host.set_setting(AUTO_SETTING, "true");
 
         let mut clock = Clock::fixed(500);
-        assert!(
-            bootstrap_with(&mut clock),
-            "the chain ran; it just did not dial"
-        );
+        let text = connect(&project_of(&host), bridge::DEFAULT_PORT, &mut clock)
+            .expect("the chain ran; it just did not dial");
 
-        let text = &host.output()[common::CHANNEL];
         assert!(
             text.contains(&format!(
                 "auto start skipped: budget 500 ms > {AUTO_START_BUDGET_MS} ms"
@@ -1579,6 +1655,77 @@ mod tests {
         assert_eq!(waiting.attempts, 1);
         assert_eq!(waiting.last_key, bridge::KEY_BUDGET);
         assert!(!bridge::Stats::current().connected);
+    }
+
+    /// The probe gate (plan R6): the one-shot walk is up to ten candidates at
+    /// [`bridge::PROBE_TIMEOUT_MS`] each — 1.2 s — and [`bootstrap`] is reached
+    /// from `activate` and from every event batch, whose line is the host's
+    /// **500 ms**. A chain that has already spent its budget therefore probes
+    /// **nothing** and stays passive.
+    ///
+    /// Two things are pinned beyond the empty request list. The host log says
+    /// "probe budget spent", **not** "nothing listening": the walk never ran, so
+    /// it has no conclusion about the port to give, and reporting one would send
+    /// a reader looking at the wrong thing. And the one-shot mark is given back,
+    /// so the next chance inside the budget still probes — "the project was
+    /// already running, so opening it just connects" (T2) must not be lost to one
+    /// loaded activation.
+    #[test]
+    fn an_over_budget_auto_start_probes_no_port_at_all() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        // The console is subscribed, so the passive branch has no degradation to
+        // report and the Output tab stays clean for the assertion below. (A
+        // never-attempted console answers "run.output is missing" and writes its
+        // own line — that case is
+        // `an_auto_start_without_the_console_grant_says_so`'s.)
+        assert!(crate::capture::run_output::ensure_subscription());
+
+        let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
+        assert!(
+            !bootstrap_with(&mut clock),
+            "passive: the application may well be down, and a spent budget proves nothing either way"
+        );
+        assert!(
+            host.requests().is_empty(),
+            "not one port was probed: {:?}",
+            host.requests()
+        );
+        assert!(bridge::waiting().is_none(), "passive mode records no wait");
+        assert!(!bridge::Stats::current().connected);
+        assert!(
+            !host
+                .output()
+                .get(common::CHANNEL)
+                .cloned()
+                .unwrap_or_default()
+                .contains("-- capture-start"),
+            "nothing is written to the Output tab for a spent budget: {:?}",
+            host.output()
+        );
+
+        let logs = host.logs();
+        assert!(
+            logs.iter()
+                .any(|(_, line)| line.contains("probe budget spent")),
+            "the budget is named in the host log: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .all(|(_, line)| !line.contains("nothing listening")),
+            "a probe that never ran has no conclusion about the port: {logs:?}"
+        );
+
+        // The next chance, inside the budget, gets the probe the spent one
+        // skipped.
+        let mut later = Clock::fixed(0);
+        assert!(!bootstrap_with(&mut later), "still nothing is listening");
+        assert_eq!(
+            host.requests().len(),
+            bridge::port_window(bridge::DEFAULT_PORT).len(),
+            "the one-shot was not consumed by the round that never probed"
+        );
     }
 
     /// Acceptance 3: a port that answers and a chain inside the budget behaves

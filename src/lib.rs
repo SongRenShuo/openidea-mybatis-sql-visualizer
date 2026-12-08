@@ -217,6 +217,12 @@ impl Plugin for Main {
                 }
                 _ => {}
             }
+            // Trigger **before** the feed, on purpose: the chunk that starts
+            // capture is the same chunk that carries the run's first statements,
+            // and the console gate in `on_event` (lane capture-auto-on-run, T7)
+            // reads the state this call just set — so the first chunk is captured
+            // instead of being dropped by the switch it turned on. Swap the two
+            // and the first console chunk of every run is lost.
             if let Some(root) = root.as_deref() {
                 run_trigger(event, root);
             }
@@ -524,6 +530,67 @@ mod tests {
                 .any(|(_, line)| line.contains("capture.start (auto): settings took")),
             "the auto clock names the chain that dialled: {:?}",
             host.logs()
+        );
+    }
+
+    /// T2 on the order that actually happens: **`activate` runs before the
+    /// project is mounted**, so the one-shot probe finds no project on the common
+    /// path and returns. The wake-up for "the project appeared" is the
+    /// `file-opened` subscription, which the host offers instead of a project-open
+    /// event — and it has to be established *before* the project lookup, or the
+    /// one path that needs it never arms it: nothing else fires until the user
+    /// runs something, and the run signal is exactly what is missing when the
+    /// application is already up and the user only opens the panel.
+    ///
+    /// Put `ensure_project_subscription()` after `auto_project()` and the first
+    /// assertion below goes red while the rest of the lane stays green — which is
+    /// how this ordering slipped in the first place.
+    #[test]
+    fn an_activation_without_a_project_subscribes_to_the_project_appearing() {
+        let host = auto_host();
+        host.set_project_root(None);
+        host.set_setting("log.autoCaptureOnStart", "true");
+        port_answers(&host);
+        let _guard = crate::capture::bridge::test_guard();
+        let mut plugin = Main;
+
+        openidea_plugin::Plugin::activate(&mut plugin, &openidea_plugin::Context::default())
+            .unwrap();
+        assert!(
+            host.subscriptions()
+                .contains(&openidea_plugin::EventKind::FileOpened),
+            "activation ran with no project: `file-opened` is the only wake-up there is: {:?}",
+            host.subscriptions()
+        );
+        assert!(
+            host.requests().is_empty(),
+            "there is no project to probe for yet: {:?}",
+            host.requests()
+        );
+        assert!(
+            crate::capture::bridge::waiting().is_none(),
+            "and nothing is waiting on a port"
+        );
+
+        // The project is mounted and its first file is opened: that is the wake-up
+        // the subscription above exists for, and the application is already
+        // running, so the probe finds it and the chain dials.
+        host.set_project_root(Some("/project"));
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::FileOpened(
+                "/project/pom.xml".into(),
+            )],
+            &host.invocation(),
+        );
+        assert!(
+            crate::capture::bridge::waiting().is_some(),
+            "the project appeared and something answers: capture connects (the mock refuses ws://, which is the wait)"
+        );
+        assert!(
+            channel_text(&host).contains("-- capture-start"),
+            "the chain's own lines are in the Output: {:?}",
+            channel_text(&host)
         );
     }
 
