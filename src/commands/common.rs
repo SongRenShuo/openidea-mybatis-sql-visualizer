@@ -73,13 +73,17 @@ pub const HOST_NAV_MAX_FILES: usize = 20_000;
 /// (5000000000 fuel per call)`), so the size that may be parsed *in one call* is
 /// far below the memory ceiling.
 ///
-/// 4 MiB is deliberately conservative: the crashing case was 12 MiB, the largest
-/// log the test suite exercises end to end is ~2.4 MiB (100k lines), and the
-/// real boundary between the two has not been measured yet
-/// (`docs/开发计划/20261208-1630-T-单次命令解析大日志撞CPU预算-开发计划.md` §五).
-/// Refusing a 6 MiB log is a worse experience than opening it, and a much better
-/// one than a crash that drops every index.
-pub const MAX_PARSE_BYTES: usize = 4 * 1024 * 1024;
+/// **Measured** (2026-12-08, real IDE, real host fuel, `capture-open-log` on a
+/// generated MyBatis log): 1,056,632 bytes passed and left `panel text 1.0 MiB`;
+/// 1,584,679 bytes crashed with this very error; 2.1 MiB, 4.2 MiB and 12.1 MiB
+/// crashed too. So the ceiling sits between 1.0 and 1.5 MiB — far below the
+/// memory gate and far below the 4 MiB this constant first guessed.
+///
+/// The cost does not look linear (1 MiB is nowhere near a fifth of the 5e9
+/// budget for a plain line scan), so the gate is a stop-gap: real logs of 5-50
+/// MiB need the parse split across calls rather than a bigger number here.
+/// `docs/开发计划/20261208-1630-T-单次命令解析大日志撞CPU预算-开发计划.md` §五.
+pub const MAX_PARSE_BYTES: usize = 1024 * 1024;
 
 /// The size the host names in its own refusal, when its error says so.
 ///
@@ -1154,15 +1158,15 @@ mod tests {
     #[test]
     fn the_parse_ceiling_bites_before_the_read_ceiling() {
         const { assert!(MAX_PARSE_BYTES < MAX_READ_BYTES) };
-        // The sentence in `cmd.file.too_big_for_call` names this size.
-        const { assert!(MAX_PARSE_BYTES == 4 * 1024 * 1024) };
+        // Measured on a real host, not guessed: 1 MiB passed, 1.5 MiB crashed.
+        const { assert!(MAX_PARSE_BYTES == 1024 * 1024) };
         assert!(ensure_parseable("/p/a.log", MAX_PARSE_BYTES).is_ok());
         let err = match ensure_parseable("/p/a.log", MAX_PARSE_BYTES + 1) {
             Ok(()) => panic!("one byte over the limit has to be refused"),
             Err(err) => err,
         };
         assert_eq!(err.key, KEY_FILE_TOO_BIG_FOR_CALL);
-        assert!(err.detail.contains("4.0 MiB"), "{}", err.detail);
+        assert!(err.detail.contains("1.0 MiB"), "{}", err.detail);
     }
 
     #[test]
