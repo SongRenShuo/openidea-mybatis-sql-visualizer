@@ -343,6 +343,27 @@ impl XmlStatementIndex {
         self.files.len() >= MAX_FILES || self.at_statement_capacity(true)
     }
 
+    /// The statement-count ceiling [`Self::add_file`] and [`Self::add_facts`]
+    /// enforce.
+    ///
+    /// Public so `memory-stats` can print the real number instead of a literal
+    /// that drifts: [`Self::at_capacity`] only answers "at the ceiling or not",
+    /// which leaves a diagnostic unable to say how far from it the index is.
+    /// The value stays private — reporting it must not tempt a caller into
+    /// treating it as a budget to spend.
+    pub fn max_statements() -> usize {
+        MAX_STATEMENTS
+    }
+
+    /// The estimated-heap ceiling the same adds enforce, in bytes.
+    ///
+    /// Same reason as [`Self::max_statements`]: a byte count is meaningless
+    /// without the number it is a fraction of, and a copy of the constant in the
+    /// command layer would go stale the moment this one moved.
+    pub fn max_bytes() -> usize {
+        MAX_BYTES
+    }
+
     /// The interning handle of `path`, when the path is already a file of this
     /// index.
     fn file_handle(&self, path: &str) -> Option<u32> {
@@ -1076,6 +1097,55 @@ mod tests {
             index.skipped_statements() - skipped_before,
             2,
             "the two statements it could not enter are counted"
+        );
+    }
+
+    /// The public readers answer the constants the gate actually enforces.
+    ///
+    /// `memory-stats` prints these two numbers as the denominators of its
+    /// "how full is the index" line, so a reader that drifted from the `const`
+    /// would make the diagnostic lie in the one place a user looks when the
+    /// index is refusing statements.
+    #[test]
+    fn the_public_caps_are_the_constants_the_gate_enforces() {
+        assert_eq!(XmlStatementIndex::max_statements(), MAX_STATEMENTS);
+        assert_eq!(XmlStatementIndex::max_bytes(), MAX_BYTES);
+    }
+
+    /// [`XmlStatementIndex::at_capacity`] flips exactly at the two numbers the
+    /// public readers report: one row short of `max_statements()` still fits,
+    /// the row that reaches it does not.
+    ///
+    /// Rows are filled in place rather than by indexing 200k statements: the
+    /// gate reads `rows.len()`, so the same boundary is measured without the
+    /// parse that would prove nothing extra.
+    #[test]
+    fn the_public_caps_are_where_at_capacity_flips() {
+        let mut index = XmlStatementIndex::new();
+        index.rows = vec![Row::default(); XmlStatementIndex::max_statements() - 1];
+        assert!(
+            !index.at_capacity(),
+            "one row short of the reported cap still fits"
+        );
+        index.rows.push(Row::default());
+        assert!(
+            index.at_capacity(),
+            "the row that reaches max_statements() is refused"
+        );
+
+        // The byte side of the same gate: a row that exactly fills the budget
+        // fits (`>` in the check, not `>=`), one byte more does not.
+        let mut index = XmlStatementIndex::new();
+        let one_row = ROW_HEAP + ARC_HEAP;
+        index.heap = XmlStatementIndex::max_bytes() - one_row;
+        assert!(
+            !index.at_statement_capacity(true),
+            "a budget filled to the last byte still has room for the row"
+        );
+        index.heap += 1;
+        assert!(
+            index.at_statement_capacity(true),
+            "one byte past max_bytes() is refused"
         );
     }
 
