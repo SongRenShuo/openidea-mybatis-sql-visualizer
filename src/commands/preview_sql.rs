@@ -2266,6 +2266,51 @@ public class UserService {
         });
     }
 
+    /// fail-2 的静态桥接：注解 gutter 生成的 `<path>@<offset>` 必须被命令消费
+    /// 到预览弹窗，而不是只停在渲染层。
+    #[test]
+    fn commands_preview_sql_gutter_annotation_argument_opens_the_dialog() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting(crate::providers::nav::LOCAL_MARKERS_SETTING, "false");
+            let java = r#"package cn.song.mybatisplusdemo.mapper;
+
+public interface UserMapper {
+    @Select("SELECT * FROM user WHERE id = #{id}")
+    User selectById(Long id);
+}
+"#;
+            host.add_file("/project/UserMapper.java", java);
+            let actions = crate::providers::gutter::java_actions(
+                "/project/UserMapper.java",
+                java,
+                &crate::providers::gutter::Tooltips {
+                    mapper: "Preview SQL".to_string(),
+                    wrapper: "Preview the Wrapper".to_string(),
+                    annotation: "预览该注解的 SQL".to_string(),
+                    nav_xml: "Go to the Mapper interface".to_string(),
+                    nav_java: "Go to the Mapper XML".to_string(),
+                },
+            );
+            let icon = actions
+                .iter()
+                .find(|action| action.tooltip == "预览该注解的 SQL")
+                .expect("the annotation gutter icon");
+            assert_eq!(icon.command, "preview-sql");
+            run(&host.invocation(), icon.argument.as_deref()).unwrap();
+            assert_eq!(
+                host.revealed_views(),
+                [workbench::preview_target().view_id().to_string()]
+            );
+            let model = model_of(&preview_state(&host));
+            assert!(
+                compact(model["sql"].as_str().unwrap_or_default())
+                    .contains("SELECT * FROM user WHERE id = ?"),
+                "{model}"
+            );
+        });
+    }
+
     #[test]
     fn commands_preview_sql_offset_form_is_not_mistaken_for_a_path_prefix() {
         // `@<path>` is the "this is a path" prefix; `path@123` is the gutter
