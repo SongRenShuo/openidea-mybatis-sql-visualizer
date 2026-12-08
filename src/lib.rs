@@ -149,6 +149,7 @@ impl Plugin for Main {
             commands::preview_sql::ID => commands::preview_sql::run(ctx, arg),
             commands::preview_sql_diff::ID => commands::preview_sql_diff::run(ctx, arg),
             commands::index_stats::ID => commands::index_stats::run(ctx, arg),
+            commands::memory_stats::ID => commands::memory_stats::run(ctx, arg),
             commands::mapper_goto::ID => commands::mapper_goto::run(ctx, arg),
             commands::mapper_preview::ID => commands::mapper_preview::run(ctx, arg),
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
