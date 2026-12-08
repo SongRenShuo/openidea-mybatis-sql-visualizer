@@ -1709,6 +1709,18 @@ pub fn ensure_project_subscription() -> bool {
     }
 }
 
+/// Forgets that `file-opened` was subscribed, so a test can watch the
+/// subscription land on its own [`MockHost`](openidea_plugin::mock::MockHost).
+///
+/// The flag is process-wide like the session, and every test installs a fresh
+/// host: without this reset, "activation subscribed to the project appearing"
+/// would depend on whether an earlier test had already subscribed for a host that
+/// no longer exists.
+#[cfg(test)]
+pub(crate) fn reset_project_subscription_for_tests() {
+    *project_subscribed() = false;
+}
+
 /// Subscribes to `project-closed` once per process, so a closed project's wait
 /// entry is dropped when the host says the project is gone.
 ///
@@ -1785,6 +1797,18 @@ pub(crate) fn reset_for_tests() {
     // A previous test's armed `HELLO` belongs to its own `MockHost`: leaving it
     // here would make the next test's gate wait for a reply nothing delivers.
     ATTACH_REPLY.with(|reply| *reply.borrow_mut() = None);
+    // The console's slot is process-wide the same way: it remembers that the
+    // subscription landed, so a test inheriting another's `Waiting` skips its own
+    // subscribe and its `run-output` events never reach the panel (this reset is
+    // what the shared `test_guard` calls).
+    crate::capture::run_output::reset_for_tests();
+    // Likewise the automatic start's own memory: one test's probe or stop marker
+    // must not be read as this test's.
+    crate::commands::capture_start::reset_auto_start_for_tests();
+    // And the `file-opened` flag, which is process-wide for the same reason:
+    // "did activation subscribe to the project appearing?" is only answerable
+    // against this test's own host.
+    reset_project_subscription_for_tests();
 }
 
 /// Resets the capture session **without** taking the test lock. For tests that

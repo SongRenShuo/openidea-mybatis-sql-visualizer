@@ -1529,6 +1529,23 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Run console capture could not subscribe; this host may predate API 1.21. The log-file and agent paths still work.",
         "运行控制台捕获订阅失败；本机宿主可能早于 API 1.21。日志文件与 agent 两条路径仍然可用。",
     ),
+    // Lane capture-auto-on-run: the switch authorises, the project's run starts.
+    // Without the console grant there is no run signal at all, so the automatic
+    // start has to fall back to "wait for the application" — and say so, because
+    // an unexplained wait reads as a bug (plan §4.6, R1).
+    (
+        "capture.run.no_run_signal",
+        "Run console capture is not available ({capability}), so the plugin cannot tell when the project starts running. 「Start capturing when the project runs」 therefore falls back to waiting for the application: start the app after this, or grant run.output in Settings › Plugins › Permissions.",
+        "运行控制台捕获不可用（缺 {capability}），插件拿不到「工程已运行」的信号。因此「工程运行时自动开始监听」降级为提前进入等待：稍后启动应用即可，或在「设置 › 插件 › Permissions」里授予 run.output 后自动切回。",
+    ),
+    // The console source follows the capture button since this lane: a stop stops
+    // the console rows too. Said where the source is named, so the state is not a
+    // surprise.
+    (
+        "capture.run.gated",
+        "Run console capture follows the capture button: no console text reaches the list while capture is off.",
+        "运行控制台捕获跟随「捕捉」按钮：捕获关闭期间，控制台输出不会进列表。",
+    ),
     (
         "capture.run.waiting",
         "Run console: subscribed, waiting for a run configuration to start. Output is only delivered for trusted projects.",
@@ -3628,6 +3645,10 @@ mod tests {
             "test assertion: the Output must mention one of the two capture families",
         ),
         (
+            "capture.auto.suppressed",
+            "`host::storage` key: the persistent stop marker, never localised",
+        ),
+        (
             "capture.ws",
             "test assertion: same `contains` check as capture.start",
         ),
@@ -3877,7 +3898,7 @@ mod tests {
             "the scan found only {checked} key literals — did the source layout change?"
         );
         assert!(
-            NOT_I18N_KEYS.len() <= 8,
+            NOT_I18N_KEYS.len() <= 9,
             "the exclusion table grew to {} entries; that size means key-like strings are \
              being written where the table cannot see them",
             NOT_I18N_KEYS.len()

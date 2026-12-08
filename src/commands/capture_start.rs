@@ -47,12 +47,11 @@ pub const KEY_RETRY_FAILED: &str = "capture.start.retry_failed";
 /// Dispatch entry. The optional argument is the capture port; without it the
 /// `capture.port` setting (default 17890) is used.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    // Asking for capture withdraws an earlier Stop, so a later project still
-    // gets its automatic start.
+    // Asking for capture withdraws an earlier Stop — in memory and on disk, so a
+    // later project still gets its automatic start (lane capture-auto-on-run).
     note_user_start();
     match start(ctx, arg) {
         Ok(text) => {
-            settle_current(ctx);
             common::emit(&text)?;
             Ok(None)
         }
@@ -67,10 +66,15 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// (`crashed (1), restarting in 1s: timed out after 500ms` in its log), and
 /// [`bootstrap`] is reached from all three of those entry points. The probe is
 /// the one stage whose cost the plugin cannot bound — a measured 343 ms against
-/// a 300 ms request — so the chain adds up what it has spent after the probe and
-/// **skips the dial** instead of gambling on the rest: one round without a
-/// connection costs the panel's 2 s `capture-retry` tick, while an overrun costs
-/// the plugin.
+/// a 300 ms request — so the chain adds up what it has spent and stops instead
+/// of gambling on the rest: one round without a connection costs the panel's 2 s
+/// `capture-retry` tick, while an overrun costs the plugin.
+///
+/// Read at both points where a cost begins, and nowhere else: **before every
+/// candidate of the one-shot walk** ([`anyone_listening`] — ten candidates, the
+/// biggest single spend) and **in front of the dial**
+/// ([`bridge::dial_scanning`]). Both refusals stay off the Output tab and say
+/// their own line in the host log.
 ///
 /// 400 ms leaves the probe's 120 ms, the first frame and one state push inside
 /// the host's 500 ms. A click is not gated: it runs under the command's own 5 s
@@ -285,7 +289,9 @@ fn connect_with(
     // automatic start's budget gate (lane capture-budget) moved inside the scan,
     // to the two points where a cost begins: the probe of a *new* candidate and
     // the dial. Losing one round is what the panel's 2 s tick absorbs;
-    // overrunning the host's 500 ms kill line is what costs the plugin.
+    // overrunning the host's 500 ms kill line is what costs the plugin. (The
+    // one-shot walk [`anyone_listening`] carries the same gate, read before every
+    // candidate.)
     let scan = bridge::dial_scanning(project, port, port, url_of, || {
         clock.spent_budget().is_some()
     });
@@ -474,58 +480,96 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
 }
 
 // ---------------------------------------------------------------------------
-// `log.autoCaptureOnStart`: start capture for a project that is really there
+// `log.autoCaptureOnStart`: the switch is permission, a run is the trigger
 // ---------------------------------------------------------------------------
 //
-// The row says "start listening when the project starts"; lane W47 wired it to
-// `Plugin::activate`, and the host does not call `activate` per project. The
-// manifest declares no `on-startup-finished` (`plugin.toml:34`), so the host
-// builds the runtime on the first code call and reuses it for the rest of the
-// session (`ide-host/src/plugins/mod.rs`, `ensure_active`: a live actor is
-// returned without calling `activate` again). `activate` therefore runs exactly
-// once, at whatever moment the host first needed this plugin's code — usually
-// *before* a project is mounted (one provider or view call during window
-// construction is enough), and never again once the project is there.
+// The row says "start listening when the project starts", and the first port of
+// this hook read that as "when the plugin exists": lane W47 wired it to
+// `Plugin::activate` and to every command, which on a real machine meant the
+// panel was already waiting on the agent port 570 ms after the project was
+// mounted, with the target application not running at all (2026-12-08 user
+// report). The IntelliJ reference had the same bug and fixed it, and its
+// comment is the rule this module now follows:
 //
-// So this is a bootstrap, not an activation hook: activation, every command and
-// every event batch ask for it (the `file-opened` subscription below is what
-// turns "the user opened a file of the project" into a wake-up), and it starts
-// capture **at most once per project root** so a command loop cannot dial twice.
+//   **开启设置 ≠ 监听已开启** — the switch *authorises* the automatic start, and
+//   the project actually running *is* the start (`SqlLogManager.kt:516-531`).
+//
+// So the hook has three entry points, each doing one small thing:
+//
+// - [`bootstrap`] — a **one-shot probe** per project root. Something answering
+//   on the agent port means the application is already up (a run that started
+//   before this plugin existed), and that is the only case where an activation
+//   may dial; it is the reference's `hasMainConsole()` branch. Nothing answering
+//   is not a failure and never was one: it is "passive", one line in the host
+//   log, nothing in the Output tab.
+// - [`on_run_output`] — the first console chunk of a run, i.e. this platform's
+//   `onProjectProcessStarted`. The run *is* the user's confirmation, so it
+//   clears the stop marker and starts capture.
+// - [`on_run_exited`] — the run ended. A run this hook started stops with it
+//   (the reference's `onConsoleRemoved`: automatic on means the button goes back
+//   to 「捕捉」), and a run the user started by hand is left alone.
+//
+// Stopping is remembered across restarts through `host::storage`
+// ([`SUPPRESSED_KEY`], the reference's `logAutoCaptureSuppressed`), because
+// in-process memory made "stop" last exactly as long as the session: the next
+// IDE start dialled again (plan D3).
 
-/// Project key standing for "any project": what a stop click settles when the
+/// The project key that stands for "any project": what a stop settles when the
 /// window it came from names no project.
 const ANY_PROJECT: &str = "*";
 
-/// What the bootstrap has already done, per project root.
+/// `host::storage` key: the user pressed Stop, so no activation starts capture
+/// until they run the project or ask for capture again. This is the reference's
+/// `logAutoCaptureSuppressed` (`PluginSettings.kt:339-340`), kept in the plugin's
+/// own key-value store because the platform gives a plugin no way to write its
+/// settings file.
+///
+/// Deliberately **not** shaped like a message key: `i18n`'s scanner treats every
+/// `capture.*` literal as something a reader can see, and this one never leaves
+/// the plugin.
+pub const SUPPRESSED_KEY: &str = "capture.auto.suppressed";
+
+/// The Run console's start-of-run event (`{id, config, debug}`, API 1.21).
+///
+/// Not a trigger today: `run.output` is what this plugin is already granted, and
+/// its first chunk carries the same fact. Named so a reader looking for "where
+/// does a run begin" finds the other half of the host's API next to the one this
+/// module uses.
+#[allow(dead_code)]
+const RUN_STARTED_KIND: &str = "run-started";
+
+/// The Run console's end-of-run event (`{id, config, status, killed}`).
+pub const RUN_EXITED_KIND: &str = "run-exited";
+
+/// What the hook has already done, per project root.
 #[derive(Default)]
 struct AutoStart {
-    /// The projects the hook started capture for or reported a refusal for.
-    ///
-    /// A **set**, not one slot: two windows open means the bootstrap alternates
-    /// between two roots, and a single slot made them overwrite each other —
-    /// A settles, B does not match and starts, which overwrites the slot with B,
-    /// so A starts again on the next event. On a real machine that read as
-    /// "capture keeps restarting and the Stop button does nothing".
-    settled: std::collections::HashSet<String>,
-    /// The user pressed Stop (or ran `capture-stop`): no project is started
-    /// automatically until they ask for capture again. A stop that only settled
-    /// one root lost to the other window on the very next event.
-    stopped_by_user: bool,
+    /// Roots whose one-shot port probe has run. One probe per root, however many
+    /// activations, commands or event batches pass through here afterwards.
+    probed: std::collections::HashSet<String>,
+    /// The run each root's automatic capture was started for (`run-<id>` /
+    /// `debug-<id>`). A console is a stream of chunks and every chunk is an
+    /// event, so "the first chunk starts capture" needs this: without it the
+    /// second chunk spends a second probe on a socket that is already open.
+    auto_runs: std::collections::HashMap<String, String>,
+    /// The roots whose current run **this hook** started. [`on_run_exited`] reads
+    /// it to tell the reference's two exit branches apart: the auto-started run
+    /// stops capture, a hand-started one keeps waiting.
+    started_by_auto: std::collections::HashSet<String>,
     /// The user **wants** capture running: a click, a keybinding, the empty
-    /// state's 「启用增强捕获」, or a `log.autoCaptureOnStart` start that actually
-    /// ran. This is the standing intent, not the session state — which is the
-    /// whole point (lane capture-rearm): a session can die without the intent
-    /// dying with it, and the intent is the only thing that can tell
-    /// "the panel's view connection was rebuilt, put capture back" apart from
-    /// "the user turned capture off".
+    /// state's 「启用增强捕获」, or an automatic start that actually ran. This is
+    /// the standing intent, not the session state — which is the whole point
+    /// (lane capture-rearm): a session can die without the intent dying with it,
+    /// and the intent is the only thing that can tell "the panel's view
+    /// connection was rebuilt, put capture back" apart from "the user turned
+    /// capture off".
     ///
-    /// Deliberately a flag of its own rather than `!stopped_by_user`:
-    /// `stopped_by_user` starts out `false` for a process where capture was
-    /// never started, so the negation would read "wanted" on a fresh session.
+    /// Still a flag of its own rather than `!suppressed()`: the stop marker lives
+    /// in the host's storage (one read per call, and a failed read is not a
+    /// decision), while this is session memory.
     desired_running: bool,
-    /// The "no project is open" reason was written for this episode: one line
-    /// per episode, not one per command or per event batch.
-    no_project_reported: bool,
+    /// A storage failure was already reported: one WARN, not one per call.
+    storage_warned: bool,
 }
 
 static AUTO_START: OnceLock<Mutex<AutoStart>> = OnceLock::new();
@@ -537,24 +581,12 @@ fn auto_start_slot() -> MutexGuard<'static, AutoStart> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// `log.autoCaptureOnStart`: start capture for the project open right now.
+/// The automatic start's one-shot probe, called from `Plugin::activate`.
 ///
-/// The one entry every chance goes through — activation, every command, every
-/// event batch (see the block comment above). Returns `true` only when this call
-/// actually started the chain; the switch being off (the default), a project
-/// that is already settled, and "no project open yet" all return `false`.
+/// Named for what it does rather than "start": nothing here starts capture while
+/// the application is down, which is this lane's whole point.
 ///
-/// Outcomes, and why each one is what it is:
-///
-/// - **off**: silent and stateless, so turning the switch on later in the same
-///   session still gets its chance;
-/// - **no project yet**: the reason is written once per episode (Output tab and
-///   one WARN, which is what the host keeps) and the hook stays un-settled — the
-///   next chance, i.e. the project appearing, starts capture;
-/// - **the chain ran** (connected, waiting for the application, denied, or the
-///   enhanced-channel switch off): settled for that project, one attempt only.
-///   The chain's own waiting state keeps retrying the dial; a second bootstrap
-///   would just spend the probe again.
+/// Returns `true` only when a probe found something listening and the chain ran.
 pub fn bootstrap() -> bool {
     // The clock starts here, at the entry point, not at the first stage: the
     // budget is about how long the host is kept waiting, and finding the project
@@ -570,100 +602,380 @@ fn bootstrap_with(clock: &mut Clock) -> bool {
     if !crate::settings::auto_capture_on_start() {
         return false;
     }
-    // Wake on the first file of a project being opened: the host has no
-    // project-open event, and without this a window that already shows the panel
-    // would only notice the project on the next command.
+    // Wake on the first file of a project being opened, and **before** the
+    // project is looked up — the order is the point, not a detail: `activate`
+    // normally runs before any window has a project mounted, so the common path
+    // returns "no project" a few lines below. With the subscription after that
+    // lookup, the wake-up it exists for is never armed on the one path that
+    // needs it (the host has no project-open event, and no project means no
+    // `run.output` either), so "the project is already running, opening it just
+    // connects" would depend on some unrelated event arriving first.
     let _ = bridge::ensure_project_subscription();
-
-    let project = match auto_project() {
-        Ok(project) => project,
-        Err(error) => return report_auto_once(&error),
+    let Ok(project) = auto_project() else {
+        // No project open: nothing to probe and nothing to say. The switch says
+        // "listen when the project *runs*", so a missing project is not a failure
+        // — the `file-opened` subscription above, or the run itself, picks it up.
+        // (Lane W47 wrote `-- capture-start (auto): no project` into the Output
+        // tab here, which on a real machine fired on every IDE start, before any
+        // window had a project, and read as an error the user could not act on.)
+        return false;
     };
+
     let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
-    {
-        let state = auto_start_slot();
-        if state.stopped_by_user
-            || state.settled.contains(&key)
-            || state.settled.contains(ANY_PROJECT)
-        {
+    if suppressed() {
+        // The user stopped capture; only a run clears this (see
+        // [`on_run_output`]), and a restart must not clear it.
+        return false;
+    }
+    if !mark_probed(&key) {
+        return false;
+    }
+    // The one-shot probe: is the application *already* running? That is the
+    // reference's `hasMainConsole()` branch — a project opened onto a process
+    // that is already up starts capture at once. Everything else is passive: no
+    // frame, no wait, no retry ladder, no Output line.
+    let Ok(port) = resolve_port(None) else {
+        return false;
+    };
+    match anyone_listening(port, clock) {
+        Listening::Somebody => {}
+        Listening::Nobody => {
+            host::log(
+                LogLevel::Warn,
+                &format!(
+                    "-- capture-start (auto): passive for {key}, nothing listening on the agent port"
+                ),
+            );
+            // Passive mode means "the project's run will tell us". Without the
+            // console channel there is no such signal, so the honest thing is to
+            // say it once instead of leaving a switch that can never fire (plan
+            // §4.6, R1). The other two capture paths still work, so this is a
+            // note, not an error.
+            report_no_run_signal();
+            return false;
+        }
+        Listening::OutOfBudget => {
+            // The probe did **not** run, so it has no conclusion to give about
+            // the port — this is deliberately not the "nothing listening" line
+            // above, which would be a claim the chain never earned.
+            //
+            // The one-shot mark goes back too: nothing was probed, so "this root
+            // has had its probe" is not true yet, and a later activation or event
+            // batch still gets the one T2 depends on.
+            forget_probed(&key);
+            host::log(
+                LogLevel::Warn,
+                &format!(
+                    "-- capture-start (auto): probe budget spent for {key} at t+{} ms (budget {} ms), passive",
+                    clock.elapsed_ms(),
+                    clock.budget().unwrap_or(AUTO_START_BUDGET_MS),
+                ),
+            );
+            report_no_run_signal();
             return false;
         }
     }
-    // The one line that makes an auto start findable in the host log whatever
-    // the dial does next: "no `capture-start (auto)` line at all" is exactly how
-    // the bug behind this lane looked.
-    host::log(
-        LogLevel::Warn,
-        &format!("-- capture-start (auto): starting for {key}"),
-    );
-    // A start that got past the Stop gate is the user's standing intent: the
-    // switch says "listen when the project starts", so a later view rebuild has
-    // something to restore (lane capture-rearm). Set here and not earlier: the
-    // `stopped_by_user` return above must not be overridden by a hook that only
-    // ran because the user opened a file.
-    auto_start_slot().desired_running = true;
-    // The activation context serves no window (`auto_project` says so), and
-    // `host::schedule` delivers a beat to the window of the call that armed it.
-    // A beat armed here would be accepted by the host and then never delivered —
-    // the real-machine bug that opened lane capture-auto-arm-fix: the panel sat
-    // on "retry in 2 s" for 94 minutes with no dial. So a windowless chance
-    // records the wait and defers the first beat to the panel's `ready`
-    // (`retry::ensure_armed`); a chance that does belong to a window — a command
-    // or an event batch — arms it right away, exactly as the click does.
-    let windowless = host::invoking_project().is_none();
-    let started = match resolve_port(None) {
-        Ok(port) => {
-            clock.mark("settings");
-            let _deferred = windowless.then(crate::capture::retry::defer_arm);
-            match connect(&project, port, clock) {
-                Ok(text) => {
-                    let _ = common::emit(&text);
-                    true
-                }
-                Err(error) => report_auto(&error),
-            }
-        }
-        Err(error) => report_auto(&error),
+    clock.mark("settings");
+    start_chain(&project, port, clock, "auto")
+}
+
+/// Says once, in the Output tab, that the automatic start has no run signal —
+/// `run.output` is missing or this host predates it.
+///
+/// One line per activation, and it goes to the Output tab rather than the host
+/// log because it explains something the user can act on: the switch they turned
+/// on will not fire until the grant lands. The panel's own status line already
+/// names the degraded channel; this is the sentence that ties the two together.
+fn report_no_run_signal() {
+    let Some(capability) = crate::capture::run_output::missing_capability() else {
+        return;
     };
-    // Settled whether or not capture came up: one attempt per project.
+    let line = format!(
+        "-- capture-start (auto): {} [{}] ({capability})\n",
+        t(crate::capture::run_output::KEY_NO_RUN_SIGNAL).replace("{capability}", &capability),
+        crate::capture::run_output::KEY_NO_RUN_SIGNAL,
+    );
+    let _ = common::emit(&line);
+    host::log(LogLevel::Warn, line.trim_end());
+}
+
+/// What the one-shot port probe found.
+///
+/// Three answers rather than a `bool` because two of them lead to the same
+/// decision — stay passive — but must not read the same in the host log: "the
+/// window was walked and nobody answered" is a conclusion about the port, and
+/// "the budget ran out first" is the absence of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Listening {
+    /// Something answered in the window: the application is already up.
+    Somebody,
+    /// Every candidate in the window was probed and nothing answered.
+    Nobody,
+    /// The chain's budget was already spent when the next candidate came up, so
+    /// the probe stopped where it stood and never finished the window.
+    OutOfBudget,
+}
+
+/// Whether **anything** answers anywhere in the agent's port window.
+///
+/// The window, not the first port: the agent binds the first free one from there
+/// (lane capture-port-range), so "the application is up" means "something answers
+/// in the window it would have bound". A denial counts as "go and look" — the
+/// chain itself says it in the user's language and points at the grant.
+///
+/// `clock` is the automatic start's budget, and the gate is read **before every
+/// candidate** (plan R6, lane capture-budget): this walk is the one stage whose
+/// cost the plugin cannot bound — ten candidates at [`bridge::PROBE_TIMEOUT_MS`]
+/// each is 1.2 s, against the host's **500 ms** line for an activation or an
+/// event batch, which is how this plugin already crashed once. Spending the
+/// budget mid-window is not a failure: passive mode is "wait for the run", and
+/// the next activation or event batch starts the one-shot over.
+fn anyone_listening(first: u16, clock: &Clock) -> Listening {
+    for port in bridge::port_window(first) {
+        if clock.spent_budget().is_some() {
+            return Listening::OutOfBudget;
+        }
+        if !matches!(bridge::probe_agent_port(port), bridge::Probe::NotListening) {
+            return Listening::Somebody;
+        }
+    }
+    Listening::Nobody
+}
+
+/// Marks `key` probed; `false` when that was already the case.
+fn mark_probed(key: &str) -> bool {
+    auto_start_slot().probed.insert(key.to_owned())
+}
+
+/// Un-marks `key`: the one-shot probe was about to run and did not (the budget
+/// was spent before the first candidate), so the root has **not** had its probe
+/// yet.
+fn forget_probed(key: &str) {
+    auto_start_slot().probed.remove(key);
+}
+
+/// A run began: the first console chunk of `run_id` starts capture for `root`.
+///
+/// This is the alignment's centrepiece (the reference's
+/// `onProjectProcessStarted`, `SqlLogManager.kt:486-505`): **the project running
+/// is the user confirming the automatic start**, so it withdraws the stop marker
+/// *before* it starts anything — "I stopped it yesterday" must not survive "I am
+/// running it now". That order is the claim, so it is asserted rather than
+/// implied.
+///
+/// Called once per `run-output` event, i.e. once per console chunk; the run id
+/// de-duplicates, so only a run's first chunk starts anything.
+///
+/// Returns `true` when this call started the chain.
+pub fn on_run_output(root: &str, run_id: &str) -> bool {
+    if !crate::settings::auto_capture_on_start() || run_id.is_empty() {
+        return false;
+    }
+    if auto_start_slot()
+        .auto_runs
+        .get(root)
+        .is_some_and(|seen| seen == run_id)
+    {
+        return false;
+    }
+    let Ok(project) = auto_project_for(root) else {
+        return false;
+    };
+    let Ok(port) = resolve_port(None) else {
+        return false;
+    };
+    let mut clock = Clock::auto();
+    clock.mark("settings");
+    // A run is the confirmation, so the stop marker goes **first**: a start that
+    // finds nothing listening yet is then still covered (its retry ladder picks
+    // the application up), and the user's "stop" keeps meaning "not until I run
+    // something".
+    clear_suppressed();
+    let started = start_chain(&project, port, &mut clock, "auto/run");
+    let key = project.root().unwrap_or_else(|_| root.to_owned());
     let mut state = auto_start_slot();
-    state.settled.insert(key);
-    state.no_project_reported = false;
+    state.auto_runs.insert(key.clone(), run_id.to_owned());
+    if started {
+        state.started_by_auto.insert(key);
+    }
     started
 }
 
-/// A stop click turns the automatic start off for the whole session, so the
-/// bootstrap never re-dials capture the user just turned off.
+/// A run ended: stop capture when this hook is what started that run.
 ///
-/// Per project is not enough: with two windows open, the other project's next
-/// `file-opened` was a fresh root and started capture again — the Stop button
-/// looked dead (and its own shortcut, which is the same command, looked dead
-/// too). Stopping is a decision about the session, not about one window.
+/// The reference's `onConsoleRemoved` (`SqlLogManager.kt:538-580`) has two
+/// branches and the condition is `userArmed && !autoStart`; in this plugin's
+/// terms, "the user started this one by hand":
+///
+/// - started automatically here → stop, and the button goes back to 「捕捉」 with
+///   nothing left to retry (the project is not running any more);
+/// - started by hand → leave the session exactly as it is, which for a waiting
+///   start means the retry ladder keeps dialling.
+///
+/// `run_id` is the exit event's `id`, `run-<n>`, the same shape `run-output`'s
+/// `runId` has — which is what lets the two be compared at all.
+pub fn on_run_exited(root: &str, run_id: &str) {
+    let mine = {
+        let state = auto_start_slot();
+        state
+            .auto_runs
+            .get(root)
+            .is_some_and(|started| started == run_id)
+            && state.started_by_auto.contains(root)
+    };
+    if !mine {
+        return;
+    }
+    host::log(
+        LogLevel::Warn,
+        &format!("-- capture-start (auto/run): stopping for {root}, the run ended ({run_id})"),
+    );
+    // Bookkeeping first: this run is over, and the stopping below must not be
+    // undone by a stale entry (the next run of the project has a new id).
+    {
+        let mut state = auto_start_slot();
+        state.started_by_auto.remove(root);
+        state.auto_runs.remove(root);
+        state.desired_running = false;
+    }
+    let key = bridge::WaitKey::of_root(root);
+    let _ = bridge::disconnect(&key);
+    let _ = common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+}
+
+/// The one chain both triggers run: same stages, same budget, same Output.
+///
+/// `label` only decorates the failure line, so a host log says which trigger it
+/// was. The reference has one `startCapture` and two callers; this is that shape.
+fn start_chain(
+    project: &openidea_plugin::Project,
+    port: u16,
+    clock: &mut Clock,
+    label: &str,
+) -> bool {
+    match connect(project, port, clock) {
+        Ok(text) => {
+            let _ = common::emit(&text);
+            // Past every gate that could refuse, so the user's standing intent is
+            // recorded: a rebuilt view connection has something to restore (lane
+            // capture-rearm). Set here and not at the entry point — a probe that
+            // found nobody must not leave an intent behind.
+            auto_start_slot().desired_running = true;
+            true
+        }
+        Err(error) => report_auto(label, &error),
+    }
+}
+
+/// Writes an automatic start's failure where it can be read: the Output tab (the
+/// reason sits there for the first click to find) and one WARN line, since the
+/// host's own log keeps WARN and above. Returns `false`: nothing started.
+fn report_auto(label: &str, error: &CliError) -> bool {
+    let line = format!(
+        "-- capture-start ({label}): {} [{}]\n",
+        error.detail, error.key
+    );
+    let _ = common::emit(&line);
+    host::log(LogLevel::Warn, line.trim_end());
+    false
+}
+
+/// Whether the user has stopped automatic capture.
+///
+/// A failed read answers "not suppressed": a storage the host refuses must not
+/// turn into "capture never starts again".
+fn suppressed() -> bool {
+    matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)))
+}
+
+/// Records the stop marker, one WARN when the store refuses it.
+///
+/// Deliberately non-blocking (plan R5): the stop still holds for this session
+/// through [`desired_running`], it just will not outlive it, and a stop click must
+/// never fail because a key-value write did.
+fn set_suppressed() {
+    if host::storage::set(SUPPRESSED_KEY, "1").is_ok() {
+        return;
+    }
+    let first_time = {
+        // The slot's guard is released before the log call below: `host::log` is
+        // a host call, and holding a lock across one is how a deadlock starts.
+        let mut state = auto_start_slot();
+        !std::mem::replace(&mut state.storage_warned, true)
+    };
+    if first_time {
+        host::log(
+            LogLevel::Warn,
+            &format!(
+                "-- capture-start (auto): could not record the stop in {SUPPRESSED_KEY}; this session stays stopped, the next one will not"
+            ),
+        );
+    }
+}
+
+/// Withdraws the stop marker. A run and an explicit start both do this, and both
+/// ignore a failure: the marker left in place is already the safe direction.
+fn clear_suppressed() {
+    let _ = host::storage::delete(SUPPRESSED_KEY);
+    // A test-visible trace of the withdrawal, and why it is needed: the order
+    // "withdraw the stop, then start" is the reference's
+    // 项目启动 = 再次确认, and the mock's storage offers no ordering to assert
+    // against (its `fetch` holds the state borrow, so a probe handler cannot
+    // read storage back). This counter lets a test say "the withdrawal happened
+    // before the first port probe" from the inside.
+    #[cfg(test)]
+    CLEAR_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+// How many times `clear_suppressed` ran (tests read it to pin the order, see
+// `a_run_withdraws_the_stop_before_it_starts`). A thread-local `Cell`, not a
+// slot field, because it is a trace of *when* the withdrawal happened, which is
+// the one thing the shared state cannot answer.
+#[cfg(test)]
+thread_local! {
+    static CLEAR_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn clear_suppressed_count() -> u32 {
+    CLEAR_COUNT.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_clear_suppressed_count() {
+    CLEAR_COUNT.with(|count| count.set(0));
+}
+
+/// A stop click turns the automatic start off until the user runs the project
+/// again or asks for capture themselves.
+///
+/// Session memory **and** the persistent marker: the marker is what makes a stop
+/// outlive the IDE (plan D3 — before this, stopping and restarting the IDE
+/// dialled again, so "stop" looked broken).
 pub fn note_user_stop() {
+    set_suppressed();
     let mut state = auto_start_slot();
-    state.stopped_by_user = true;
     // The explicit stop is the one thing that clears the standing intent, and it
     // is why a rebuilt view connection must not put capture back: "I turned it
     // off" outlives a webview reload (lane capture-rearm). `capture-stop` calls
-    // this before it touches the session, so a stop that finds nothing open
-    // still counts as the decision.
+    // this before it touches the session, so a stop that finds nothing open still
+    // counts as the decision.
     state.desired_running = false;
-    state.no_project_reported = false;
+    state.started_by_auto.clear();
+    state.auto_runs.clear();
 }
 
 /// The user asked for capture again (click or keybinding): the stop decision is
-/// withdrawn, and the project that just started needs no second probe.
+/// withdrawn, in memory and on disk.
 pub fn note_user_start() {
-    let mut state = auto_start_slot();
-    state.stopped_by_user = false;
-    state.desired_running = true;
-    state.no_project_reported = false;
+    clear_suppressed();
+    auto_start_slot().desired_running = true;
 }
 
 /// Whether the user still wants capture running (lane capture-rearm).
 ///
 /// `true` after a click / keybinding / the empty state's entry, and after an
-/// automatic start that got past the Stop gate; `false` from a fresh process and
+/// automatic start that got past every gate; `false` from a fresh process and
 /// after an explicit stop. The session's own state is **not** part of this
 /// answer — that is the point: a socket can die while the intent survives, and
 /// the rebuilt view connection is what turns the intent back into a session.
@@ -671,33 +983,37 @@ pub fn desired_running() -> bool {
     auto_start_slot().desired_running
 }
 
-/// Clears the process-wide hook state. Tests share [`AUTO_START`] and run in
-/// parallel, so a test that counts `capture-start (auto)` lines has to start
-/// from a known state: another test's Stop would otherwise read as "the switch
-/// is on but nothing started".
-#[cfg(test)]
-pub fn reset_auto_start_state() {
-    let mut state = auto_start_slot();
-    state.settled.clear();
-    state.stopped_by_user = false;
-    state.desired_running = false;
-    state.no_project_reported = false;
+/// Whether console text may be fed to the panel right now.
+///
+/// Lane capture-auto-on-run, the console gate (plan §4.7, choice A): the Run
+/// console is a capture *source*, so it follows the same state as the button.
+/// Text arriving while capture is off must not become rows — that was the second
+/// way the panel "looked like capture turned itself on": the button said 捕捉 and
+/// SQL kept appearing. The state is "the user wants capture" or "an automatic
+/// start is live for a run"; a stop clears both, and the next run sets the second
+/// one again.
+pub fn console_capture_on() -> bool {
+    let state = auto_start_slot();
+    state.desired_running || !state.started_by_auto.is_empty()
 }
 
-/// The click settles the project too: the bootstrap must not spend a second
-/// probe on a project `capture-start` already runs for. A click that names no
-/// project changes nothing.
-fn settle_current(ctx: &Invocation) {
-    let Some(key) = ctx.project().and_then(|project| project.root().ok()) else {
-        return;
-    };
-    let mut state = auto_start_slot();
-    state.settled.insert(key);
+/// Clears the process-wide hook state, and the stop marker with it. Tests share
+/// [`AUTO_START`] and run in parallel, so a test that counts `capture-start`
+/// lines has to start from a known state: another test's Stop would otherwise
+/// read as "the switch is on but nothing started".
+///
+/// The marker is storage, not memory, so this reset has to clear it too — it is
+/// process-wide state exactly like the slot.
+#[cfg(test)]
+pub fn reset_auto_start_state() {
+    *auto_start_slot() = AutoStart::default();
+    clear_suppressed();
 }
 
 #[cfg(test)]
 pub(crate) fn reset_auto_start_for_tests() {
     *auto_start_slot() = AutoStart::default();
+    clear_suppressed();
 }
 
 /// The project an automatic start belongs to.
@@ -705,8 +1021,7 @@ pub(crate) fn reset_auto_start_for_tests() {
 /// The invoking window's project wins (a command or an event serves one window),
 /// which `host::invoking_project` answers; activation serves no window, so the
 /// first open project is used — the choice `views::workbench` already makes when
-/// it lists files. "No project open" is a failure with a reason, never a silent
-/// no-op.
+/// it lists files.
 fn auto_project() -> Result<openidea_plugin::Project, CliError> {
     if let Some(project) = host::invoking_project() {
         return Ok(project);
@@ -718,30 +1033,29 @@ fn auto_project() -> Result<openidea_plugin::Project, CliError> {
         .ok_or_else(|| CliError::new(common::KEY_NO_PROJECT, "no project is open in this window"))
 }
 
-/// [`report_auto`], once per "no project" episode: a command loop without a
-/// project must not rewrite the Output tab or the host log on every call.
-fn report_auto_once(error: &CliError) -> bool {
+/// The project a run belongs to: the invoking window's when that one is `root`,
+/// else the open project whose root is `root`.
+///
+/// The console event arrives in the window that owns the run, so
+/// `host::invoking_project` is normally the answer; matching the root is what
+/// keeps two windows from starting capture for each other's project.
+fn auto_project_for(root: &str) -> Result<openidea_plugin::Project, CliError> {
+    if let Some(project) = host::invoking_project()
+        && project.root().is_ok_and(|mine| mine == root)
     {
-        let mut state = auto_start_slot();
-        if state.no_project_reported {
-            return false;
-        }
-        state.no_project_reported = true;
+        return Ok(project);
     }
-    report_auto(error)
-}
-
-/// Writes an automatic start's failure where it can be read: the Output tab (the
-/// reason sits there for the first click to find) and one WARN line, since the
-/// host's own log keeps WARN and above. Returns `false`: nothing started.
-fn report_auto(error: &CliError) -> bool {
-    let line = format!(
-        "-- capture-start (auto): {} [{}]\n",
-        error.detail, error.key
-    );
-    let _ = common::emit(&line);
-    host::log(LogLevel::Warn, line.trim_end());
-    false
+    if let Some(project) = host::projects()
+        .map_err(|error| CliError::new(common::KEY_NO_PROJECT, error.to_string()))?
+        .into_iter()
+        .find(|project| project.root().is_ok_and(|mine| mine == root))
+    {
+        return Ok(project);
+    }
+    // A root the host no longer reports (the project was closed between the run
+    // starting and its first chunk): fall back to the invoking project rather than
+    // refuse, because the run is really happening.
+    auto_project()
 }
 
 /// The localized "waiting for the target application" sentence.
@@ -1164,8 +1478,18 @@ mod tests {
 
     /// A host where the automatic start reaches the probe: the loopback grant is
     /// what separates `NotListening` from `Denied`.
+    ///
+    /// `storage` is granted because the stop marker lives there since lane
+    /// capture-auto-on-run; `run.output` because the console is what delivers the
+    /// run signal now.
     fn auto_host() -> MockHost {
-        MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"])
+        MockHost::install().with_capabilities(&[
+            "project.read",
+            "events",
+            "net:127.0.0.1",
+            "run.output",
+            "storage",
+        ])
     }
 
     /// Something answers the port probe, so the chain reaches the one branch a
@@ -1226,87 +1550,94 @@ mod tests {
         );
     }
 
-    /// Acceptance 1: nobody is listening, so the chain never reaches a dial — and
-    /// with the probe's 120 ms ceiling it also never reaches the budget. The
-    /// elapsed reading is the injected one, i.e. the probe's worst case.
+    /// Acceptance 1, and the lane's headline: nobody is listening, so the chain
+    /// never reaches a dial and never paints a frame. **That is the new
+    /// behaviour** — before this lane the automatic start dialled anyway, went
+    /// into the waiting state and armed the retry ladder, so an IDE start with
+    /// the switch on looked like capture was already running (plan D1/D2).
     ///
-    /// Lane capture-port-range: "nobody is listening" now means the whole window
-    /// (ten probes), which is what the `tried`/`exhausted` assertions pin.
+    /// What is left is one line in the host log: "no `capture-start` line in the
+    /// log at all" is exactly how the bug that opened this lane read, so the
+    /// passive case has to be findable.
     #[test]
-    fn an_auto_start_nobody_answers_stays_inside_the_budget_and_never_dials() {
+    fn an_auto_start_nobody_answers_stays_passive_and_never_dials() {
         let host = auto_host();
         let _guard = bridge::test_guard();
         host.set_setting(AUTO_SETTING, "true");
+        // Real order: `activate` subscribes the console first, then probes. With
+        // the grant in place the subscription lands, so the passive case has no
+        // degradation to report.
+        assert!(
+            crate::capture::run_output::ensure_subscription(),
+            "the console subscription clicked, so there is a run signal"
+        );
 
-        // The probe at its ceiling, plus the round-trip around it.
         let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
         assert!(
-            bootstrap_with(&mut clock),
-            "the first chance runs the chain"
-        );
-        assert_eq!(
-            clock.spent_budget(),
-            None,
-            "{} ms of probe is still inside the {AUTO_START_BUDGET_MS} ms budget",
-            clock.elapsed_ms()
-        );
-
-        let waiting = bridge::waiting().expect("a probe with no answer waits");
-        assert_eq!(waiting.port, bridge::DEFAULT_PORT);
-        assert_eq!(waiting.attempts, 1, "one round, and no dial behind it");
-        // Lane capture-port-range: every port in the window is probed, so the
-        // reason kept is the *last* probe's (17899) — and the round is marked as
-        // having walked the whole window.
-        assert!(
-            waiting
-                .last_error
-                .contains("nothing answered on 127.0.0.1:17899"),
-            "the probe's answer is the reason: {}",
-            waiting.last_error
-        );
-        assert!(waiting.exhausted, "the whole window was tried");
-        assert_eq!(
-            waiting.tried,
-            bridge::port_window(bridge::DEFAULT_PORT),
-            "all ten ports, in order"
+            !bootstrap_with(&mut clock),
+            "nothing is listening, so nothing starts"
         );
         assert!(
-            waiting.last_error.contains("120 ms"),
-            "the reason states the probe's new ceiling: {}",
-            waiting.last_error
+            bridge::waiting().is_none(),
+            "passive mode records no wait: the panel must not show a capture in progress"
+        );
+        // No dial and no wait: passive mode explains nothing about the port on
+        // the tab. (A degraded run signal does get one line of its own — that
+        // case grants no `run.output`, and
+        // `an_auto_start_without_the_console_grant_says_so` pins it.)
+        let text = host
+            .output()
+            .get(common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            !text.contains(bridge::KEY_WAITING) && !text.contains(bridge::KEY_CONNECTED),
+            "passive mode reports no dial: {text:?}"
         );
         assert!(
-            !waiting.last_error.contains("wss"),
-            "the dial was never attempted: {}",
-            waiting.last_error
-        );
-        let text = &host.output()[common::CHANNEL];
-        assert!(text.contains(bridge::KEY_WAITING), "{text}");
-        assert!(
-            !text.contains(bridge::KEY_BUDGET),
-            "the budget gate did not fire: {text}"
+            !text.contains(crate::capture::run_output::KEY_NO_RUN_SIGNAL),
+            "the console is granted, so there is no degradation to report: {text:?}"
         );
         assert!(!bridge::Stats::current().connected);
+        assert!(
+            host.logs()
+                .iter()
+                .any(|(_, line)| line.contains("capture-start (auto): passive")),
+            "the passive decision is findable in the host log: {:?}",
+            host.logs()
+        );
+        // The probe really looked at the whole window.
+        assert_eq!(
+            host.requests().len(),
+            bridge::port_window(bridge::DEFAULT_PORT).len(),
+            "every port in the window was probed once"
+        );
     }
 
     /// Acceptance 2: the probe came back and the chain has already spent more
     /// than its budget — what a Windows `connect_timeout` produces on a loaded
     /// machine. The plugin must skip the dial, say why, and leave the rest to the
     /// panel's 2 s tick instead of risking the host's 500 ms kill line.
+    ///
+    /// Driven through [`connect`] rather than [`bootstrap_with`], because the
+    /// bootstrap now stops one stage earlier when the clock is already over the
+    /// line (the probe gate,
+    /// `an_over_budget_auto_start_probes_no_port_at_all`). This case is the other
+    /// half of the same rule: a chain that reaches the scan with a spent budget
+    /// must not dial. An application that *is* up still gets the click's chain,
+    /// budget and all.
     #[test]
-    fn an_auto_start_over_budget_skips_the_dial_and_waits() {
+    fn an_over_budget_chain_skips_the_dial_and_waits() {
         let host = auto_host();
         let _guard = bridge::test_guard();
+        // Something answers, so the round gets past the probe and reaches the
+        // gate that is in front of the dial.
         port_answers(&host);
-        host.set_setting(AUTO_SETTING, "true");
 
         let mut clock = Clock::fixed(500);
-        assert!(
-            bootstrap_with(&mut clock),
-            "the chain ran; it just did not dial"
-        );
+        let text = connect(&project_of(&host), bridge::DEFAULT_PORT, &mut clock)
+            .expect("the chain ran; it just did not dial");
 
-        let text = &host.output()[common::CHANNEL];
         assert!(
             text.contains(&format!(
                 "auto start skipped: budget 500 ms > {AUTO_START_BUDGET_MS} ms"
@@ -1324,6 +1655,77 @@ mod tests {
         assert_eq!(waiting.attempts, 1);
         assert_eq!(waiting.last_key, bridge::KEY_BUDGET);
         assert!(!bridge::Stats::current().connected);
+    }
+
+    /// The probe gate (plan R6): the one-shot walk is up to ten candidates at
+    /// [`bridge::PROBE_TIMEOUT_MS`] each — 1.2 s — and [`bootstrap`] is reached
+    /// from `activate` and from every event batch, whose line is the host's
+    /// **500 ms**. A chain that has already spent its budget therefore probes
+    /// **nothing** and stays passive.
+    ///
+    /// Two things are pinned beyond the empty request list. The host log says
+    /// "probe budget spent", **not** "nothing listening": the walk never ran, so
+    /// it has no conclusion about the port to give, and reporting one would send
+    /// a reader looking at the wrong thing. And the one-shot mark is given back,
+    /// so the next chance inside the budget still probes — "the project was
+    /// already running, so opening it just connects" (T2) must not be lost to one
+    /// loaded activation.
+    #[test]
+    fn an_over_budget_auto_start_probes_no_port_at_all() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        // The console is subscribed, so the passive branch has no degradation to
+        // report and the Output tab stays clean for the assertion below. (A
+        // never-attempted console answers "run.output is missing" and writes its
+        // own line — that case is
+        // `an_auto_start_without_the_console_grant_says_so`'s.)
+        assert!(crate::capture::run_output::ensure_subscription());
+
+        let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
+        assert!(
+            !bootstrap_with(&mut clock),
+            "passive: the application may well be down, and a spent budget proves nothing either way"
+        );
+        assert!(
+            host.requests().is_empty(),
+            "not one port was probed: {:?}",
+            host.requests()
+        );
+        assert!(bridge::waiting().is_none(), "passive mode records no wait");
+        assert!(!bridge::Stats::current().connected);
+        assert!(
+            !host
+                .output()
+                .get(common::CHANNEL)
+                .cloned()
+                .unwrap_or_default()
+                .contains("-- capture-start"),
+            "nothing is written to the Output tab for a spent budget: {:?}",
+            host.output()
+        );
+
+        let logs = host.logs();
+        assert!(
+            logs.iter()
+                .any(|(_, line)| line.contains("probe budget spent")),
+            "the budget is named in the host log: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .all(|(_, line)| !line.contains("nothing listening")),
+            "a probe that never ran has no conclusion about the port: {logs:?}"
+        );
+
+        // The next chance, inside the budget, gets the probe the spent one
+        // skipped.
+        let mut later = Clock::fixed(0);
+        assert!(!bootstrap_with(&mut later), "still nothing is listening");
+        assert_eq!(
+            host.requests().len(),
+            bridge::port_window(bridge::DEFAULT_PORT).len(),
+            "the one-shot was not consumed by the round that never probed"
+        );
     }
 
     /// Acceptance 3: a port that answers and a chain inside the budget behaves
@@ -1354,85 +1756,29 @@ mod tests {
         );
     }
 
-    /// Acceptance 1's literal entry point — `bootstrap()`, which is what
-    /// `activate`, `run_command` and `handle_events` call — on the host's real
-    /// clock. No elapsed assertion here on purpose (the frozen clock above is
-    /// what reads the budget); what is pinned is that it runs the chain once and
-    /// settles the project.
+    /// The literal entry point — `bootstrap()`, which is what `activate` calls —
+    /// on the host's real clock. Two things are pinned: a probe runs once per
+    /// project root, and with nobody listening it starts nothing at all.
     #[test]
-    fn bootstrap_runs_the_chain_once_and_never_dials_without_a_listener() {
+    fn bootstrap_probes_once_per_project_and_starts_nothing_without_a_listener() {
         let host = auto_host();
         let _guard = bridge::test_guard();
         host.set_setting(AUTO_SETTING, "true");
 
-        assert!(bootstrap(), "the switch is on and a project is open");
-        let waiting = bridge::waiting().expect("the probe's refusal waits");
-        assert_eq!(waiting.port, bridge::DEFAULT_PORT);
-        assert!(!bridge::Stats::current().connected);
-        assert!(!bootstrap(), "one attempt per project");
-    }
-
-    /// Lane capture-auto-arm-fix guard 4: the automatic start from a **windowless**
-    /// context must not arm the beat itself.
-    ///
-    /// `Main::activate` serves no window (`auto_project` says so), and
-    /// `host::schedule` delivers a beat to the window of the call that set it —
-    /// so a beat armed here is accepted by the host and never delivered. The
-    /// real machine showed exactly that: "retry in 2 s" with no dial for 94
-    /// minutes. The bootstrap records the wait and leaves the first beat to the
-    /// panel's `ready` (`retry::ensure_armed`).
-    ///
-    /// Counted through `MockHost::timers()`: the arm *is* a host call, so "was a
-    /// beat asked for" is the presence of the timer.
-    #[test]
-    fn an_auto_start_without_a_window_defers_the_first_beat_to_the_panel() {
-        let host = auto_host();
-        let _guard = bridge::test_guard();
-        crate::capture::retry::reset_for_tests();
-        // `activate` has no invoking window; the project comes from the fallback.
-        host.set_project_root(None);
-        host.add_project("/project");
-        host.set_setting(AUTO_SETTING, "true");
-
-        let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
         assert!(
-            bootstrap_with(&mut clock),
-            "the windowless chance runs the chain"
-        );
-        // Filed under the project the fallback found, not under the sentinel: a
-        // windowless call writes for the project it resolved. The *read* side
-        // stays windowless here too, so it sees nothing — that is the sentinel
-        // rule (a windowless read must not borrow another project's wait), and
-        // the window that owns `/project` reads it back below.
-        let key = bridge::WaitKey::of_root("/project");
-        assert!(
-            bridge::waiting_in(&key).is_some(),
-            "a refused start waits, filed under the project it started for"
+            !bootstrap(),
+            "the switch is on and a project is open, but no application is running"
         );
         assert!(
             bridge::waiting().is_none(),
-            "a windowless read borrowed a project's wait"
+            "so there is nothing to wait for"
         );
-
-        assert!(
-            !host.timers().contains_key(crate::capture::retry::TIMER_ID),
-            "a windowless bootstrap armed a beat no window will deliver: {:?}",
-            host.timers()
-        );
-
-        // The panel's first `ready` belongs to a window, and arms the beat.
-        crate::capture::retry::ensure_armed();
-        assert_eq!(
-            host.timers().get(crate::capture::retry::TIMER_ID),
-            Some(&crate::capture::retry::next_delay_ms()),
-            "the panel's ensure_armed did not arm the deferred first beat: {:?}",
-            host.timers()
-        );
+        assert!(!bridge::Stats::current().connected);
+        assert!(!bootstrap(), "one probe per project");
     }
 
-    /// Lane capture-auto-arm-fix guard 5, the other half: the **click** runs in a
-    /// window, so it still arms the first beat immediately — the deferral is only
-    /// for the windowless automatic start, never the normal path.
+    /// The click still arms the first beat itself — the deferral below is only
+    /// for a windowless chance, and this lane did not touch the click.
     #[test]
     fn the_click_still_arms_the_first_beat_right_away() {
         let host = auto_host();
@@ -1687,13 +2033,277 @@ mod tests {
         crate::commands::capture_stop::run(&host.invocation(), None).expect("the stop runs");
         assert!(!desired_running(), "the stop did not clear the intent");
 
-        // The switch is the other way to want capture — but only once the hook is
-        // past the Stop gate, so the stop has to be forgotten first.
+        // Since lane capture-auto-on-run the switch alone is **not** an intent:
+        // it authorises the automatic start, and the run grants it. So the probe
+        // finding nobody leaves `desired_running` false — which is what keeps a
+        // rebuilt view connection from re-dialling a capture nobody started.
         reset_auto_start_for_tests();
         assert!(!desired_running(), "the reset did not clear the intent");
         host.set_setting(AUTO_SETTING, "true");
-        assert!(bootstrap(), "the switch is on and a project is open");
+        assert!(!bootstrap(), "nobody is listening, so nothing started");
+        assert!(
+            !desired_running(),
+            "a passive probe is not an intent: the button stays on 捕捉"
+        );
+
+        // But an automatic start that really ran **is** one.
+        port_answers(&host);
+        assert!(
+            on_run_output("/project", "run-1"),
+            "the run started capture"
+        );
         assert!(desired_running(), "an automatic start is an intent too");
+    }
+
+    // -- lane capture-auto-on-run: the stop marker and the run trigger --------
+
+    /// The marker a stop writes, and what reads it back.
+    fn marker(host: &MockHost) -> Option<String> {
+        host.storage().get(SUPPRESSED_KEY).cloned()
+    }
+
+    /// M7: stopping is remembered **across processes**. In-process memory made
+    /// it last exactly as long as the session, so "stop, then restart the IDE"
+    /// dialled again (plan D3).
+    #[test]
+    fn a_stop_writes_the_persistent_marker_and_a_start_deletes_it() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        assert_eq!(marker(&host), None, "a clean baseline");
+
+        note_user_stop();
+        assert_eq!(marker(&host).as_deref(), Some("1"), "the stop is recorded");
+        // A restart: the slot is empty, the storage is not — that is the whole
+        // point of putting the marker in `host::storage`. `reset_for_tests`
+        // clears both (it stands for "a brand new process"), so the marker is
+        // written again here and the *bootstrap* is what has to read it.
+        reset_auto_start_for_tests();
+        note_user_stop();
+        assert_eq!(
+            marker(&host).as_deref(),
+            Some("1"),
+            "storage keeps the stop across a restart"
+        );
+        host.set_setting(AUTO_SETTING, "true");
+        port_answers(&host);
+        assert!(
+            !bootstrap(),
+            "a stopped session must not connect even with the application up"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "and it must not paint a waiting frame either"
+        );
+
+        note_user_start();
+        assert_eq!(marker(&host), None, "asking for capture withdraws the stop");
+    }
+
+    /// A storage the host refuses must not fail the stop click, and must warn
+    /// once (plan R5): the session stays stopped, only the next one will not.
+    #[test]
+    fn a_storage_refusal_does_not_fail_the_stop() {
+        // No `storage` grant: the mock answers `Denied` for every access.
+        let host =
+            MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+
+        note_user_stop();
+        assert!(!desired_running(), "the session stop still holds");
+        let warnings = host
+            .logs()
+            .into_iter()
+            .filter(|(_, line)| line.contains("could not record the stop"))
+            .count();
+        assert_eq!(warnings, 1, "one WARN, not one per call: {:?}", host.logs());
+        // And a second call does not repeat it.
+        note_user_stop();
+        let warnings = host
+            .logs()
+            .into_iter()
+            .filter(|(_, line)| line.contains("could not record the stop"))
+            .count();
+        assert_eq!(warnings, 1, "the warning is reported once");
+    }
+
+    /// M5 + the T5 order: a run **withdraws the stop before it starts**, which is
+    /// the reference's "项目启动 = 用户对自动监听的再次确认（设置优先）".
+    ///
+    /// The order is the claim, so it is *measured* rather than implied. The probe
+    /// is the first thing the chain does, and the mock runs its fetch handler
+    /// while the request is being made — so a handler that reads
+    /// [`clear_suppressed_count`] sees how many withdrawals had happened **by the
+    /// time the start began**. Swapping the two statements makes that reading 0
+    /// and this case red.
+    #[test]
+    fn a_run_withdraws_the_stop_before_it_starts() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        reset_clear_suppressed_count();
+        // Withdrawals seen at the first port probe of the chain.
+        let at_probe: Rc<Cell<Option<u32>>> = Rc::new(Cell::new(None));
+        let seen = Rc::clone(&at_probe);
+        host.on_fetch(move |_| {
+            // Runs inside the mock's fetch, i.e. at the start of the chain.
+            if seen.get().is_none() {
+                seen.set(Some(clear_suppressed_count()));
+            }
+            Ok(openidea_plugin::HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        });
+
+        note_user_stop();
+        assert_eq!(marker(&host).as_deref(), Some("1"));
+
+        let before = host.requests().len();
+        assert!(on_run_output("/project", "run-1"), "the run starts capture");
+        assert_eq!(marker(&host), None, "the run withdrew the stop");
+        assert!(
+            bridge::waiting().is_some(),
+            "and the chain ran (the mock refuses ws://, which is the wait)"
+        );
+        assert!(
+            host.requests().len() > before,
+            "the start really probed the ports: {:?}",
+            host.requests()
+        );
+        assert!(
+            at_probe.get().is_some_and(|count| count > 0),
+            "the stop was still recorded when the chain began probing              (withdrawals at first probe: {:?}) — a run has to clear it *first*",
+            at_probe.get()
+        );
+
+        // The marker is gone *because of* the run, not because of the start: a
+        // stop after it stays recorded until something clears it again.
+        note_user_stop();
+        assert_eq!(marker(&host).as_deref(), Some("1"));
+    }
+
+    /// M8's edge: the run clears the marker even when the chain cannot dial yet,
+    /// so the *next* chunk (or the panel's ladder) is not blocked by a stop that
+    /// the run already withdrew.
+    #[test]
+    fn a_run_withdraws_the_stop_even_when_nothing_is_listening_yet() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        // No `port_answers`: the dial has nothing to reach.
+
+        note_user_stop();
+        assert_eq!(marker(&host).as_deref(), Some("1"));
+
+        assert!(
+            on_run_output("/project", "run-1"),
+            "the chain ran even though nobody answered"
+        );
+        assert_eq!(
+            marker(&host),
+            None,
+            "the run is the confirmation, whatever the dial did"
+        );
+        assert!(
+            bridge::waiting().is_some(),
+            "and the wait is there for the retry ladder"
+        );
+    }
+
+    /// M6: the run id de-duplicates. A console is a stream of chunks and every
+    /// chunk is an event, so a second chunk of the same run must not probe and
+    /// dial again.
+    #[test]
+    fn the_same_run_started_twice_is_one_start() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        port_answers(&host);
+
+        assert!(on_run_output("/project", "run-4"), "the first chunk starts");
+        let probes = host.requests().len();
+        assert!(
+            !on_run_output("/project", "run-4"),
+            "the second chunk of the same run is not a new start"
+        );
+        assert_eq!(
+            host.requests().len(),
+            probes,
+            "and it does not probe the ports again"
+        );
+        assert!(
+            on_run_output("/project", "run-5"),
+            "a different run (the next one) starts capture again"
+        );
+    }
+
+    /// The switch off means no run signal is acted on: the console may still be
+    /// delivered, but the hook does nothing with it.
+    #[test]
+    fn a_run_does_nothing_while_the_switch_is_off() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        port_answers(&host);
+        host.set_setting(AUTO_SETTING, "false");
+
+        assert!(
+            !on_run_output("/project", "run-1"),
+            "the switch is the permission, so nothing starts"
+        );
+        assert!(bridge::waiting().is_none());
+        assert!(host.requests().is_empty(), "and nothing was probed");
+    }
+
+    /// M12: without `run.output` there is no run signal at all, so the automatic
+    /// start cannot fire on its trigger — and says so instead of leaving the
+    /// switch looking broken (plan §4.6, R1).
+    #[test]
+    fn an_auto_start_without_the_console_grant_says_so() {
+        // No `run.output`: the console subscription is refused.
+        let host = MockHost::install().with_capabilities(&[
+            "project.read",
+            "events",
+            "net:127.0.0.1",
+            "storage",
+        ]);
+        let _guard = bridge::test_guard();
+        crate::capture::run_output::reset_for_tests();
+        host.set_setting(AUTO_SETTING, "true");
+        // Activation subscribes the console first; here that is `ensure_subscription`
+        // so the refusal is recorded before the probe asks about it.
+        assert!(
+            !crate::capture::run_output::ensure_subscription(),
+            "the grant is missing, so the subscription is refused"
+        );
+
+        assert!(
+            !bootstrap(),
+            "nothing is listening, so the probe starts nothing (the degraded path)"
+        );
+        let text = host
+            .output()
+            .get(common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            text.contains(crate::capture::run_output::KEY_NO_RUN_SIGNAL),
+            "the degradation is named with its key: {text}"
+        );
+        assert!(
+            text.contains(crate::capture::run_output::CAPABILITY),
+            "and it names the permission that is missing: {text}"
+        );
+        assert!(
+            !text.contains("-- capture-start: waiting"),
+            "still no waiting state: the project is not running: {text}"
+        );
+        assert!(bridge::waiting().is_none());
+        crate::capture::run_output::reset_for_tests();
     }
 
     /// The sentence has to follow the direction the scan moved. `port > first`

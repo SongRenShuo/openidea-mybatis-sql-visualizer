@@ -2388,6 +2388,8 @@
         if (key === 'capture.run.failed') { return L.runConsoleFailed || ''; }
         if (key === 'capture.run.waiting') { return L.runConsoleWaiting || ''; }
         if (key === 'capture.run.receiving') { return L.runConsoleReceiving || ''; }
+        if (key === 'capture.run.gated') { return L.runConsoleGated || ''; }
+        if (key === 'capture.run.no_run_signal') { return L.runConsoleNoRunSignal || ''; }
         return '';
       }
 
@@ -2517,6 +2519,12 @@
         var consoleTitle = '';
         if (channel === 'denied') {
           consoleTitle = L.statusChannelAction || '';
+        } else if (consoleState && consoleState.gated) {
+          // Lane capture-auto-on-run: the console is subscribed but the capture
+          // button is off, so its text is being dropped. Said instead of the
+          // generic "waiting for a run", which would promise rows that cannot
+          // arrive.
+          consoleTitle = runConsoleReason('capture.run.gated');
         } else if (consoleState && consoleState.reason) {
           consoleTitle = runConsoleReason(consoleState.reason);
         }

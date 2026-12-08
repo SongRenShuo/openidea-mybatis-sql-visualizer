@@ -191,9 +191,15 @@ fn agent_health_json() -> Value {
 /// "untrusted" is not a state this plugin can claim.
 fn run_console_json() -> Value {
     let stats = crate::capture::run_output::stats();
+    // Lane capture-auto-on-run: the console follows the capture button, so its
+    // rows stop when capture is off. A subscribed source that is being dropped
+    // has to say so, otherwise "subscribed, waiting for a run" and "subscribed,
+    // but nothing reaches the list" read the same on the bar.
+    let gated = !crate::commands::capture_start::console_capture_on();
     json!({
         "state": stats.state.map(|state| state.token()).unwrap_or("off"),
         "reason": stats.state.and_then(|state| state.reason_key()),
+        "gated": gated,
         "chunks": stats.chunks,
         "lines": stats.lines,
         // Chunks the host sent that are not the application's own output
@@ -772,6 +778,11 @@ fn labels_base() -> Value {
         "runConsoleFailed": t("capture.run.failed"),
         "runConsoleWaiting": t("capture.run.waiting"),
         "runConsoleReceiving": t("capture.run.receiving"),
+        // Lane capture-auto-on-run: the console is subscribed but gated — the
+        // capture button is off, so nothing reaches the list.
+        "runConsoleGated": t("capture.run.gated"),
+        // And why the automatic start cannot fire without it.
+        "runConsoleNoRunSignal": t("capture.run.no_run_signal"),
         // Lane W17: the optimistic label the page paints on click.
         "captureConnecting": t("view.logs.button.capture_connecting"),
         "statusAgentEventsPrefix": t("view.logs.status.agent_events_prefix"),
