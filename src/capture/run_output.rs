@@ -52,6 +52,13 @@ pub const KEY_DENIED: &str = "capture.run.denied";
 pub const KEY_FAILED: &str = "capture.run.failed";
 pub const KEY_WAITING: &str = "capture.run.waiting";
 pub const KEY_RECEIVING: &str = "capture.run.receiving";
+/// Lane capture-auto-on-run: without this grant there is no run signal, so
+/// 「工程运行时自动开始监听」 degrades to waiting for the application — said out
+/// loud instead of leaving an unexplained wait.
+pub const KEY_NO_RUN_SIGNAL: &str = "capture.run.no_run_signal";
+/// Lane capture-auto-on-run: the console source follows the capture button, so a
+/// stop stops its rows too.
+pub const KEY_GATED: &str = "capture.run.gated";
 
 /// Largest chunk the host forwards, after clipping (`MAX_RUN_OUTPUT_CHUNK_BYTES`).
 ///
@@ -498,6 +505,33 @@ pub fn subscribed() -> bool {
     matches!(slot().state, Some(State::Waiting | State::Receiving))
 }
 
+/// The capability standing between this build and a run signal, when there is
+/// one — `None` while the subscription is live.
+///
+/// The difference matters for
+/// [`crate::commands::capture_start::bootstrap`]: a live console means the
+/// automatic start will fire on the project's run and needs no explanation, while
+/// a refused or never-attempted one means it cannot, and the degradation has to be
+/// said out loud (lane capture-auto-on-run, plan §4.6).
+///
+/// A never-attempted slot answers the capability too: `activate` subscribes, but
+/// an activation that happened on an older build, or one whose attempt is still
+/// backed off, must not read as "the console is fine".
+pub fn missing_capability() -> Option<String> {
+    let current = slot();
+    if matches!(current.state, Some(State::Waiting | State::Receiving)) {
+        return None;
+    }
+    // The host's own refusal body is the most precise answer when it quoted the
+    // capability (`denied run.output`); otherwise the grant this module needs is
+    // the one to name.
+    let quoted = current
+        .detail
+        .as_deref()
+        .and_then(|detail| detail.split_whitespace().find(|word| *word == CAPABILITY));
+    Some(quoted.unwrap_or(CAPABILITY).to_owned())
+}
+
 /// The panel's view of this source.
 pub fn stats() -> Stats {
     let current = slot();
@@ -514,17 +548,34 @@ pub fn stats() -> Stats {
 
 /// Handles one workbench event; `true` when it was a `run-output` event.
 ///
-/// The agent channel wins: while it is connected the same statements are already
-/// arriving with real parameters and timings, and the console copy would show up
-/// as a duplicate row. Events are counted, not fed, so the panel can say why.
+/// Two gates sit in front of the sink, and both are the same idea — this source
+/// may not put rows into a panel that says capture is off:
+///
+/// - the agent channel wins: while it is connected the same statements are
+///   already arriving with real parameters and timings, and the console copy
+///   would show up as a duplicate row;
+/// - capture itself must be on (lane capture-auto-on-run, plan §4.7 choice A).
+///   The console used to feed the panel unconditionally, so pressing Stop left
+///   the button on 「捕捉」 while SQL kept appearing — the second way the panel
+///   looked like capture had turned itself on. The subscription stays either way:
+///   it is what delivers the run signal
+///   ([`crate::commands::capture_start::on_run_output`]) that starts capture in
+///   the first place.
+///
+/// Events are counted, not fed, so the panel can say why.
 pub fn on_event(event: &Event) -> bool {
-    let suppressed = crate::capture::bridge::channel() == crate::capture::bridge::Channel::Agent;
+    let suppressed = crate::capture::bridge::channel() == crate::capture::bridge::Channel::Agent
+        || !crate::commands::capture_start::console_capture_on();
     on_event_with(event, suppressed, &mut log_panel::append_text)
 }
 
+/// Where a chunk's finished text goes. An alias, like [`Clock`] and [`Dial`], so
+/// the shape stays readable in a signature.
+type Sink<'a> = &'a mut dyn FnMut(&str);
+
 /// The same decision, with the priority gate and the sink injected so tests do
 /// not touch the process-wide panel store or a live session.
-fn on_event_with(event: &Event, suppressed: bool, sink: &mut dyn FnMut(&str)) -> bool {
+fn on_event_with(event: &Event, suppressed: bool, sink: Sink) -> bool {
     let Event::Other { kind, data } = event else {
         return false;
     };
@@ -578,6 +629,13 @@ fn on_event_with(event: &Event, suppressed: bool, sink: &mut dyn FnMut(&str)) ->
 }
 
 /// Puts the process-wide slot back to a fresh baseline (tests share it).
+///
+/// `reset_for_tests` (the non-test one) resets the whole capture stack; this is
+/// the console's own reset, and since lane capture-auto-on-run it is the one the
+/// shared test guard calls too — the slot remembers whether the subscription
+/// landed, and a test that inherits another test's `Waiting` skips its own
+/// subscribe (`ensure_subscription_with` returns early), so its events never
+/// flow.
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
     *slot() = Slot::default();
@@ -1226,6 +1284,100 @@ mod tests {
         );
         assert_eq!(stats().state, Some(State::Waiting));
         assert!(!ensure_subscription(), "the second call is a no-op");
+    }
+
+    // -- lane capture-auto-on-run: the console follows the capture button ------
+
+    /// Plan §4.7 choice A: with capture off, console text does not become rows.
+    ///
+    /// This was the second way the panel "looked like capture turned itself on":
+    /// the button said 捕捉 and SQL kept appearing, because `on_event` fed the
+    /// panel unconditionally. The subscription itself is untouched — it is what
+    /// delivers the run signal that starts capture.
+    ///
+    /// Asserted through `on_event`, i.e. the real gate, and with the panel buffer
+    /// as the observable: a local sink would prove `on_event_with` works but not
+    /// that `on_event` passes the gate in.
+    #[test]
+    fn console_text_does_not_become_rows_while_capture_is_off() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        crate::capture::bridge::reset_capture_for_tests();
+        reset_for_tests();
+        crate::views::log_panel::clear();
+
+        // Capture off (a fresh process): the subscription is fine, the rows are
+        // not.
+        assert!(ensure_subscription(), "the console itself is subscribed");
+        assert!(
+            !crate::commands::capture_start::console_capture_on(),
+            "a fresh process has no capture running"
+        );
+        assert!(on_event(&other(
+            EVENT_KIND,
+            &body(
+                "run-1",
+                "stdout",
+                "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+            ),
+        )));
+        assert!(
+            crate::views::log_panel::snapshot().entries.is_empty(),
+            "capture is off, so nothing may reach the list"
+        );
+        let stats = stats();
+        assert!(stats.suppressed > 0, "the drop is counted: {stats:?}");
+        assert_eq!(stats.chunks, 0, "nothing was fed to the parser");
+
+        // Capture on: the same chunk becomes a row.
+        crate::commands::capture_start::note_user_start();
+        assert!(on_event(&other(
+            EVENT_KIND,
+            &body(
+                "run-1",
+                "stdout",
+                "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+            ),
+        )));
+        assert_eq!(
+            crate::views::log_panel::snapshot().entries.len(),
+            1,
+            "with capture on the console feeds the same buffer the agent feeds"
+        );
+        crate::views::log_panel::clear();
+        reset_for_tests();
+        let _ = host;
+    }
+
+    /// The degraded path's sentence is reachable from the slot: a refused
+    /// subscription names the capability, so `bootstrap` can explain why the
+    /// automatic start will never fire (plan §4.6, R1).
+    #[test]
+    fn a_refused_console_names_the_capability_it_needs() {
+        let _lock = crate::views::test_state_lock();
+        let _host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        reset_for_tests();
+        assert_eq!(
+            missing_capability(),
+            Some(CAPABILITY.to_owned()),
+            "before any attempt the grant is what is missing"
+        );
+        assert!(!ensure_subscription());
+        assert_eq!(
+            missing_capability(),
+            Some(CAPABILITY.to_owned()),
+            "a refusal names the grant to ask for"
+        );
+        reset_for_tests();
+        let _host =
+            MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        assert!(ensure_subscription());
+        assert_eq!(
+            missing_capability(),
+            None,
+            "a live console has nothing missing"
+        );
+        reset_for_tests();
     }
 
     #[test]

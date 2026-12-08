@@ -529,7 +529,7 @@ pub static DEFINITIONS: [SettingDef; 138] = [
     },
     SettingDef {
         key: "log.autoCaptureOnStart",
-        title: "项目启动时自动开始监听",
+        title: "工程运行时自动开始监听",
         group: "MyBatis core",
         kind: Kind::Bool,
         default: DefaultValue::Bool(false),
