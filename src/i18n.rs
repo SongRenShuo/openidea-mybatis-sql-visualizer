@@ -1678,6 +1678,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "这条命令需要参数",
     ),
     ("cmd.failed.title", "Command failed", "命令执行失败"),
+    // The three size refusals answer with this instead of the line above:
+    // nothing broke, the file is just bigger than one call can take.
+    (
+        "cmd.file.too_big.title",
+        "File too large — not opened",
+        "文件太大，没有打开",
+    ),
     ("cmd.permission.title", "Permission needed", "需要一项权限"),
     ("cmd.permission.action", "Open permissions", "打开权限面板"),
     (

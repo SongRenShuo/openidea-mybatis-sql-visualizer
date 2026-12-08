@@ -423,6 +423,11 @@ fn failure_title(key: &str) -> String {
         "nav.goto.not_indexed" => "nav.goto.pending.title",
         "nav.goto.unresolved" => "nav.goto.failed.title",
         KEY_MISSING_ARG | KEY_EMPTY_ARG | KEY_NO_ARG_SELECTION => "cmd.arg.title",
+        // A refusal, not a defect: the title says what happened to the file
+        // instead of telling the user the command broke.
+        KEY_FILE_TOO_LARGE | KEY_FILE_HOST_LIMIT | KEY_FILE_TOO_BIG_FOR_CALL => {
+            "cmd.file.too_big.title"
+        }
         _ => "cmd.failed.title",
     })
 }
@@ -430,10 +435,21 @@ fn failure_title(key: &str) -> String {
 /// A missing or empty argument is the user's own command still being typed, not
 /// a broken document; it gets the quieter level. A counterpart that is merely
 /// still indexing is the same story, with a retry button attached.
+///
+/// The three size refusals belong here too: the plugin did exactly what it is
+/// supposed to with a file this big, so a red "the command failed" box (and the
+/// alarm that goes with it) overstates it. They still say what to do instead —
+/// the level and the title change, not the sentence.
 fn failure_level(key: &str) -> NotificationLevel {
     if matches!(
         key,
-        KEY_MISSING_ARG | KEY_EMPTY_ARG | KEY_NO_ARG_SELECTION | "nav.goto.not_indexed"
+        KEY_MISSING_ARG
+            | KEY_EMPTY_ARG
+            | KEY_NO_ARG_SELECTION
+            | "nav.goto.not_indexed"
+            | KEY_FILE_TOO_LARGE
+            | KEY_FILE_HOST_LIMIT
+            | KEY_FILE_TOO_BIG_FOR_CALL
     ) {
         NotificationLevel::Warning
     } else {
@@ -1016,6 +1032,29 @@ mod tests {
             !host.output().contains_key(CHANNEL),
             "the caller already wrote the line; this only adds the button"
         );
+    }
+
+    /// A size refusal is a rule, not a defect: warning level and a title about
+    /// the file, so the box does not shout "the command failed" at someone who
+    /// simply picked a big log.
+    #[test]
+    fn a_size_refusal_is_a_warning_with_a_title_about_the_file() {
+        let _host = MockHost::install();
+        for key in [
+            KEY_FILE_TOO_LARGE,
+            KEY_FILE_HOST_LIMIT,
+            KEY_FILE_TOO_BIG_FOR_CALL,
+        ] {
+            assert_eq!(failure_level(key), NotificationLevel::Warning, "{key}");
+            assert_eq!(
+                failure_title(key),
+                t("cmd.file.too_big.title"),
+                "{key} must not use the generic failure title"
+            );
+        }
+        // Everything else keeps the loud level: a real failure must still look
+        // like one.
+        assert_eq!(failure_level(KEY_FILE_UNREADABLE), NotificationLevel::Error);
     }
 
     #[test]
