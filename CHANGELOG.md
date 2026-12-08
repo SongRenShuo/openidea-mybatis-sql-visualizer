@@ -3,6 +3,27 @@
 发行说明的唯一来源，`.oiplugin` 的 change notes 由它生成。
 每条一行：用户在升级弹窗里能一眼看完。条数不设硬上限（2026-12-06 定），但一条只说一件事。
 
+## [2026.12.8] - 2026-12-08
+
+本版不抬能力基线（`engines.openidea` 仍是 `^1.21`，能力清单未变），升级不需要重新授权。
+**插件代码没有变化**：这一版修的是发行链——自建市场索引的 `digest` 一直填的是发行包的 sha256，
+而宿主比对的是「清单声明的文件集」的内容摘要；两者不等就整包拒收
+（`the download does not match the marketplace's entry`），已装的还会被移出安装目录。
+
+### 修复
+
+- `2026.12.8 — 修自建市场索引的安装与更新：索引 digest 改为清单声明文件集的内容摘要（`029ce142…`），宿主的 `verify_market_package` 重新通过；升级不再把已装的插件移出安装目录。`
+
+### 工具与门禁（不进 `plugin.toml` 的 change-notes）
+
+- `scripts/package-digest`：从 `plugin.toml` 推出声明文件集并复算内容摘要，带自测（`scripts/package-digest/test.sh`）。
+- `scripts/check-market-digest.sh`：索引 `digest` 不得等于登记表的 `sha256`（那是压缩包哈希）。
+- `scripts/check-market-caps.sh`：索引条目的 `capabilities` 必须等于清单的 required ∪ optional ∪ 派生（上游 `l0ng-ai/openidea#8720`）。
+
+### 已知限制
+
+- 本版没有插件功能变化，升级只为把发行链修好；上一版 `2026.12.7` 的功能条目仍然有效。
+
 ## [2026.12.7] - 2026-12-07
 
 本版不抬能力基线（`engines.openidea` 仍是 `^1.21`，能力清单未变），升级不需要重新授权。
