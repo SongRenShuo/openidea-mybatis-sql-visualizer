@@ -81,6 +81,18 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// limit, and the user is watching it.
 pub const AUTO_START_BUDGET_MS: u64 = 400;
 
+/// How long a root's one-shot port probe is left alone before it may run again,
+/// in milliseconds (lane capture-probe-budget).
+///
+/// The probe answers "is the application already running?", and that answer can
+/// change at any moment — the user may start the app from a terminal, or the
+/// first attempt may have been cut short by the budget. Thirty seconds is long
+/// enough that a busy event stream cannot turn the probe into a loop (it used to
+/// retry on *every* batch, each round costing what the whole call has) and short
+/// enough that a user who starts the app by hand and comes back to the IDE finds
+/// it connected.
+pub const PROBE_RETRY_MS: u64 = 30_000;
+
 /// One stage of the click-to-state clock (lane W17).
 ///
 /// `host::log` is the only channel a shipped plugin can read back, so each
@@ -101,6 +113,14 @@ struct Clock {
     /// already had `one_hundred_thousand_lines_parse_within_the_budget` go red
     /// under parallel load).
     frozen_elapsed_ms: Option<u64>,
+    /// `(stage, cumulative ms)` in the order the stages ran (lane
+    /// capture-probe-budget). Recorded, not logged, on a budgeted chain: the
+    /// five `host::log` calls a per-stage line costs are themselves part of what
+    /// pushes the call over the host's 500 ms, so the automatic start writes one
+    /// line **when it needs to explain itself** — on a spent budget — with every
+    /// stage in it. The click keeps its per-stage lines: it is not budgeted, and
+    /// "the click takes 2 s" needs an owner per stage.
+    stages: Vec<(&'static str, u64)>,
 }
 
 impl Clock {
@@ -145,6 +165,7 @@ impl Clock {
             last: now,
             budget_ms,
             frozen_elapsed_ms: None,
+            stages: Vec::new(),
         }
     }
 
@@ -177,15 +198,30 @@ impl Clock {
         (self.elapsed_ms() > budget).then_some(budget)
     }
 
-    fn mark(&mut self, stage: &str) {
+    /// Records one stage. A budgeted chain keeps it to itself (see [`Self::stages`]);
+    /// the click writes the line right away, which is what it always did.
+    fn mark(&mut self, stage: &'static str) {
         let now = self.now();
         let step = now.saturating_sub(self.last);
         let total = now.saturating_sub(self.start);
-        host::log(
-            LogLevel::Warn,
-            &format!("{}: {stage} took {step} ms (t+{total} ms)", self.label),
-        );
+        if self.budget_ms.is_none() {
+            host::log(
+                LogLevel::Warn,
+                &format!("{}: {stage} took {step} ms (t+{total} ms)", self.label),
+            );
+        }
+        self.stages.push((stage, total));
         self.last = now;
+    }
+
+    /// Every stage of this chain as one `name total / name total` list, for the
+    /// one line a spent budget writes. Empty when nothing was marked.
+    fn stages_line(&self) -> String {
+        self.stages
+            .iter()
+            .map(|(stage, total)| format!("{stage} {total}"))
+            .collect::<Vec<_>>()
+            .join(" / ")
     }
 }
 
@@ -544,9 +580,31 @@ pub const RUN_EXITED_KIND: &str = "run-exited";
 /// What the hook has already done, per project root.
 #[derive(Default)]
 struct AutoStart {
-    /// Roots whose one-shot port probe has run. One probe per root, however many
-    /// activations, commands or event batches pass through here afterwards.
-    probed: std::collections::HashSet<String>,
+    /// When each root's one-shot port probe last ran, in unix milliseconds.
+    ///
+    /// A timestamp rather than a bare "done" flag: the probe is skipped once per
+    /// [`PROBE_RETRY_MS`], not for the life of the process. A single transient
+    /// failure (a spent budget, a host busy with indexing) used to retire the
+    /// probe for the whole session, and the case it exists for — "the app was
+    /// already running when I opened the project" — then never got a second
+    /// chance.
+    probed_at: std::collections::HashMap<String, u64>,
+    /// The stop marker as this process last read or wrote it (lane
+    /// capture-probe-budget). `None` means "not read yet".
+    ///
+    /// Cached because reading it is *expensive*: `host::storage::get` goes
+    /// through the host's `storage()`, which creates the storage directory and
+    /// re-applies its private ACL on **every** call — measured at 300–400 ms on
+    /// Windows, which is most of the 500 ms the host allows one call. That read
+    /// used to sit in the automatic start's hot path and pushed the probe past
+    /// its budget before it could probe a single port (the crash this lane
+    /// fixes). The marker only ever changes through this module, so a
+    /// process-local copy cannot go stale.
+    suppressed: Option<bool>,
+    /// Roots the "passive, nothing listening" line was already written for. The
+    /// probe now retries every [`PROBE_RETRY_MS`], and a line per retry would
+    /// turn a quiet idle IDE into a log flood.
+    passive_said: std::collections::HashSet<String>,
     /// The run each root's automatic capture was started for (`run-<id>` /
     /// `debug-<id>`). A console is a stream of chunks and every chunk is an
     /// event, so "the first chunk starts capture" needs this: without it the
@@ -581,102 +639,84 @@ fn auto_start_slot() -> MutexGuard<'static, AutoStart> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The automatic start's one-shot probe, called from `Plugin::activate`.
+/// The probe, moved to a **command** call (lane capture-probe-budget).
 ///
-/// Named for what it does rather than "start": nothing here starts capture while
-/// the application is down, which is this lane's whole point.
+/// `bootstrap` runs on activation and on every event batch, both capped at
+/// 500 ms; one `host::fetch` costs 300–400 ms there, so the probe could only ever
+/// report "budget spent" — and it did, once per batch, occasionally crossing the
+/// line and crashing the plugin. A command runs under 5 s, which is the one
+/// budget a port walk fits in.
 ///
-/// Returns `true` only when a probe found something listening and the chain ran.
-pub fn bootstrap() -> bool {
-    // The clock starts here, at the entry point, not at the first stage: the
-    // budget is about how long the host is kept waiting, and finding the project
-    // is part of that (lane capture-budget).
+/// Called from `run_command` for every command except the two capture commands
+/// (an explicit start/stop is the user's own answer). Cheap when it is not due:
+/// a settings read and a timestamp.
+///
+/// Returns `true` when the probe found the application and the chain ran.
+pub fn probe_if_due(ctx: &Invocation) -> bool {
     let mut clock = Clock::auto();
-    bootstrap_with(&mut clock)
+    probe_if_due_with(ctx, &mut clock)
 }
 
-/// [`bootstrap`] with its clock handed in: the automatic start's budget needs an
-/// injectable time source, or "over 400 ms" could only be tested by making a
-/// test wait for 400 ms (and by going red whenever the machine is loaded).
-fn bootstrap_with(clock: &mut Clock) -> bool {
-    if !crate::settings::auto_capture_on_start() {
+/// [`probe_if_due`] with its clock handed in, for the budget tests.
+fn probe_if_due_with(ctx: &Invocation, clock: &mut Clock) -> bool {
+    if !crate::settings::auto_capture_on_start() || suppressed() {
         return false;
     }
-    // Wake on the first file of a project being opened, and **before** the
-    // project is looked up — the order is the point, not a detail: `activate`
-    // normally runs before any window has a project mounted, so the common path
-    // returns "no project" a few lines below. With the subscription after that
-    // lookup, the wake-up it exists for is never armed on the one path that
-    // needs it (the host has no project-open event, and no project means no
-    // `run.output` either), so "the project is already running, opening it just
-    // connects" would depend on some unrelated event arriving first.
-    let _ = bridge::ensure_project_subscription();
-    let Ok(project) = auto_project() else {
-        // No project open: nothing to probe and nothing to say. The switch says
-        // "listen when the project *runs*", so a missing project is not a failure
-        // — the `file-opened` subscription above, or the run itself, picks it up.
-        // (Lane W47 wrote `-- capture-start (auto): no project` into the Output
-        // tab here, which on a real machine fired on every IDE start, before any
-        // window had a project, and read as an error the user could not act on.)
+    // Capture already running or already waiting: nothing to discover.
+    if bridge::Stats::current().connected || bridge::waiting().is_some() {
+        return false;
+    }
+    let Ok(project) = common::project(ctx) else {
         return false;
     };
-
+    clock.mark("project");
     let key = project.root().unwrap_or_else(|_| ANY_PROJECT.to_string());
-    if suppressed() {
-        // The user stopped capture; only a run clears this (see
-        // [`on_run_output`]), and a restart must not clear it.
+    if !probe_due(&key) {
         return false;
     }
-    if !mark_probed(&key) {
-        return false;
-    }
-    // The one-shot probe: is the application *already* running? That is the
-    // reference's `hasMainConsole()` branch — a project opened onto a process
-    // that is already up starts capture at once. Everything else is passive: no
-    // frame, no wait, no retry ladder, no Output line.
     let Ok(port) = resolve_port(None) else {
         return false;
     };
+    clock.mark("port");
     match anyone_listening(port, clock) {
-        Listening::Somebody => {}
-        Listening::Nobody => {
+        Listening::Somebody => {
             host::log(
                 LogLevel::Warn,
+                &format!(
+                    "{}: probe found the application at t+{} ms [{}]",
+                    clock.label,
+                    clock.elapsed_ms(),
+                    clock.stages_line(),
+                ),
+            );
+            start_chain(&project, port, clock, "auto")
+        }
+        Listening::Nobody => {
+            if say_passive_once(
+                &key,
                 &format!(
                     "-- capture-start (auto): passive for {key}, nothing listening on the agent port"
                 ),
-            );
-            // Passive mode means "the project's run will tell us". Without the
-            // console channel there is no such signal, so the honest thing is to
-            // say it once instead of leaving a switch that can never fire (plan
-            // §4.6, R1). The other two capture paths still work, so this is a
-            // note, not an error.
-            report_no_run_signal();
-            return false;
+            ) {
+                report_no_run_signal();
+            }
+            false
         }
         Listening::OutOfBudget => {
-            // The probe did **not** run, so it has no conclusion to give about
-            // the port — this is deliberately not the "nothing listening" line
-            // above, which would be a claim the chain never earned.
-            //
-            // The one-shot mark goes back too: nothing was probed, so "this root
-            // has had its probe" is not true yet, and a later activation or event
-            // batch still gets the one T2 depends on.
-            forget_probed(&key);
-            host::log(
-                LogLevel::Warn,
+            let budget = clock.budget().unwrap_or(AUTO_START_BUDGET_MS);
+            if say_passive_once(
+                &key,
                 &format!(
-                    "-- capture-start (auto): probe budget spent for {key} at t+{} ms (budget {} ms), passive",
+                    "-- capture-start (auto): probe budget spent for {key} at t+{} ms (budget {budget} ms), passive [{}]",
                     clock.elapsed_ms(),
-                    clock.budget().unwrap_or(AUTO_START_BUDGET_MS),
+                    clock.stages_line(),
                 ),
-            );
-            report_no_run_signal();
-            return false;
+            ) {
+                report_no_run_signal();
+            }
+            false
         }
     }
-    clock.mark("settings");
-    start_chain(&project, port, clock, "auto")
 }
 
 /// Says once, in the Output tab, that the automatic start has no run signal —
@@ -742,16 +782,41 @@ fn anyone_listening(first: u16, clock: &Clock) -> Listening {
     Listening::Nobody
 }
 
-/// Marks `key` probed; `false` when that was already the case.
-fn mark_probed(key: &str) -> bool {
-    auto_start_slot().probed.insert(key.to_owned())
+/// Whether `key`'s probe is due now, recording the attempt when it is.
+///
+/// One probe per [`PROBE_RETRY_MS`] per root: a batch stream calls the bootstrap
+/// many times a second, and each round can cost the whole call's budget, so "the
+/// root has been probed" cannot mean "never again" (a transient failure would
+/// retire the probe for the session) nor "every time" (the cost that crashed the
+/// plugin).
+fn probe_due(key: &str) -> bool {
+    probe_due_at(key, crate::views::log_panel::now_ms())
 }
 
-/// Un-marks `key`: the one-shot probe was about to run and did not (the budget
-/// was spent before the first candidate), so the root has **not** had its probe
-/// yet.
-fn forget_probed(key: &str) {
-    auto_start_slot().probed.remove(key);
+/// [`probe_due`] with the clock handed in, so a test states the interval instead
+/// of waiting thirty seconds for it.
+fn probe_due_at(key: &str, now: u64) -> bool {
+    let mut state = auto_start_slot();
+    if let Some(last) = state.probed_at.get(key)
+        && now.saturating_sub(*last) < PROBE_RETRY_MS
+    {
+        return false;
+    }
+    state.probed_at.insert(key.to_owned(), now);
+    true
+}
+
+/// Writes `line` once per root; `false` when this root already had its line.
+///
+/// The probe retries every [`PROBE_RETRY_MS`], and the explanation must not: a
+/// quiet IDE with the switch on would otherwise write a WARN every half minute
+/// for as long as it is open.
+fn say_passive_once(key: &str, line: &str) -> bool {
+    if !auto_start_slot().passive_said.insert(key.to_owned()) {
+        return false;
+    }
+    host::log(LogLevel::Warn, line);
+    true
 }
 
 /// A run began: the first console chunk of `run_id` starts capture for `root`.
@@ -882,10 +947,22 @@ fn report_auto(label: &str, error: &CliError) -> bool {
 
 /// Whether the user has stopped automatic capture.
 ///
+/// Read **once** per process and kept in [`AutoStart::suppressed`]: the host's
+/// `storage::get` is not the cheap key-value read its name suggests — it
+/// resolves the storage directory by creating it and re-applying its private ACL
+/// on every call (300–400 ms measured on Windows), which was most of this
+/// plugin's 500 ms call budget. The marker only changes through this module, so
+/// the copy cannot go stale.
+///
 /// A failed read answers "not suppressed": a storage the host refuses must not
 /// turn into "capture never starts again".
 fn suppressed() -> bool {
-    matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)))
+    if let Some(known) = auto_start_slot().suppressed {
+        return known;
+    }
+    let read = matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)));
+    auto_start_slot().suppressed = Some(read);
+    read
 }
 
 /// Records the stop marker, one WARN when the store refuses it.
@@ -894,6 +971,9 @@ fn suppressed() -> bool {
 /// through [`desired_running`], it just will not outlive it, and a stop click must
 /// never fail because a key-value write did.
 fn set_suppressed() {
+    // The copy first: a stop must hold for this session even when the write
+    // below is refused (the WARN says exactly that).
+    auto_start_slot().suppressed = Some(true);
     if host::storage::set(SUPPRESSED_KEY, "1").is_ok() {
         return;
     }
@@ -916,6 +996,7 @@ fn set_suppressed() {
 /// Withdraws the stop marker. A run and an explicit start both do this, and both
 /// ignore a failure: the marker left in place is already the safe direction.
 fn clear_suppressed() {
+    auto_start_slot().suppressed = Some(false);
     let _ = host::storage::delete(SUPPRESSED_KEY);
     // A test-visible trace of the withdrawal, and why it is needed: the order
     // "withdraw the stop, then start" is the reference's
@@ -1574,7 +1655,7 @@ mod tests {
 
         let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
         assert!(
-            !bootstrap_with(&mut clock),
+            !probe_if_due_with(&host.invocation(), &mut clock),
             "nothing is listening, so nothing starts"
         );
         assert!(
@@ -1666,10 +1747,12 @@ mod tests {
     /// Two things are pinned beyond the empty request list. The host log says
     /// "probe budget spent", **not** "nothing listening": the walk never ran, so
     /// it has no conclusion about the port to give, and reporting one would send
-    /// a reader looking at the wrong thing. And the one-shot mark is given back,
-    /// so the next chance inside the budget still probes — "the project was
-    /// already running, so opening it just connects" (T2) must not be lost to one
-    /// loaded activation.
+    /// a reader looking at the wrong thing. And the round costs one attempt, not
+    /// an unbounded series of them: the immediate next batch is inside
+    /// [`PROBE_RETRY_MS`] and probes nothing, while a round after it still gets
+    /// the probe — "the project was already running, so opening it just connects"
+    /// (T2) must not be lost to one loaded activation, and must not turn into a
+    /// probe per event batch (the cost that crashed the plugin).
     #[test]
     fn an_over_budget_auto_start_probes_no_port_at_all() {
         let host = auto_host();
@@ -1684,7 +1767,7 @@ mod tests {
 
         let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
         assert!(
-            !bootstrap_with(&mut clock),
+            !probe_if_due_with(&host.invocation(), &mut clock),
             "passive: the application may well be down, and a spent budget proves nothing either way"
         );
         assert!(
@@ -1717,14 +1800,41 @@ mod tests {
             "a probe that never ran has no conclusion about the port: {logs:?}"
         );
 
-        // The next chance, inside the budget, gets the probe the spent one
-        // skipped.
+        // The immediate next batch is inside the cooldown: it probes nothing, and
+        // it does not write the line again — a batch stream is not a log stream.
+        let mut again = Clock::fixed(0);
+        assert!(!probe_if_due_with(&host.invocation(), &mut again));
+        assert!(
+            host.requests().is_empty(),
+            "the cooldown keeps a batch stream from re-probing: {:?}",
+            host.requests()
+        );
+        assert_eq!(
+            host.logs()
+                .iter()
+                .filter(|(_, line)| line.contains("probe budget spent"))
+                .count(),
+            1,
+            "the explanation is written once per root: {:?}",
+            host.logs()
+        );
+
+        // A round after [`PROBE_RETRY_MS`] gets the probe the spent one skipped.
+        {
+            let mut state = auto_start_slot();
+            for at in state.probed_at.values_mut() {
+                *at = at.saturating_sub(PROBE_RETRY_MS + 1);
+            }
+        }
         let mut later = Clock::fixed(0);
-        assert!(!bootstrap_with(&mut later), "still nothing is listening");
+        assert!(
+            !probe_if_due_with(&host.invocation(), &mut later),
+            "still nothing is listening"
+        );
         assert_eq!(
             host.requests().len(),
             bridge::port_window(bridge::DEFAULT_PORT).len(),
-            "the one-shot was not consumed by the round that never probed"
+            "the cooldown expired, so the one-shot probe runs again"
         );
     }
 
@@ -1740,7 +1850,7 @@ mod tests {
         host.set_setting(AUTO_SETTING, "true");
 
         let mut clock = Clock::fixed(AUTO_START_BUDGET_MS - 1);
-        assert!(bootstrap_with(&mut clock));
+        assert!(probe_if_due_with(&host.invocation(), &mut clock));
 
         let waiting = bridge::waiting().expect("the refused dial waits");
         assert_eq!(
@@ -1756,7 +1866,7 @@ mod tests {
         );
     }
 
-    /// The literal entry point — `bootstrap()`, which is what `activate` calls —
+    /// The literal entry point — `probe_if_due(&host.invocation())`, which is what `activate` calls —
     /// on the host's real clock. Two things are pinned: a probe runs once per
     /// project root, and with nobody listening it starts nothing at all.
     #[test]
@@ -1766,7 +1876,7 @@ mod tests {
         host.set_setting(AUTO_SETTING, "true");
 
         assert!(
-            !bootstrap(),
+            !probe_if_due(&host.invocation()),
             "the switch is on and a project is open, but no application is running"
         );
         assert!(
@@ -1774,7 +1884,7 @@ mod tests {
             "so there is nothing to wait for"
         );
         assert!(!bridge::Stats::current().connected);
-        assert!(!bootstrap(), "one probe per project");
+        assert!(!probe_if_due(&host.invocation()), "one probe per project");
     }
 
     /// The click still arms the first beat itself — the deferral below is only
@@ -2040,7 +2150,10 @@ mod tests {
         reset_auto_start_for_tests();
         assert!(!desired_running(), "the reset did not clear the intent");
         host.set_setting(AUTO_SETTING, "true");
-        assert!(!bootstrap(), "nobody is listening, so nothing started");
+        assert!(
+            !probe_if_due(&host.invocation()),
+            "nobody is listening, so nothing started"
+        );
         assert!(
             !desired_running(),
             "a passive probe is not an intent: the button stays on 捕捉"
@@ -2087,7 +2200,7 @@ mod tests {
         host.set_setting(AUTO_SETTING, "true");
         port_answers(&host);
         assert!(
-            !bootstrap(),
+            !probe_if_due(&host.invocation()),
             "a stopped session must not connect even with the application up"
         );
         assert!(
@@ -2097,6 +2210,63 @@ mod tests {
 
         note_user_start();
         assert_eq!(marker(&host), None, "asking for capture withdraws the stop");
+    }
+
+    /// Lane capture-probe-budget: the stop marker is read from `host::storage`
+    /// **once** per process and then kept in memory.
+    ///
+    /// `storage::get` is not the cheap key-value read its name suggests: the
+    /// host resolves the storage directory by creating it and re-applying its
+    /// private ACL on every call (300–400 ms measured on Windows). That read sat
+    /// in the automatic start's hot path, where it ate most of the 500 ms the
+    /// host allows one call and pushed the port probe past its budget before it
+    /// could probe a single port — the crash this lane fixes. The copy cannot go
+    /// stale: the marker only changes through this module.
+    #[test]
+    fn the_stop_marker_is_read_once_and_then_kept_in_memory() {
+        // Installed for the storage it provides; the module path below is what
+        // reads and writes it.
+        let _host = auto_host();
+        let _guard = bridge::test_guard();
+        assert!(!suppressed(), "a clean baseline answers \"not stopped\"");
+
+        // Written behind the module's back: a cached read must not see it, or
+        // the read was not cached and the cost is back.
+        host::storage::set(SUPPRESSED_KEY, "1").expect("the mock grants storage");
+        assert!(
+            !suppressed(),
+            "the second answer is the first one, not a fresh read"
+        );
+
+        // A stop through the module updates the copy…
+        note_user_stop();
+        assert!(suppressed());
+        // …and a start clears it again.
+        note_user_start();
+        assert!(!suppressed());
+    }
+
+    /// Lane capture-probe-budget: one probe per root per [`PROBE_RETRY_MS`] —
+    /// not one per event batch (what re-probing after a spent budget turned
+    /// into, each round costing the whole call) and not one per session (which
+    /// retired the probe on the first hiccup, so "the app was already running"
+    /// never got a second chance).
+    #[test]
+    fn a_probe_is_due_once_per_interval() {
+        // The slot is process-wide and the guard resets it; a host has to exist
+        // for the guard itself, not for anything this test asks it.
+        let _host = auto_host();
+        let _guard = bridge::test_guard();
+        assert!(probe_due_at("/p", 1_000), "the first round probes");
+        assert!(
+            !probe_due_at("/p", 1_000 + PROBE_RETRY_MS - 1),
+            "inside the cooldown nothing is probed"
+        );
+        assert!(
+            probe_due_at("/p", 1_000 + PROBE_RETRY_MS),
+            "the cooldown expired, so the probe is due again"
+        );
+        assert!(probe_due_at("/q", 1_000), "each root has its own clock");
     }
 
     /// A storage the host refuses must not fail the stop click, and must warn
@@ -2282,7 +2452,7 @@ mod tests {
         );
 
         assert!(
-            !bootstrap(),
+            !probe_if_due(&host.invocation()),
             "nothing is listening, so the probe starts nothing (the degraded path)"
         );
         let text = host

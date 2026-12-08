@@ -99,14 +99,12 @@ impl Plugin for Main {
         // grants and a pending retry backoff is dropped (see
         // [`run_output::ensure_subscription_at_activate`]).
         crate::capture::run_output::ensure_subscription_at_activate(ctx);
-        // The one-shot probe runs **after** the console subscription, and the
-        // order is load-bearing: a passive start that finds nothing listening
-        // asks `run_output::missing_capability()` for the reason, and an
-        // unsubscribed source answers "run.output" even when the grant is there.
-        // Probed first, every IDE start with the switch on would print 「Run
-        // console capture is not available」 into the Output tab — a false alarm
-        // about the one channel that makes the passive mode work at all.
-        crate::commands::capture_start::bootstrap();
+        // No probe here (lane capture-probe-budget): one `host::fetch` costs
+        // 300–400 ms and this call is killed at 500 ms, so the port walk lives in
+        // `capture_start::probe_if_due`, which runs from a command (5 s). The
+        // console subscription above still comes first for the reason it always
+        // did: a passive start that cannot fire has to be able to name
+        // `run.output` as the missing piece.
         // `run-exited` (API 1.21): the end of a run is what puts an automatic
         // capture back to 「捕捉」 (lane capture-auto-on-run, the reference's
         // `onConsoleRemoved`). The kind needs no capability, so this is a
@@ -144,6 +142,15 @@ impl Plugin for Main {
         // next IDE start quiet.
         if id == commands::capture_stop::ID {
             commands::capture_start::note_user_stop();
+        } else if id != commands::capture_start::ID {
+            // `log.autoCaptureOnStart` (lane capture-probe-budget): the one-shot
+            // "is the application already running?" probe rides a command,
+            // because activation and event batches are killed at 500 ms and a
+            // single `host::fetch` costs 300–400 ms. A command runs under 5 s.
+            // The two capture commands are the user's own answer, so they skip
+            // it; everything else pays a settings read and a timestamp when the
+            // probe is not due.
+            commands::capture_start::probe_if_due(ctx);
         }
         match id {
             commands::render_xml::ID => commands::render_xml::run_with_arg(ctx, arg),
@@ -243,7 +250,6 @@ impl Plugin for Main {
         if !folders.is_empty() {
             crate::indexer::tree::warm(ctx, &folders);
         }
-        crate::commands::capture_start::bootstrap();
     }
 }
 
@@ -405,6 +411,21 @@ mod tests {
         ])
     }
 
+    /// Runs one command, which is where the automatic probe now lives (lane
+    /// capture-probe-budget): activation and event batches are killed at 500 ms
+    /// and one `host::fetch` costs 300–400 ms, so the port walk rides a command
+    /// (5 s). `build-info` is the cheapest command that is not one of the two
+    /// capture ones.
+    fn probe_via_command(plugin: &mut Main, host: &MockHost) {
+        openidea_plugin::Plugin::run_command(
+            plugin,
+            commands::build_info::ID,
+            &host.invocation(),
+            None,
+        )
+        .unwrap();
+    }
+
     /// Something answers the agent port, so the one-shot probe sees a running
     /// application.
     fn port_answers(host: &MockHost) {
@@ -453,30 +474,37 @@ mod tests {
     /// listening is **also** silent. That second half is the whole lane: the
     /// panel used to be in a capturing state before the project had ever run.
     #[test]
-    fn an_activation_never_dials_a_switch_that_only_authorises_capture() {
+    fn a_command_never_dials_a_switch_that_only_authorises_capture() {
         let host = auto_host();
         let context = openidea_plugin::Context::default();
         let mut plugin = Main;
         let _guard = crate::capture::bridge::test_guard();
 
-        // M1: off (the declared default). Nothing at all.
+        // M1: off (the declared default). Nothing at all — on activation, which
+        // no longer probes, and on a command, which does but is gated by the
+        // switch.
         openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        probe_via_command(&mut plugin, &host);
         assert!(
             crate::capture::bridge::waiting().is_none(),
             "the switch is off: nothing may dial"
         );
-        assert!(channel_text(&host).is_empty(), "off writes nothing");
+        assert!(
+            !channel_text(&host).contains("capture-start"),
+            "off writes no capture line: {:?}",
+            channel_text(&host)
+        );
 
         // M3: on, a project, and no application running.
         host.set_setting("log.autoCaptureOnStart", "true");
-        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        probe_via_command(&mut plugin, &host);
         assert!(
             crate::capture::bridge::waiting().is_none(),
             "no application is running, so there is nothing to wait for"
         );
         assert!(
-            channel_text(&host).is_empty(),
-            "passive mode writes no Output line: {:?}",
+            !channel_text(&host).contains("capture-start"),
+            "passive mode writes no capture line: {:?}",
             channel_text(&host)
         );
         assert!(
@@ -515,49 +543,35 @@ mod tests {
 
     /// M4: on, a project, and the application **already running** (the reference's
     /// `hasMainConsole` branch). The probe finds it and the click's own chain
-    /// runs.
+    /// runs. The probe rides a command now (lane capture-probe-budget), not
+    /// activation — see [`probe_via_command`].
     #[test]
-    fn an_activation_connects_when_the_application_is_already_running() {
+    fn a_command_connects_when_the_application_is_already_running() {
         let host = auto_host();
         host.set_setting("log.autoCaptureOnStart", "true");
         port_answers(&host);
         let _guard = crate::capture::bridge::test_guard();
         let mut plugin = Main;
 
-        openidea_plugin::Plugin::activate(&mut plugin, &openidea_plugin::Context::default())
-            .unwrap();
+        probe_via_command(&mut plugin, &host);
         assert!(
             crate::capture::bridge::waiting().is_some(),
             "something answered, so the chain dialled (the mock refuses ws://, which is the wait)"
         );
         assert!(
-            channel_text(&host).contains("-- capture-start"),
-            "the chain's own lines are in the Output: {:?}",
-            channel_text(&host)
-        );
-        assert!(
-            host.logs()
-                .iter()
-                .any(|(_, line)| line.contains("capture.start (auto): settings took")),
+            host.logs().iter().any(|(_, line)| line
+                .contains("capture.start (auto): probe found the application at t+")),
             "the auto clock names the chain that dialled: {:?}",
             host.logs()
         );
     }
 
-    /// T2 on the order that actually happens: **`activate` runs before the
-    /// project is mounted**, so the one-shot probe finds no project on the common
-    /// path and returns. The wake-up for "the project appeared" is the
-    /// `file-opened` subscription, which the host offers instead of a project-open
-    /// event — and it has to be established *before* the project lookup, or the
-    /// one path that needs it never arms it: nothing else fires until the user
-    /// runs something, and the run signal is exactly what is missing when the
-    /// application is already up and the user only opens the panel.
-    ///
-    /// Put `ensure_project_subscription()` after `auto_project()` and the first
-    /// assertion below goes red while the rest of the lane stays green — which is
-    /// how this ordering slipped in the first place.
+    /// Activation no longer probes (lane capture-probe-budget): the probe moved
+    /// to a command, because activation is killed at 500 ms and one
+    /// `host::fetch` costs 300–400 ms. So activation must be **inert** here, and
+    /// a command with no project has nothing to walk a port for either.
     #[test]
-    fn an_activation_without_a_project_subscribes_to_the_project_appearing() {
+    fn activation_is_inert_and_a_projectless_command_probes_nothing() {
         let host = auto_host();
         host.set_project_root(None);
         host.set_setting("log.autoCaptureOnStart", "true");
@@ -568,40 +582,20 @@ mod tests {
         openidea_plugin::Plugin::activate(&mut plugin, &openidea_plugin::Context::default())
             .unwrap();
         assert!(
-            host.subscriptions()
-                .contains(&openidea_plugin::EventKind::FileOpened),
-            "activation ran with no project: `file-opened` is the only wake-up there is: {:?}",
-            host.subscriptions()
+            host.requests().is_empty(),
+            "activation must not probe: one fetch is 300–400 ms of a 500 ms call: {:?}",
+            host.requests()
         );
+
+        probe_via_command(&mut plugin, &host);
         assert!(
             host.requests().is_empty(),
-            "there is no project to probe for yet: {:?}",
+            "there is no project to probe for: {:?}",
             host.requests()
         );
         assert!(
             crate::capture::bridge::waiting().is_none(),
             "and nothing is waiting on a port"
-        );
-
-        // The project is mounted and its first file is opened: that is the wake-up
-        // the subscription above exists for, and the application is already
-        // running, so the probe finds it and the chain dials.
-        host.set_project_root(Some("/project"));
-        openidea_plugin::Plugin::handle_events(
-            &mut plugin,
-            &[openidea_plugin::Event::FileOpened(
-                "/project/pom.xml".into(),
-            )],
-            &host.invocation(),
-        );
-        assert!(
-            crate::capture::bridge::waiting().is_some(),
-            "the project appeared and something answers: capture connects (the mock refuses ws://, which is the wait)"
-        );
-        assert!(
-            channel_text(&host).contains("-- capture-start"),
-            "the chain's own lines are in the Output: {:?}",
-            channel_text(&host)
         );
     }
 
@@ -712,7 +706,7 @@ mod tests {
     /// Same rule as before this lane (stop is a decision about the session), now
     /// with the persistent half: `note_user_start` deletes the marker.
     #[test]
-    fn a_stop_click_keeps_the_bootstrap_from_dialling_again() {
+    fn a_stop_click_keeps_the_probe_from_dialling_again() {
         let host = auto_host();
         host.set_setting("log.autoCaptureOnStart", "true");
         let mut plugin = Main;
@@ -720,13 +714,7 @@ mod tests {
         // Something is answering, so an unbidden bootstrap would connect at once.
         port_answers(&host);
 
-        openidea_plugin::Plugin::handle_events(
-            &mut plugin,
-            &[openidea_plugin::Event::FileOpened(
-                "/project/pom.xml".into(),
-            )],
-            &host.invocation(),
-        );
+        probe_via_command(&mut plugin, &host);
         assert!(
             crate::capture::bridge::waiting().is_some(),
             "the project is open and the application answers: capture starts"
@@ -746,13 +734,7 @@ mod tests {
             host.storage()
         );
 
-        openidea_plugin::Plugin::handle_events(
-            &mut plugin,
-            &[openidea_plugin::Event::FileOpened(
-                "/project/src/App.java".into(),
-            )],
-            &host.invocation(),
-        );
+        probe_via_command(&mut plugin, &host);
         assert!(
             crate::capture::bridge::waiting().is_none(),
             "the project the user stopped stays stopped: no silent restart"
@@ -778,29 +760,22 @@ mod tests {
     /// batch must not walk the port window again (plan R6: the probe costs up to
     /// 300 ms of the host's budget).
     #[test]
-    fn the_one_shot_probe_runs_once_per_project_root() {
+    fn the_probe_runs_once_per_project_root_within_its_cooldown() {
         let host = auto_host();
         host.set_setting("log.autoCaptureOnStart", "true");
         let mut plugin = Main;
         let _guard = crate::capture::bridge::test_guard();
-        let context = openidea_plugin::Context::default();
+        let _context = openidea_plugin::Context::default();
 
-        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
+        probe_via_command(&mut plugin, &host);
         let after_first = host.requests().len();
-        assert!(after_first > 0, "the first activation probed the window");
+        assert!(after_first > 0, "the first command probed the window");
 
-        openidea_plugin::Plugin::activate(&mut plugin, &context).unwrap();
-        openidea_plugin::Plugin::handle_events(
-            &mut plugin,
-            &[openidea_plugin::Event::FileOpened(
-                "/project/pom.xml".into(),
-            )],
-            &host.invocation(),
-        );
+        probe_via_command(&mut plugin, &host);
         assert_eq!(
             host.requests().len(),
             after_first,
-            "a later chance probed the ports again: {:?}",
+            "a second command inside the cooldown probed again: {:?}",
             host.requests()
         );
     }
