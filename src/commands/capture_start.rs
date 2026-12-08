@@ -840,7 +840,7 @@ pub fn on_run_exited(root: &str, run_id: &str) {
     }
     let key = bridge::WaitKey::of_root(root);
     let _ = bridge::disconnect(&key);
-    let _ = common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
 }
 
 /// The one chain both triggers run: same stages, same budget, same Output.
