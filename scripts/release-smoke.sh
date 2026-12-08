@@ -41,6 +41,11 @@ bash scripts/check-market-digest.sh
 # `openidea-plugin index` 只拼 required + optional，`[[contributes.javaAgents]]` 派生的
 # `java.agent` 会漏（l0ng-ai/openidea#8720）——2026.12.7 的官方条目就少了这一条。
 bash scripts/check-market-caps.sh
+# 文案里的裸 HTML 标签同样会坏页面：宿主用 PluginMarkdown（marked + DOMPurify，
+# `USE_PROFILES: { html: true }`）渲染 change-notes 与 description*.md，禁标签里没有
+# select/option/input/details，所以「同步 <select id>」会变成一个真的空下拉框，
+# 非 option 的文本不渲染，后面一整段正文被吞——2026.12.8 的「新功能」页就是这么散的。
+bash scripts/check-notes-markdown.sh
 
 say "3/6 agent jar：宿主审批 + 仓库 sha256 pin"
 # 换掉 agent/mps-sql-agent.jar 之后，宿主会因为 blake3 pin 不符而**静默跳过**
