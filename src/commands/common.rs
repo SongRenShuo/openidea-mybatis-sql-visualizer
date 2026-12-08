@@ -31,6 +31,27 @@ pub const CHANNEL: &str = "MyBatis SQL Visualizer";
 /// visible notice so a 100k-line log cannot stall the Output view.
 pub const MAX_OUTPUT_BYTES: usize = 200 * 1024;
 
+/// The largest file [`read_file`] will hand back, in bytes.
+///
+/// The host has its own per-file ceiling, but it applies to the read it makes
+/// and says nothing about what the plugin does with the result, so this is the
+/// plugin's own gate — the one place every command's whole-file read goes
+/// through (`capture-open-log`, `render-log`, `check-sql`, the `@<path>` and
+/// bare-path argument forms, the Java/XML halves of a preview).
+///
+/// **32 MiB because one read costs several times its own bytes.** A file that
+/// arrives as `n` bytes leaves the panel buffer with an `n`-byte copy
+/// (`log_panel::set_log_text`, itself capped at 8 MiB by the panel lane), the
+/// parse behind it with another (`core::log::parse`'s `analysis` holds its own
+/// copy of every row it kept), and every push serialises the whole snapshot
+/// once more. Three copies of a 32 MiB file is ~96 MiB, which is exactly the
+/// `mem::HEADROOM` the index stores are told to leave alone — so 32 MiB is the
+/// largest single read whose copies still fit in that headroom. Anything
+/// bigger eats the reserve `mem::admit` keeps for "one more operation can
+/// still finish", and a read that does that is a `memory.grow` away from the
+/// trap that kills the instance.
+pub const MAX_READ_BYTES: usize = 32 * 1024 * 1024;
+
 pub const KEY_MISSING_ARG: &str = "cmd.arg.missing";
 pub const KEY_EMPTY_ARG: &str = "cmd.arg.empty";
 /// Neither an argument nor a project-tree selection: the two ways a context
@@ -46,6 +67,9 @@ pub const KEY_SOURCE_NOT_SQL: &str = "cmd.source_file.not_sql";
 /// A mapper XML handed to a command that reads SQL *text*. The XML is SQL, but
 /// not in the form those commands parse: it has to be rendered first.
 pub const KEY_MAPPER_XML_NOT_SQL: &str = "cmd.mapper_xml.not_sql";
+/// A file [`read_file`] refused: bigger than [`MAX_READ_BYTES`], or bigger than
+/// what the heap can take without eating [`crate::mem::ADMIT_RESERVE`].
+pub const KEY_FILE_TOO_LARGE: &str = "cmd.file.too_large";
 
 /// The marker on the one host-log line a degraded view push writes.
 ///
@@ -404,6 +428,17 @@ pub(crate) fn reset_notices() {
 /// [`report`] for a [`CliError`] produced by an argument helper. A refusal of an
 /// optional capability carries the notification button that opens the permission
 /// list, so the user can fix the grant where they were told about it.
+///
+/// One key is answered by its own sentence instead of by the detail:
+/// [`KEY_FILE_TOO_LARGE`]'s translation says what the ceiling is **and** what to
+/// do with the file, so it gets [`fail_translated`]'s box. Without that the
+/// English box would be the numbers alone (`/p/big.log: 45.0 MiB > 32.0 MiB`),
+/// because [`reason_body`] only appends the detail in Chinese — and a refusal
+/// that reads as bare arithmetic is exactly the "guess instead of say" this gate
+/// exists to replace. It is decided here, on the key, rather than in each shell's
+/// `match`: every command that reads a file would otherwise need its own copy of
+/// the arm (`capture-open-log`, `render-log`, `check-sql`, `perf-advice`, the
+/// preview commands), and the one that forgot would be the one a user hits.
 pub fn fail(err: CliError) -> Result<Option<String>, Error> {
     match err.capability {
         Some(_) => report_titled(
@@ -412,6 +447,7 @@ pub fn fail(err: CliError) -> Result<Option<String>, Error> {
             &t("cmd.permission.title"),
             &[grant_action()],
         ),
+        None if err.key == KEY_FILE_TOO_LARGE => fail_translated(err),
         None => report(&err.key, &err.detail),
     }
 }
@@ -501,12 +537,79 @@ pub fn project(ctx: &Invocation) -> Result<openidea_plugin::Project, CliError> {
         .ok_or_else(|| CliError::new(KEY_NO_PROJECT, "no project is open in this window"))
 }
 
+/// Whether `len` bytes is more than one whole-file read may take.
+///
+/// A pure size test, so the boundary is testable without building a file of
+/// that size: exactly [`MAX_READ_BYTES`] passes, one byte more does not.
+pub fn over_read_limit(len: usize) -> bool {
+    len > MAX_READ_BYTES
+}
+
+/// The refusal for a file of `len` bytes read from `path`, or `None` when the
+/// read may be handed back.
+///
+/// Two ways to be refused, and the detail says which:
+///
+/// * the file is over [`MAX_READ_BYTES`] — a fixed, explainable ceiling;
+/// * the heap cannot take `len` more bytes without eating
+///   [`crate::mem::ADMIT_RESERVE`] ([`crate::mem::admit`]) — the same file may
+///   be accepted on a fresh instance and refused on one that has already
+///   indexed a large project, which is the point: what is left is what counts.
+///
+/// The detail carries the numbers (`12.3 MiB > 32.0 MiB`, or the heap reading
+/// for the second case) because the sentence in the message table cannot: it
+/// is a fixed translation. Both go to the Output channel; the notification
+/// shows the sentence.
+fn read_refusal(path: &str, len: usize) -> Option<CliError> {
+    if over_read_limit(len) {
+        return Some(CliError::new(
+            KEY_FILE_TOO_LARGE,
+            format!(
+                "{path}: {:.1} MiB > {:.1} MiB",
+                crate::mem::mib(len),
+                crate::mem::mib(MAX_READ_BYTES)
+            ),
+        ));
+    }
+    if !crate::mem::admit(len) {
+        return Some(CliError::new(
+            KEY_FILE_TOO_LARGE,
+            format!(
+                "{path}: {:.1} MiB refused, {}",
+                crate::mem::mib(len),
+                crate::mem::reading_text()
+            ),
+        ));
+    }
+    None
+}
+
 /// Read `path` (absolute or project-relative) through `Project::read_file`.
+///
+/// The one whole-file read on the command side, and therefore the one place the
+/// plugin can refuse a file before the work that would kill the instance starts.
+///
+/// **What this gate does not stop, said plainly:** the host's `read_file` has no
+/// `stat`, so there is no way to ask how big a file is *before* reading it. By
+/// the time the length is known, the first copy is already in the heap. What the
+/// refusal stops is every copy after that one: the parse the caller builds from
+/// the text (`analysis`), the panel's own copy (`set_log_text`), and the whole
+/// snapshot `push_state` serialises on the next push. Those three stacked on a
+/// 60 MB log are what takes an instance that has already indexed a project over
+/// the 256 MiB ceiling and traps it — one `memory.grow` short, which is a dead
+/// instance, not an error return.
+///
+/// On refusal the text is dropped here and nowhere else is it stored: `Err`
+/// carries the reason, not the bytes.
 pub fn read_file(ctx: &Invocation, path: &str) -> Result<String, CliError> {
     let project = project(ctx)?;
-    project
+    let text = project
         .read_file(path)
-        .map_err(|e| CliError::new(KEY_FILE_UNREADABLE, format!("{path}: {e}")))
+        .map_err(|e| CliError::new(KEY_FILE_UNREADABLE, format!("{path}: {e}")))?;
+    match read_refusal(path, text.len()) {
+        Some(refusal) => Err(refusal),
+        None => Ok(text),
+    }
 }
 
 /// The command's argument, trimmed; an absent or empty argument is an error.
@@ -922,6 +1025,150 @@ mod tests {
         let host = MockHost::install();
         let err = json_arg::<serde_json::Value>(&host.invocation(), Some("{not json")).unwrap_err();
         assert_eq!(err.key, KEY_JSON_INVALID);
+    }
+
+    // P3 · the whole-file read gate.
+
+    /// The gate may not sit above the room the index stores are told to leave
+    /// alone: a file the gate lets through has to fit in the headroom, or the
+    /// copies it makes are already spending what the stores were promised.
+    #[test]
+    fn the_read_limit_stays_below_the_headroom() {
+        assert!(
+            MAX_READ_BYTES < crate::mem::HEADROOM,
+            "a permitted read has to fit inside the headroom: {MAX_READ_BYTES} vs {}",
+            crate::mem::HEADROOM
+        );
+        // And it may not exceed the reserve one operation is allowed to need:
+        // a single read is exactly one such operation.
+        assert!(
+            MAX_READ_BYTES <= crate::mem::ADMIT_RESERVE,
+            "one read must fit in one operation's reserve"
+        );
+    }
+
+    #[test]
+    fn the_read_limit_lets_the_boundary_through_and_refuses_the_next_byte() {
+        assert!(!over_read_limit(0));
+        assert!(!over_read_limit(MAX_READ_BYTES), "exactly the limit passes");
+        assert!(
+            over_read_limit(MAX_READ_BYTES + 1),
+            "one byte over the limit is over it"
+        );
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused_with_the_size_key_and_the_numbers() {
+        let refusal = read_refusal("/project/big.log", MAX_READ_BYTES + 1)
+            .expect("one byte over the limit is refused");
+        assert_eq!(refusal.key, KEY_FILE_TOO_LARGE);
+        assert!(
+            refusal.detail.starts_with("/project/big.log: "),
+            "the detail names the file: {}",
+            refusal.detail
+        );
+        // One decimal place, and both numbers: what it is, what the ceiling is.
+        assert!(
+            refusal.detail.contains("32.0 MiB"),
+            "the ceiling is in the detail: {}",
+            refusal.detail
+        );
+        assert!(
+            refusal.capability.is_none(),
+            "no permission fixes a file that is too large"
+        );
+        // And it is not the "this is not SQL" refusal: the caller's box would
+        // otherwise carry the wrong sentence.
+        assert!(!is_not_sql_text(&refusal));
+
+        // Exactly at the limit is accepted: the host heap is not consulted off
+        // wasm (`mem::admit` answers `true` there), which is what keeps this
+        // test about the fixed ceiling rather than the runner's allocator.
+        assert!(read_refusal("/project/ok.log", MAX_READ_BYTES).is_none());
+    }
+
+    /// What the user actually sees. The English notification body is the detail
+    /// (`i18n::reason_body` only prepends the sentence in Chinese), so a size
+    /// refusal reported the ordinary way would be a bare `45.0 MiB > 32.0 MiB`
+    /// with no next step; [`fail`] gives it the translated box instead.
+    #[test]
+    fn a_size_refusal_reaches_the_user_as_its_own_sentence() {
+        let host = MockHost::install();
+        reset_notices();
+        let refusal = read_refusal("/project/big.log", MAX_READ_BYTES + 1).expect("refused");
+        fail(refusal).unwrap_err();
+
+        let boxes = host.notifications();
+        assert_eq!(boxes.len(), 1, "one box: {boxes:?}");
+        assert_eq!(boxes[0].title, t("cmd.failed.title"));
+        assert_eq!(
+            boxes[0].body,
+            t(KEY_FILE_TOO_LARGE),
+            "the box is the actionable sentence, not the numbers alone"
+        );
+        assert!(
+            boxes[0].body.contains("32 MiB"),
+            "the ceiling is in the sentence, so the box stands alone: {}",
+            boxes[0].body
+        );
+        assert!(
+            !boxes[0].body.contains("/project/big.log"),
+            "the path and the numbers stay on the channel line: {}",
+            boxes[0].body
+        );
+
+        let out = &host.output()[CHANNEL];
+        assert!(
+            out.contains(&format!("-- error [{KEY_FILE_TOO_LARGE}]")),
+            "the stable key is on the channel line: {out}"
+        );
+        assert!(
+            out.contains("/project/big.log") && out.contains("32.0 MiB"),
+            "and so are the two numbers: {out}"
+        );
+    }
+
+    /// The gate is only real if [`read_file`] asks it: this pins the wiring, so
+    /// a later edit that drops the call (or moves the check somewhere the read
+    /// no longer reaches) fails here instead of shipping a file that quietly
+    /// loads whole again.
+    #[test]
+    fn the_read_gate_is_wired_into_the_one_read_entry() {
+        let source = include_str!("common.rs");
+        let production = &source[..source
+            .rfind("mod tests {")
+            .expect("the test module is the last thing in this file")];
+        let block = |signature: &str| {
+            let start = production
+                .find(signature)
+                .unwrap_or_else(|| panic!("{signature} is gone from the production code"));
+            let rest = &production[start..];
+            &rest[..rest.find("\n}\n").expect("the block ends")]
+        };
+
+        let read = block("pub fn read_file(");
+        assert!(
+            read.contains("read_refusal("),
+            "read_file must consult the gate before handing the text back: {read}"
+        );
+        assert!(
+            read.contains("text.len()"),
+            "the gate is on the size the read actually returned: {read}"
+        );
+
+        let gate = block("fn read_refusal(");
+        assert!(
+            gate.contains("over_read_limit("),
+            "the fixed ceiling half of the gate: {gate}"
+        );
+        assert!(
+            gate.contains("crate::mem::admit("),
+            "the heap half of the gate: {gate}"
+        );
+        assert!(
+            gate.contains("KEY_FILE_TOO_LARGE"),
+            "the refusal carries the size key: {gate}"
+        );
     }
 
     #[test]
