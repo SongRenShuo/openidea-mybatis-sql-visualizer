@@ -1690,6 +1690,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The file could not be read; check that the path is inside the project and is a text file",
         "文件读不出来，请确认路径在工程内，且是文本文件",
     ),
+    // The read gate (`common::MAX_READ_BYTES`): a file the plugin will not load
+    // whole. The sentence cannot carry the numbers — a translation is fixed
+    // text, and the file's size is only known at the call — so the two numbers
+    // go to the Output line as the error's detail and the sentence carries what
+    // a bare "too large" leaves out: *why* (the IDE restarts the plugin) and
+    // what to do instead. Both alternatives are things the user can do right
+    // now with the file in front of them; neither needs a setting or a rebuild.
+    (
+        "cmd.file.too_large",
+        "This file is too large to load in one piece: the plugin reads at most 32 MiB, because a bigger file takes its memory past what the IDE allows and the IDE then restarts the plugin, dropping every index and the log panel. Select just the part you need in the editor and run the command on that, or export the log in time ranges and open one range at a time.",
+        "这个文件太大，插件不会整份读进来：上限是 32 MiB，再大的文件会把插件内存顶过 IDE 允许的上限，IDE 就会重启插件，索引和 SQL 日志面板全部丢失。请在编辑器里只截取需要的那一段再对它执行命令；如果是日志，按时间段分段导出，一次打开其中一段。",
+    ),
     // `capture-open-log` on a source file: the command reads logs, and a
     // `.java` loaded as one used to be "parsed" into SQL (lane history-sql-
     // source). The sentence names what to point it at instead, so the refusal

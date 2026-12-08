@@ -62,6 +62,17 @@ fn report(stats: &indexer::IndexStats) -> String {
             "-- note: files beyond the index budget are skipped; rows from them have no jump target"
         );
     }
+    // The last line is always the heap reading: a big project's cost question
+    // ("cheap enough?") is answered by the water-mark, not by the counts above,
+    // and it belongs in the same reading as them so one Output tab shows both.
+    // `memory-stats` is the fuller version (per-store budgets).
+    let (heap, peak) = crate::mem::reading();
+    let _ = writeln!(
+        out,
+        "-- memory: heap {:.1} MiB, peak {:.1} MiB",
+        crate::mem::mib(heap),
+        crate::mem::mib(peak)
+    );
     out
 }
 
@@ -92,6 +103,14 @@ mod tests {
         assert!(text.contains("MiB read"), "{text}");
         assert!(text.contains("slowest document"), "{text}");
         assert!(!text.contains("beyond the index budget"), "{text}");
+        // The heap reading closes every report: it is the line the memory plan's
+        // P0 item 4 added, and it must stay last so `tail -1` reads it.
+        assert!(
+            text.lines()
+                .last()
+                .is_some_and(|line| line.starts_with("-- memory:")),
+            "{text}"
+        );
         indexer::clear_indexes();
     }
 }

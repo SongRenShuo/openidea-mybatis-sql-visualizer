@@ -307,6 +307,15 @@ id = "index-stats"
 title = "Index Stats"
 category = "MyBatis SQL Visualizer"
 
+# The heap water-mark plus what the Java/XML indexes and the log panel hold
+# against the budget they share (`docs/开发计划/20261208-1230-T-插件内存超限崩溃-开发计划.md`,
+# P0). Read-only: it samples `memory.size` and adds up what the stores already
+# report, so it never triggers indexing or reads a file. No arguments.
+[[contributes.commands]]
+id = "memory-stats"
+title = "Memory Stats"
+category = "MyBatis SQL Visualizer"
+
 # The local navigation icons' command (T-D308 §1.C). `nav.localMarkers` draws the
 # icons from the plugin's own scan; clicking one runs this with
 # `<mapper.xml>#<namespace>[.<id>]` or `<Mapper.java>@<byteOffset>`. The pair is

@@ -39,6 +39,7 @@
   "Open SQL Logs": "打开 SQL 日志",
   "Open Workbench": "打开工作台",
   "Index Stats": "索引统计",
+  "Memory Stats": "内存读数",
   "Format SQL": "格式化 SQL",
   "Manage SQL Suppression Rules": "管理 SQL 屏蔽规则",
   "Preview": "预览",

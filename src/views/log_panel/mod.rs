@@ -20,9 +20,11 @@
 //! [`history`] the snapshot list. Nothing public changed: the items below keep
 //! their old `log_panel::…` paths through the re-exports.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use openidea_plugin::host;
 use openidea_plugin::views::{Body, View, ViewEvent, Views};
-use openidea_plugin::{Error, Invocation};
+use openidea_plugin::{Error, Invocation, LogLevel};
 use serde_json::{Value, json};
 
 use crate::i18n::t;
@@ -48,8 +50,8 @@ pub use self::rows::{
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
-    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, buffered_len, clear, display_mode,
-    is_paused, set_filter, set_log_text, set_paused, snapshot, toggle_pause,
+    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, buffer_truncated, buffered_len,
+    clear, display_mode, is_paused, set_filter, set_log_text, set_paused, snapshot, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -215,6 +217,12 @@ fn run_console_json() -> Value {
 }
 
 /// Builds the full push state (see the lane contract in `docs/registration/L17.md`).
+///
+/// Every key here is the page's contract: `web/log-panel.html` reads the shape,
+/// so a key may be **added** (the page ignores what it does not know) but never
+/// renamed, moved or given another type. The tests below assert against this
+/// shape through `state_of(&host)`, which sees what the page sees — the JSON
+/// text, not the `Value`.
 fn build_state() -> Value {
     let mut state = store();
     ensure_parsed(&mut state);
@@ -367,6 +375,8 @@ fn build_state() -> Value {
     let follow = state.follow;
     let sort = state.sort;
     let blocked_keys: Vec<String> = state.blocked.iter().cloned().collect();
+    // Read while the guard is held (`counts.bufferTruncated`).
+    let buffer_truncated = state.truncated;
     let log_to_sql = log_to_sql_state(&mut state.log_to_sql);
     let sql_to_java = sql_to_java_state(&mut state.sql_to_java);
     let history = history_state(&state.history);
@@ -516,6 +526,11 @@ fn build_state() -> Value {
                 None => Value::Null,
             },
             "blocked": blocked,
+            // The buffer's own cap (8 MiB, `state::TEXT_LIMIT_BYTES`): `true`
+            // once the oldest lines were dropped to stay inside it. A new key,
+            // so the page's existing `counts` readers are unaffected; `truncated`
+            // above keeps its old meaning (the push's row cap, not the buffer).
+            "bufferTruncated": buffer_truncated,
         },
         // D1: the empty state's diagnosis, `null` whenever the buffer parsed
         // into at least one statement (or carries no MyBatis rows at all).
@@ -582,6 +597,17 @@ fn build_state() -> Value {
 }
 
 /// Posts the full state to the packaged page.
+///
+/// The tree and its JSON never stand side by side for the whole call: `build_state`
+/// is serialised into one `String` and the `Value` is dropped **before**
+/// [`host::post_view_message`] sees it, so the peak is "the tree, while it is
+/// being written" and then "the string, while the host copies it" — not the sum
+/// of both plus whatever the host adds on its own side. wasm memory never
+/// shrinks, so every MiB this saves is a MiB the instance keeps for its two
+/// indexes (see [`crate::mem`]).
+///
+/// The shape the page reads is unchanged: it receives the same JSON text as
+/// before (the tests below parse that text through `state_of`).
 pub fn push_state() -> Result<(), Error> {
     // Every push consumes the workbench's one-shot `replace_input`/`handoff`
     // flags, so a test that pushes without the lock steals another test's flag
@@ -589,8 +615,54 @@ pub fn push_state() -> Result<(), Error> {
     // deterministic failure at the offending call (test builds only).
     #[cfg(test)]
     crate::views::assert_state_lock_held("log_panel::push_state");
-    let state = build_state();
-    host::post_view_message(VIEW_ID, &state.to_string())
+    crate::mem::sample();
+    // `serde_json::Error` has no `From` into the host's `Error`, and this push
+    // has always been infallible apart from the host call itself (the previous
+    // form was `(&state).to_string()`, which cannot fail). A `Value` built by
+    // `json!` cannot fail to serialise either, so the impossible case becomes
+    // the host's generic error instead of an `unwrap`.
+    let body =
+        serde_json::to_string(&build_state()).map_err(|error| Error::Invalid(error.to_string()))?;
+    note_heap_after_push();
+    host::post_view_message(VIEW_ID, &body)
+}
+
+/// The highest [`HEAP_WARN_TIERS`] tier a push has already reported.
+static REPORTED_TIER: AtomicUsize = AtomicUsize::new(0);
+
+/// The heap tiers that write one `Warn` line each: 96 / 144 / 192 MiB.
+///
+/// 96 MiB is a third of the host's ceiling — the point where the two indexes
+/// plus this panel start to be a problem worth a line. 144 MiB is the plugin's
+/// own [`crate::mem::BUDGET`]; 192 MiB leaves only a quarter of the heap for
+/// the host boundary and one operation's temporaries. A tier is reported once
+/// per process (the peak never comes back down: wasm pages are not returned),
+/// so a push every 500 ms cannot flood the log.
+const HEAP_WARN_TIERS: [usize; 3] = [96 * 1024 * 1024, 144 * 1024 * 1024, 192 * 1024 * 1024];
+
+/// Samples the heap after the push's own allocations and reports the highest
+/// tier crossed since the last push.
+///
+/// The line names the panel so a reader can tell which surface was growing:
+/// `log_panel: heap 151.2 MiB peak 153.0 MiB (push)`.
+fn note_heap_after_push() {
+    let (now, peak) = crate::mem::reading();
+    let tier = HEAP_WARN_TIERS
+        .iter()
+        .rposition(|&bound| peak >= bound)
+        .map_or(0, |index| index + 1);
+    if tier > REPORTED_TIER.load(Ordering::Relaxed)
+        && REPORTED_TIER.swap(tier, Ordering::Relaxed) < tier
+    {
+        host::log(
+            LogLevel::Warn,
+            &format!(
+                "log_panel: heap {:.1} MiB peak {:.1} MiB (push)",
+                crate::mem::mib(now),
+                crate::mem::mib(peak)
+            ),
+        );
+    }
 }
 
 /// `logs.crud.*` as the page's per-type colours (`state.typeColors`).
@@ -3929,6 +4001,54 @@ mod tests {
         assert!(
             !PAGE.contains("Preparing: SELECT"),
             "the sample text lives in the i18n table, not in the page"
+        );
+    }
+
+    /// The buffer cap's one visible signal (`counts.bufferTruncated`).
+    ///
+    /// The page ignores a key it does not know, which is why this rides
+    /// `counts` — but "ignored by the page" must not become "invisible to a
+    /// reader of the state". The rest of `counts` keeps exactly the types it
+    /// had: a boolean added beside five numbers and a string is additive, a
+    /// renamed or retyped sibling would break `web/log-panel.html`.
+    #[test]
+    fn the_push_states_whether_the_buffer_was_cut() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(
+            state["counts"]["bufferTruncated"], false,
+            "a small buffer states `false`, not `null`"
+        );
+        for key in ["total", "shown", "slow", "n_plus_one", "blocked"] {
+            assert!(
+                state["counts"][key].as_u64().is_some(),
+                "counts.{key} is still a number"
+            );
+        }
+        assert!(
+            state["counts"]["truncated"].is_boolean(),
+            "counts.truncated is still the row cap's boolean"
+        );
+        assert!(
+            state["counts"]["cap"].as_u64().is_some(),
+            "counts.cap is still a number"
+        );
+
+        // An over-long buffer flips it — and only it.
+        let chunk = "==>  Preparing: SELECT id FROM users WHERE id = ?\n";
+        let repeat = crate::views::log_panel::state::TEXT_LIMIT_BYTES / chunk.len() + 1;
+        set_log_text(&chunk.repeat(repeat));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["bufferTruncated"], true);
+        assert_eq!(state["op"], "state");
+        assert!(state["rows"].is_array(), "rows is still an array");
+        assert!(state["labels"].is_object(), "labels is still an object");
+        assert!(
+            state["counts"]["truncated"].is_boolean(),
+            "the buffer cap did not take over the row cap's key"
         );
     }
 }

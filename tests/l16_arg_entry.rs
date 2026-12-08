@@ -34,6 +34,11 @@ mod core;
 // sources through `#[path]`: it needs the message table as well.
 #[path = "../src/i18n.rs"]
 mod i18n;
+// `common::read_file` asks the heap water-mark whether a whole file may be
+// taken (`mem::admit`), and this binary compiles that source through `#[path]`
+// too: the module it calls has to be here or the read gate does not build.
+#[path = "../src/mem.rs"]
+mod mem;
 
 use openidea_plugin::mock::MockHost;
 
