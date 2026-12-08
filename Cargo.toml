@@ -1,6 +1,6 @@
 [package]
 name = "openidea-plugin-mybatis-plus-sql-visualizer"
-version = "2026.12.7"
+version = "2026.12.8"
 edition = "2024"
 publish = false
 
