@@ -3,7 +3,7 @@
   "publishers": [
     {
       "id": "songrenshuo",
-      "name": "MyBatis SQL Visualizer",
+      "name": "songrenshuo",
       "keys": [
         {
           "key": "8drSIdqiKMSfYJ/LXpCgRAMXtvdB+cDg95qJ8xGFIzg=",
@@ -1196,7 +1196,7 @@
       ],
       "publisher": "songrenshuo",
       "download": "https://gitee.com/songrenshuo/openidea-mybatis-plus-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin",
-      "digest": "f529895f3390ab4fe1b7d364fbdec7aada11a1cb0728505ade18076ade2bd000",
+      "digest": "029ce142aa2318c7df6e4980fdea081a51a95c27426824bcd5b61e6bbf510405",
       "capabilities": [
         "project.read",
         "events",

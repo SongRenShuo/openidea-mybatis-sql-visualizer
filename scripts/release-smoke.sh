@@ -33,6 +33,10 @@ cargo fmt --all --check
 say "2/6 版本号与清单门禁"
 bash scripts/check-version-format.sh
 bash scripts/check-manifest-api.sh
+# 索引里的 `digest` 是内容摘要（宿主用 blake3 重算后比对），不是包的 sha256。
+# 回填时把手里的 `sha256sum dist/*.oiplugin` 抄进去，形态完全合法、登记表也一致，
+# 但所有人都装不上——2026.12.7 就是这么坏掉的。这道闸专抓这一种抄错。
+bash scripts/check-market-digest.sh
 
 say "3/6 agent jar：宿主审批 + 仓库 sha256 pin"
 # 换掉 agent/mps-sql-agent.jar 之后，宿主会因为 blake3 pin 不符而**静默跳过**
