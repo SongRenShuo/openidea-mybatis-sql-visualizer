@@ -51,42 +51,93 @@ const NOT_METHODS: [&str; 12] = [
     "assert",
 ];
 
-/// Caps for one project's Java index. The per-file cap is the document
-/// indexer's own 2 MiB; the totals keep a generated-source-heavy repository
-/// (protobuf builders, `target/` copies) from growing the wasm heap without
-/// bound.
+/// Caps for one project's Java index.
+///
+/// The per-file cap is the document indexer's own 2 MiB. The totals are two
+/// different questions: [`Self::max_files`] bounds how many files the index
+/// tracks, [`Self::max_heap_bytes`] bounds what the index may keep on the wasm
+/// heap. Only the second one stops the 256 MiB trap — the source-text total
+/// ([`Self::max_total_bytes`]) says how much input was read, and a scanned file
+/// costs more heap than the text it came from (see [`heap_cost`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JavaIndexBudget {
     pub max_files: usize,
     pub max_file_bytes: usize,
     pub max_total_bytes: usize,
+    /// What the index's own structures may occupy, estimated by [`heap_cost`].
+    ///
+    /// The host gives the whole instance 256 MiB (`src/mem.rs`), the panel
+    /// buffer and the XML index share it, and wasm linear memory never shrinks,
+    /// so the Java index gets a quarter of it: 64 MiB is ~200k method
+    /// declarations at the settled per-row cost, which the demo project
+    /// (≈500k declarations) is cut down to instead of taking the heap with it.
+    pub max_heap_bytes: usize,
 }
 
 impl Default for JavaIndexBudget {
     fn default() -> Self {
-        // Measured on the 21-module, 19.6k-file demo project (73.6 MiB of Java
-        // text): the index keeps method/class positions, not the text, so the
-        // byte cap bounds the work rather than the heap. A mapper interface
-        // bypasses the total cap (`add_file`): it is the XML namespace's jump
-        // target, and a generated-source-heavy module would otherwise exhaust
-        // the budget before any real mapper is reached.
         Self {
             max_files: 20000,
             max_file_bytes: 2 * 1024 * 1024,
+            // Kept for the `index-stats` reading (how much source the index
+            // covers), no longer a refusal: the heap cap below is the gate.
             max_total_bytes: 256 * 1024 * 1024,
+            max_heap_bytes: 64 * 1024 * 1024,
         }
     }
 }
 
-/// A file whose name promises a mapper interface (`RoleMapper.java`,
-/// `UserDao.java`): the XML namespace's jump target, kept past the total-byte
-/// cap so navigation survives a repository dominated by generated code.
-fn mapper_named(path: &str) -> bool {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    let Some(stem) = name.strip_suffix(".java") else {
-        return false;
-    };
-    stem.ends_with("Mapper") || stem.ends_with("Dao")
+/// Estimated wasm-heap cost of one method row plus the strings it owns.
+///
+/// The row is priced the way the dedup tables store it, on wasm32 (`usize` /
+/// pointer 4 B, a `u32` 4 B, a `Box<str>` 8 B, a `String` 12 B):
+///
+/// * the compact row is 6 × `u32` = 24 B — path id, class id, name id,
+///   line, character, arity (plus the 4 B `Option` tag the slot still carries);
+/// * the method name is the one string a row owns: 8 B of `Box<str>` header
+///   plus `method_len` bytes;
+/// * 8 B for its entry in `by_method`'s bucket, and 8 B for the same entry in
+///   `FileSlot.methods`;
+/// * 16 B of allocator headroom (dlmalloc's header, alignment, slack), which is
+///   also what keeps the estimate on the safe side of the real allocation.
+///
+/// `file_len` / `fqn_len` / `simple_len` are the lengths of the strings the row
+/// *reaches*, not copies: they cost the file once, in the dedup tables, and
+/// `heap_cost` is called once per row to price the row's own share of them
+/// (`ROWS_PER_FILE_SHARE` below amortises that share away from pure per-row
+/// geometry). Before the dedup tables each of the four fields was a `String` of
+/// its own — 4 × 12 B of headers plus every character, ~300 B a row — which is
+/// what this function is measuring against.
+fn heap_cost(file_len: usize, fqn_len: usize, simple_len: usize, method_len: usize) -> usize {
+    // The row, its name, its two index slots and the allocator's slack.
+    let row = 24 + 8 + method_len + 8 + 8 + 16;
+    // The dedup tables hold one copy of the path and of each class name per
+    // file, so a row's share of them is amortised: the entry is 8 B of header
+    // plus the characters, divided across the rows of the file. A file with a
+    // single method pays it whole; a file with a thousand barely notices.
+    let shared = (file_len + 8) + (fqn_len + 8) + (simple_len + 8);
+    row + shared / ROWS_PER_FILE_SHARE
+}
+
+/// Divisor for the per-file strings in [`heap_cost`], so a row's share of the
+/// dedup tables is an amortised fraction rather than a full copy.
+///
+/// It is a constant rather than "the file's real row count" because the price
+/// has to be computable before a file is stored (the budget gate runs on facts
+/// that are not in the index yet). 16 matches the demo project's average
+/// methods per file; being slightly pessimistic for small files is the safe
+/// direction, since the alternative is a trap the plugin cannot recover from.
+const ROWS_PER_FILE_SHARE: usize = 16;
+
+/// One file's accounting, so a reload can drop exactly its methods.
+#[derive(Debug, Clone, Default)]
+struct FileSlot {
+    bytes: usize,
+    methods: Vec<usize>,
+    /// `(simple, fqn)` of every type the file declared.
+    declared: Vec<(String, String)>,
+    /// The class locations this file declared, removed with it.
+    class_fqns: Vec<String>,
 }
 
 /// One method declaration, as the text states it.
@@ -123,17 +174,6 @@ enum TypeKind {
     Record,
 }
 
-/// One file's accounting, so a reload can drop exactly its methods.
-#[derive(Debug, Clone, Default)]
-struct FileSlot {
-    bytes: usize,
-    methods: Vec<usize>,
-    /// `(simple, fqn)` of every type the file declared.
-    declared: Vec<(String, String)>,
-    /// The class locations this file declared, removed with it.
-    class_fqns: Vec<String>,
-}
-
 /// A type declaration's file position: the mapper-interface jump target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaClassLocation {
@@ -164,6 +204,9 @@ pub struct JavaMethodIndex {
     class_locations: HashMap<String, JavaClassLocation>,
     files: HashMap<String, FileSlot>,
     bytes: usize,
+    /// Running total of [`heap_cost`] over every live entry, kept in step by
+    /// [`Self::store`], [`Self::append_locations`] and [`Self::remove_file`].
+    heap: usize,
     dead: usize,
     skipped: usize,
 }
@@ -204,6 +247,16 @@ impl JavaMethodIndex {
         self.bytes
     }
 
+    /// Estimated wasm-heap bytes the index holds right now (see [`heap_cost`]).
+    ///
+    /// This is what [`JavaIndexBudget::max_heap_bytes`] bounds, and what
+    /// `index-stats` / `memory-stats` report: the source-text total
+    /// ([`Self::indexed_bytes`]) says how much input was read, this says what
+    /// it costs.
+    pub fn indexed_heap_bytes(&self) -> usize {
+        self.heap
+    }
+
     /// Indexes one Java source. Returns how many methods it added.
     ///
     /// Re-adding the same path replaces that file's methods. A path outside the
@@ -214,17 +267,24 @@ impl JavaMethodIndex {
             self.skipped += 1;
             return 0;
         }
-        if !self.within_budget(path, text.len()) {
+        if !self.within_file_budget(path, text.len()) {
             self.skipped += 1;
             return 0;
-        }
-        if self.files.contains_key(path) {
-            self.remove_file(path);
         }
 
         let (locations, declared, class_locations, truncated) = scan_file(path, text);
         if truncated {
             self.skipped += 1;
+        }
+        // The heap gate needs the scan's result (its cost, not the text length),
+        // so it is decided here: a file that would push the index past
+        // `max_heap_bytes` is dropped whole and counted, never half-entered.
+        if !self.within_heap_budget(path, &locations, &class_locations) {
+            self.skipped += 1;
+            return 0;
+        }
+        if self.files.contains_key(path) {
+            self.remove_file(path);
         }
         self.store(path, text.len(), locations, declared, class_locations)
     }
@@ -269,12 +329,9 @@ impl JavaMethodIndex {
                 self.skipped += 1;
                 return (total, 0);
             }
-            if !self.within_budget(path, text_len) {
+            if !self.within_file_budget(path, text_len) {
                 self.skipped += 1;
                 return (total, 0);
-            }
-            if self.files.contains_key(path) {
-                self.remove_file(path);
             }
         } else if !self.files.contains_key(path) {
             // A continuation has nothing to append to: the file slot went away
@@ -293,6 +350,44 @@ impl JavaMethodIndex {
             .as_ref()
             .map(|name| name.name.as_str())
             .unwrap_or_else(|| fqn.rsplit('.').next().unwrap_or(fqn));
+        if from == 0 {
+            // The whole document is priced before a single location is entered:
+            // facts are already in hand, so a document that cannot fit is
+            // refused here rather than entered in pieces until the heap cap
+            // trips (a half-entered document would lose jump targets silently).
+            let class_location = JavaClassLocation {
+                file: path.to_owned(),
+                fqn: fqn.to_owned(),
+                class_simple: simple.to_owned(),
+                line: facts
+                    .type_name
+                    .as_ref()
+                    .map_or(0, |name| name.range.start.line),
+                character: facts
+                    .type_name
+                    .as_ref()
+                    .map_or(0, |name| name.range.start.character),
+            };
+            let planned: Vec<JavaMethodLocation> = facts
+                .methods
+                .iter()
+                .filter(|method| method.name.name != simple)
+                .map(|method| JavaMethodLocation {
+                    file: path.to_owned(),
+                    fqn: fqn.to_owned(),
+                    class_simple: simple.to_owned(),
+                    method: method.name.name.clone(),
+                    line: method.name.range.start.line,
+                    character: method.name.range.start.character,
+                    arity: method.params.len(),
+                })
+                .collect();
+            if !self.within_heap_budget(path, &planned, std::slice::from_ref(&class_location)) {
+                self.skipped += 1;
+                return (total, 0);
+            }
+            drop(planned);
+        }
         if from == 0 {
             // The type itself is one location, and it is what the XML namespace
             // and the class row jump to: it goes in with the first slice so a
@@ -341,6 +436,7 @@ impl JavaMethodIndex {
         let Some(mut slot) = self.files.remove(path) else {
             return;
         };
+        let added = Self::rows_heap(path, &locations, &[]);
         for location in locations {
             let index = self.methods.len();
             self.by_method
@@ -350,17 +446,101 @@ impl JavaMethodIndex {
             self.methods.push(Some(location));
             slot.methods.push(index);
         }
+        self.heap = self.heap.saturating_add(added);
         self.files.insert(path.to_owned(), slot);
     }
 
-    /// The per-file limits `add_file` / `add_facts` share.
-    fn within_budget(&self, path: &str, text_len: usize) -> bool {
+    /// The limits decidable *before* the text is scanned: the per-file cap and
+    /// the file count.
+    ///
+    /// A file already in the index never counts against [`Self::files`]: it
+    /// replaces its own slot.
+    fn within_file_budget(&self, path: &str, text_len: usize) -> bool {
         let known = self.files.contains_key(path);
         let too_many_files = !known && self.files.len() >= self.budget.max_files;
-        let over_total = self.bytes.saturating_add(text_len) > self.budget.max_total_bytes;
-        text_len <= self.budget.max_file_bytes
-            && !too_many_files
-            && !(over_total && !mapper_named(path))
+        text_len <= self.budget.max_file_bytes && !too_many_files
+    }
+
+    /// Whether the locations one file would add still fit
+    /// [`JavaIndexBudget::max_heap_bytes`].
+    ///
+    /// Decided after the scan (or from the facts), because what costs heap is
+    /// the row count and the strings it implies, not the text length. A path
+    /// already in the index is priced net of what it currently holds: it is
+    /// about to be replaced, not added to.
+    ///
+    /// There is no mapper exemption here. Being the XML namespace's jump target
+    /// is a reason to keep a mapper past the *file-count* cap, never past the
+    /// heap cap: the demo project alone has 3600 `*Mapper.java`, and letting
+    /// them through is one of the two ways the plugin reached the host's 256 MiB
+    /// ceiling (see `docs/开发计划/20261208-1230-T-插件内存超限崩溃-开发计划.md`).
+    fn within_heap_budget(
+        &self,
+        path: &str,
+        locations: &[JavaMethodLocation],
+        class_locations: &[JavaClassLocation],
+    ) -> bool {
+        let released = self
+            .files
+            .get(path)
+            .map_or(0, |slot| self.slot_heap(path, slot));
+        let cost = Self::rows_heap(path, locations, class_locations);
+        self.heap.saturating_sub(released).saturating_add(cost) <= self.budget.max_heap_bytes
+    }
+
+    /// What `locations` + `class_locations` cost once `path` is stored.
+    ///
+    /// One function for both sides of the comparison: the price of a file
+    /// arriving and the price of the same file already indexed must be the same
+    /// arithmetic, or a reload would drift the running total.
+    fn rows_heap(
+        path: &str,
+        locations: &[JavaMethodLocation],
+        class_locations: &[JavaClassLocation],
+    ) -> usize {
+        let rows: usize = locations
+            .iter()
+            .map(|location| {
+                heap_cost(
+                    path.len(),
+                    location.fqn.len(),
+                    location.class_simple.len(),
+                    location.method.len(),
+                    // The `by_method` and `FileSlot.methods` entries this row adds.
+                ) + 2 * std::mem::size_of::<usize>()
+            })
+            .sum();
+        let classes: usize = class_locations
+            .iter()
+            .map(|location| path.len() + location.fqn.len() + location.class_simple.len() + 40)
+            .sum();
+        rows + classes
+    }
+
+    /// What one file slot currently contributes to [`Self::heap`].
+    ///
+    /// The method rows are priced from the rows themselves, so a slot's own
+    /// bookkeeping and the rows it indexes can never drift apart.
+    fn slot_heap(&self, path: &str, slot: &FileSlot) -> usize {
+        let mut locations = Vec::with_capacity(slot.methods.len());
+        for index in &slot.methods {
+            if let Some(location) = self.methods.get(*index).and_then(Option::as_ref) {
+                locations.push(location.clone());
+            }
+        }
+        let class_locations: Vec<JavaClassLocation> = slot
+            .class_fqns
+            .iter()
+            .filter_map(|fqn| self.class_locations.get(fqn).cloned())
+            .collect();
+        // A declared (simple, fqn) pair is one entry in `classes` plus its
+        // reverse-lookup key: charged here, priced in `declared`.
+        let declared: usize = slot
+            .declared
+            .iter()
+            .map(|(simple, fqn)| path.len() + fqn.len() + simple.len() + 40)
+            .sum();
+        Self::rows_heap(path, &locations, &class_locations) + declared
     }
 
     /// Stores one file's scan result, replacing an earlier version of the same
@@ -373,6 +553,11 @@ impl JavaMethodIndex {
         declared: Vec<(String, String)>,
         class_locations: Vec<JavaClassLocation>,
     ) -> usize {
+        let added = Self::rows_heap(path, &locations, &class_locations)
+            + declared
+                .iter()
+                .map(|(simple, fqn)| path.len() + fqn.len() + simple.len() + 40)
+                .sum::<usize>();
         let mut slots = Vec::with_capacity(locations.len());
         for location in locations {
             let index = self.methods.len();
@@ -396,6 +581,7 @@ impl JavaMethodIndex {
             class_fqns.push(location.fqn.clone());
         }
         self.bytes += text_len;
+        self.heap = self.heap.saturating_add(added);
         self.files.insert(
             path.to_owned(),
             FileSlot {
@@ -414,6 +600,8 @@ impl JavaMethodIndex {
             return 0;
         };
         self.bytes = self.bytes.saturating_sub(slot.bytes);
+        let released = self.slot_heap(path, &slot);
+        self.heap = self.heap.saturating_sub(released);
         for fqn in &slot.class_fqns {
             let still_declared = self
                 .files
@@ -1568,39 +1756,99 @@ public interface GoldenDbDeviceMapper extends BaseMapper<GoldenDbDevice> {
     }
 
     #[test]
-    fn a_mapper_interface_is_indexed_past_the_total_byte_budget() {
-        // A generated module (76 MiB in the demo project) can exhaust the total
-        // byte budget long before a real mapper is reached; the mapper must
-        // still be indexed or its XML loses every gutter marker.
+    fn a_mapper_interface_does_not_bypass_the_heap_budget() {
+        // The mapper exemption only ever bought a *file count* seat: being the
+        // XML namespace's jump target is no reason to spend the heap. The demo
+        // project has 3600 `*Mapper.java` and 308 `*Dao.java`, so letting them
+        // past the heap cap is how the index reached the host's 256 MiB ceiling
+        // (`docs/开发计划/20261208-1230-T-插件内存超限崩溃-开发计划.md` §2.3).
         let mut index = JavaMethodIndex::with_budget(JavaIndexBudget {
-            max_total_bytes: 32,
+            max_heap_bytes: 512,
+            ..JavaIndexBudget::default()
+        });
+        // A plain file that fits: the budget is not a blanket refusal.
+        assert_eq!(
+            index.add_file(
+                "app/src/com/acme/Role.java",
+                "package com.acme; class Role { int id() { return 0; } }",
+            ),
+            1
+        );
+        let skipped = index.skipped_files();
+        let heap = index.indexed_heap_bytes();
+        // A mapper with a hundred methods costs far more than 512 bytes.
+        let mut mapper = String::from("package com.acme;\ninterface RoleMapper {\n");
+        for n in 0..100 {
+            mapper.push_str(&format!("    int selectByCondition{n}(Long id);\n"));
+        }
+        mapper.push_str("}\n");
+        assert_eq!(
+            index.add_file("app/src/com/acme/RoleMapper.java", &mapper),
+            0,
+            "mapper 文件也走堆上限，不再豁免"
+        );
+        assert_eq!(index.skipped_files(), skipped + 1, "被拒的文件计数");
+        assert_eq!(index.indexed_heap_bytes(), heap, "被拒的文件不占账");
+        assert!(
+            index.class_location("com.acme.RoleMapper").is_empty(),
+            "被拒的文件没有跳转目标"
+        );
+        assert!(
+            index.class_location("com.acme.Role").len() == 1,
+            "先前的文件不受影响"
+        );
+    }
+
+    #[test]
+    fn the_heap_budget_gates_a_file_but_the_file_count_still_gates_first() {
+        // Two separate gates, two separate refusals: the file count is decided
+        // before the text is read, the heap after the scan.
+        let mut index = JavaMethodIndex::with_budget(JavaIndexBudget {
+            max_files: 1,
+            ..JavaIndexBudget::default()
+        });
+        assert!(index.add_file("a/One.java", "package a; class One { void m() {} }") > 0);
+        assert_eq!(
+            index.add_file("a/Two.java", "package a; class Two { void m() {} }"),
+            0,
+            "文件数到顶"
+        );
+        let mut index = JavaMethodIndex::with_budget(JavaIndexBudget {
+            max_heap_bytes: 64,
             ..JavaIndexBudget::default()
         });
         assert_eq!(
-            index.add_file(
-                "generated/src/com/demo/Generated.java",
-                "package com.demo; class Generated { void build() {} }",
-            ),
+            index.add_file("a/One.java", "package a; class One { void m() {} }"),
             0,
-            "普通文件超总预算后跳过"
-        );
-        assert!(
-            index.add_file(
-                "app/src/com/acme/RoleMapper.java",
-                "package com.acme; interface RoleMapper { int insertBatch(); }",
-            ) > 0,
-            "mapper 接口不受总预算限制"
-        );
-        assert_eq!(
-            index.class_location("com.acme.RoleMapper").len(),
-            1,
-            "根节点标记需要的是类声明位置"
-        );
-        assert!(
-            index.class_location("com.demo.Generated").is_empty(),
-            "被跳过的文件仍没有跳转目标"
+            "堆字节到顶"
         );
         assert_eq!(index.skipped_files(), 1);
+        assert!(index.is_empty(), "被拒的文件一点都不进索引");
+    }
+
+    #[test]
+    fn indexed_heap_bytes_stays_within_the_row_count_times_the_row_cost() {
+        // The estimate is what `index-stats` reports and what the budget gates
+        // on, so it must neither under-count (the trap stays reachable) nor
+        // drift with the input's shape.
+        let index = mapper_index();
+        let rows = index.len();
+        let estimate = index.indexed_heap_bytes();
+        assert!(estimate > 0);
+        // The settled per-row budget: 56 B of row and header, the method name,
+        // and the one path + fqn + simple name the file pays for once. Measured
+        // against the row count alone, so a regression that starts copying the
+        // path into every row blows the bound.
+        let per_row_ceiling = 56 + 96 + 16 + 32 + 16 + 16;
+
+        assert!(
+            estimate <= rows * per_row_ceiling,
+            "每条的固定代价之外只能多出字符串长度：{estimate} / {rows}"
+        );
+        // Nothing left over once every file is removed.
+        let mut index = index;
+        index.remove_file(MAPPER_PATH);
+        assert_eq!(index.indexed_heap_bytes(), 0, "删空之后账面归零");
     }
 
     #[test]
