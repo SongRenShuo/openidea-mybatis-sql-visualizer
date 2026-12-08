@@ -28,7 +28,7 @@
 | 插件 id | `<publisher>.<name>`，前缀与 publisher 完全一致 | `songrenshuo.mybatis-sql-visualizer`（2026-11-29 起；旧名 `…mybatis-plus-sql-visualizer`。旧名那版 `2026.11.29` 的包内 id 是旧名，发行版与 tag 已删除） |
 | 版本一致 | tag = `plugin.toml` 版本 | `release.yml` 里有一条硬校验 |
 | 签名 | 公钥已登记在该索引的 publisher 下；包 signed | `scripts/release.sh` 缺密钥直接失败 |
-| digest 一致 | 索引条目的 `digest` 由 `build-index.sh` 从同一份包生成（它是内容摘要，不是文件 sha256） | 见 `docs/registration/L10.md` 的一致性步骤 |
+| digest 一致 | 索引条目的 `digest` 是**解包内容摘要**（blake3），不是 `.oiplugin` 的 sha256。手改索引时用 `scripts/package-digest` 算：解包 → `cargo run --release --offline --manifest-path scripts/package-digest/Cargo.toml -- <解包目录>`。填错的症状是宿主每 60 秒重试安装并报 `the download does not match the marketplace's entry`（2026-12-08 实测） | 见 `docs/registration/L10.md` 的一致性步骤与 `scripts/package-digest/README.md` |
 | 能力诚实 | `plugin.toml` 声明的能力 = README 能力表 = 真实行为 | `project.read` + `events`（required），`clipboard` / `process:java` / `net:127.0.0.1`（optional，均有降级），`java.agent` 由 manifest 派生 |
 | 描述 | 不加未实现的功能承诺 | `plugin.toml` 的 description 只写已能做与将要做的事 |
 | 主页 | 可达的 HTTPS | 指向 Gitee 仓，提交前确认能打开 |
@@ -40,6 +40,7 @@
 openidea-plugin check dist/*.oiplugin        # 按安装口径校验，必须 ok
 awk -F'"' '/^version/{print "version:", $2; exit}' plugin.toml
 sha256sum dist/*.oiplugin                    # 与两处镜像的 .sha256 比对（索引 digest 不是文件 sha256）
+# 索引 digest（解包内容摘要）：见 scripts/package-digest/README.md，别用上面这个 sha256 填
 ```
 
 ## 3 提交流程（入口待确认）

@@ -1,5 +1,5 @@
 {
-  "_status": "ready: 2026.12.7 第六轮重发（同版本号，tag 已撤重打），实包 == HEAD f753c1a；download/digest 为这一轮实包值。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
+  "_status": "ready: 2026.12.7 第六轮重发（同版本号，tag 已撤重打），实包 == HEAD f753c1a；download 为这一轮实包，digest 为「清单声明的文件集」的内容摘要（2026-12-08 用 scripts/package-digest 复算，与官方索引同值；此前误填压缩包 sha256）。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
   "version": "2026.12.7",
@@ -9,7 +9,7 @@
   ],
   "publisher": "songrenshuo",
   "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin",
-  "digest": "f529895f3390ab4fe1b7d364fbdec7aada11a1cb0728505ade18076ade2bd000",
+  "digest": "029ce142aa2318c7df6e4980fdea081a51a95c27426824bcd5b61e6bbf510405",
   "capabilities": [
     "project.read",
     "events",
