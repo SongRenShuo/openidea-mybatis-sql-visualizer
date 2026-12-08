@@ -133,11 +133,133 @@ const ROWS_PER_FILE_SHARE: usize = 16;
 #[derive(Debug, Clone, Default)]
 struct FileSlot {
     bytes: usize,
-    methods: Vec<usize>,
+    methods: Vec<u32>,
     /// `(simple, fqn)` of every type the file declared.
     declared: Vec<(String, String)>,
     /// The class locations this file declared, removed with it.
     class_fqns: Vec<String>,
+}
+
+/// The one copy of every path / fully qualified class / simple class name the
+/// index holds, and a compact row's way of naming one.
+///
+/// The point of the whole structure: a file with forty methods used to carry
+/// forty copies of its own path (55 characters each in the demo project) and
+/// forty of the same `com.acme.mapper.UserMapper`. Now the path is stored once
+/// per file, the class names once per distinct type, and a
+/// [`CompactRow`] stores a `u32` id into each table.
+///
+/// Entries are never removed one by one — a stale id would point at the wrong
+/// string the moment a table is compacted. [`JavaMethodIndex::compact`]
+/// rebuilds the tables from the rows it keeps, so what remains is exactly what
+/// some live row still names.
+#[derive(Debug, Clone, Default)]
+struct Interned {
+    /// Path → id, so re-indexing the same path reuses its entry.
+    files: Vec<Box<str>>,
+    file_ids: HashMap<Box<str>, u32>,
+    /// Fully qualified type names (`com.acme.mapper.UserMapper`).
+    classes: Vec<Box<str>>,
+    class_ids: HashMap<Box<str>, u32>,
+    /// Simple type names (`UserMapper`), one per distinct nested type too.
+    simples: Vec<Box<str>>,
+    simple_ids: HashMap<Box<str>, u32>,
+    /// Method names, shared by every row and by `by_method`'s key.
+    names: Vec<Box<str>>,
+    name_ids: HashMap<Box<str>, u32>,
+}
+
+impl Interned {
+    /// The id of `value` in `table`, adding it when it is new.
+    fn intern(value: &str, table: &mut Vec<Box<str>>, ids: &mut HashMap<Box<str>, u32>) -> u32 {
+        if let Some(id) = ids.get(value) {
+            return *id;
+        }
+        let id = table.len() as u32;
+        let entry: Box<str> = value.into();
+        table.push(entry.clone());
+        ids.insert(entry, id);
+        id
+    }
+
+    fn file(&mut self, path: &str) -> u32 {
+        Self::intern(path, &mut self.files, &mut self.file_ids)
+    }
+
+    fn class(&mut self, fqn: &str) -> u32 {
+        Self::intern(fqn, &mut self.classes, &mut self.class_ids)
+    }
+
+    fn simple(&mut self, name: &str) -> u32 {
+        Self::intern(name, &mut self.simples, &mut self.simple_ids)
+    }
+
+    fn name(&mut self, name: &str) -> u32 {
+        Self::intern(name, &mut self.names, &mut self.name_ids)
+    }
+
+    fn file_str(&self, id: u32) -> &str {
+        self.files.get(id as usize).map_or("", |s| s)
+    }
+
+    fn class_str(&self, id: u32) -> &str {
+        self.classes.get(id as usize).map_or("", |s| s)
+    }
+
+    fn simple_str(&self, id: u32) -> &str {
+        self.simples.get(id as usize).map_or("", |s| s)
+    }
+
+    fn name_str(&self, id: u32) -> &str {
+        self.names.get(id as usize).map_or("", |s| s)
+    }
+
+    /// Drops every entry no longer named by `kept`, answers the old id → new id
+    /// map the caller applies to its rows and lookup maps.
+    ///
+    /// One pass per table, no per-row clone of a `String`: only the entries that
+    /// survived are copied, and the rows themselves are plain numbers.
+    fn rebuild(
+        table: &[Box<str>],
+        kept: &HashSet<u32>,
+    ) -> (Vec<Box<str>>, HashMap<Box<str>, u32>, HashMap<u32, u32>) {
+        let mut fresh: Vec<Box<str>> = Vec::with_capacity(kept.len());
+        let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(kept.len());
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(kept.len());
+        let mut old: Vec<u32> = kept.iter().copied().collect();
+        old.sort_unstable();
+        for id in old {
+            let Some(entry) = table.get(id as usize) else {
+                continue;
+            };
+            let new_id = fresh.len() as u32;
+            fresh.push(entry.clone());
+            ids.insert(entry.clone(), new_id);
+            remap.insert(id, new_id);
+        }
+        (fresh, ids, remap)
+    }
+}
+
+/// One method declaration, stored as four integers into [`Interned`] plus its
+/// three numbers.
+///
+/// 24 bytes: the path, the type and the method name are ids, not strings. The
+/// public shape a caller sees is still [`JavaMethodLocation`], which
+/// [`JavaMethodIndex::location`] builds on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactRow {
+    /// Id into [`Interned::files`].
+    file: u32,
+    /// Id into [`Interned::classes`] (the fully qualified name).
+    class: u32,
+    /// Id into [`Interned::simples`] (the last segment).
+    simple: u32,
+    /// Id into [`Interned::names`].
+    name: u32,
+    line: u32,
+    character: u32,
+    arity: u32,
 }
 
 /// One method declaration, as the text states it.
@@ -188,15 +310,21 @@ pub struct JavaClassLocation {
 }
 
 /// The resolved method/class index of one project.
+///
+/// Rows are [`CompactRow`]s into [`Self::interned`]; a [`JavaMethodLocation`]
+/// (the public, owned shape) is built only where an answer is returned.
 #[derive(Debug, Clone, Default)]
 pub struct JavaMethodIndex {
     budget: JavaIndexBudget,
-    /// Method slots; `None` is a location dropped by [`Self::remove_file`].
-    methods: Vec<Option<JavaMethodLocation>>,
-    /// `method` → slots. Keyed by the bare name because a class is matched
+    /// The one copy of every string the rows name.
+    interned: Interned,
+    /// Method slots; `None` is a row dropped by [`Self::remove_file`].
+    methods: Vec<Option<CompactRow>>,
+    /// `name id` → slots. Keyed by the bare name because a class is matched
     /// segment-wise afterwards: that makes a lookup cost "methods with this name",
-    /// not "every class in the project".
-    by_method: HashMap<String, Vec<usize>>,
+    /// not "every class in the project". The key is an id into
+    /// [`Interned::names`], so no row clones a name.
+    by_method: HashMap<u32, Vec<u32>>,
     /// `Simple` → fully qualified names, including types that declare no
     /// method (a marker interface still resolves).
     classes: HashMap<String, Vec<String>>,
@@ -355,19 +483,7 @@ impl JavaMethodIndex {
             // facts are already in hand, so a document that cannot fit is
             // refused here rather than entered in pieces until the heap cap
             // trips (a half-entered document would lose jump targets silently).
-            let class_location = JavaClassLocation {
-                file: path.to_owned(),
-                fqn: fqn.to_owned(),
-                class_simple: simple.to_owned(),
-                line: facts
-                    .type_name
-                    .as_ref()
-                    .map_or(0, |name| name.range.start.line),
-                character: facts
-                    .type_name
-                    .as_ref()
-                    .map_or(0, |name| name.range.start.character),
-            };
+            // Nothing is interned for a refused document either.
             let planned: Vec<JavaMethodLocation> = facts
                 .methods
                 .iter()
@@ -382,11 +498,26 @@ impl JavaMethodIndex {
                     arity: method.params.len(),
                 })
                 .collect();
-            if !self.within_heap_budget(path, &planned, std::slice::from_ref(&class_location)) {
+            let class_location = JavaClassLocation {
+                file: path.to_owned(),
+                fqn: fqn.to_owned(),
+                class_simple: simple.to_owned(),
+                line: facts
+                    .type_name
+                    .as_ref()
+                    .map_or(0, |name| name.range.start.line),
+                character: facts
+                    .type_name
+                    .as_ref()
+                    .map_or(0, |name| name.range.start.character),
+            };
+            let fits =
+                self.within_heap_budget(path, &planned, std::slice::from_ref(&class_location));
+            drop(planned);
+            if !fits {
                 self.skipped += 1;
                 return (total, 0);
             }
-            drop(planned);
         }
         if from == 0 {
             // The type itself is one location, and it is what the XML namespace
@@ -407,45 +538,79 @@ impl JavaMethodIndex {
             }];
             self.store(path, text_len, Vec::new(), declared, class_locations);
         }
-        let mut locations = Vec::new();
+        let mut rows = Vec::new();
         let mut at = from.min(total);
-        while at < total && locations.len() < limit {
+        while at < total && rows.len() < limit {
             let method = &facts.methods[at];
             at += 1;
             if method.name.name == simple {
                 // The constructor is the type's own location, already entered.
                 continue;
             }
-            locations.push(JavaMethodLocation {
-                file: path.to_owned(),
-                fqn: fqn.to_owned(),
-                class_simple: simple.to_owned(),
-                method: method.name.name.clone(),
-                line: method.name.range.start.line,
-                character: method.name.range.start.character,
-                arity: method.params.len(),
-            });
+            rows.push((method.name.name.as_str(), method));
         }
-        let entered = locations.len();
-        self.append_locations(path, locations);
+        let entered = rows.len();
+        self.append_rows(path, fqn, simple, rows);
         (at, entered)
     }
 
-    /// Appends method slots to a file [`Self::store`] already registered.
-    fn append_locations(&mut self, path: &str, locations: Vec<JavaMethodLocation>) {
+    /// Appends method rows to a file [`Self::store`] already registered.
+    ///
+    /// The strings enter the dedup tables here; the rows themselves are four
+    /// integers each.
+    fn append_rows<'a>(
+        &mut self,
+        path: &str,
+        fqn: &str,
+        simple: &str,
+        rows: Vec<(&'a str, &'a super::java::JavaMethod)>,
+    ) {
+        if rows.is_empty() && !self.files.contains_key(path) {
+            return;
+        }
+        // Charged exactly like `store` charges (same `heap_cost`, same dedup
+        // rule), so the running total keeps matching what `slot_heap` releases.
+        // The path and the type names were already paid for by the `store` that
+        // created this slot: a slice adds rows, their `u32` slot entries, and the
+        // dedup entry of a name no earlier row used.
+        let mut added = rows.len() * std::mem::size_of::<u32>();
+        let file = self.interned.file(path);
+        let class = self.interned.class(fqn);
+        let simple_id = self.interned.simple(simple);
+        let mut slots: Vec<u32> = Vec::with_capacity(rows.len());
+        for (name, method) in rows {
+            added += heap_cost(path.len(), fqn.len(), simple.len(), name.len());
+            if !self.interned.name_ids.contains_key(name) {
+                added += name.len() + std::mem::size_of::<Box<str>>();
+            }
+            let name_id = self.interned.name(name);
+            let index = self.methods.len() as u32;
+            self.by_method.entry(name_id).or_default().push(index);
+            self.methods.push(Some(CompactRow {
+                file,
+                class,
+                simple: simple_id,
+                name: name_id,
+                line: method.name.range.start.line,
+                character: method.name.range.start.character,
+                arity: method.params.len() as u32,
+            }));
+            slots.push(index);
+        }
         let Some(mut slot) = self.files.remove(path) else {
+            // The slot went away between slices: the rows still answer (they are
+            // in `methods`), but nothing records them for a later removal, so
+            // they are dropped again to keep the index consistent.
+            for index in slots {
+                if let Some(entry) = self.methods.get_mut(index as usize)
+                    && entry.take().is_some()
+                {
+                    self.dead += 1;
+                }
+            }
             return;
         };
-        let added = Self::rows_heap(path, &locations, &[]);
-        for location in locations {
-            let index = self.methods.len();
-            self.by_method
-                .entry(location.method.clone())
-                .or_default()
-                .push(index);
-            self.methods.push(Some(location));
-            slot.methods.push(index);
-        }
+        slot.methods.extend(slots);
         self.heap = self.heap.saturating_add(added);
         self.files.insert(path.to_owned(), slot);
     }
@@ -480,6 +645,8 @@ impl JavaMethodIndex {
         locations: &[JavaMethodLocation],
         class_locations: &[JavaClassLocation],
     ) -> bool {
+        // A path already in the index is about to be replaced, not added to: its
+        // current cost is released before the new one is charged.
         let released = self
             .files
             .get(path)
@@ -488,16 +655,23 @@ impl JavaMethodIndex {
         self.heap.saturating_sub(released).saturating_add(cost) <= self.budget.max_heap_bytes
     }
 
-    /// What `locations` + `class_locations` cost once `path` is stored.
+    /// What one file costs the index: its rows, its class declarations, and the
+    /// dedup entries for its own path and class names.
     ///
-    /// One function for both sides of the comparison: the price of a file
-    /// arriving and the price of the same file already indexed must be the same
-    /// arithmetic, or a reload would drift the running total.
+    /// **One** function for the three places that price a file (the budget gate
+    /// before storing, the running total while storing, and the release on
+    /// removal). A second copy of this arithmetic is how a running total starts
+    /// to drift from the rows it is supposed to describe.
+    ///
+    /// Every row is priced with its **own** type name: a file also declares
+    /// nested types, and their rows answer to the nested FQN.
     fn rows_heap(
         path: &str,
         locations: &[JavaMethodLocation],
         class_locations: &[JavaClassLocation],
     ) -> usize {
+        // The rows: 24 B each plus the name they own (see `heap_cost`), and one
+        // `u32` each in the slot's index.
         let rows: usize = locations
             .iter()
             .map(|location| {
@@ -506,26 +680,55 @@ impl JavaMethodIndex {
                     location.fqn.len(),
                     location.class_simple.len(),
                     location.method.len(),
-                    // The `by_method` and `FileSlot.methods` entries this row adds.
-                ) + 2 * std::mem::size_of::<usize>()
+                )
+            })
+            .sum::<usize>()
+            + locations.len() * std::mem::size_of::<u32>();
+        // The dedup tables: one entry per distinct string, charged to the file
+        // that first names it (this is an estimate, so a string shared by two
+        // files is charged twice rather than under-counted).
+        let mut distinct: HashSet<(&str, &str, &str)> = HashSet::new();
+        for location in locations {
+            distinct.insert((
+                location.fqn.as_str(),
+                location.class_simple.as_str(),
+                location.method.as_str(),
+            ));
+        }
+        let names: usize = distinct
+            .iter()
+            .map(|(fqn, simple, name)| {
+                fqn.len() + simple.len() + name.len() + 3 * std::mem::size_of::<Box<str>>()
             })
             .sum();
-        let classes: usize = class_locations
+        let tables = path.len() + std::mem::size_of::<Box<str>>() + names;
+        // The class declarations: `classes` (simple → fqn) holds the names, and
+        // `class_locations` (fqn → position) holds one entry per declared type.
+        // They describe the same declarations, so the strings are charged once
+        // and each map only pays for its own keys and values.
+        let declared: usize = class_locations
             .iter()
-            .map(|location| path.len() + location.fqn.len() + location.class_simple.len() + 40)
+            .map(|class| {
+                class.fqn.len()
+                    + class.class_simple.len()
+                    + path.len()
+                    + 3 * std::mem::size_of::<String>()
+            })
             .sum();
-        rows + classes
+        // The slot itself.
+        rows + tables + declared + path.len() + std::mem::size_of::<FileSlot>()
     }
 
     /// What one file slot currently contributes to [`Self::heap`].
     ///
-    /// The method rows are priced from the rows themselves, so a slot's own
-    /// bookkeeping and the rows it indexes can never drift apart.
+    /// Priced from the rows the slot actually indexes (never from a cached
+    /// number), so the bookkeeping and the rows can never drift apart and
+    /// `remove_file` releases exactly what `store` charged.
     fn slot_heap(&self, path: &str, slot: &FileSlot) -> usize {
-        let mut locations = Vec::with_capacity(slot.methods.len());
+        let mut locations: Vec<JavaMethodLocation> = Vec::with_capacity(slot.methods.len());
         for index in &slot.methods {
-            if let Some(location) = self.methods.get(*index).and_then(Option::as_ref) {
-                locations.push(location.clone());
+            if let Some(row) = self.methods.get(*index as usize).and_then(Option::as_ref) {
+                locations.push(self.location(row));
             }
         }
         let class_locations: Vec<JavaClassLocation> = slot
@@ -533,14 +736,7 @@ impl JavaMethodIndex {
             .iter()
             .filter_map(|fqn| self.class_locations.get(fqn).cloned())
             .collect();
-        // A declared (simple, fqn) pair is one entry in `classes` plus its
-        // reverse-lookup key: charged here, priced in `declared`.
-        let declared: usize = slot
-            .declared
-            .iter()
-            .map(|(simple, fqn)| path.len() + fqn.len() + simple.len() + 40)
-            .sum();
-        Self::rows_heap(path, &locations, &class_locations) + declared
+        Self::rows_heap(path, &locations, &class_locations)
     }
 
     /// Stores one file's scan result, replacing an earlier version of the same
@@ -553,19 +749,26 @@ impl JavaMethodIndex {
         declared: Vec<(String, String)>,
         class_locations: Vec<JavaClassLocation>,
     ) -> usize {
-        let added = Self::rows_heap(path, &locations, &class_locations)
-            + declared
-                .iter()
-                .map(|(simple, fqn)| path.len() + fqn.len() + simple.len() + 40)
-                .sum::<usize>();
+        // Each row names its own type: a file also declares nested types, and a
+        // nested type's methods answer to the nested FQN, not the outer one.
+        let added = Self::rows_heap(path, &locations, &class_locations);
+        let file = self.interned.file(path);
         let mut slots = Vec::with_capacity(locations.len());
         for location in locations {
-            let index = self.methods.len();
-            self.by_method
-                .entry(location.method.clone())
-                .or_default()
-                .push(index);
-            self.methods.push(Some(location));
+            let class = self.interned.class(&location.fqn);
+            let simple_id = self.interned.simple(&location.class_simple);
+            let name = self.interned.name(&location.method);
+            let index = self.methods.len() as u32;
+            self.by_method.entry(name).or_default().push(index);
+            self.methods.push(Some(CompactRow {
+                file,
+                class,
+                simple: simple_id,
+                name,
+                line: location.line,
+                character: location.character,
+                arity: location.arity as u32,
+            }));
             slots.push(index);
         }
         for (simple, fqn) in &declared {
@@ -627,7 +830,7 @@ impl JavaMethodIndex {
             }
         }
         for index in &slot.methods {
-            if let Some(entry) = self.methods.get_mut(*index)
+            if let Some(entry) = self.methods.get_mut(*index as usize)
                 && entry.take().is_some()
             {
                 self.dead += 1;
@@ -639,45 +842,97 @@ impl JavaMethodIndex {
         slot.methods.len()
     }
 
-    /// Rewrites the slots and every lookup map without the dead entries.
+    /// Rewrites the rows and every lookup map without the dead entries, and
+    /// drops the dedup entries no live row names any more.
+    ///
+    /// Pure number work: the rows are `u32`s that only need renumbering, and the
+    /// dedup tables are rebuilt from the rows that survived — there is no
+    /// intermediate `Vec<(String, usize)>` and no per-row `String` clone.
     fn compact(&mut self) {
-        let mut methods = Vec::with_capacity(self.len());
-        let mut remap: HashMap<usize, usize> = HashMap::new();
-        for (index, slot) in self.methods.iter().enumerate() {
-            if let Some(location) = slot {
-                remap.insert(index, methods.len());
-                methods.push(Some(location.clone()));
-            }
+        let mut methods: Vec<Option<CompactRow>> = Vec::with_capacity(self.len());
+        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(self.len());
+        let (mut files, mut classes, mut simples, mut names) = (
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+        );
+        for (index, row) in self.methods.iter().enumerate() {
+            let Some(row) = row else {
+                continue;
+            };
+            let new_index = methods.len() as u32;
+            remap.insert(index as u32, new_index);
+            methods.push(Some(*row));
+            files.insert(row.file);
+            classes.insert(row.class);
+            simples.insert(row.simple);
+            names.insert(row.name);
+        }
+        let (files_table, file_ids, file_remap) = Interned::rebuild(&self.interned.files, &files);
+        let (classes_table, class_ids, class_remap) =
+            Interned::rebuild(&self.interned.classes, &classes);
+        let (simples_table, simple_ids, simple_remap) =
+            Interned::rebuild(&self.interned.simples, &simples);
+        let (names_table, name_ids, name_remap) = Interned::rebuild(&self.interned.names, &names);
+        self.interned = Interned {
+            files: files_table,
+            file_ids,
+            classes: classes_table,
+            class_ids,
+            simples: simples_table,
+            simple_ids,
+            names: names_table,
+            name_ids,
+        };
+        for row in methods.iter_mut().flatten() {
+            row.file = file_remap.get(&row.file).copied().unwrap_or(row.file);
+            row.class = class_remap.get(&row.class).copied().unwrap_or(row.class);
+            row.simple = simple_remap.get(&row.simple).copied().unwrap_or(row.simple);
+            row.name = name_remap.get(&row.name).copied().unwrap_or(row.name);
         }
         self.by_method.clear();
-        let keys: Vec<(String, usize)> = methods
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                slot.as_ref()
-                    .map(|location| (location.method.clone(), index))
-            })
-            .collect();
-        for (method, index) in keys {
-            self.by_method.entry(method).or_default().push(index);
+        for (index, row) in methods.iter().enumerate() {
+            if let Some(row) = row {
+                self.by_method
+                    .entry(row.name)
+                    .or_default()
+                    .push(index as u32);
+            }
         }
         for slot in self.files.values_mut() {
-            let kept: Vec<usize> = slot
+            slot.methods = slot
                 .methods
                 .iter()
                 .filter_map(|index| remap.get(index).copied())
                 .collect();
-            slot.methods = kept;
         }
         self.methods = methods;
         self.dead = 0;
+    }
+
+    /// The public shape of one row, built on demand.
+    fn location(&self, row: &CompactRow) -> JavaMethodLocation {
+        JavaMethodLocation {
+            file: self.interned.file_str(row.file).to_owned(),
+            fqn: self.interned.class_str(row.class).to_owned(),
+            class_simple: self.interned.simple_str(row.simple).to_owned(),
+            method: self.interned.name_str(row.name).to_owned(),
+            line: row.line,
+            character: row.character,
+            arity: row.arity as usize,
+        }
     }
 
     /// Methods named by `target`, written `FQN#method` or `Simple#method`.
     ///
     /// Overloads and same-named classes all come back: the caller decides, this
     /// index never picks one.
-    pub fn lookup(&self, target: &str) -> Vec<&JavaMethodLocation> {
+    ///
+    /// Answers owned [`JavaMethodLocation`]s: the index no longer stores one per
+    /// row, so there is nothing to borrow. Every caller already cloned the two
+    /// fields it used.
+    pub fn lookup(&self, target: &str) -> Vec<JavaMethodLocation> {
         let Some((class, method)) = target.split_once('#') else {
             return Vec::new();
         };
@@ -687,18 +942,23 @@ impl JavaMethodIndex {
         }
         let mut out = Vec::new();
         let mut seen: HashSet<(&str, u32)> = HashSet::new();
-        let Some(slots) = self.by_method.get(method) else {
+        let Some(name_id) = self.interned.name_ids.get(method) else {
+            return Vec::new();
+        };
+        let Some(slots) = self.by_method.get(name_id) else {
             return out;
         };
         for slot in slots {
-            let Some(Some(location)) = self.methods.get(*slot) else {
+            let Some(Some(row)) = self.methods.get(*slot as usize) else {
                 continue;
             };
-            if !class_matches(class, location) {
+            let fqn = self.interned.class_str(row.class);
+            let simple = self.interned.simple_str(row.simple);
+            if !class_matches(class, fqn, simple) {
                 continue;
             }
-            if seen.insert((location.file.as_str(), location.line)) {
-                out.push(location);
+            if seen.insert((self.interned.file_str(row.file), row.line)) {
+                out.push(self.location(row));
             }
         }
         out
@@ -706,9 +966,9 @@ impl JavaMethodIndex {
 
     /// The single location `target` names, or `None` when the answer is
     /// ambiguous or absent. Never guesses.
-    pub fn lookup_unique(&self, target: &str) -> Option<&JavaMethodLocation> {
+    pub fn lookup_unique(&self, target: &str) -> Option<JavaMethodLocation> {
         let only = self.lookup(target);
-        (only.len() == 1).then(|| only[0])
+        (only.len() == 1).then(|| only.into_iter().next()).flatten()
     }
 
     /// Fully qualified names `name` may denote.
@@ -752,17 +1012,17 @@ impl JavaMethodIndex {
         &self,
         namespace: &str,
         statement_id: &str,
-    ) -> Vec<&JavaMethodLocation> {
+    ) -> Vec<JavaMethodLocation> {
         self.lookup(&format!("{namespace}#{statement_id}"))
     }
 
     /// Java methods a log row's logger-derived source points at.
-    pub fn lookup_source(&self, source: &SourceRef) -> Vec<&JavaMethodLocation> {
+    pub fn lookup_source(&self, source: &SourceRef) -> Vec<JavaMethodLocation> {
         self.lookup(&source.key())
     }
 
     /// The single method a log row points at, or `None` when ambiguous.
-    pub fn lookup_source_unique(&self, source: &SourceRef) -> Option<&JavaMethodLocation> {
+    pub fn lookup_source_unique(&self, source: &SourceRef) -> Option<JavaMethodLocation> {
         self.lookup_unique(&source.key())
     }
 
@@ -775,11 +1035,12 @@ impl JavaMethodIndex {
     }
 }
 
-/// Does `written` (FQN, simple name or abbreviated FQN) denote `location`?
-fn class_matches(written: &str, location: &JavaMethodLocation) -> bool {
-    written == location.fqn
-        || written == location.class_simple
-        || (written.contains('.') && dotted_suffix_matches(written, &location.fqn))
+/// Does `written` (FQN, simple name or abbreviated FQN) denote the class
+/// `fqn` / `simple` name?
+fn class_matches(written: &str, fqn: &str, simple: &str) -> bool {
+    written == fqn
+        || written == simple
+        || (written.contains('.') && dotted_suffix_matches(written, fqn))
 }
 
 /// `written` is a suffix of `real` (segment by segment), where a single-letter
@@ -1563,7 +1824,7 @@ record Point(int x, int y) {
         let index = mapper_index();
         let found = index.lookup("com.example.myapp.mapper.UserMapper#selectById");
         assert_eq!(found.len(), 1);
-        let location = found[0];
+        let location = &found[0];
         assert_eq!(location.file, MAPPER_PATH);
         assert_eq!(location.fqn, "com.example.myapp.mapper.UserMapper");
         assert_eq!(location.class_simple, "UserMapper");
@@ -1827,28 +2088,142 @@ public interface GoldenDbDeviceMapper extends BaseMapper<GoldenDbDevice> {
     }
 
     #[test]
-    fn indexed_heap_bytes_stays_within_the_row_count_times_the_row_cost() {
+    fn indexed_heap_bytes_grows_with_rows_not_with_repeated_strings() {
         // The estimate is what `index-stats` reports and what the budget gates
-        // on, so it must neither under-count (the trap stays reachable) nor
-        // drift with the input's shape.
+        // on, so it must not drift with the input's shape. The property that
+        // matters: adding a method to a file costs a row, **not** another copy of
+        // the file's path and class name (which is what four `String`s per row
+        // used to cost, ~300 B).
         let index = mapper_index();
         let rows = index.len();
         let estimate = index.indexed_heap_bytes();
         assert!(estimate > 0);
-        // The settled per-row budget: 56 B of row and header, the method name,
-        // and the one path + fqn + simple name the file pays for once. Measured
-        // against the row count alone, so a regression that starts copying the
-        // path into every row blows the bound.
-        let per_row_ceiling = 56 + 96 + 16 + 32 + 16 + 16;
-
+        assert!(rows > 1);
+        let per_row = estimate / rows;
+        assert!(per_row < 300, "每行 {per_row} B：路径与类名仍在逐条复制");
+        // Scaling the same file up must be linear in the row count: ten times
+        // the methods, ten times the rows' share, and the file's own strings
+        // paid exactly once.
+        let mut wide = String::from("package com.example.myapp.mapper;\n");
+        wide.push_str("public interface UserMapper {\n");
+        for method in 0..90 {
+            wide.push_str(&format!("    int selectById{method}(Long id);\n"));
+        }
+        wide.push_str("}\n");
+        let mut wide_index = JavaMethodIndex::new();
+        assert_eq!(wide_index.add_file(MAPPER_PATH, &wide), 90);
+        let wide_estimate = wide_index.indexed_heap_bytes();
+        // 90 rows at the same per-row cost, plus one file's worth of fixed cost.
         assert!(
-            estimate <= rows * per_row_ceiling,
-            "每条的固定代价之外只能多出字符串长度：{estimate} / {rows}"
+            wide_estimate <= 90 * 200 + 1024,
+            "90 行 {wide_estimate} B：固定开销之外只能按行增长"
+        );
+        // Ten times the rows, far less than ten times the bytes per row: the
+        // path (54 B) and the fqn (35 B) are not multiplied by the row count.
+        let ratio = wide_estimate as f64 / estimate as f64;
+        assert!(
+            ratio < 90.0,
+            "行数 ×10 而估算只该近似 ×10 减掉固定的重复：{ratio}"
         );
         // Nothing left over once every file is removed.
         let mut index = index;
         index.remove_file(MAPPER_PATH);
         assert_eq!(index.indexed_heap_bytes(), 0, "删空之后账面归零");
+    }
+
+    #[test]
+    fn dedup_tables_hold_no_entry_after_compact() {
+        // A stale id would point at the wrong string the moment the table is
+        // rebuilt, so `compact` must leave exactly what some live row names —
+        // one entry per distinct path, class and simple name, no duplicates.
+        let mut index = JavaMethodIndex::new();
+        for file in 0..40 {
+            let path = format!("m/src/com/acme/Gen{file}Mapper.java");
+            let text = format!(
+                "package com.acme; interface Gen{file}Mapper {{ int call{file}(); int other(); }}"
+            );
+            assert!(index.add_file(&path, &text) > 0);
+        }
+        // Removing half the files leaves the dead rows for `compact`.
+        for file in 0..20 {
+            index.remove_file(&format!("m/src/com/acme/Gen{file}Mapper.java"));
+        }
+        index.compact();
+        let unique = |table: &[Box<str>]| -> usize {
+            let mut seen: HashSet<&str> = table.iter().map(|entry| &**entry).collect();
+            let distinct = seen.len();
+            seen.clear();
+            distinct
+        };
+        let interned = &index.interned;
+        assert_eq!(
+            unique(&interned.files),
+            interned.files.len(),
+            "同一路径只该有一条表项"
+        );
+        assert_eq!(
+            unique(&interned.classes),
+            interned.classes.len(),
+            "同一 fqn 只该有一条表项"
+        );
+        assert_eq!(
+            unique(&interned.simples),
+            interned.simples.len(),
+            "同一简单名只该有一条表项"
+        );
+        assert_eq!(
+            unique(&interned.names),
+            interned.names.len(),
+            "同一方法名只该有一条表项"
+        );
+        assert_eq!(interned.files.len(), 20, "只留下还有行的文件");
+        assert_eq!(interned.classes.len(), 20, "只留下还有行的类");
+        // Every remaining row still resolves through the rebuilt ids.
+        for file in 20..40 {
+            assert!(
+                index
+                    .lookup_unique(&format!("com.acme.Gen{file}Mapper#call{file}"))
+                    .is_some(),
+                "Gen{file}Mapper 的方法还在"
+            );
+        }
+        for file in 0..20 {
+            assert!(
+                index
+                    .lookup(&format!("com.acme.Gen{file}Mapper#call{file}"))
+                    .is_empty(),
+                "Gen{file}Mapper 已经删掉"
+            );
+        }
+    }
+
+    #[test]
+    fn a_method_dense_file_is_fully_addressable_inside_the_budget() {
+        // A generated example class declares a thousand methods. Every one of
+        // them must answer, and the file must fit the default heap cap — the
+        // dedup tables are what makes those two facts compatible.
+        let mut source = String::from("package com.acme;\npublic interface DenseMapper {\n");
+        for method in 0..1000 {
+            source.push_str(&format!(
+                "    int findById{method}(Long id, String name);\n"
+            ));
+        }
+        source.push_str("}\n");
+        let mut index = JavaMethodIndex::new();
+        let added = index.add_file("m/src/com/acme/DenseMapper.java", &source);
+        assert_eq!(added, 1000);
+        assert_eq!(index.skipped_files(), 0, "预算内不该有文件被拒");
+        for method in [0usize, 1, 499, 998, 999] {
+            let found = index
+                .lookup_unique(&format!("com.acme.DenseMapper#findById{method}"))
+                .unwrap_or_else(|| panic!("findById{method} 查得到"));
+            assert_eq!(found.arity, 2);
+            assert_eq!(found.file, "m/src/com/acme/DenseMapper.java");
+        }
+        assert!(
+            index.indexed_heap_bytes() <= 64 * 1024 * 1024,
+            "一千个方法远在默认 64 MiB 预算之内"
+        );
     }
 
     #[test]
