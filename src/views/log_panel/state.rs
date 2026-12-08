@@ -433,10 +433,19 @@ fn trim_head_to_limit(text: &mut String) -> bool {
         return false;
     }
     let excess = text.len() - TEXT_LIMIT_BYTES;
-    match text[excess..].find('\n') {
+    // `excess` is a byte offset, not a character one: with a multi-byte value in
+    // a SQL log (a Chinese comment, an accented name) it lands inside a
+    // character, and slicing there panics. Snapping forward to the next boundary
+    // drops a couple of extra bytes, which is the safe direction — and it keeps
+    // the cut inside the same line, so the `\n` search below still decides.
+    let mut start = excess;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    match text[start..].find('\n') {
         Some(offset) => {
             // Everything up to and including that newline goes.
-            text.drain(..excess + offset + 1);
+            text.drain(..start + offset + 1);
         }
         None => text.clear(),
     }
@@ -695,6 +704,39 @@ mod tests {
         assert!(
             head.contains("Preparing:") || head.contains("Parameters:"),
             "the cut left a fragment: {head:?}"
+        );
+    }
+
+    /// A log whose values are Chinese: `text.len() - limit` is a byte offset
+    /// that lands inside a three-byte character (8 MiB is not a multiple of 3,
+    /// so the excess never is), and slicing there panics. An exported log with
+    /// Chinese comments or values hits exactly this on the first truncation.
+    #[test]
+    fn a_multibyte_log_is_cut_on_a_character_boundary() {
+        let (_host, _guard) = test_host();
+        let line = format!("==>  Preparing: SELECT '{}' FROM t\n", "中文".repeat(40));
+        let count = TEXT_LIMIT_BYTES / line.len() + 300;
+        let mut text = String::new();
+        for index in 0..count {
+            text.push_str(&line);
+            if index % 100 == 0 {
+                text.push_str("==>  Parameters: 中文(String)\n");
+            }
+        }
+        assert!(text.len() > TEXT_LIMIT_BYTES, "the fixture has to overflow");
+        // Without the boundary snap this is `byte index is not a char boundary`.
+        set_log_text(&text);
+        let kept = store().text.clone();
+        assert!(kept.len() <= TEXT_LIMIT_BYTES, "{} bytes kept", kept.len());
+        assert!(buffer_truncated(), "the cut must not be silent");
+        let head = kept.lines().next().expect("a first line");
+        assert!(
+            head.starts_with("==>"),
+            "the cut left a partial line: {head:?}"
+        );
+        assert!(
+            kept.is_char_boundary(kept.len()),
+            "the kept text must end on a boundary"
         );
     }
 
