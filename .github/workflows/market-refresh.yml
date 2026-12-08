@@ -43,7 +43,7 @@ jobs:
     name: merge the official index in
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # No `openidea-plugin` CLI here on purpose. The merge is plain Python
       # (`scripts/refresh-market.py`), so the version assert this job used to

@@ -29,7 +29,7 @@ jobs:
     name: fmt + clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
@@ -88,7 +88,7 @@ jobs:
     name: test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
@@ -101,7 +101,7 @@ jobs:
     needs: [static, test]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
@@ -127,7 +127,7 @@ jobs:
       # produces dist/plugin.wasm, and the manifest is separately validated by
       # tests/l21_baseline.rs through the real SDK `Manifest::load()`.
       - name: Restore cached openidea-plugin ${{ env.CLI_TAG }}
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: /tmp/openidea-plugin-bin
           key: openidea-plugin-${{ runner.os }}-${{ env.CLI_TAG }}
@@ -199,7 +199,7 @@ jobs:
       # and that a well-formed repo is not reddened by mistake.
       - run: bash scripts/release-preflight.test.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: plugin-wasm
           path: |

@@ -39,7 +39,7 @@ jobs:
       # silently means "not a prerelease".
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           # workflow_dispatch can target a tag that is not the default branch.
@@ -147,7 +147,7 @@ jobs:
         if: always()
         run: rm -f "$RUNNER_TEMP/publisher.key"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: package
           path: |
@@ -162,8 +162,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v7
         with:
           name: package
           path: dist
@@ -227,7 +227,7 @@ jobs:
     needs: [package, github-release]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: package
           path: dist
