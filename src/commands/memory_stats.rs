@@ -62,23 +62,30 @@ fn report() -> String {
         let xml = indexer::xml_statements();
         (xml.indexed_heap_bytes(), xml.at_capacity())
     };
+    // The other two ceilings come from their stores' own readers, for the same
+    // reason as `java_max`: a copy of the constant here would go stale the
+    // moment the store moved it.
+    let xml_max = indexer::XmlStatementIndex::max_bytes();
     let panel_text = log_panel::buffered_len();
+    let panel_max = log_panel::text_limit_bytes();
     let panel_cut = log_panel::buffer_truncated();
 
-    // Two ceilings are reported as a yes/no instead of a number on purpose:
-    // `xml_statements::MAX_BYTES` (24 MiB) and `log_panel::state::TEXT_LIMIT_BYTES`
-    // (8 MiB) are module-private, this lane may not widen them, and writing the
-    // numbers out here would be the one thing this command must not do — invent
-    // a reading. `at_capacity()` / `buffer_truncated()` are the public facts that
-    // answer the same question ("is this store at its ceiling yet").
+    // Every ceiling above is the store's own reader — `max_heap_bytes`,
+    // `XmlStatementIndex::max_bytes()`, `log_panel::text_limit_bytes()` — so the
+    // numbers cannot drift from the limits the stores actually enforce, and no
+    // ceiling is a literal in this file. `(at capacity: …)` and `(truncated: …)`
+    // answer a different question: not "how big is the ceiling" but "has this
+    // store reached it", which a fraction alone does not say.
     let _ = writeln!(
         out,
-        "-- stores: java {:.1} MiB est / {:.1} MiB, xml {:.1} MiB est (at capacity: {}), panel text {:.1} MiB (truncated: {})",
+        "-- stores: java {:.1} MiB est / {:.1} MiB, xml {:.1} MiB est / {:.1} MiB (at capacity: {}), panel text {:.1} MiB / {:.1} MiB (truncated: {})",
         mem::mib(java_heap),
         mem::mib(java_max),
         mem::mib(xml_heap),
+        mem::mib(xml_max),
         if xml_full { "yes" } else { "no" },
         mem::mib(panel_text),
+        mem::mib(panel_max),
         if panel_cut { "yes" } else { "no" },
     );
 
@@ -120,8 +127,22 @@ mod tests {
         // An empty index is a reading of zero, not an omission.
         assert!(stores.contains("java 0.0 MiB est"), "{stores}");
         assert!(stores.contains("xml 0.0 MiB est"), "{stores}");
-        assert!(stores.contains("panel text"), "{stores}");
+        assert!(stores.contains("panel text 0.0 MiB"), "{stores}");
+        // Both "is it at the ceiling" markers survive the ceiling numbers: a
+        // fraction says how close, not whether the store stopped taking input.
+        assert!(stores.contains("(at capacity: no)"), "{stores}");
         assert!(stores.contains("(truncated: no)"), "{stores}");
+
+        // The line as a whole, in order, with every ceiling read from its own
+        // store: a dropped ceiling or a reordered field is one diff here instead
+        // of a hole none of the `contains` checks above would notice.
+        let expected = format!(
+            "-- stores: java 0.0 MiB est / {:.1} MiB, xml 0.0 MiB est / {:.1} MiB (at capacity: no), panel text 0.0 MiB / {:.1} MiB (truncated: no)",
+            mem::mib(JavaIndexBudget::default().max_heap_bytes),
+            mem::mib(indexer::XmlStatementIndex::max_bytes()),
+            mem::mib(log_panel::text_limit_bytes()),
+        );
+        assert_eq!(stores, &expected);
 
         // Every number on both lines carries the unit: a bare byte count is the
         // reading nobody can compare across runs.
@@ -136,20 +157,32 @@ mod tests {
         indexer::clear_indexes();
     }
 
-    /// The Java ceiling is the index's own budget, so the two move together.
+    /// Every ceiling is its store's own reading, so the two move together: a
+    /// store that raises its limit changes this line without this file moving,
+    /// and a literal copied here would go stale instead.
     #[test]
-    fn commands_memory_stats_reads_the_java_ceiling_from_the_budget() {
+    fn commands_memory_stats_reads_every_ceiling_from_its_store() {
         let _guard = indexer::test_index_lock();
         let host = MockHost::install();
         indexer::clear_indexes();
 
         run(&host.invocation(), None).unwrap();
         let text = &host.output()[common::CHANNEL];
-        let expected = format!(
+        let java = format!(
             "java 0.0 MiB est / {:.1} MiB",
             mem::mib(JavaIndexBudget::default().max_heap_bytes)
         );
-        assert!(text.contains(&expected), "{text}");
+        assert!(text.contains(&java), "{text}");
+        let xml = format!(
+            "xml 0.0 MiB est / {:.1} MiB",
+            mem::mib(indexer::XmlStatementIndex::max_bytes())
+        );
+        assert!(text.contains(&xml), "{text}");
+        let panel = format!(
+            "panel text 0.0 MiB / {:.1} MiB",
+            mem::mib(log_panel::text_limit_bytes())
+        );
+        assert!(text.contains(&panel), "{text}");
         indexer::clear_indexes();
     }
 
