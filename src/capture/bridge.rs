@@ -1785,6 +1785,14 @@ pub(crate) fn reset_for_tests() {
     // A previous test's armed `HELLO` belongs to its own `MockHost`: leaving it
     // here would make the next test's gate wait for a reply nothing delivers.
     ATTACH_REPLY.with(|reply| *reply.borrow_mut() = None);
+    // The console's slot is process-wide the same way: it remembers that the
+    // subscription landed, so a test inheriting another's `Waiting` skips its own
+    // subscribe and its `run-output` events never reach the panel (this reset is
+    // what the shared `test_guard` calls).
+    crate::capture::run_output::reset_for_tests();
+    // Likewise the automatic start's own memory: one test's probe or stop marker
+    // must not be read as this test's.
+    crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
 /// Resets the capture session **without** taking the test lock. For tests that
