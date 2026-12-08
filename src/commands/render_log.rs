@@ -287,25 +287,62 @@ mod tests {
         assert!(text(&host).contains(common::KEY_FILE_UNREADABLE));
     }
 
-    #[test]
-    fn one_hundred_thousand_lines_parse_within_the_budget() {
-        let host = MockHost::install();
-        let mut log = String::with_capacity(6 * 1024 * 1024);
-        // 50 000 statements × (Preparing + Parameters) = 100 000 log lines.
-        for index in 0..50_000 {
+    /// `statements` MyBatis statement pairs — 2 × `statements` log lines, the
+    /// shape the per-line parser is measured on.
+    fn generated_log(statements: usize) -> String {
+        let mut log = String::with_capacity(statements * 96);
+        for index in 0..statements {
             let _ = writeln!(log, "Preparing: DELETE FROM t WHERE id = ?");
             let _ = writeln!(log, "Parameters: {index}(Long)");
         }
-        host.add_file("/project/big.log", &log);
-        let started = std::time::Instant::now();
+        log
+    }
+
+    /// 100 000 lines still come back as 50 000 statements, one page of rows.
+    #[test]
+    fn a_hundred_thousand_line_log_yields_fifty_thousand_entries() {
+        let host = MockHost::install();
+        host.add_file("/project/big.log", &generated_log(50_000));
         run(&host.invocation(), Some("/project/big.log")).unwrap();
-        assert!(
-            started.elapsed().as_secs() < 5,
-            "100k lines must fit the 5 s budget"
-        );
         let text = text(&host);
         assert!(text.contains("entries: 50000"));
         assert_eq!(text.matches("\n#").count(), crate::settings::page_size());
+    }
+
+    /// The parser stays linear in the number of lines.
+    ///
+    /// This used to assert `elapsed < 5 s` — the host's *command* budget, which a
+    /// native debug binary cannot honour on a busy machine: with this suite's
+    /// panel/XML fixtures running in parallel it tripped in two of three local
+    /// full runs, while passing alone in 2.5 s and passing on CI every time. What
+    /// the test is really guarding is that the parse does not go quadratic, so it
+    /// measures two sizes and compares the ratio: 5× the input may not cost more
+    /// than 12× the time (linear ≈ 5×, quadratic ≈ 25×). The ratio is what
+    /// survives a loaded machine; the absolute number never did.
+    #[test]
+    fn the_parse_stays_linear_in_the_number_of_lines() {
+        let host = MockHost::install();
+        host.add_file("/project/small.log", &generated_log(10_000));
+        host.add_file("/project/big.log", &generated_log(50_000));
+        // One warm run so the one-off costs (regex compilation, settings) are not
+        // charged to whichever size happens to go first.
+        run(&host.invocation(), Some("/project/small.log")).unwrap();
+
+        let started = std::time::Instant::now();
+        run(&host.invocation(), Some("/project/small.log")).unwrap();
+        let small = started.elapsed();
+        let started = std::time::Instant::now();
+        run(&host.invocation(), Some("/project/big.log")).unwrap();
+        let big = started.elapsed();
+
+        // A floor under the divisor: a near-zero `small` would make any ratio
+        // pass, and a floor is cheaper than ignoring the reading.
+        let ratio = big.as_secs_f64() / small.as_secs_f64().max(0.001);
+        assert!(
+            ratio < 12.0,
+            "5× the lines cost {ratio:.1}× the time ({small:?} → {big:?}): \
+             the parse is not linear any more"
+        );
     }
 
     // -----------------------------------------------------------------------
