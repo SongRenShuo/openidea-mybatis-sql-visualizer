@@ -29,6 +29,9 @@ pub mod execute;
 pub mod i18n;
 pub mod indexer;
 pub mod mcp;
+// The heap water-mark and the one budget every store shares: the host traps
+// the instance on a failed `memory.grow`, so the numbers live in one place.
+pub mod mem;
 // The "why is the capture empty" sentences (D1 of the 2026-12-05 acceptance):
 // the log panel and both log commands show the same text, so it belongs to
 // neither layer.
