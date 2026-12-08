@@ -83,3 +83,11 @@ sha256 = "ca26e64d542a7b2176d9715d097f95da1bb7fa5b395fc176323ed06594b35281"
 version = "2026.12.7"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.7/songrenshuo.mybatis-sql-visualizer-2026.12.7.oiplugin"
 sha256 = "f529895f3390ab4fe1b7d364fbdec7aada11a1cb0728505ade18076ade2bd000"
+
+# 2026.12.8（2026-12-08）：发行链修复版——索引 digest 改按清单声明文件集的内容摘要
+# （2d7bb9d747f6…），从自建索引安装/更新恢复。插件代码与能力面未变。
+# 资产 sha256 2ac977adcb7cbb4bbeb76997b0f04e0e7da7e5abad130ff906576898f88fe428（CI 自报 == GitHub 资产 == Gitee 资产，两端下载实算）。
+[[versions]]
+version = "2026.12.8"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.8/songrenshuo.mybatis-sql-visualizer-2026.12.8.oiplugin"
+sha256 = "2ac977adcb7cbb4bbeb76997b0f04e0e7da7e5abad130ff906576898f88fe428"
