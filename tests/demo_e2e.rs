@@ -18,6 +18,7 @@ use serde_json::json;
 
 use openidea_plugin_mybatis_plus_sql_visualizer::analyze::{self, entity, sources};
 use openidea_plugin_mybatis_plus_sql_visualizer::core::{self, annotation, dialect, log, xml};
+use openidea_plugin_mybatis_plus_sql_visualizer::indexer;
 
 fn demo_root() -> PathBuf {
     for up in ["../", "../../", "../../../"] {
@@ -38,6 +39,11 @@ fn read(rel: &str) -> String {
 fn mysql() -> &'static dialect::Dialect {
     // 名字是 "MySQL"（大小写敏感）；`resolve` 会归一化，面板走的就是它。
     dialect::resolve("mysql").expect("mysql dialect 必须存在")
+}
+
+/// 断言 SQL 片段时忽略换行和多余空白，只钉语义 token。
+fn compact(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// 方法体内唯一的 wrapper 链。caret 取方法签名行内。
@@ -195,6 +201,120 @@ fn n5_annotation_select_keeps_placeholder_then_binds() {
     assert_eq!(out.params, vec![json!(1)]);
     let bound = core::params::bind(&out.sql, &out.params, mysql());
     assert!(bound.sql.contains("WHERE id = 1"), "SQL: {}", bound.sql);
+}
+
+#[test]
+fn n6_annotation_script_where_if_binds_username_only() {
+    let java =
+        read("mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java");
+    let stmt = annotation::parse_annotations(&java)
+        .into_iter()
+        .find(|s| s.method_name.as_deref() == Some("selectByAnnotationScript"))
+        .expect("selectByAnnotationScript 未解析到");
+    let out = annotation::render_annotated(&stmt, &json!({"username": "ad", "status": null}));
+    assert_eq!(
+        out.confidence,
+        xml::Confidence::Exact,
+        "{}",
+        out.reason_lines().join("\n")
+    );
+    // <where> 剥掉首个 AND；status = null 的 <if> 不进 SQL。
+    let sql = compact(&out.sql);
+    assert!(sql.contains("WHERE username = ?"), "SQL: {sql}");
+    assert!(!sql.contains("status"), "status 分支不应出现: {sql}");
+    assert_eq!(out.params, vec![json!("ad")]);
+    let bound = core::params::bind(&out.sql, &out.params, mysql());
+    assert!(!bound.sql.contains('?'), "bind 后不留占位符: {}", bound.sql);
+    assert!(bound.sql.contains("username = 'ad'"), "SQL: {}", bound.sql);
+}
+
+#[test]
+fn n7_annotation_script_foreach_expands_ids() {
+    let java =
+        read("mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java");
+    let stmt = annotation::parse_annotations(&java)
+        .into_iter()
+        .find(|s| s.method_name.as_deref() == Some("selectByAnnotationForeach"))
+        .expect("selectByAnnotationForeach 未解析到");
+    let out = annotation::render_annotated(&stmt, &json!({"ids": [1, 2]}));
+    assert_eq!(out.confidence, xml::Confidence::Exact);
+    // 渲染器保留 `( ? , ? )` 的空白；compact 后仍是可断言的片段。
+    assert!(
+        compact(&out.sql).contains("WHERE id IN ( ? , ? )"),
+        "SQL: {}",
+        out.sql
+    );
+    assert_eq!(out.params, vec![json!(1), json!(2)]);
+    let bound = core::params::bind(&out.sql, &out.params, mysql());
+    assert!(!bound.sql.contains('?'), "bind 后不留占位符: {}", bound.sql);
+    assert!(
+        compact(&bound.sql).contains("id IN ( 1 , 2 )"),
+        "SQL: {}",
+        bound.sql
+    );
+}
+
+/// `@SelectProvider` 在 core::annotation 层 out of scope：由 indexer 识别，
+/// 注解预览侧只能给出 unresolved（这里按真实读数钉 method/required 两个 key）。
+#[test]
+fn n8_provider_annotation_is_indexed_not_rendered_by_annotation_core() {
+    let java =
+        read("mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java");
+    let statements = annotation::parse_annotations(&java);
+    assert!(
+        !statements
+            .iter()
+            .any(|s| s.method_name.as_deref() == Some("selectByProviderId")),
+        "parse_annotations 不该收 @SelectProvider"
+    );
+
+    let facts = indexer::index_java("UserMapper.java", &java);
+    let method = facts
+        .methods
+        .iter()
+        .find(|m| m.name.name == "selectByProviderId")
+        .expect("indexer 未识别 selectByProviderId");
+    let provider = method
+        .provider
+        .as_ref()
+        .expect("indexer 的 JavaMethod.provider 应有值");
+    assert_eq!(
+        provider.provider_type.as_ref().map(|n| n.name.as_str()),
+        Some("cn.song.mybatisplusdemo.common.UserSqlProvider")
+    );
+    assert_eq!(
+        provider.method.as_ref().map(|n| n.name.as_str()),
+        Some("selectById")
+    );
+    assert!(
+        method.sql.is_empty(),
+        "provider 不是可渲染的字符串字面量 SQL"
+    );
+
+    let err = sources::annotation_pick(&java, &statements, Some("selectByProviderId"), None, "<t>")
+        .expect_err("按方法名挑选应 unresolved");
+    assert_eq!(err.confidence, xml::Confidence::Unresolved);
+    assert_eq!(err.sql, "");
+    assert!(
+        err.message_keys
+            .iter()
+            .any(|k| k == sources::KEY_ANNOTATION_METHOD_NOT_FOUND),
+        "keys: {:?}",
+        err.message_keys
+    );
+    let caret = java
+        .find("selectByProviderId")
+        .unwrap_or_else(|| panic!("找不到 selectByProviderId 声明"));
+    let caret_err = sources::annotation_pick(&java, &statements, None, Some(caret), "<t>")
+        .expect_err("按 caret 挑选应 unresolved");
+    assert!(
+        caret_err
+            .message_keys
+            .iter()
+            .any(|k| k == sources::KEY_ANNOTATION_METHOD_REQUIRED),
+        "keys: {:?}",
+        caret_err.message_keys
+    );
 }
 
 /// 校准用探针：`cargo test --test demo_e2e probe_wrapper_sql -- --nocapture --ignored`
@@ -460,6 +580,42 @@ fn n14_mpj_join_kinds_and_aliases_from_real_service() {
             overloaded.output.sql
         );
     }
+}
+
+#[test]
+fn n15_mpj_subquery_shapes_in_not_in_exists_and_is_not_null() {
+    let java = read(
+        "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/service/impl/MpjFullCoverageServiceImpl.java",
+    );
+    let chain = chain_of(&java, "public List<UserDTO> subqueryConditions");
+    let (columns, derived) = mpj_projection();
+    let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
+    // 真实读数：IN / NOT IN / EXISTS 三条子查询都出；末尾是 IS NOT NULL（夹具里没有 IS NULL 子查询）。
+    for frag in [
+        "t.id IN (SELECT user_id FROM user_address WHERE status = 1)",
+        "t.id NOT IN (SELECT id FROM area WHERE city = '杭州')",
+        "EXISTS (SELECT id FROM area WHERE province = '浙江省')",
+        "t.head_img IS NOT NULL",
+        "ORDER BY t.id DESC",
+    ] {
+        assert!(
+            out.output.sql.contains(frag),
+            "缺片段 {frag:?}\nSQL: {}\nkeys: {:?}",
+            out.output.sql,
+            out.output.message_keys
+        );
+    }
+    assert_eq!(out.output.confidence, xml::Confidence::Partial);
+    assert!(
+        out.output
+            .message_keys
+            .iter()
+            .any(|k| k == sources::KEY_COLUMN_DERIVED),
+        "keys: {:?}",
+        out.output.message_keys
+    );
+    assert!(out.params.is_empty(), "常量条件应全部内联");
+    assert!(out.chain.unsupported.is_empty(), "无未知方法");
 }
 
 #[test]
@@ -785,4 +941,207 @@ fn n17_real_log_parses_nine_entries() {
         .find(|e| e.sql.starts_with("UPDATE user"))
         .expect("updateUserByXml 未解析");
     assert_eq!(update.affected_rows, Some(1));
+}
+
+/// Wrapper 补例：`listBySqlFragmentExt` 的 geSql/ltSql 被链提取处的注释截断，
+/// 只稳定出 `status = (1)`；这里选 WHERE 片段完整的 `updateByFullConditions`。
+#[test]
+fn wrapper_extra_update_by_full_conditions_renders_where_only() {
+    let java = read(
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/WrapperFullCoverageServiceImpl.java",
+    );
+    let chain = chain_of(&java, "public int updateByFullConditions");
+    let (columns, derived) = entity_columns(
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/entity/User.java",
+        "User",
+    );
+    let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
+    for frag in [
+        "role_id IN (?)",
+        "dept_id NOT IN (99)",
+        "age BETWEEN 18 AND 65",
+        "id NOT BETWEEN 1000 AND 2000",
+        "email IS NOT NULL",
+        "email LIKE ?",
+        "deleted = 0",
+        "version = ?",
+    ] {
+        assert!(
+            out.output.sql.contains(frag),
+            "缺片段 {frag:?}\nSQL: {}\nkeys: {:?}",
+            out.output.sql,
+            out.output.message_keys
+        );
+    }
+    assert_eq!(out.output.confidence, xml::Confidence::Partial);
+    for key in [
+        "wrapper.unsupported_method",
+        "wrapper.param_value",
+        "wrapper.update_fragment_only",
+    ] {
+        assert!(
+            out.output.message_keys.iter().any(|k| k == key),
+            "缺 key {key:?}: {:?}",
+            out.output.message_keys
+        );
+    }
+    for name in ["roleIds", "emailSuffix", "version"] {
+        assert!(
+            out.params.iter().any(|p| p == name),
+            "缺参数名 {name:?}: {:?}",
+            out.params
+        );
+    }
+    assert!(
+        !out.output.sql.contains("SET"),
+        "plain update wrapper 只出 WHERE: {}",
+        out.output.sql
+    );
+}
+
+/// 校准探针（N6/N7/N8）：`cargo test --test demo_e2e probe_annotation_script_foreach_provider -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints annotation script/foreach/provider readings, asserts nothing"]
+fn probe_annotation_script_foreach_provider() {
+    let java =
+        read("mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/mapper/UserMapper.java");
+    let statements = annotation::parse_annotations(&java);
+    println!(
+        "=== parse_annotations methods: {:?}",
+        statements
+            .iter()
+            .map(|s| s.method_name.as_deref().unwrap_or("<none>"))
+            .collect::<Vec<_>>()
+    );
+    for (name, params) in [
+        (
+            "selectByAnnotationScript",
+            json!({"username": "ad", "status": null}),
+        ),
+        ("selectByAnnotationForeach", json!({"ids": [1, 2]})),
+    ] {
+        let stmt = statements
+            .iter()
+            .find(|s| s.method_name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("{name} 未解析到"));
+        let out = annotation::render_annotated(stmt, &params);
+        println!(
+            "=== {name} params={params}\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nnotes: {:?}\n",
+            out.sql,
+            out.confidence,
+            out.message_keys,
+            out.params,
+            out.reason_lines()
+        );
+    }
+
+    let provider_parsed = statements
+        .iter()
+        .any(|s| s.method_name.as_deref() == Some("selectByProviderId"));
+    println!("=== selectByProviderId in parse_annotations: {provider_parsed}");
+    let facts = indexer::index_java("UserMapper.java", &java);
+    let indexed = facts
+        .methods
+        .iter()
+        .find(|m| m.name.name == "selectByProviderId")
+        .unwrap_or_else(|| panic!("indexer 没有 selectByProviderId"));
+    println!(
+        "=== indexer provider: {:?}\n=== indexer method.sql: {:?}",
+        indexed.provider, indexed.sql
+    );
+
+    let caret = java
+        .find("selectByProviderId")
+        .unwrap_or_else(|| panic!("找不到 selectByProviderId 方法声明"));
+    for (label, method, at) in [
+        ("by method", Some("selectByProviderId"), None),
+        ("by caret", None, Some(caret)),
+    ] {
+        match sources::annotation_pick(&java, &statements, method, at, "<t>") {
+            Ok(stmt) => println!(
+                "=== annotation_pick {label}: Ok {:?}",
+                stmt.method_name.as_deref()
+            ),
+            Err(out) => println!(
+                "=== annotation_pick {label}: Err confidence={:?} keys={:?} sql={:?} notes={:?}",
+                out.confidence,
+                out.message_keys,
+                out.sql,
+                out.reason_lines()
+            ),
+        }
+    }
+}
+
+/// 校准探针（N15）：`cargo test --test demo_e2e probe_mpj_subquery -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints MPJ subquery SQL, asserts nothing"]
+fn probe_mpj_subquery() {
+    let java = read(
+        "mybatis-plus-join-demo/src/main/java/cn/song/mpjdemo/service/impl/MpjFullCoverageServiceImpl.java",
+    );
+    let sig = "public List<UserDTO> subqueryConditions";
+    let at = java.find(sig).unwrap_or_else(|| panic!("签名缺失: {sig}"));
+    println!(
+        "=== method_chain_at: {:?}",
+        sources::method_chain_at(&java, at + sig.len() / 2)
+    );
+    let span = sources::method_span_at(&java, at).unwrap_or_else(|| panic!("方法体缺失: {sig}"));
+    for root in sources::wrapper_chain_starts(&java)
+        .into_iter()
+        .filter(|r| *r >= span.0 && *r < span.1)
+    {
+        println!(
+            "=== chain root {root}: {:?}",
+            sources::wrapper_chain_at(&java, root)
+        );
+    }
+    let chain = sources::method_chain_at(&java, at + sig.len() / 2).unwrap_or_else(|| {
+        let root = sources::wrapper_chain_starts(&java)
+            .into_iter()
+            .find(|r| *r >= span.0 && *r < span.1)
+            .unwrap_or_else(|| panic!("{sig} 内没有链根"));
+        sources::wrapper_chain_at(&java, root).unwrap_or_else(|| panic!("链根 {root} 定位失败"))
+    });
+    let (columns, derived) = mpj_projection();
+    let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
+    println!(
+        "=== {sig}\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nunsupported: {:?}\nnotes: {:?}\n",
+        out.output.sql,
+        out.output.confidence,
+        out.output.message_keys,
+        out.params,
+        out.chain.unsupported,
+        out.output.reason_lines()
+    );
+}
+
+/// 校准探针（Wrapper 补例）：`cargo test --test demo_e2e probe_wrapper_fragment_and_full_conditions -- --nocapture --ignored`
+#[test]
+#[ignore = "probe: prints extra wrapper SQL, asserts nothing"]
+fn probe_wrapper_fragment_and_full_conditions() {
+    let java = read(
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/WrapperFullCoverageServiceImpl.java",
+    );
+    let (columns, derived) = entity_columns(
+        "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/entity/User.java",
+        "User",
+    );
+    for sig in [
+        "public List<User> listBySqlFragmentExt",
+        "public int updateByFullConditions",
+    ] {
+        let chain = chain_of(&java, sig);
+        println!("=== {sig} chain: {chain}");
+        let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
+        println!(
+            "=== {sig} render\n{}\nconfidence: {:?}\nkeys: {:?}\nparams: {:?}\nunsupported: {:?}\nnotes: {:?}\n",
+            out.output.sql,
+            out.output.confidence,
+            out.output.message_keys,
+            out.params,
+            out.chain.unsupported,
+            out.output.reason_lines()
+        );
+    }
 }
