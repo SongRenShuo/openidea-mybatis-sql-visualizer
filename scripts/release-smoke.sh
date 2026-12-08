@@ -37,6 +37,10 @@ bash scripts/check-manifest-api.sh
 # 回填时把手里的 `sha256sum dist/*.oiplugin` 抄进去，形态完全合法、登记表也一致，
 # 但所有人都装不上——2026.12.7 就是这么坏掉的。这道闸专抓这一种抄错。
 bash scripts/check-market-digest.sh
+# 条目里的 `capabilities` 必须等于清单实际要求的能力集（required ∪ optional ∪ 派生）。
+# `openidea-plugin index` 只拼 required + optional，`[[contributes.javaAgents]]` 派生的
+# `java.agent` 会漏（l0ng-ai/openidea#8720）——2026.12.7 的官方条目就少了这一条。
+bash scripts/check-market-caps.sh
 
 say "3/6 agent jar：宿主审批 + 仓库 sha256 pin"
 # 换掉 agent/mps-sql-agent.jar 之后，宿主会因为 blake3 pin 不符而**静默跳过**
