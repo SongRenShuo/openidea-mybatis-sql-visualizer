@@ -85,7 +85,6 @@ impl Plugin for Main {
         // honest than guessing from read patterns; a refusal is one WARN and the
         // table's own bound keeps it finite either way.
         crate::capture::bridge::ensure_project_closed_subscription();
-        crate::commands::capture_start::bootstrap();
         // `run.output` (API 1.21): the Run console is the one capture source the
         // user does not have to set up, so it is subscribed as early as the
         // plugin exists. A refused grant or an older host is recorded for the
@@ -97,6 +96,14 @@ impl Plugin for Main {
         // grants and a pending retry backoff is dropped (see
         // [`run_output::ensure_subscription_at_activate`]).
         crate::capture::run_output::ensure_subscription_at_activate(ctx);
+        // The one-shot probe runs **after** the console subscription, and the
+        // order is load-bearing: a passive start that finds nothing listening
+        // asks `run_output::missing_capability()` for the reason, and an
+        // unsubscribed source answers "run.output" even when the grant is there.
+        // Probed first, every IDE start with the switch on would print 「Run
+        // console capture is not available」 into the Output tab — a false alarm
+        // about the one channel that makes the passive mode work at all.
+        crate::commands::capture_start::bootstrap();
         // `run-exited` (API 1.21): the end of a run is what puts an automatic
         // capture back to 「捕捉」 (lane capture-auto-on-run, the reference's
         // `onConsoleRemoved`). The kind needs no capability, so this is a
