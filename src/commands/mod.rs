@@ -26,6 +26,7 @@ pub mod generate_crud;
 pub mod index_stats;
 pub mod mapper_goto;
 pub mod mapper_preview;
+pub mod memory_stats;
 pub mod open_logs;
 pub mod open_permissions;
 pub mod open_query_console;
