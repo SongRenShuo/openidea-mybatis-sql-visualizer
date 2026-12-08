@@ -536,6 +536,15 @@ pub fn buffered_len() -> usize {
     store().text.len()
 }
 
+/// The byte ceiling [`append_text`] / [`set_log_text`] enforce. Public so
+/// `memory-stats` can print the real number instead of a literal that drifts.
+///
+/// The constant stays this module's: the accessor is what the panel promises,
+/// and a caller outside `log_panel` has no other way to name the number.
+pub fn text_limit_bytes() -> usize {
+    TEXT_LIMIT_BYTES
+}
+
 pub(super) fn ensure_parsed(state: &mut Store) {
     if !state.dirty {
         return;
@@ -661,6 +670,26 @@ mod tests {
         // Compile-time: the panel buffer has to stay a small share of the
         // plugin budget, so a budget edit that breaks the ratio fails the build.
         const { assert!(TEXT_LIMIT_BYTES <= crate::mem::BUDGET / 8) };
+    }
+
+    #[test]
+    fn the_published_limit_is_the_one_the_buffer_enforces() {
+        // `memory-stats` prints this number, so the reader and the enforcement
+        // have to be the same value — not a literal that drifts away from the
+        // `const`. The 8 MiB figure and the budget ratio are asserted once, in
+        // the test above; this one only pins the reader to the constant.
+        assert_eq!(text_limit_bytes(), TEXT_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn the_limit_is_readable_through_the_panel_module() {
+        // `commands` can only see `views::log_panel`, so the re-export in
+        // `mod.rs` is the accessor's real contract: this call is what proves it
+        // is wired, not merely that `state` has a function.
+        assert_eq!(
+            crate::views::log_panel::text_limit_bytes(),
+            TEXT_LIMIT_BYTES
+        );
     }
 
     #[test]

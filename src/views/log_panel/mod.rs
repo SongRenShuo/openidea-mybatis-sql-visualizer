@@ -51,7 +51,8 @@ pub use self::rows::{
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, buffer_truncated, buffered_len,
-    clear, display_mode, is_paused, set_filter, set_log_text, set_paused, snapshot, toggle_pause,
+    clear, display_mode, is_paused, set_filter, set_log_text, set_paused, snapshot,
+    text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
