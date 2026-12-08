@@ -118,7 +118,7 @@ fn from_xml(ctx: &Invocation, path: &str, reference: &str) -> Result<(), CliErro
 
     // The root row: the icon on `<mapper namespace>`.
     if namespace == Some(reference) {
-        return jump_to_class(reference, path);
+        return jump_to_class(ctx, reference, path);
     }
     // `namespace.id`, with the namespace the file declares: stripping the known
     // prefix keeps an id that itself contains a dot intact.
@@ -126,7 +126,7 @@ fn from_xml(ctx: &Invocation, path: &str, reference: &str) -> Result<(), CliErro
         && let Some(id) = reference.strip_prefix(&format!("{namespace}."))
         && !id.is_empty()
     {
-        return jump_to_method(namespace, id, path);
+        return jump_to_method(ctx, namespace, id, path);
     }
     // A bare id that the file declares: the file's namespace decides.
     if let Some(namespace) = namespace
@@ -135,7 +135,7 @@ fn from_xml(ctx: &Invocation, path: &str, reference: &str) -> Result<(), CliErro
             .iter()
             .any(|statement| statement.id.as_ref().is_some_and(|id| id.name == reference))
     {
-        return jump_to_method(namespace, reference, path);
+        return jump_to_method(ctx, namespace, reference, path);
     }
     // `namespace.id` from anywhere (a qualified id may name another mapper's
     // statement).
@@ -143,12 +143,12 @@ fn from_xml(ctx: &Invocation, path: &str, reference: &str) -> Result<(), CliErro
         && !qualified.is_empty()
         && !id.is_empty()
     {
-        return jump_to_method(qualified, id, path);
+        return jump_to_method(ctx, qualified, id, path);
     }
     // A bare id the document does not declare: its own namespace is the only
     // reading left, and an empty answer is honest.
     match namespace {
-        Some(namespace) => jump_to_method(namespace, reference, path),
+        Some(namespace) => jump_to_method(ctx, namespace, reference, path),
         None => Err(CliError::new(KEY_UNRESOLVED, not_indexed(path, reference))),
     }
 }
@@ -158,39 +158,72 @@ fn not_indexed(path: &str, reference: &str) -> String {
 }
 
 /// Jump to the type `namespace` names.
-fn jump_to_class(namespace: &str, source: &str) -> Result<(), CliError> {
+///
+/// A miss in the process index is retried once from disk: the host's document
+/// feed is bounded (20,000 files) and can arrive incomplete after a restart, so
+/// "the index has no such type" is not the same as "the project has no such
+/// type" (see [`indexer::locate`]).
+fn jump_to_class(ctx: &Invocation, namespace: &str, source: &str) -> Result<(), CliError> {
+    if let Some((file, line, character)) = class_location(namespace) {
+        return open(&file, line, character);
+    }
+    if indexer::locate::ensure_java(ctx, namespace, source)
+        && let Some((file, line, character)) = class_location(namespace)
+    {
+        return open(&file, line, character);
+    }
+    Err(CliError::new(
+        KEY_NOT_INDEXED,
+        format!("{source}: the interface `{namespace}` is not indexed yet"),
+    ))
+}
+
+/// Where the type `namespace` is declared, if the index answers.
+fn class_location(namespace: &str) -> Option<(String, u32, u32)> {
     let java = indexer::java_methods();
-    let Some(hit) = java
+    let hit = java
         .class_location(namespace)
         .first()
-        .map(|location| (location.file.clone(), location.line, location.character))
-    else {
-        return Err(CliError::new(
-            KEY_NOT_INDEXED,
-            format!("{source}: the interface `{namespace}` is not indexed yet"),
-        ));
-    };
+        .map(|location| (location.file.clone(), location.line, location.character));
     drop(java);
-    open(&hit.0, hit.1, hit.2)
+    hit
 }
 
 /// Jump to the interface method `namespace#id` names.
-fn jump_to_method(namespace: &str, id: &str, source: &str) -> Result<(), CliError> {
+///
+/// Same one-shot retry as [`jump_to_class`]: the interface is read from disk when
+/// the host's feed left it out.
+fn jump_to_method(
+    ctx: &Invocation,
+    namespace: &str,
+    id: &str,
+    source: &str,
+) -> Result<(), CliError> {
+    if let Some((file, line, character)) = method_location(namespace, id) {
+        return open(&file, line, character);
+    }
+    if indexer::locate::ensure_java(ctx, namespace, source)
+        && let Some((file, line, character)) = method_location(namespace, id)
+    {
+        return open(&file, line, character);
+    }
+    Err(CliError::new(
+        KEY_NOT_INDEXED,
+        format!(
+            "{source}: `{namespace}#{id}` has no indexed method yet (the interface may still be indexing)"
+        ),
+    ))
+}
+
+/// Where the method `namespace#id` is declared, if the index answers.
+fn method_location(namespace: &str, id: &str) -> Option<(String, u32, u32)> {
     let java = indexer::java_methods();
-    let Some(hit) = java
+    let hit = java
         .resolve_statement(namespace, id)
         .first()
-        .map(|location| (location.file.clone(), location.line, location.character))
-    else {
-        return Err(CliError::new(
-            KEY_NOT_INDEXED,
-            format!(
-                "{source}: `{namespace}#{id}` has no indexed method yet (the interface may still be indexing)"
-            ),
-        ));
-    };
+        .map(|location| (location.file.clone(), location.line, location.character));
     drop(java);
-    open(&hit.0, hit.1, hit.2)
+    hit
 }
 
 /// The Java side: the interface type row jumps to the mapper XML file, a method
@@ -203,19 +236,7 @@ fn from_java(ctx: &Invocation, path: &str, offset: usize) -> Result<(), CliError
         && contains(&type_name.range, at)
         && let Some(fqn) = facts.fqn.as_deref()
     {
-        let xml = indexer::xml_statements();
-        let Some(file) = xml
-            .files_for_namespace(fqn)
-            .first()
-            .map(|file| file.to_string())
-        else {
-            return Err(CliError::new(
-                KEY_NOT_INDEXED,
-                format!("{path}@{offset}: no mapper XML declares `{fqn}` yet"),
-            ));
-        };
-        drop(xml);
-        return open(&file, 0, 0);
+        return open(&mapper_xml(ctx, fqn, path)?, 0, 0);
     }
     let Some(fqn) = facts.fqn.as_deref() else {
         return Err(CliError::new(
@@ -233,22 +254,61 @@ fn from_java(ctx: &Invocation, path: &str, offset: usize) -> Result<(), CliError
             format!("{path}@{offset}: names neither the interface nor one of its methods"),
         ));
     };
+    if let Some((file, line, character)) = statement_location(fqn, &method.name.name) {
+        return open(&file, line, character);
+    }
+    if indexer::locate::ensure_xml(ctx, fqn, path)
+        && let Some((file, line, character)) = statement_location(fqn, &method.name.name)
+    {
+        return open(&file, line, character);
+    }
+    Err(CliError::new(
+        KEY_NOT_INDEXED,
+        format!(
+            "{path}@{offset}: no mapper XML declares `{fqn}.{}` yet",
+            method.name.name
+        ),
+    ))
+}
+
+/// The mapper XML file that declares `fqn`, read from disk when the host's feed
+/// left it out (the same one-shot retry [`jump_to_class`] does for the other
+/// direction).
+fn mapper_xml(ctx: &Invocation, fqn: &str, source: &str) -> Result<String, CliError> {
+    if let Some(file) = declaring_xml(fqn) {
+        return Ok(file);
+    }
+    if indexer::locate::ensure_xml(ctx, fqn, source)
+        && let Some(file) = declaring_xml(fqn)
+    {
+        return Ok(file);
+    }
+    Err(CliError::new(
+        KEY_NOT_INDEXED,
+        format!("{source}: no mapper XML declares `{fqn}` yet"),
+    ))
+}
+
+/// The first indexed mapper XML declaring `fqn`, if any.
+fn declaring_xml(fqn: &str) -> Option<String> {
     let xml = indexer::xml_statements();
-    let Some(hit) = xml
-        .lookup(fqn, &method.name.name)
+    let hit = xml
+        .files_for_namespace(fqn)
         .first()
-        .map(|location| (location.file.clone(), location.line, location.character))
-    else {
-        return Err(CliError::new(
-            KEY_NOT_INDEXED,
-            format!(
-                "{path}@{offset}: no mapper XML declares `{fqn}.{}` yet",
-                method.name.name
-            ),
-        ));
-    };
+        .map(|file| file.to_string());
     drop(xml);
-    open(&hit.0, hit.1, hit.2)
+    hit
+}
+
+/// Where the statement `fqn#id` is declared, if the index answers.
+fn statement_location(fqn: &str, id: &str) -> Option<(String, u32, u32)> {
+    let xml = indexer::xml_statements();
+    let hit = xml
+        .lookup(fqn, id)
+        .first()
+        .map(|location| (location.file.clone(), location.line, location.character));
+    drop(xml);
+    hit
 }
 
 fn contains(range: &openidea_plugin::Range, at: Position) -> bool {
@@ -268,8 +328,8 @@ fn open(path: &str, line: u32, character: u32) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use openidea_plugin::NotificationLevel;
     use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{Location, NotificationLevel, Range, SymbolInfo};
 
     const JAVA: &str = "package com.acme;\n\npublic interface UserMapper {\n  User findById(Long id);\n  int ping();\n}\n";
     const XML: &str = "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
@@ -428,6 +488,215 @@ mod tests {
         assert!(
             host.output()[common::CHANNEL].contains("/project/mapper/UserMapper.xml"),
             "the channel is still written on every attempt"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// The layout a Maven module uses, so the derived-path tier answers without
+    /// the glob or search tiers.
+    const MODULE_JAVA: &str = "/project/demo/src/main/java/com/acme/UserMapper.java";
+    const MODULE_XML: &str = "/project/demo/src/main/resources/mapper/UserMapper.xml";
+
+    /// A restarted IDE: the host has not fed the project to the indexer, so both
+    /// location indexes are empty while the files are on disk.
+    fn restarted(host: &MockHost) {
+        indexer::clear_indexes();
+        host.add_file(MODULE_JAVA, JAVA);
+        host.add_file(MODULE_XML, XML);
+    }
+
+    #[test]
+    fn commands_mapper_goto_reads_an_unfed_interface_from_disk_on_the_xml_side() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        restarted(&host);
+        assert_eq!(
+            indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "the counterpart was read from disk and the jump landed on the method"
+        );
+        assert_eq!(
+            indexer::index_stats().java_files,
+            1,
+            "and it stays indexed, so the next click is a plain lookup"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// What a JDT outline of [`JAVA`] answers, flattened the way the host
+    /// flattens it: the interface first, then its members with `container`.
+    fn mapper_outline() -> Vec<SymbolInfo> {
+        let at = |line: u32, ch: u32, len: usize| {
+            let start = Position::new(line, ch);
+            Location {
+                path: MODULE_JAVA.to_string(),
+                range: Range::new(start, Position::new(line, ch + len as u32)),
+            }
+        };
+        vec![
+            SymbolInfo {
+                name: "UserMapper".into(),
+                kind: "interface".into(),
+                container: None,
+                location: at(2, 17, "UserMapper".len()),
+            },
+            SymbolInfo {
+                name: "findById".into(),
+                kind: "method".into(),
+                container: Some("UserMapper".into()),
+                location: at(3, 7, "findById".len()),
+            },
+            SymbolInfo {
+                name: "ping".into(),
+                kind: "method".into(),
+                container: Some("UserMapper".into()),
+                location: at(4, 6, "ping".len()),
+            },
+        ]
+    }
+
+    /// Lane L2 (`code.semantics`, plugin API 1.21): the interface's own symbols
+    /// answer the XML→Java jump, so the file is never read from disk.
+    ///
+    /// The interface is deliberately **not** on the mock's disk: the disk pass
+    /// has nothing to read here, so a green jump can only have come from
+    /// `lsp_document_symbols`. `documents` is the same counter `sqlv_index_stats`
+    /// reports — it stays at 0 because no document was fed into the index from
+    /// disk.
+    #[test]
+    fn commands_mapper_goto_asks_the_language_server_before_reading_disk() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        indexer::clear_indexes();
+        host.add_file(MODULE_XML, XML);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+        assert_eq!(
+            indexer::index_stats().java_files,
+            0,
+            "the premise: the host never fed the interface, so the index is empty"
+        );
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "the language server's outline answered, and the caret is on the name"
+        );
+        assert_eq!(
+            indexer::index_stats().documents,
+            0,
+            "no document was read from disk into the index (sqlv_index_stats documents)"
+        );
+        assert_eq!(
+            indexer::index_stats().java_files,
+            1,
+            "the answer is entered in the index, so the next click is a plain lookup"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// The same jump with `code.semantics` refused: the tier is unavailable and
+    /// the disk pass answers exactly as it did before API 1.21.
+    #[test]
+    fn commands_mapper_goto_still_reads_disk_when_code_semantics_is_refused() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "storage"]);
+        restarted(&host);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "a refused grant must not change where the jump lands"
+        );
+        assert_eq!(
+            indexer::index_stats().documents,
+            1,
+            "the disk pass read the interface, as before"
+        );
+        indexer::clear_indexes();
+    }
+
+    /// The same jump on an untrusted project: `code.semantics` only answers a
+    /// trusted one, so the disk pass takes over — unchanged.
+    #[test]
+    fn commands_mapper_goto_still_reads_disk_when_the_project_is_not_trusted() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        restarted(&host);
+        host.set_lsp_document_symbols("/project", MODULE_JAVA, mapper_outline());
+        host.set_restricted(true);
+
+        run(
+            &host.invocation(),
+            Some(&format!("{MODULE_XML}#com.acme.UserMapper.findById")),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_JAVA.to_string(), 3, 7)],
+            "an untrusted project still navigates, through the disk pass"
+        );
+        assert_eq!(indexer::index_stats().documents, 1);
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_reads_an_unfed_mapper_xml_from_disk_on_the_java_side() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        restarted(&host);
+        assert_eq!(indexer::index_stats().xml_files, 0, "the premise");
+
+        let offset = JAVA.find("findById").unwrap();
+        run(&host.invocation(), Some(&format!("{MODULE_JAVA}@{offset}"))).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            [(MODULE_XML.to_string(), 1, 14)],
+            "the mapper XML was read from disk and the jump landed on the statement"
+        );
+        indexer::clear_indexes();
+    }
+
+    #[test]
+    fn commands_mapper_goto_still_reports_a_counterpart_the_project_does_not_hold() {
+        let _guard = crate::views::test_state_lock();
+        let host = MockHost::install();
+        common::reset_notices();
+        // The XML is on disk, the interface is not: reading from disk cannot
+        // invent it, so the honest answer is still "not indexed".
+        indexer::clear_indexes();
+        host.add_file(MODULE_XML, XML);
+        let arg = format!("{MODULE_XML}#com.acme.UserMapper.findById");
+        let err = run(&host.invocation(), Some(&arg)).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_NOT_INDEXED)),
+            "{err:?}"
+        );
+        assert_eq!(
+            host.opened_locations(),
+            Vec::<(String, u32, u32)>::new(),
+            "a miss opens nothing"
         );
         indexer::clear_indexes();
     }

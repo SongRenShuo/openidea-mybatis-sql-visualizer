@@ -14,12 +14,12 @@ use serde_json::Value;
 use crate::commands::common;
 use crate::core::log::{LogEntry, SourceRef};
 use crate::i18n::t;
-use crate::indexer;
 use crate::settings;
 
+use super::history::{JumpMiss, report_miss};
 use super::rows::{
     PanelRow, SqlType, apply_sort, build_rows_with, dedupe_key_token, display_rows, filter_rows,
-    n_plus_one_key_token,
+    locate_java_source, locate_xml_source, n_plus_one_key_token,
 };
 use super::state::{
     ExportFile, Filter, Focus, FocusKind, SortMode, TypeFilter, buffer_cap, clear, dedupe_active,
@@ -78,49 +78,40 @@ pub(super) fn reveal(file: &str, line: u32) -> Result<(), Error> {
     }
 }
 
+/// The row's `class#method`, parsed on demand (the buffer is parsed lazily).
+fn row_source(line_no: usize) -> Option<SourceRef> {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let source = state.sources.source(line_no).cloned();
+    drop(state);
+    source
+}
+
 /// Jumps to the row's Java method.
-fn jump_java(line_no: usize) -> Result<(), Error> {
-    let target = {
-        let mut state = store();
-        ensure_parsed(&mut state);
-        let source = state.sources.source(line_no).cloned();
-        drop(state);
-        source
+///
+/// The index miss is retried from disk ([`locate_java_source`]): a session whose
+/// index is still empty — the state right after a restart — used to make this
+/// item do nothing at all. A miss that survives the retry is stated in the
+/// Output channel rather than swallowed, which is the same surface the history
+/// tab's jump uses.
+fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
+    let Some(source) = row_source(line_no) else {
+        return report_miss(JumpMiss::NoSource);
     };
-    let Some(source) = target else {
-        return Ok(());
-    };
-    let location = {
-        let java = indexer::java_methods();
-        java.lookup_source_unique(&source)
-            .map(|location| (location.file.clone(), location.line))
-    };
-    match location {
+    match locate_java_source(ctx, &source) {
         Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
+        None => report_miss(JumpMiss::NotIndexed(source.key())),
     }
 }
 
-/// Jumps to the row's mapper XML statement.
-fn jump_xml(line_no: usize) -> Result<(), Error> {
-    let target = {
-        let mut state = store();
-        ensure_parsed(&mut state);
-        let source = state.sources.source(line_no).cloned();
-        drop(state);
-        source
+/// Jumps to the row's mapper XML statement (see [`jump_java`]).
+fn jump_xml(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
+    let Some(source) = row_source(line_no) else {
+        return report_miss(JumpMiss::NoSource);
     };
-    let Some(source) = target else {
-        return Ok(());
-    };
-    let location = {
-        let xml = indexer::xml_statements();
-        xml.lookup_unique(&source.class_name, &source.method)
-            .map(|location| (location.file.clone(), location.line))
-    };
-    match location {
+    match locate_xml_source(ctx, &source) {
         Some((file, line)) => reveal(&file, line),
-        None => Ok(()),
+        None => report_miss(JumpMiss::NotIndexed(source.key())),
     }
 }
 
@@ -644,17 +635,17 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
 }
 
 /// `jump-java`: the row's Java method.
-pub(super) fn jump_java_op(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_java_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
-        jump_java(line)?;
+        jump_java(ctx, line)?;
     }
     Ok(())
 }
 
 /// `jump-xml`: the row's mapper XML statement.
-pub(super) fn jump_xml_op(message: &Value) -> Result<(), Error> {
+pub(super) fn jump_xml_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
-        jump_xml(line)?;
+        jump_xml(ctx, line)?;
     }
     Ok(())
 }
@@ -762,25 +753,20 @@ pub(super) fn capture_stop(ctx: &Invocation) -> Result<(), Error> {
     Ok(())
 }
 
-/// `capture-retry`: the page ticks this every 2 s while a refused capture start
-/// waits for the target application. A tick with nothing pending is a no-op,
-/// and a tick after `capture-stop` finds no waiting state at all.
-pub(super) fn capture_retry(ctx: &Invocation) -> Result<(), Error> {
-    if crate::capture::bridge::waiting().is_some() {
-        crate::commands::capture_start::retry(ctx)?;
-        let _ = push_state();
-    }
-    Ok(())
-}
-
 /// `capture-poll`: drain what the agent has already sent.
 ///
 /// The host emits `websocket-ready` per arriving frame, but that wake only fires
 /// on the transition into a non-empty queue; a wake lost while the plugin was
 /// idle leaves frames staged with nothing to wake us again. The page ticks this
 /// while capture is on, so the queue always drains.
+///
+/// Lane disconnect-rewait: this is the tick that usually **notices** the agent
+/// went away (the drain answers `closed` or fails), so it is also the one that
+/// puts the panel back on the waiting ladder — `poll_and_rewait` records the
+/// wait, and the `push_state` below is what makes the bar say
+/// 「等待目标应用启动」 instead of 「增强：未开启」.
 pub(super) fn capture_poll() -> Result<(), Error> {
-    match crate::capture::bridge::poll(super::now_ms()) {
+    match crate::capture::bridge::poll_and_rewait(super::now_ms()) {
         Ok(report) => {
             // Read the session's stored health, not this batch's: the heartbeat
             // may have been drained by `capture-start`'s own poll, and the tick
@@ -814,7 +800,13 @@ pub(super) fn capture_poll() -> Result<(), Error> {
                     }
                 }
             }
-            if report.fetched > 0 {
+            // A closed report is a state change on its own — `agent_connected`
+            // turned false and the wait came back — so it has to repaint even
+            // when the last drain of that socket carried no frame. Without this
+            // the bar kept claiming 「已收事件 N」 until the *next* tick's failed
+            // drain pushed, i.e. up to 500 ms of the panel saying something
+            // untrue.
+            if report.fetched > 0 || report.closed {
                 let _ = push_state();
             }
         }
@@ -971,8 +963,8 @@ mod tests {
     use crate::views::log_panel::buffered_len;
     use crate::views::log_panel::set_log_text;
     use crate::views::log_panel::test_support::{
-        MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML, first_line_with,
-        handle_panel_message, row_of_line, row_tables, state_of, test_host,
+        FULL_SOURCED_LOG, MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML,
+        first_line_with, handle_panel_message, row_of_line, row_tables, state_of, test_host,
     };
 
     #[test]
@@ -1365,9 +1357,10 @@ mod tests {
     }
 
     #[test]
-    fn jump_xml_does_nothing_for_a_statement_the_index_does_not_hold() {
+    fn jump_xml_reports_a_statement_the_index_does_not_hold() {
         let (host, _guard) = test_host();
-        // Only the Java side is indexed: the XML item has nothing to open.
+        // Only the Java side is indexed: the XML item has nothing to open, and
+        // since lane P28 it says so instead of returning `Ok(())` in silence.
         crate::indexer::index_source(
             "/project/src/main/java/com/example/mapper/UserMapper.java",
             USER_MAPPER_JAVA,
@@ -1376,11 +1369,117 @@ mod tests {
         let users = first_line_with(&snapshot().entries, "FROM users");
         handle_panel_message(&host, &format!("{{\"op\":\"jump-xml\",\"line\":{users}}}")).unwrap();
         assert!(host.opened_locations().is_empty());
+        let out = output_of(&host);
+        assert!(
+            out.contains("view.logs.history.jump.not_indexed"),
+            "the miss is stated: {out:?}"
+        );
+        assert!(out.contains("UserMapper#selectById"), "{out}");
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         assert_eq!(
             row_of_line(&state_of(&host), users)["xml_file"],
             Value::Null
         );
+    }
+
+    /// The Output channel text — the only surface a failed jump has.
+    fn output_of(host: &openidea_plugin::mock::MockHost) -> String {
+        host.output()
+            .get(common::CHANNEL)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// A restarted IDE: the host fed nothing to the indexer while both mapper
+    /// files are on disk.
+    fn unfed_mapper(host: &openidea_plugin::mock::MockHost) {
+        host.add_file(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        host.add_file(
+            "/project/src/main/resources/mapper/UserMapper.xml",
+            USER_MAPPER_XML,
+        );
+    }
+
+    #[test]
+    fn jump_java_reads_an_unfed_method_from_disk() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{users}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                3,
+                0
+            )],
+            "the interface was read from disk and the jump landed on the method"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            1,
+            "and it stays indexed, so the next click is a plain lookup"
+        );
+    }
+
+    #[test]
+    fn jump_xml_reads_an_unfed_mapper_from_disk() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        set_log_text(FULL_SOURCED_LOG);
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-xml\",\"line\":{users}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/resources/mapper/UserMapper.xml".to_string(),
+                1,
+                0
+            )],
+            "the mapper XML was read from disk and the jump landed on the statement"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+        assert_eq!(
+            crate::indexer::index_stats().xml_files,
+            1,
+            "and it stays indexed"
+        );
+    }
+
+    #[test]
+    fn jump_java_reports_a_source_neither_the_index_nor_the_disk_holds() {
+        // Nothing indexed and nothing on disk: the retry cannot invent the file,
+        // so the click states the miss. Returning `Ok(())` here is what made the
+        // item look dead (lane P28).
+        let (host, _guard) = test_host();
+        set_log_text(FULL_SOURCED_LOG);
+        let users = first_line_with(&snapshot().entries, "FROM users");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{users}}}")).unwrap();
+        let out = output_of(&host);
+        assert!(
+            out.contains("view.logs.history.jump.not_indexed"),
+            "the miss is stated, not swallowed: {out:?}"
+        );
+        assert!(
+            out.contains("com.example.myapp.mapper.UserMapper#selectById"),
+            "and it names what was looked for: {out}"
+        );
+        assert!(host.opened_locations().is_empty(), "a miss opens nothing");
     }
 
     #[test]
@@ -1403,29 +1502,59 @@ mod tests {
         assert!(host.view_messages().iter().any(|(view, _)| view == VIEW_ID));
     }
 
+    /// One beat of the retry ladder — the `timer` event the host delivers for
+    /// `capture::retry::TIMER_ID` (lane L1). Drives the same entry the plugin's
+    /// event handler uses, so the test covers the wiring, not a private copy.
+    fn fire_retry_beat(host: &openidea_plugin::mock::MockHost) {
+        let event = host
+            .fire_timer(crate::capture::retry::TIMER_ID)
+            .expect("a beat is armed while a start waits");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        crate::capture::retry::on_timer(&host.invocation(), &id).expect("the beat dials");
+    }
+
     #[test]
     fn capture_retry_ticks_only_while_a_start_is_waiting() {
-        // Lane A: the page ticks `capture-retry` every 2 s while a refused start
-        // waits for the target application. The host must dial only while the
-        // wait exists, and `capture-stop` must end it.
+        // Lane A → lane L1: a refused start waits for the target application and
+        // the host retries it on a backoff ladder. The beat must dial only while
+        // the wait exists, and `capture-stop` must end both.
         let (host, _guard) = test_host();
+        // The tick walks the port window (lane capture-port-range), so it needs
+        // the loopback grant: without it the first probe is a *denial*, which
+        // ends the wait instead of bumping its attempt count.
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
         host.set_project_root(Some("/project"));
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         let pushed = host.view_messages().len();
-        handle_panel_message(&host, "{\"op\":\"capture-retry\"}").unwrap();
+        // No wait, so no beat is armed — and a stray beat would dial nothing and
+        // push nothing (`capture::retry::on_timer` on an empty wait).
+        assert!(
+            host.timers().is_empty(),
+            "a beat was armed with nothing waiting: {:?}",
+            host.timers()
+        );
+        crate::capture::retry::on_timer(&host.invocation(), crate::capture::retry::TIMER_ID)
+            .unwrap();
         assert_eq!(
             host.view_messages().len(),
             pushed,
-            "a tick with nothing pending is a no-op"
+            "a beat with nothing pending is a no-op"
         );
 
         // Seed the wait directly: `capture-start` now probes the loopback port
         // first, and the mock host refuses that probe without the `net:` grant,
         // which would take the denied branch instead of the waiting one. The
-        // tick under test only cares that a wait exists.
+        // tick under test only cares that a wait exists — one port, no window
+        // walked (lane capture-port-range widened the signature, not the state).
         crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
             17890,
-            "ws://127.0.0.1:17890/",
+            17890,
+            Vec::new(),
+            false,
+            false,
             &crate::capture::bridge::BridgeError::NotConnected,
         );
         crate::views::log_panel::push_state().unwrap();
@@ -1434,6 +1563,14 @@ mod tests {
         assert!(waiting.is_object(), "the refused start waits: {state}");
         assert_eq!(waiting["attempts"], 1, "{waiting}");
         assert!(waiting["port"].as_u64().is_some(), "{waiting}");
+        // Lane capture-port-range: the bar needs both ends of the window to say
+        // "ports X–Y are all taken", and `exhausted` to know it should.
+        assert_eq!(waiting["first"], 17890, "{waiting}");
+        assert_eq!(waiting["last"], 17899, "{waiting}");
+        assert_eq!(
+            waiting["exhausted"], false,
+            "no round walked the window yet"
+        );
         assert!(
             waiting["lastError"]
                 .as_str()
@@ -1441,11 +1578,40 @@ mod tests {
             "the refusal reason is kept: {waiting}"
         );
 
-        handle_panel_message(&host, "{\"op\":\"capture-retry\"}").unwrap();
+        fire_retry_beat(&host);
         let state = state_of(&host);
         assert_eq!(
             state["status"]["capture_waiting"]["attempts"], 2,
-            "the tick dialled once more"
+            "the beat dialled once more"
+        );
+        assert_eq!(
+            state["status"]["capture_waiting"]["exhausted"], true,
+            "the tick walked the whole window and nothing answered: {state}"
+        );
+        // Real machine 2026-12-05 17:5x: ten free ports (netstat: nothing on
+        // 17891–17900) were reported as "端口 17891–17900 全被占用". A window
+        // that refused every connection is "nothing listening yet", not a taken
+        // window; only `allTaken` may select the "taken" sentence.
+        assert_eq!(
+            state["status"]["capture_waiting"]["allTaken"], false,
+            "a window where nothing answered is not a taken window: {state}"
+        );
+        // The other reading, pinned: something else answering on a port of the
+        // window is the only case that may claim the range is taken.
+        let _ = crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
+            17890,
+            17890,
+            Vec::new(),
+            true,
+            true,
+            &crate::capture::bridge::BridgeError::NotConnected,
+        );
+        crate::views::log_panel::push_state().unwrap();
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["capture_waiting"]["allTaken"], true,
+            "a port answered by something else makes the window taken: {state}"
         );
 
         handle_panel_message(&host, "{\"op\":\"capture-stop\"}").unwrap();
@@ -1453,8 +1619,44 @@ mod tests {
         assert_eq!(
             state["status"]["capture_waiting"],
             Value::Null,
-            "capture-stop ends the wait so the page stops ticking"
+            "capture-stop ends the wait so the ladder stops"
         );
+        // Lane L1: and the pending beat goes with it. A stop that left the timer
+        // behind dialled once more after the click that cancelled it.
+        assert!(
+            host.timers().is_empty(),
+            "capture-stop left a retry beat armed: {:?}",
+            host.timers()
+        );
+    }
+
+    /// Lane capture-port-range: the status carries the port the session is on and
+    /// the window's first port — the pair the bar compares to say "port moved".
+    ///
+    /// A session opened directly claims no deferral (the scan's own deferred case
+    /// is pinned in `capture::bridge`); what this pins is that both numbers reach
+    /// the page at all, which is the half a cargo test can see.
+    #[test]
+    fn the_status_carries_the_session_port_and_where_the_window_started() {
+        let (host, _guard) = test_host();
+        let host = host.with_capabilities(&["project.read", "net:127.0.0.1"]);
+        host.set_project_root(Some("/project"));
+        let project = host.invocation().project().expect("the mock project");
+        crate::capture::bridge::connect(
+            &project,
+            &format!("wss://127.0.0.1:17891{}", crate::capture::bridge::WS_PATH),
+        )
+        .expect("connect");
+        crate::views::log_panel::push_state().unwrap();
+
+        let state = state_of(&host);
+        assert_eq!(state["status"]["agent_connected"], true, "{state}");
+        assert_eq!(state["status"]["capture_port"], 17891, "{state}");
+        assert_eq!(
+            state["status"]["capture_port_first"], 17891,
+            "a direct dial is its own window: {state}"
+        );
+        let _ = crate::capture::bridge::disconnect(&crate::capture::bridge::WaitKey::NONE);
     }
 
     /// The page ticks a drain every 500 ms while capture is on. With nothing
@@ -1468,6 +1670,52 @@ mod tests {
         handle_panel_message(&host, "{\"op\":\"capture-poll\"}").unwrap();
         assert_eq!(host.view_messages().len(), pushed, "nothing to push");
         assert_eq!(host.output().get(common::CHANNEL), None, "no Output noise");
+    }
+
+    /// Lane disconnect-rewait, the wiring half: the panel's own 500 ms tick is
+    /// what usually notices the agent went away, and the frame it pushes has to
+    /// carry the wait — otherwise the bar falls back to 「增强：未开启」 and the
+    /// host-side state is right while the panel says the opposite.
+    #[test]
+    fn the_drain_tick_puts_a_dead_session_back_on_the_waiting_ladder() {
+        let (host, _guard) = test_host();
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        host.set_project_root(Some("/project"));
+        crate::capture::retry::reset_for_tests();
+        crate::commands::capture_start::note_user_start();
+        let project = host.invocation().project().expect("the mock project");
+        let socket = crate::capture::bridge::connect(
+            &project,
+            &format!("wss://127.0.0.1:17890{}", crate::capture::bridge::WS_PATH),
+        )
+        .expect("connect");
+        host.close_websocket(socket).expect("the agent is killed");
+
+        handle_panel_message(&host, "{\"op\":\"capture-poll\"}").unwrap();
+
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["agent_connected"], false,
+            "the socket is gone: {state}"
+        );
+        let waiting = &state["status"]["capture_waiting"];
+        assert!(
+            waiting.is_object(),
+            "the tick did not put the panel back on the ladder: {state}"
+        );
+        assert_eq!(
+            waiting["lastKey"],
+            crate::capture::bridge::KEY_DISCONNECTED,
+            "the state has to name the death as the cause: {waiting}"
+        );
+        assert_eq!(waiting["attempts"], 1, "{waiting}");
+        assert_eq!(waiting["port"], 17890, "{waiting}");
+        // The tier the bar renders (`retryMs`) is the one the death armed.
+        assert_eq!(
+            waiting["retryMs"],
+            crate::capture::retry::next_delay_ms(),
+            "{waiting}"
+        );
     }
 
     #[test]

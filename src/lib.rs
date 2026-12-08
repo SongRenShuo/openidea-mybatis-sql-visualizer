@@ -11,8 +11,9 @@
 //! `unresolved` never produces SQL.
 
 // `serde_json::json!` expands recursively; the panels' label maps are past the
-// default 128 once a view carries ~45 strings.
-#![recursion_limit = "256"]
+// default 128 once a view carries ~45 strings, and past 256 once the capture
+// status line grew a shifted-port sentence and a retry-ladder tier.
+#![recursion_limit = "512"]
 
 mod commands;
 
@@ -22,14 +23,24 @@ mod commands;
 // `register_plugin!` by the controller once a lane's registration is merged.
 pub mod analyze;
 pub mod capture;
+pub mod console;
 pub mod core;
 pub mod execute;
 pub mod i18n;
 pub mod indexer;
 pub mod mcp;
+// The "why is the capture empty" sentences (D1 of the 2026-12-05 acceptance):
+// the log panel and both log commands show the same text, so it belongs to
+// neither layer.
+pub mod notice;
 pub mod providers;
 pub mod settings;
 pub mod sidecar;
+// The retry guard the two `host::subscribe` callers share (`run-output` and
+// `project-tree-expanded`): how long a refusal buys, and when the same refusal
+// stops being news. Reachable from `capture` and `indexer` alike, so neither
+// owns the other's pacing.
+pub mod subscription;
 pub mod views;
 
 use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
@@ -51,14 +62,50 @@ impl Plugin for Main {
     /// project is mounted. [`commands::capture_start::bootstrap`] therefore keeps
     /// re-checking (here, in [`Self::run_command`] and in
     /// [`Self::handle_events`]) and starts capture at most once per project root.
-    fn activate(&mut self, _ctx: &openidea_plugin::Context) -> Result<(), Error> {
+    ///
+    /// Also the one place `project-tree-expanded` is subscribed
+    /// ([`indexer::tree`]): the host pushes the folders the user already had
+    /// expanded at subscribe time, so subscribing at activation — rather than
+    /// waiting for the first expand — is what makes that first expand cheap.
+    /// The activation context is handed in for the same reason as
+    /// `run_output`'s below: a grant granted in Settings restarts the plugin, so
+    /// this runs again and the tree guard drops a pending retry backoff
+    /// ([`indexer::tree::ensure_subscription_at_activate`]).
+    fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
         if crate::providers::debug::enabled() {
             crate::providers::debug::log(&format!(
                 "boot epoch_ms={}",
                 crate::providers::debug::epoch_ms()
             ));
         }
+        crate::indexer::tree::ensure_subscription_at_activate(ctx);
+        // The waiting table is keyed by project root (lane waiting-per-project),
+        // so it has to learn when a project goes away. The host reports exactly
+        // that (`project-closed`, carrying the root), which is cheaper and more
+        // honest than guessing from read patterns; a refusal is one WARN and the
+        // table's own bound keeps it finite either way.
+        crate::capture::bridge::ensure_project_closed_subscription();
         crate::commands::capture_start::bootstrap();
+        // `run.output` (API 1.21): the Run console is the one capture source the
+        // user does not have to set up, so it is subscribed as early as the
+        // plugin exists. A refused grant or an older host is recorded for the
+        // panel, never returned as an error — the other paths still work.
+        //
+        // The activation context is handed in because it is the only signal a
+        // grant change produces: the host restarts the plugin when the user
+        // ticks `run.output` in Settings, so this runs again with the new
+        // grants and a pending retry backoff is dropped (see
+        // [`run_output::ensure_subscription_at_activate`]).
+        crate::capture::run_output::ensure_subscription_at_activate(ctx);
+        // Console link rules (API 1.21): the host keeps them per plugin until it
+        // stops, so one push here is enough. A refusal (an older host, or a rule
+        // the host rejects) must not break activation — the console simply keeps
+        // its plain text.
+        if let Err(error) = crate::console::publish()
+            && crate::providers::debug::enabled()
+        {
+            crate::providers::debug::log(&format!("console links refused: {error}"));
+        }
         Ok(())
     }
 
@@ -85,6 +132,8 @@ impl Plugin for Main {
             commands::generate_crud::ID => commands::generate_crud::run(ctx, arg),
             commands::generate_crud_files::ID => commands::generate_crud_files::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
+            commands::open_query_console::ID => commands::open_query_console::run(ctx, arg),
+            commands::view_table_data::ID => commands::view_table_data::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
             commands::render_log::ID => commands::render_log::run(ctx, arg),
             commands::capture_start::ID => commands::capture_start::run(ctx, arg),
@@ -103,6 +152,7 @@ impl Plugin for Main {
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
+            commands::console_sql::ID => commands::console_sql::run(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
@@ -111,14 +161,50 @@ impl Plugin for Main {
     /// bridge drains at most 256 frames, reports host failures as a log line
     /// and never panics, so an event batch cannot fail activation.
     ///
+    /// `run-output` (API 1.21) is the zero-configuration source: the host hands
+    /// each console chunk over as `Event::Other` with the kind `run-output`, and
+    /// [`crate::capture::run_output`] puts the lines back together and appends
+    /// them to the same panel buffer the agent path writes, so the panel's
+    /// existing parser turns them into rows. Every other kind is left alone.
+    ///
     /// Every batch is also a chance to notice a project that was not there at
     /// activation (the bootstrap subscribes to `file-opened` for exactly that):
     /// it is idempotent per project, so `websocket-ready` traffic costs a lookup.
+    /// `project-tree-expanded` warms the indexes for the folders the user just
+    /// opened ([`indexer::tree`]): the host's own document feed covers a
+    /// fraction of a large project, so this is what makes the *next* jump a hit
+    /// instead of a disk read. The folders of a whole batch are collected
+    /// before any of them is warmed, so one batch is one pass.
     fn handle_events(&mut self, events: &[openidea_plugin::Event], ctx: &Invocation) {
+        // Idempotent, and paced: a subscription that could not land at
+        // activation gets another try here only once its backoff elapsed
+        // (5 s → 30 s → 2 min), not once per batch — the grant arriving is
+        // reported by a fresh activation instead, which drops the backoff.
+        crate::capture::run_output::ensure_subscription();
         for event in events {
-            if matches!(event, openidea_plugin::Event::WebSocketReady(_)) {
-                let _ = crate::capture::bridge::on_websocket_ready(ctx);
+            match event {
+                openidea_plugin::Event::WebSocketReady(_) => {
+                    let _ = crate::capture::bridge::on_websocket_ready(ctx);
+                }
+                // API 1.21: our own `host::schedule` beat. The ladder owns the
+                // dial and the re-arm (lane L1), so this only routes the event;
+                // a `Timer` id we did not set is left alone.
+                openidea_plugin::Event::Timer(id) => {
+                    let _ = crate::capture::retry::on_timer(ctx, id);
+                }
+                // Lane waiting-per-project: a closed project's wait entry goes
+                // with it. The event carries the root, so the table does not have
+                // to keep an entry for a project the host has forgotten.
+                openidea_plugin::Event::ProjectClosed(root) => {
+                    crate::capture::bridge::on_project_closed(root);
+                }
+                _ => {}
             }
+            crate::capture::run_output::on_event(event);
+        }
+        let folders = crate::indexer::tree::collect(events);
+        if !folders.is_empty() {
+            crate::indexer::tree::warm(ctx, &folders);
         }
         crate::commands::capture_start::bootstrap();
     }
@@ -134,6 +220,8 @@ register_plugin!(
     diagnostics,
     language_features,
     hover,
+    project_view,
+    rename,
     mcp
 );
 
@@ -141,6 +229,47 @@ register_plugin!(
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+
+    /// The wiring, not the module: `handle_events` is what the host calls, and
+    /// `project-tree-expanded` must reach the index warm-up through it.
+    ///
+    /// Two indexes and two store sets are process-wide, so this test takes the
+    /// same lock every command-level index test takes.
+    #[test]
+    fn a_project_tree_expanded_event_warms_the_index() {
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        let host = MockHost::install().with_capabilities(&["project.read", "events"]);
+        host.set_project_root(Some("/project"));
+        host.add_file(
+            "/project/src/main/java/com/acme/UserMapper.java",
+            "package com.acme; public interface UserMapper { int findById(int id); }",
+        );
+        assert_eq!(crate::indexer::index_stats().java_files, 0);
+
+        let mut plugin = Main;
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[openidea_plugin::Event::Other {
+                kind: crate::indexer::tree::EVENT_KIND.into(),
+                data: r#"["/project/src/main/java/com/acme"]"#.into(),
+            }],
+            &host.invocation(),
+        );
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            1,
+            "the mapper interface the host's feed never sent is in the index now"
+        );
+        assert!(
+            host.logs()
+                .iter()
+                .any(|(level, line)| *level == openidea_plugin::LogLevel::Warn
+                    && line.starts_with("indexwarm:")),
+            "{:?}",
+            host.logs()
+        );
+    }
 
     #[test]
     fn routes_render_xml_to_its_command() {
@@ -492,6 +621,53 @@ mod tests {
             .get(commands::CHANNEL)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// API 1.21: a `run-output` event reaching `handle_events` lands in the
+    /// panel buffer, so the panel's own parser (not a second one) turns it into
+    /// a row that the panel shows. This is the wiring guard: take the
+    /// `run_output::on_event` call out of `handle_events` and this goes red
+    /// while the module's own tests stay green.
+    #[test]
+    fn a_run_output_event_reaches_the_panel_through_handle_events() {
+        // The lock first, then the host, then the bridge reset. `test_guard()`
+        // bundles the lock with a bridge reset, and that reset cancels a pending
+        // retry beat — a host call. With no host installed yet it panicked
+        // whenever an earlier test left a beat armed, which made the full
+        // suite flake.
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["project.read", "events", "run.output"]);
+        crate::capture::bridge::reset_capture_for_tests();
+        crate::capture::run_output::reset_for_tests();
+        crate::views::log_panel::clear();
+        let mut plugin = Main;
+        let event = openidea_plugin::Event::Other {
+            kind: "run-output".to_owned(),
+            data: serde_json::json!({
+                "runId": "run-1",
+                "configId": "spring-boot",
+                "stream": "stdout",
+                "text": "2026-12-06 10:00:01.001 DEBUG 1 --- [main] c.e.Mapper.findById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n2026-12-06 10:00:01.002 DEBUG 1 --- [main] c.e.Mapper.findById : ==> Parameters: 42(Long)\n",
+            })
+            .to_string(),
+        };
+        Plugin::handle_events(&mut plugin, &[event], &host.invocation());
+        let analysis = crate::views::log_panel::snapshot();
+        assert_eq!(
+            analysis.entries.len(),
+            1,
+            "one statement, produced by the shared parser"
+        );
+        assert_eq!(
+            analysis.entries[0].sql,
+            "SELECT id FROM users WHERE id = 42"
+        );
+        assert!(
+            crate::capture::run_output::subscribed(),
+            "the batch subscribed to run-output"
+        );
+        crate::views::log_panel::clear();
+        crate::capture::run_output::reset_for_tests();
     }
 
     #[test]

@@ -64,22 +64,29 @@ pub const KEY_WRAPPER_NOTE: &str = "wrapper.render.note";
 pub const KEY_WRAPPER_CONDITION_RUNTIME: &str = "wrapper.condition_runtime";
 /// An update wrapper with no condition has nothing to render.
 pub const KEY_EMPTY_FRAGMENT: &str = "wrapper.empty_fragment";
+/// The text is a Java wrapper fragment, not a statement, and the render had no
+/// project index to resolve the entity with — so no SQL, and the reader is told
+/// where the chain *can* be rendered.
+pub const KEY_FRAGMENT_INPUT: &str = "wrapper.fragment_input";
 
 /// True when `key` explains a render that *did* happen instead of naming a
 /// reason it could not.
 ///
 /// The two are different claims and the preview shows them apart. A note says
 /// "this is as final as the text allows" (a runtime condition rendered as if it
-/// held, a free-text sentence from the wrapper renderer); a reason says a piece
-/// was not rendered at all. The preview filed both under its "why it could not
-/// be rendered" heading, so a successful wrapper render — correct SQL, a
-/// runtime condition honestly flagged — looked like a failure.
+/// held, a free-text sentence from the wrapper renderer, a column name derived
+/// from the field name); a reason says a piece was not rendered at all. The
+/// preview filed both under its "why it could not be rendered" heading, so a
+/// successful wrapper render — correct SQL, a runtime condition honestly
+/// flagged, a projected column — looked like a failure.
 ///
-/// Only these two keys are notes: everything else a render reports
-/// (`wrapper.table_unknown`, `wrapper.unknown_field`, `wrapper.column.derived`,
-/// the intercept keys, …) is a real reason the SQL is not what the source says.
+/// [`KEY_COLUMN_DERIVED`] is a note: the SQL *is* fully rendered, only the
+/// field→column projection leaned on MyBatis-Plus defaults (the render is
+/// `partial`, not unresolved). A key that names a piece the renderer truly
+/// could not produce — `wrapper.table_unknown`, `wrapper.unknown_field`, the
+/// intercept keys, … — stays a reason.
 pub fn is_explanation(key: &str) -> bool {
-    key == KEY_WRAPPER_NOTE || key == KEY_WRAPPER_CONDITION_RUNTIME
+    key == KEY_WRAPPER_NOTE || key == KEY_WRAPPER_CONDITION_RUNTIME || key == KEY_COLUMN_DERIVED
 }
 
 /// A statement annotation is there, but its value is not a string literal
@@ -128,6 +135,52 @@ pub fn looks_like_wrapper(text: &str) -> bool {
     text.contains(WRAPPERS_FACTORY_DOT)
         || WRAPPER_NEW_TOKENS.iter().any(|token| text.contains(token))
         || has_call(text)
+}
+
+/// True when `text` is a Java wrapper fragment rather than a statement.
+///
+/// Two independent Java-only facts, either one sufficient:
+///
+/// 1. [`looks_like_wrapper`]: a MyBatis-Plus wrapper class *together with* a
+///    construction (`new …Wrapper`, `Wrappers.`) or at least one `.method(…)`
+///    call. The class name on its own is not enough, and that is what keeps a
+///    statement out: `select QueryWrapper from t` names a column, and
+///    `import …QueryWrapper;` is an import, so neither is a fragment.
+/// 2. A bean accessor method reference (`User::getAge`, `user::isActive`). Java
+///    has no other use for `::`; SQL's `::` is a cast whose right side is a
+///    *type* name (`'1'::int`, `x::text`), never `get…` / `is…` + a capital.
+///
+/// Neither signal is a shape heuristic — "contains `(`" would swallow
+/// `WHERE id IN (1, 2)`, "contains `::`" would swallow `SELECT '1'::int`; both
+/// of those are statements and stay statements here.
+///
+/// Deliberately *not* caught: a chain written on a bare variable with no class
+/// token and no accessor reference (`wrapper.eq("age", 30)`). Such a text names
+/// no entity class either, so the wrapper analyser could only report that it
+/// found nothing; it is recorded as a residual in the plan doc instead of being
+/// guessed at here.
+pub fn looks_like_java_fragment(text: &str) -> bool {
+    looks_like_wrapper(text) || has_bean_accessor_reference(text)
+}
+
+/// True when `text` carries a Java bean accessor method reference.
+fn has_bean_accessor_reference(text: &str) -> bool {
+    let mut from = 0usize;
+    while let Some(found) = text[from..].find("::") {
+        let after = from + found + 2;
+        from = after;
+        // `User :: getAge` is legal Java, so the whitespace is not part of the
+        // signal.
+        let rest = text[after..].trim_start();
+        for prefix in ["get", "is"] {
+            if let Some(name) = rest.strip_prefix(prefix)
+                && name.chars().next().is_some_and(|ch| ch.is_uppercase())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// True when the document's root element is `<sqlMap>` (iBatis 2.x).
@@ -794,7 +847,7 @@ pub fn wrapper_render_detailed_with(
     let param_hints = out.param_hints.clone();
     let chain = out.chain.clone();
     WrapperRender {
-        output: from_wrapper(out, derived),
+        output: from_wrapper(out, derived, &columns.derived_fields),
         chain,
         params,
         param_hints,
@@ -816,7 +869,34 @@ pub fn wrapper_render(
     wrapper_render_detailed(text, columns, derived, dialect).output
 }
 
-fn from_wrapper(out: WrapperOutput, derived: bool) -> RenderOutput {
+/// The `detail` of the [`KEY_COLUMN_DERIVED`] note.
+///
+/// Lists *which* fields fell back to MyBatis-Plus default naming, because "some
+/// columns were derived" is not actionable without them. The first six names
+/// show, then `and N more`; a whole list longer than six would wrap the banner.
+///
+/// Empty `fields` means only the table name was derived (every column had a
+/// `@TableField`, but the class had no `@TableName`), so there is no field to
+/// name. The sentence stays English on purpose: `Note.detail` is the stable
+/// machine-readable context across every render, and `i18n::reason_body` puts
+/// the localized `message_key` sentence in front of it (the repo's existing
+/// convention for render details).
+fn derived_detail(fields: &[String]) -> String {
+    const SHOWN: usize = 6;
+    if fields.is_empty() {
+        return "the table name comes from MyBatis-Plus defaults (no @TableName)".to_string();
+    }
+    let shown: Vec<&str> = fields.iter().take(SHOWN).map(String::as_str).collect();
+    let mut list = shown.join(", ");
+    if fields.len() > SHOWN {
+        list.push_str(&format!(" and {} more", fields.len() - SHOWN));
+    }
+    format!(
+        "some fields have no @TableField; their column names follow MyBatis-Plus default naming: {list}"
+    )
+}
+
+fn from_wrapper(out: WrapperOutput, derived: bool, derived_fields: &[String]) -> RenderOutput {
     let mut message_keys = out.message_keys.clone();
     let mut notes: Vec<Note> = out
         .notes
@@ -826,10 +906,7 @@ fn from_wrapper(out: WrapperOutput, derived: bool) -> RenderOutput {
     let downgrade = derived && out.confidence == wrapper::Confidence::Exact;
     if downgrade {
         push_key(&mut message_keys, KEY_COLUMN_DERIVED);
-        notes.push(note(
-            KEY_COLUMN_DERIVED,
-            "the table or some columns come from MyBatis-Plus defaults (no @TableName / @TableField)",
-        ));
+        notes.push(note(KEY_COLUMN_DERIVED, derived_detail(derived_fields)));
     }
     let confidence = match out.confidence {
         wrapper::Confidence::Unresolved => Confidence::Unresolved,
@@ -1251,6 +1328,41 @@ public interface UserMapper {
     }
 
     #[test]
+    fn java_fragment_detection_is_built_on_java_only_signals() {
+        // Positive: a class token *with* a construction or call.
+        assert!(looks_like_java_fragment(
+            r#"new LambdaQueryWrapper<User>().eq(User::getAge, 30)"#
+        ));
+        assert!(looks_like_java_fragment(
+            r#"Wrappers.<User>lambdaQuery().eq(User::getId, 1)"#
+        ));
+        // Positive: an accessor reference alone (a chain on a bare variable).
+        assert!(looks_like_java_fragment("wrapper.eq(User::getAge, 30)"));
+        assert!(looks_like_java_fragment("list.forEach(user::isActive)"));
+    }
+
+    #[test]
+    fn java_fragment_detection_does_not_fire_on_a_statement() {
+        // The weak features a shape rule would trip on: parentheses and `::`.
+        assert!(
+            !looks_like_java_fragment("SELECT * FROM t WHERE id IN (1, 2)"),
+            "a parenthesised IN list is not Java"
+        );
+        assert!(
+            !looks_like_java_fragment("SELECT '1'::int"),
+            "a PostgreSQL cast target is a type name, not a bean accessor"
+        );
+        assert!(!looks_like_java_fragment("select x::text from t"));
+        // The class name on its own is a column / an import, never a chain.
+        assert!(!looks_like_java_fragment("select QueryWrapper from t"));
+        assert!(!looks_like_java_fragment(
+            "import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;"
+        ));
+        assert!(!looks_like_java_fragment("SELECT * FROM users"));
+        assert!(!looks_like_java_fragment("select count(*) from t"));
+    }
+
+    #[test]
     fn wrapper_entity_comes_from_the_generic_argument_or_the_class_literal() {
         assert_eq!(
             wrapper_entity_class("new LambdaQueryWrapper<User>()").as_deref(),
@@ -1500,15 +1612,68 @@ public interface UserMapper {
 
     #[test]
     fn a_derived_projection_is_partial_with_the_reason() {
+        // The projection carries the derived field names (from `EntityModel`),
+        // so the note can name them instead of saying "some columns".
+        let mut columns = user_columns();
+        columns.derived_fields = vec!["name".to_string()];
         let out = wrapper_render(
             r#"new LambdaQueryWrapper<User>().eq(User::getName, "Ada")"#,
-            &user_columns(),
+            &columns,
             true,
             mysql(),
         );
         assert_eq!(out.confidence, Confidence::Partial);
         assert!(out.message_keys.contains(&KEY_COLUMN_DERIVED.to_string()));
         assert!(out.sql.contains("FROM sys_user"));
+        let detail = &out
+            .notes
+            .iter()
+            .find(|note| note.message_key == KEY_COLUMN_DERIVED)
+            .expect("the derived note is present")
+            .detail;
+        assert!(detail.contains("name"), "detail names the field: {detail}");
+        assert!(
+            detail.contains("@TableField"),
+            "detail explains the cause: {detail}"
+        );
+    }
+
+    #[test]
+    fn a_derived_projection_is_an_explanation_not_a_reason() {
+        // A render that produced its SQL is an "explanation" even when the
+        // projection leaned on defaults; a truly unrendered piece stays a
+        // "reason". The preview splits the two headings on this predicate.
+        assert!(is_explanation(KEY_COLUMN_DERIVED));
+        assert!(is_explanation(KEY_WRAPPER_NOTE));
+        assert!(is_explanation(KEY_WRAPPER_CONDITION_RUNTIME));
+        assert!(!is_explanation(KEY_ENTITY_UNKNOWN));
+        assert!(!is_explanation("wrapper.table_unknown"));
+        assert!(!is_explanation("wrapper.unknown_field"));
+        assert!(!is_explanation(KEY_EMPTY_FRAGMENT));
+    }
+
+    #[test]
+    fn the_derived_detail_lists_fields_capped_at_six() {
+        let one = derived_detail(&["age".to_string()]);
+        assert!(one.contains("age") && one.contains("@TableField"), "{one}");
+        assert!(!one.contains("more"), "one field needs no suffix: {one}");
+
+        let six = derived_detail(&["a", "b", "c", "d", "e", "f"].map(str::to_string));
+        assert!(six.contains("a, b, c, d, e, f"), "{six}");
+        assert!(!six.contains("more"), "six fields fit exactly: {six}");
+
+        let nine =
+            derived_detail(&["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(str::to_string));
+        assert!(nine.contains("a, b, c, d, e, f"), "first six shown: {nine}");
+        assert!(!nine.contains(", g"), "the seventh field is elided: {nine}");
+        assert!(nine.contains("and 3 more"), "counts the rest: {nine}");
+
+        // Only the table name was derived (all columns declared): no field list.
+        let table_only = derived_detail(&[]);
+        assert!(
+            table_only.contains("table name") && table_only.contains("@TableName"),
+            "{table_only}"
+        );
     }
 
     #[test]

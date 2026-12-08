@@ -13,32 +13,72 @@
 //! set too, because the page asks for the state again when it finishes loading
 //! (`{op:"preview-ready"}` in the dialog, `{op:"ready"}` in the panel) — that
 //! handshake would otherwise overwrite the load with an empty model.
+//!
+//! A file that is not SQL opens the workbench **empty** and says why in Output
+//! ([`KEY_NOT_SQL`]). The alternative — filling the box and labelling the source
+//! — was rejected: the box's header presents its content as the SQL preview with
+//! `confidence: exact`, so a Java file in it reads as "this is the statement",
+//! and pressing format/render on it produces nonsense. The empty box is a state
+//! the page already has (the no-argument form), so nothing new had to be
+//! rendered.
+
+use std::fmt::Write as _;
 
 use openidea_plugin::{Error, Invocation, host};
 
 use crate::capture::bridge;
 use crate::commands::common::{self, CliError};
+use crate::core::log::source_file;
+use crate::i18n::t;
 use crate::views::{log_panel, workbench};
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "open-workbench";
+
+/// The note left in Output when the box was deliberately left empty because the
+/// file is not SQL.
+pub const KEY_NOT_SQL: &str = "open_workbench.not_sql";
 
 /// Dispatch entry. The optional argument is SQL text or `@<path>`; without it
 /// the workbench opens empty.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match open(ctx, arg) {
         // The panel is the surface; a successful hand-off must not also pop the
-        // Output tab open. Failures keep going to Output.
-        Ok(()) => Ok(None),
+        // Output tab open. The one thing that does reach Output is the note
+        // explaining an empty box, because the box itself cannot say why.
+        Ok(Some(note)) => {
+            common::emit(&note)?;
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
         Err(err) => common::fail(err),
     }
 }
 
-fn open(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
+fn open(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, CliError> {
     let (sql, source) = match arg.map(str::trim).filter(|text| !text.is_empty()) {
         Some(_) => common::sql_arg(ctx, arg)?,
         None => (String::new(), None),
     };
+    // The project-tree entry hands over whatever file was right-clicked, so a
+    // Java source file used to land in the SQL input box marked `confidence:
+    // exact` — the box then claims to show SQL that the tool understood. The
+    // box has no visual state for "this is not SQL", so the honest move is to
+    // open it empty (the state the no-argument form already uses) and say why in
+    // Output. The workbench still opens: that is what this command is for.
+    let refused = source
+        .as_deref()
+        .and_then(|path| source_file::source_tell(path, &sql));
+    let (sql, source) = match refused {
+        Some(_) => (String::new(), None),
+        None => (sql, source),
+    };
+    let note = refused.map(|reason| {
+        let mut text = String::new();
+        let _ = writeln!(text, "-- {} [{KEY_NOT_SQL}]", t(KEY_NOT_SQL));
+        let _ = writeln!(text, "-- {reason}");
+        text
+    });
     let configured = common::configured_dialect();
     let dialect = if configured.trim().is_empty() {
         "MySQL".to_string()
@@ -67,24 +107,26 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<(), CliError> {
     // view of its own, so it is revealed instead of the tool window; the
     // payload follows from `push_dialog` / the page's `preview-ready`
     // handshake, never from the panel's `state` push.
+    // Both pushes are best-effort (P22): the model is already in the store, so a
+    // refused push only means the page will take it on its next handshake
+    // (`preview-ready` / `ready`) — never that the hand-off failed. Revealing
+    // the shell stays fatal: a view that cannot open is a real failure.
     match workbench::preview_target() {
         workbench::PreviewTarget::Dialog => {
             workbench::note_page_tab();
-            workbench::push_dialog()
-                .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+            common::push_view_best_effort(workbench::DIALOG_VIEW_ID, workbench::push_dialog());
             host::reveal_view(workbench::DIALOG_VIEW_ID)
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
         }
         workbench::PreviewTarget::Tab => {
             workbench::request_tab();
-            log_panel::push_state()
-                .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+            common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
             host::reveal_view(log_panel::VIEW_ID)
                 .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
         }
     }
 
-    Ok(())
+    Ok(note)
 }
 
 /// Opens one log row in the preview dialog, with its parameters and raw form.
@@ -101,7 +143,10 @@ pub fn open_dialog_model(model: workbench::WorkbenchModel, base: &str) -> Result
     workbench::set_model_with_base(model, base);
     workbench::request_input_replace();
     workbench::format_handoff_sql();
-    workbench::push_dialog()?;
+    // Best-effort (P22), like the command's own hand-off: the model is in the
+    // store, so the dialog's `preview-ready` handshake takes it even when this
+    // push is refused. Revealing the dialog is what can still fail.
+    common::push_view_best_effort(workbench::DIALOG_VIEW_ID, workbench::push_dialog());
     host::reveal_view(workbench::DIALOG_VIEW_ID)?;
     Ok(())
 }
@@ -245,6 +290,75 @@ mod tests {
             assert!(
                 value["selectTab"].is_null(),
                 "the dialog opens without selecting the tab"
+            );
+        });
+    }
+
+    /// The project-tree entry hands over the right-clicked file. A Java source
+    /// file used to land in the SQL box marked `confidence: exact`, so the box
+    /// presented the whole class as "the statement, understood exactly".
+    ///
+    /// The box is now left empty — the state the no-argument form already uses —
+    /// and Output says why. Opening empty is the honest option: the page has no
+    /// visual state for "this is not SQL", and a prefilled dump invites pressing
+    /// format/render on Java.
+    #[test]
+    fn commands_open_workbench_leaves_the_box_empty_for_a_source_file() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_locale("zh-CN");
+            host.add_file(
+                "/project/UserServiceImpl.java",
+                crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+            );
+            run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap();
+
+            // The workbench still opens — that is this command's job.
+            let value = preview_state(&host);
+            let preview = &value["tabs"]["preview"]["model"];
+            assert_eq!(preview["sql"], "", "no source text reaches the box");
+            assert_eq!(preview["confidence"], "", "and nothing is claimed exact");
+            assert_eq!(preview["source"], "", "the source path is not attributed");
+
+            // Output carries the sentence and the tell.
+            let out = &host.output()[common::CHANNEL];
+            assert!(out.contains(KEY_NOT_SQL), "{out}");
+            assert!(
+                out.contains("UserServiceImpl.java: source file extension"),
+                "Output names the file and the tell: {out}"
+            );
+            assert!(
+                out.contains("这是一个源码文件") || out.contains("SQL 输入框留空"),
+                "{out}"
+            );
+            // Opening empty is not a failure.
+            assert!(
+                host.notifications().is_empty(),
+                "{:?}",
+                host.notifications()
+            );
+        });
+    }
+
+    /// A `.sql` file is what this command is for: it still fills the box.
+    #[test]
+    fn commands_open_workbench_still_fills_the_box_from_a_sql_file() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting("render.formatOnPreview", "false");
+            host.add_file("/project/statement.sql", "select * from user");
+            run(&host.invocation(), Some("/project/statement.sql")).unwrap();
+            let value = preview_state(&host);
+            assert_eq!(
+                value["tabs"]["preview"]["model"]["sql"],
+                "select * from user"
+            );
+            // A hand-off that needs no explanation writes nothing at all.
+            assert!(
+                host.output()
+                    .get(common::CHANNEL)
+                    .is_none_or(|out| !out.contains(KEY_NOT_SQL)),
+                "no note when the file really is SQL"
             );
         });
     }

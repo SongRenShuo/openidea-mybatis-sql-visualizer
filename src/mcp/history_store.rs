@@ -24,9 +24,14 @@
 //! string — the same hash `views::log_panel::history` computes, which is what
 //! makes one project's snapshots invisible to another.
 //!
-//! A snapshot is `{ name, saved, bytes, count, text }`; only `text` is searched
-//! and only `name`/`saved`/`count` label the hit. Unknown extra fields are
-//! tolerated (the writer may add one), a malformed value is skipped.
+//! A snapshot is `{ name, saved, bytes, count, entries }` — the statements the
+//! panel rendered (lane history-sql-source). `entries[i].sql` is what the search
+//! reads; `name`/`saved` label the hit. Only that shape is read: a value with no
+//! statements is not history, so it is not returned (and the panel does not list
+//! it either — the two surfaces give one answer about what history exists).
+//!
+//! Unknown extra fields are tolerated (the writer may add one), a malformed
+//! value is skipped.
 
 use std::hash::{Hash, Hasher};
 
@@ -36,6 +41,19 @@ use serde::Deserialize;
 /// The prefix of every history key (`views::log_panel::history::HISTORY_BASE`).
 const HISTORY_BASE: &str = "history";
 
+/// One statement inside a snapshot (the writer's `StoredEntry`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Entry {
+    /// 1-based line of the statement in the log it came from.
+    #[serde(default)]
+    pub line: usize,
+    /// The rendered statement — what the history row shows and copies.
+    pub sql: String,
+    /// `File.java:line` / `class#method` as the panel resolved it.
+    #[serde(default)]
+    pub location: String,
+}
+
 /// One stored snapshot, as the panel wrote it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Snapshot {
@@ -44,13 +62,22 @@ pub struct Snapshot {
     /// UTC `YYYYMMDD-HHMMSS`.
     #[serde(default)]
     pub saved: String,
-    /// Size of `text` when it was saved.
+    /// Size of the log the statements came from.
     #[serde(default)]
     pub bytes: usize,
     /// Statements the panel counted.
     #[serde(default)]
     pub count: usize,
-    pub text: String,
+    /// The rendered statements — the only thing there is to search.
+    #[serde(default)]
+    pub entries: Vec<Entry>,
+}
+
+impl Snapshot {
+    /// True when the snapshot holds statements.
+    pub fn has_entries(&self) -> bool {
+        !self.entries.is_empty()
+    }
 }
 
 /// The per-project scope token: `{:016x}` of the hashed project root.
@@ -65,10 +92,11 @@ pub fn prefix(scope: &str) -> String {
     format!("{HISTORY_BASE}.{scope}.file.")
 }
 
-/// Every snapshot of the project rooted at `root`, newest first.
+/// Every searchable snapshot of the project rooted at `root`, newest first.
 ///
 /// Storage errors and malformed values are dropped: a broken snapshot must not
-/// fail the search (the panel's own listing behaves the same way).
+/// fail the search (the panel's own listing behaves the same way). A value with
+/// no statements is dropped too — it is not history.
 pub fn snapshots(root: &str) -> Vec<Snapshot> {
     let prefix = prefix(&scope_key(root));
     let mut keys = host::storage::keys(&prefix).unwrap_or_default();
@@ -77,6 +105,7 @@ pub fn snapshots(root: &str) -> Vec<Snapshot> {
         .rev()
         .filter_map(|key| host::storage::get(&key).ok().flatten())
         .filter_map(|encoded| serde_json::from_str::<Snapshot>(&encoded).ok())
+        .filter(Snapshot::has_entries)
         .collect()
 }
 
@@ -111,18 +140,72 @@ mod tests {
         store_snapshot(
             root,
             "00000001",
-            r#"{"name":"a.log","saved":"20261201-101500","bytes":9,"count":1,"text":"SELECT 1"}"#,
+            r#"{"name":"a.log","saved":"20261201-101500","bytes":9,"count":1,"entries":[{"line":1,"sql":"SELECT 1"}]}"#,
         );
         // A snapshot written by a later build may carry an extra field.
         store_snapshot(
             root,
             "00000002",
-            r#"{"name":"b.log","saved":"20261201-101600","bytes":9,"count":1,"text":"SELECT 2","extra":true}"#,
+            r#"{"name":"b.log","saved":"20261201-101600","bytes":9,"count":1,"entries":[{"line":1,"sql":"SELECT 2"}],"extra":true}"#,
         );
         let found = snapshots(root);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].name, "b.log", "newest first");
-        assert_eq!(found[1].text, "SELECT 1");
+        assert_eq!(found[1].entries[0].sql, "SELECT 1");
+    }
+
+    #[test]
+    fn the_shape_carries_statements() {
+        // What this build writes: the rendered statements.
+        let _host = MockHost::install();
+        store_snapshot(
+            "/project",
+            "00000001",
+            r#"{"name":"a.log","saved":"20261201-101500","bytes":900,"count":2,"entries":[{"line":1,"time":"-","duration_ms":3.5,"source":{"class_name":"c.UserMapper","class_simple":"UserMapper","method":"selectById"},"location":"UserMapper.java:12","sql":"SELECT id FROM users WHERE id = 1"},{"line":3,"time":"-","sql":"DELETE FROM users WHERE id = 2"}]}"#,
+        );
+        let found = snapshots("/project");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].has_entries());
+        assert_eq!(found[0].entries.len(), 2);
+        assert_eq!(found[0].entries[0].line, 1);
+        assert_eq!(found[0].entries[0].sql, "SELECT id FROM users WHERE id = 1");
+        assert_eq!(found[0].entries[0].location, "UserMapper.java:12");
+        // Absent optional fields default rather than failing the whole read.
+        assert_eq!(found[0].entries[1].location, "");
+    }
+
+    #[test]
+    fn a_snapshot_without_statements_is_not_returned() {
+        // `entries` decides. A value carrying raw text instead — whatever that
+        // text is, a `.java` or a real log — is not history here, and the panel
+        // does not list it either (one answer, two surfaces).
+        let _host = MockHost::install();
+        store_snapshot(
+            "/project",
+            "00000001",
+            &serde_json::json!({
+                "name": "UserServiceImpl.java.log",
+                "saved": "20261205-093000",
+                "bytes": 10379,
+                "count": 19,
+                "text": crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+            })
+            .to_string(),
+        );
+        store_snapshot(
+            "/project",
+            "00000002",
+            r#"{"name":"panel-acceptance.log","saved":"20261205-094000","count":1,"text":"Preparing: SELECT 1 FROM dual"}"#,
+        );
+        // The one value with statements is what survives.
+        store_snapshot(
+            "/project",
+            "00000003",
+            r#"{"name":"saved.log","saved":"20261206-100000","count":1,"entries":[{"line":2,"sql":"SELECT 1 FROM dual"}]}"#,
+        );
+        let found = snapshots("/project");
+        assert_eq!(found.len(), 1, "only the snapshot with statements");
+        assert_eq!(found[0].name, "saved.log");
     }
 
     #[test]
@@ -130,7 +213,11 @@ mod tests {
         let _host = MockHost::install();
         let root = "/project";
         store_snapshot(root, "00000001", "{not json");
-        store_snapshot(root, "00000002", r#"{"name":"ok.log","text":"SELECT 1"}"#);
+        store_snapshot(
+            root,
+            "00000002",
+            r#"{"name":"ok.log","entries":[{"line":1,"sql":"SELECT 1"}]}"#,
+        );
         let found = snapshots(root);
         assert_eq!(found.len(), 1, "the broken one is dropped");
         assert_eq!(found[0].name, "ok.log");
@@ -143,12 +230,12 @@ mod tests {
         store_snapshot(
             "/project-a",
             "00000001",
-            r#"{"name":"a.log","text":"SELECT 1"}"#,
+            r#"{"name":"a.log","entries":[{"line":1,"sql":"SELECT 1"}]}"#,
         );
         store_snapshot(
             "/project-b",
             "00000001",
-            r#"{"name":"b.log","text":"SELECT 2"}"#,
+            r#"{"name":"b.log","entries":[{"line":1,"sql":"SELECT 2"}]}"#,
         );
         let found = snapshots("/project-a");
         assert_eq!(found.len(), 1);

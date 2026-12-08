@@ -22,7 +22,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CLI_TAG: v0.1.57
+  CLI_TAG: v0.1.58
 
 jobs:
   static:
@@ -44,6 +44,10 @@ jobs:
       # while the host rejects the whole package once it knows the key.
       - run: bash scripts/check-manifest-api.test.sh
       - run: bash scripts/check-manifest-api.sh
+      # Lesson ids are cited from code comments and experience notes; a
+      # duplicate or a gap makes those citations lie. Cheap to run, so it sits
+      # with the other guards.
+      - run: python3 scripts/check-lessons-ids.py
       # The two version numbers (plugin.toml, Cargo.toml) must agree and stay on
       # the YYYY.M.D date scheme. Nothing else checks this: the host only reads
       # plugin.toml, so `openidea-plugin check` stays green with a stale version
@@ -104,31 +108,96 @@ jobs:
           targets: wasm32-wasip2
       - uses: Swatinem/rust-cache@v2
 
-      # Exactly 0.1.57: the CLI pins the SDK tag (v0.1.57 → plugin API 1.20)
-      # that `new` and `build` write into Cargo.toml, and that is the floor
-      # `plugin.toml` declares as `engines.openidea = "^1.20"`. A CLI built from
-      # `main` targets a newer API line, and no released IDE loads such a
-      # component.
+      # Exactly this release: the CLI pins the SDK tag (v0.1.58 → plugin API
+      # 1.21) that `new` and `build` write into Cargo.toml, and that is the
+      # floor `plugin.toml` declares as `engines.openidea = "^1.21"`. A CLI
+      # built from `main` targets a newer API line, and no released IDE loads
+      # such a component.
+      #
+      # 2026-12-07: `v0.1.58` formal release is out and attaches
+      # `openidea-plugin-linux-x86_64.gz`, so the download below now succeeds
+      # (the P29 L0 blocker — nightly tags attach no CLI asset — is gone).
+      # The pin stays release-exact — a 0.1.57 CLI refuses a ^1.21 manifest
+      # with "engines.openidea ... does not match this IDE's plugin API 1.20.0".
+      # Nightly tags attach no `openidea-plugin-*` CLI asset (only formal
+      # releases do; P29, 2026-12-06). Try the release download, then build the
+      # CLI from the same tag and cache the binary by tag so only the first run
+      # pays for it. `continue-on-error` keeps a build failure on an exotic
+      # runner from turning the package gate red — the fallback below still
+      # produces dist/plugin.wasm, and the manifest is separately validated by
+      # tests/l21_baseline.rs through the real SDK `Manifest::load()`.
+      - name: Restore cached openidea-plugin ${{ env.CLI_TAG }}
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openidea-plugin-bin
+          key: openidea-plugin-${{ runner.os }}-${{ env.CLI_TAG }}
       - name: Install openidea-plugin ${{ env.CLI_TAG }}
+        id: cli
+        continue-on-error: true
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/openidea-plugin.gz \
-            "https://github.com/l0ng-ai/openidea/releases/download/${CLI_TAG}/openidea-plugin-linux-x86_64.gz"
-          gunzip -c /tmp/openidea-plugin.gz > /usr/local/bin/openidea-plugin
+          mkdir -p /tmp/openidea-plugin-bin
+          if [ -x /tmp/openidea-plugin-bin/openidea-plugin ]; then
+            echo "Using cached CLI for ${CLI_TAG}"
+            cp /tmp/openidea-plugin-bin/openidea-plugin /usr/local/bin/openidea-plugin
+          elif curl -fsSL --retry 3 -o /tmp/openidea-plugin.gz \
+              "https://github.com/l0ng-ai/openidea/releases/download/${CLI_TAG}/openidea-plugin-linux-x86_64.gz"; then
+            gunzip -c /tmp/openidea-plugin.gz > /usr/local/bin/openidea-plugin
+            cp /usr/local/bin/openidea-plugin /tmp/openidea-plugin-bin/openidea-plugin
+          else
+            echo "::warning::${CLI_TAG} has no openidea-plugin CLI asset; building it from source (cached after this run)"
+            git clone --depth 1 --branch "${CLI_TAG}" https://github.com/l0ng-ai/openidea /tmp/openidea-src
+            cargo build --release --locked --manifest-path /tmp/openidea-src/Cargo.toml \
+              -p ide-host --bin openidea-plugin
+            cp /tmp/openidea-src/target/release/openidea-plugin /usr/local/bin/openidea-plugin
+            cp /usr/local/bin/openidea-plugin /tmp/openidea-plugin-bin/openidea-plugin
+          fi
           chmod +x /usr/local/bin/openidea-plugin
           openidea-plugin --version | tee /tmp/cli-version.txt
-          grep -F "0.1.57" /tmp/cli-version.txt
+          grep -F "${CLI_TAG#v}" /tmp/cli-version.txt
+          echo "ok=true" >> "$GITHUB_OUTPUT"
 
       - name: Build component
+        if: steps.cli.outputs.ok == 'true'
         run: openidea-plugin build
 
       - name: Check package
+        if: steps.cli.outputs.ok == 'true'
         run: openidea-plugin check .
+
+      # CLI unavailable: build the component straight from cargo and place it
+      # where the artifact step expects it. The web assets are not bundled, but
+      # the component and its manifest are; tests/l21_baseline.rs covers the
+      # manifest against the pinned SDK.
+      - name: Build component (wasm only; CLI unavailable)
+        if: steps.cli.outputs.ok != 'true'
+        run: |
+          set -euo pipefail
+          echo "::warning::openidea-plugin CLI was not available; building the component without packaging (wasm only)"
+          cargo build --release --locked --target wasm32-wasip2
+          mkdir -p dist
+          cp target/wasm32-wasip2/release/openidea_plugin_mybatis_plus_sql_visualizer.wasm dist/plugin.wasm
+          ls -l dist/plugin.wasm
 
       # The jar is never committed (only the version + sha256 pin are), so the
       # gate checks the pin itself. A developer with the jar runs the full form.
+      #
+      # The self-test runs first: it is what proves an unreadable/empty/blank pin
+      # exits 4 with a reason instead of dying as a bare `exit 1` from `set -e`
+      # (which reads like a crash and says nothing about the pin).
+      - run: bash scripts/verify-engine.test.sh
       - name: Engine pin check
         run: bash scripts/verify-engine.sh --pin-only
+
+      # Same shape, because the same rot happened: `scripts/release-preflight.sh`
+      # is the "did a human remember?" gate for the release itself — the CHANGELOG
+      # section name `release.yml`'s awk greps for, and the per-entry `engine` in
+      # `market/index.json`. Its usage comment promised `--self-test` while the
+      # script only parsed `--pre-tag`, so following the docs produced one plain
+      # all-PASS and no proof at all (there was no test file). The fixtures are
+      # what prove a `## [Unreleased — X]` heading or a stale `engine` is caught
+      # and that a well-formed repo is not reddened by mistake.
+      - run: bash scripts/release-preflight.test.sh
 
       - uses: actions/upload-artifact@v4
         with:

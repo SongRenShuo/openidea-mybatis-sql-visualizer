@@ -21,26 +21,39 @@ pub const ID: &str = "perf-advice";
 pub const USAGE: &str = "<sql text> | <path> | @<path>";
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]), so a right-clicked `.sql` file is analysed
+/// without typing its path.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match advise(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            common::emit_showing(&text)?;
             Ok(None)
         }
+        // A file that is not SQL text says so in the user's language; the path
+        // and the tell that fired stay in Output.
+        Err(err) if common::is_not_sql_text(&err) => common::fail_translated(err),
         Err(err) => common::fail(err),
     }
 }
 
 fn advise(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let (sql, source) = common::sql_arg(ctx, arg)?;
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let (sql, source) = common::sql_arg(ctx, Some(&arg))?;
     if sql.trim().is_empty() {
         return Err(CliError::new(
             common::KEY_EMPTY_ARG,
             "the SQL text is empty",
         ));
+    }
+    // A file must actually hold SQL: a Java file used to come back as
+    // `score: 0 (low)` / `recognized: false`, which reads as "this statement is
+    // cheap" rather than "this was never a statement".
+    if let Some(path) = &source
+        && let Some((key, reason)) = common::not_sql_text(path, &sql)
+    {
+        return Err(CliError::new(key, reason));
     }
     let dialect = common::configured_dialect();
     let report = build_advice(&sql, &dialect);
@@ -151,12 +164,28 @@ mod tests {
         assert!(text.contains("findings: 0"));
     }
 
+    /// P22: neither an argument nor a selection — the error names both sources.
     #[test]
-    fn a_missing_argument_is_an_error() {
+    fn a_missing_argument_and_no_selection_is_an_error() {
         let host = MockHost::install();
         let err = run(&host.invocation(), None).unwrap_err();
-        assert!(matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MISSING_ARG)));
-        assert!(text(&host).contains(common::KEY_MISSING_ARG));
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
+        assert!(text(&host).contains(common::KEY_NO_ARG_SELECTION));
+    }
+
+    /// P22: a right-clicked `.sql` file arrives as the selection.
+    #[test]
+    fn a_right_clicked_sql_file_is_analysed() {
+        let host = MockHost::install();
+        host.add_file("/project/perf.sql", "SELECT id FROM user ORDER BY RAND()");
+        host.select_paths(&["/project/perf.sql"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(text.contains("source: /project/perf.sql"), "{text}");
+        assert!(text.contains("order_by_rand perf.order_by_rand"), "{text}");
     }
 
     #[test]
@@ -220,5 +249,82 @@ mod tests {
         let text = text(&host);
         assert_eq!(text.matches("missing_where perf.missing_where").count(), 1);
         assert!(text.contains("count=2 statements=#1,#2"));
+    }
+
+    // -----------------------------------------------------------------------
+    // A file must actually hold SQL
+    // -----------------------------------------------------------------------
+
+    /// `score: 0 (low)` over a Java file reads as "this statement is cheap".
+    /// The report is now replaced by a refusal that names the alternative.
+    #[test]
+    fn a_java_source_file_is_refused_instead_of_scoring_zero() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.add_file(
+            "/project/UserServiceImpl.java",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_SOURCE_NOT_SQL)),
+            "{err:?}"
+        );
+        let out = text(&host);
+        assert!(out.contains(common::KEY_SOURCE_NOT_SQL), "{out}");
+        assert!(
+            out.contains("UserServiceImpl.java: source signature"),
+            "{out}"
+        );
+        assert!(!out.contains("score: 0 (low)"), "{out}");
+        assert!(!out.contains("recognized: false"), "{out}");
+        let boxed = host.notifications().pop().expect("a notification");
+        assert!(
+            boxed.body.contains("这是一个源码文件，不是 SQL 文本"),
+            "{boxed:?}"
+        );
+    }
+
+    #[test]
+    fn java_text_behind_a_sql_name_is_refused() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/perf.sql",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/perf.sql")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_SOURCE_NOT_SQL)),
+            "{err:?}"
+        );
+        assert!(!text(&host).contains("score: 0"));
+    }
+
+    #[test]
+    fn a_mapper_xml_is_refused_with_the_rendering_hint() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/UserMapper.xml",
+            "<mapper namespace=\"com.example.UserMapper\">\n\
+             <select id=\"selectById\">SELECT id FROM user WHERE id = #{id}</select>\n\
+             </mapper>\n",
+        );
+        let err = run(&host.invocation(), Some("/project/UserMapper.xml")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MAPPER_XML_NOT_SQL)),
+            "{err:?}"
+        );
+        assert!(!text(&host).contains("score: 0 (low)"));
+    }
+
+    /// Plain text typed into the palette keeps its historical report: that is
+    /// the caller's own text, not a file this command claimed to read.
+    #[test]
+    fn inline_plain_text_keeps_the_historical_report() {
+        let host = MockHost::install();
+        run(&host.invocation(), Some("hello world")).unwrap();
+        let out = text(&host);
+        assert!(out.contains("score: 0 (low)"), "{out}");
+        assert!(!out.contains(common::KEY_SOURCE_NOT_SQL), "{out}");
     }
 }

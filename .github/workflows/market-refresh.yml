@@ -34,7 +34,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CLI_TAG: v0.1.57
   PUBLISHER: songrenshuo
   # The official index the IDE ships with.
   OFFICIAL_INDEX: https://github.com/l0ng-ai/openidea/releases/latest/download/plugins-index.json
@@ -46,16 +45,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install openidea-plugin ${{ env.CLI_TAG }}
-        run: |
-          set -euo pipefail
-          curl -fsSL --retry 3 -o /tmp/openidea-plugin.gz \
-            "https://github.com/l0ng-ai/openidea/releases/download/${CLI_TAG}/openidea-plugin-linux-x86_64.gz"
-          gunzip -c /tmp/openidea-plugin.gz > /usr/local/bin/openidea-plugin
-          chmod +x /usr/local/bin/openidea-plugin
-          openidea-plugin --version | tee /tmp/cli-version.txt
-          grep -F "0.1.57" /tmp/cli-version.txt
-
+      # No `openidea-plugin` CLI here on purpose. The merge is plain Python
+      # (`scripts/refresh-market.py`), so the version assert this job used to
+      # run only pinned a tool it never called — and on a nightly tag that
+      # download 404s (nightlies attach no CLI asset), which would have failed
+      # a job that needs nothing from the release.
+      #
       # A failed fetch must not commit an index holding no official plugins:
       # the merge would then quietly ship a one-plugin marketplace, which a user
       # reads as a network problem. The script checks shape (format, plugin

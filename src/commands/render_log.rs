@@ -11,6 +11,7 @@ use std::time::Instant;
 use openidea_plugin::{Error, Invocation};
 
 use crate::commands::common::{self, CliError};
+use crate::core::log::source_file;
 use crate::core::log::{EntryClass, parse};
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -27,30 +28,48 @@ pub const PAGE_SIZE_SETTING: &str = "logs.pageSize";
 
 pub const KEY_NO_ENTRIES: &str = "render_log.no_entries";
 pub const KEY_PAGE_LIMITED: &str = "render_log.page_limited";
+/// The refusal of a source file (its sentence lives in the key's translation,
+/// hence [`common::fail_translated`]).
+pub const KEY_SOURCE_FILE: &str = "render_log.source_file";
 
 /// Dispatch entry.
+///
+/// The argument falls back to the project-tree selection
+/// ([`common::arg_or_selected`]), so the early "no argument" return would skip
+/// the very case that made this command fail on a right-clicked file.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match render(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            common::emit_showing(&text)?;
             Ok(None)
         }
+        // A source file is refused in the user's language, the way
+        // `capture-open-log` does it: the box carries the sentence, the path and
+        // what was detected stay in Output. No permission is involved, so this
+        // is not `fail_localized`'s permission-shaped box.
+        Err(err) if err.key == KEY_SOURCE_FILE => common::fail_translated(err),
         Err(err) => common::fail(err),
     }
 }
 
 fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::required_arg(arg)?;
-    let path = arg.strip_prefix('@').unwrap_or(arg).trim();
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
     if path.is_empty() {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
+    // A source file is not a log. Without this the parser read `UserServiceImpl
+    // .java` as a log and the command answered `entries: 0` — a report that
+    // looks like a successful read of a log with no SQL in it. The judgement is
+    // the shared one (`source_file`), and it reads the *content* too, so a
+    // source file saved as `console.log` is refused as well.
+    if let Some(reason) = source_file::source_tell(path, &text) {
+        return Err(CliError::new(KEY_SOURCE_FILE, reason));
+    }
     let started = Instant::now();
-    let analysis = parse(&text, &crate::settings::log_parse_options());
+    let options = crate::settings::log_parse_options();
+    let analysis = parse(&text, &options);
     let page_size = page_size();
     let shown = analysis.entries.len().min(page_size);
 
@@ -63,6 +82,12 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         started.elapsed().as_millis()
     );
     if analysis.entries.is_empty() {
+        // Same trap as `capture-open-log` (D1 of the 2026-12-05 acceptance): a
+        // mis-set `log.prefix` turns a MyBatis console into `entries: 0` with no
+        // explanation. One wording, shared with the panel.
+        if let Some(notice) = crate::notice::prefix_notice(&text, &options) {
+            let _ = writeln!(out, "-- {notice}");
+        }
         let _ = writeln!(out, "-- no SQL entries found [{KEY_NO_ENTRIES}]");
         return Ok(out);
     }
@@ -181,6 +206,29 @@ mod tests {
         assert!(!text.contains("duration=-"));
     }
 
+    /// P22: a right-clicked log file arrives as the selection, so the command
+    /// renders it without a typed path.
+    #[test]
+    fn a_right_clicked_file_is_rendered_through_the_selection() {
+        let host = MockHost::install();
+        host.add_file("/project/app.log", LOG);
+        host.select_paths(&["/project/app.log"]);
+        run(&host.invocation(), None).unwrap();
+        let text = text(&host);
+        assert!(text.contains("-- render-log: /project/app.log"), "{text}");
+        assert!(text.contains("entries: 1"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_value_without_a_selection_is_reported() {
+        let host = MockHost::install();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
+    }
+
     #[test]
     fn accepts_the_at_path_form() {
         let host = MockHost::install();
@@ -258,5 +306,77 @@ mod tests {
         let text = text(&host);
         assert!(text.contains("entries: 50000"));
         assert_eq!(text.matches("\n#").count(), crate::settings::page_size());
+    }
+
+    // -----------------------------------------------------------------------
+    // A source file is not a log
+    // -----------------------------------------------------------------------
+    //
+    // This command had no such gate at all: a right-clicked `UserServiceImpl
+    // .java` came back as `entries: 0, unparsed: 38`, which is shaped exactly
+    // like a successful read of a log with no SQL in it.
+
+    #[test]
+    fn a_java_source_file_is_refused_by_its_name() {
+        let host = MockHost::install();
+        host.set_locale("zh-CN");
+        host.add_file(
+            "/project/UserServiceImpl.java",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        let out = text(&host);
+        assert!(out.contains(KEY_SOURCE_FILE), "{out}");
+        assert!(
+            out.contains("UserServiceImpl.java: source file extension"),
+            "Output names the path and the tell: {out}"
+        );
+        // The silent success is gone.
+        assert!(!out.contains("entries: 0"), "{out}");
+        assert!(!out.contains(KEY_NO_ENTRIES), "{out}");
+        let boxed = host.notifications().pop().expect("a notification");
+        assert_eq!(boxed.title, "命令执行失败", "{boxed:?}");
+        assert!(
+            boxed
+                .body
+                .contains("这是一个源码文件，不是导出的控制台日志"),
+            "{boxed:?}"
+        );
+    }
+
+    /// The content half: the same Java saved as `console.log` cannot be told by
+    /// its name, and is still refused.
+    #[test]
+    fn source_text_behind_a_log_name_is_refused() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/console.log",
+            crate::core::log::source_file::SERVICE_IMPL_FIXTURE,
+        );
+        let err = run(&host.invocation(), Some("/project/console.log")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        assert!(text(&host).contains("console.log: source signature"));
+        assert!(!text(&host).contains("entries:"));
+    }
+
+    /// The gate must not turn into a whitelist: a real log and a saved `.sql`
+    /// keep working, suffix-less logs included.
+    #[test]
+    fn a_real_log_is_still_rendered() {
+        let host = MockHost::install();
+        host.add_file(
+            "/project/catalina.out",
+            "2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?\n\
+             2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)\n",
+        );
+        run(&host.invocation(), Some("/project/catalina.out")).unwrap();
+        assert!(text(&host).contains("entries: 1"), "{}", text(&host));
     }
 }

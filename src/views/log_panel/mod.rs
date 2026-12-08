@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use crate::i18n::t;
 use crate::indexer;
+use crate::notice::prefix_notice;
 use crate::settings;
 
 mod history;
@@ -60,7 +61,7 @@ use self::rows::{
 };
 use self::state::{
     CRUD_STYLE_SETTING, DISPLAY_MODE_SETTING, SHOW_DURATION_SETTING, buffer_cap, crud_style,
-    dedupe_active, ensure_parsed, slow_threshold, store,
+    dedupe_active, ensure_parsed, parse_options, slow_threshold, store,
 };
 use self::tabs::{log_to_sql_state, sql_to_java_state};
 
@@ -179,6 +180,34 @@ fn agent_health_json() -> Value {
     }
 }
 
+/// The Run-console source, as the page reads it (API 1.21 `run.output`).
+///
+/// `reason` is a message key, not a sentence: the page already owns the label
+/// map, and one wording shared with the Output tab is what keeps the two from
+/// drifting. A state that cannot know the truth says so by staying `waiting`
+/// with the caveat in the sentence — the host never reports project trust, so
+/// "untrusted" is not a state this plugin can claim.
+fn run_console_json() -> Value {
+    let stats = crate::capture::run_output::stats();
+    json!({
+        "state": stats.state.map(|state| state.token()).unwrap_or("off"),
+        "reason": stats.state.and_then(|state| state.reason_key()),
+        "chunks": stats.chunks,
+        "lines": stats.lines,
+        // Chunks the host sent that are not the application's own output
+        // (`system` / `console` / `telemetry`): counted so an empty list is
+        // explainable, never parsed.
+        "skipped": stats.skipped,
+        // Chunks dropped because the agent channel is the higher-priority
+        // source and already reported the same statements.
+        "suppressed": stats.suppressed,
+        // Half lines held waiting for their newline, and lines that were
+        // flushed unterminated past the buffer bound.
+        "pending": stats.pending,
+        "longLines": stats.long_lines,
+    })
+}
+
 /// Builds the full push state (see the lane contract in `docs/registration/L17.md`).
 fn build_state() -> Value {
     let mut state = store();
@@ -240,6 +269,24 @@ fn build_state() -> Value {
     let mut shown: Vec<&PanelRow> = filtered.drain(start..).collect();
     apply_sort(&mut shown, state.sort);
     let truncated = total > shown.len();
+
+    // D1 (12-05): a buffer that parsed to nothing is usually a mis-set
+    // `log.prefix`, and the empty state used to say only "no statements yet".
+    // The probe is a second scan, so it runs **only** when the pass produced no
+    // entries at all — the normal path pays nothing for it. Computed here
+    // because the store guard is held (`state.text`), and a notice without the
+    // buffered text is not answerable later.
+    let prefix_notice_text = if state.analysis.entries.is_empty() {
+        prefix_notice(&state.text, &parse_options())
+    } else {
+        None
+    };
+    // D3 (12-05): `logs.pageSize` is a project-scoped value too, and "the value
+    // I typed did not persist" was really "the project layer holds another
+    // one". The truncation segment names the layer, once per push and only
+    // while the cap is actually cutting rows.
+    let cap_scope =
+        truncated.then(|| settings::scope_of(crate::capture::bridge::PAGE_SIZE_SETTING).token());
 
     // The two location indexes are queried once per push, on the rows actually
     // sent, and only through memory: each lookup is a hash lookup over an index
@@ -370,8 +417,8 @@ fn build_state() -> Value {
 
     let stats = crate::capture::bridge::Stats::current();
     // A capture start whose dial was refused (the target application is not up
-    // yet) is a waiting state, not an error: the page ticks `capture-retry`
-    // every 2 s while this is set.
+    // yet) is a waiting state, not an error: the page ticks `capture-retry` on
+    // its backoff ladder while this is set.
     // Lane W17: the channel the panel is really on. `stored && granted` is the
     // effective value, so a switch that is on without the grant reads as
     // `denied` here and the status bar never claims the enhanced channel is up.
@@ -387,6 +434,25 @@ fn build_state() -> Value {
                 // The refusal's message key: the page can tell a wrong port
                 // from a host refusal without parsing the error text.
                 "lastKey": waiting.last_key,
+                // Lane capture-port-range: the window this start scans and
+                // whether the last round walked all of it. `exhausted` is what
+                // makes the bar say "ports X–Y are all taken" instead of
+                // "waiting on port X" — the number alone would hide the fact
+                // that nine more ports were tried.
+                "first": waiting.first,
+                "last": waiting.last,
+                "tried": waiting.tried,
+                "exhausted": waiting.exhausted,
+                // Whether "walked" means "something else holds every port" or
+                // "nothing answered at all": only the first is a busy window.
+                "allTaken": waiting.all_taken,
+                // Lane L1 (API 1.21): the wait before the next retry, in ms. The
+                // ladder lives in `capture::retry` now — `host::schedule` is a
+                // host function the page cannot call — so the page renders the
+                // tier instead of owning it. Keeping the tier in the page was the
+                // two-window bug: one wait, one process-wide value, but a copy of
+                // the tier per webview, and another window's push reset it.
+                "retryMs": crate::capture::retry::next_delay_ms(),
             })
         })
         .unwrap_or(Value::Null);
@@ -436,7 +502,20 @@ fn build_state() -> Value {
             "n_plus_one": n_plus_one,
             "truncated": truncated,
             "cap": cap,
+            // D3: `project` / `global` / `default` — which layer the cap came
+            // from, so an override cannot look like a lost value. `null` while
+            // nothing is being cut.
+            "capScope": match &cap_scope {
+                Some(scope) => json!(scope),
+                None => Value::Null,
+            },
             "blocked": blocked,
+        },
+        // D1: the empty state's diagnosis, `null` whenever the buffer parsed
+        // into at least one statement (or carries no MyBatis rows at all).
+        "prefixNotice": match &prefix_notice_text {
+            Some(text) => json!(text),
+            None => Value::Null,
         },
         "status": {
             "console_lines": console_lines,
@@ -455,10 +534,27 @@ fn build_state() -> Value {
             // Non-null while a refused capture start waits for the target
             // application; `null` once it connected or capture stopped.
             "capture_waiting": capture_waiting,
-            // Lane W17: `agent` / `log` / `denied` — the channel capture is
-            // really on, and `capture_enhanced` the stored switch it comes from.
+            // Lane capture-port-range: the port the session is really on and the
+            // window's first port, so the bar can say "moved to 17891 (17890 was
+            // taken)" instead of silently showing a number nobody asked for.
+            "capture_port": match stats.port {
+                Some(port) => json!(port),
+                None => Value::Null,
+            },
+            "capture_port_first": match stats.port_first {
+                Some(port) => json!(port),
+                None => Value::Null,
+            },
+            // Lane W17: `agent` / `run_console` / `log` / `denied` — the channel
+            // capture is really on, and `capture_enhanced` the stored switch it
+            // comes from.
             "capture_channel": capture_channel,
             "capture_enhanced": crate::capture::bridge::enhanced_enabled(),
+            // API 1.21 `run.output`: the zero-configuration source. `state` is
+            // `off` / `denied` / `failed` / `waiting` / `receiving`, and
+            // `reason` the message key that explains a state that is not
+            // feeding — the panel says why in words instead of erroring.
+            "run_console": run_console_json(),
             // The agent's own counters from its heartbeat (lane W2-1): the only
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
@@ -576,6 +672,15 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        // Lane capture-retry-backoff: the tier the retry ladder is on, appended
+        // to the sentence above; `{secs}` is filled in by the page.
+        "statusCaptureRetryNext": t("view.logs.status.capture_retry_next"),
+        // Lane capture-port-range: the two window states — a session on a
+        // neighbour of the pinned port, and the whole window walked.
+        "statusCaptureShifted": t("view.logs.status.capture_shifted"),
+        "statusCaptureFellBack": t("view.logs.status.capture_fell_back"),
+        "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
+        "statusCaptureWindowIdle": t("view.logs.status.capture_window_idle"),
         // P16: the gear's answer while the host builds the settings window
         // (the first build in a process can take seconds on the platform side).
         "settingsOpening": t("view.logs.settings.opening"),
@@ -585,6 +690,16 @@ fn labels_base() -> Value {
         "statusChannelLog": t("view.logs.status.channel_log"),
         "statusChannelDenied": t("view.logs.status.channel_denied"),
         "statusChannelAction": t("view.logs.status.channel_action"),
+        // API 1.21: the third source. `run.output` reads the Run console, so the
+        // user does not have to export a logback file or install the agent.
+        "statusChannelRunConsole": t("view.logs.status.channel_run_console"),
+        // Why the console is not feeding, in the same words the Output tab uses
+        // (a refused grant, a failed subscription, and the trusted-project
+        // caveat the host never reports).
+        "runConsoleDenied": t("capture.run.denied"),
+        "runConsoleFailed": t("capture.run.failed"),
+        "runConsoleWaiting": t("capture.run.waiting"),
+        "runConsoleReceiving": t("capture.run.receiving"),
         // Lane W17: the optimistic label the page paints on click.
         "captureConnecting": t("view.logs.button.capture_connecting"),
         "statusAgentEventsPrefix": t("view.logs.status.agent_events_prefix"),
@@ -600,6 +715,9 @@ fn labels_base() -> Value {
         "totalPrefix": t("view.logs.status.total_prefix"),
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
+        // D3: the truncation segment's suffix while `counts.capScope` is
+        // `project` — the page states where the cap came from.
+        "capProject": t("view.logs.status.cap_project"),
         "nPlusOne": t("view.logs.badge.n_plus_one_suspect"),
         // B-15: the N+1 summary strip's "back to all" entry. The strip's own
         // wording travels ready-made in `nPlusOne.text`.
@@ -780,6 +898,9 @@ fn labels_actions() -> Value {
     json!({
         "captureStart": t("view.logs.button.capture_start"),
         "captureStop": t("view.logs.button.capture_stop"),
+        // Lane capture-button: the stop's own frame, painted before the host
+        // answers (see `stopOptimistically` in `web/log-panel.html`).
+        "captureStopping": t("view.logs.button.capture_stopping"),
         "scrollEnd": t("view.logs.button.scroll_end"),
         // Sort menu (lane A): the reference's seven `sortOptions()` entries in
         // menu order, and the `Sort: <current mode>` tooltip prefix. The page
@@ -872,9 +993,30 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
     // dispatch.
     match op {
         // The packaged page asks for the state once its script is ready.
+        // Lane L1: it is also the point where a retry beat that died with its
+        // window is re-armed (see `capture::retry::ensure_armed`).
+        //
+        // Lane capture-rearm: `ready` is *also* the plugin's only proof that the
+        // view connection was rebuilt, because the host has no callback for it
+        // (`EventKind` and `ViewEvent` in API 1.21 carry no view-lifecycle
+        // variant) and a reload takes the capture socket down with the webview.
+        // The page posts this once per load over the new connection, so receiving
+        // it means the connection works; the re-arm then decides from the user's
+        // standing intent whether capture comes back. It runs **before** the push
+        // so the frame the page repaints from already carries the new session.
         "ready" | "page" => {
+            crate::capture::retry::ensure_armed();
+            crate::commands::capture_start::rearm_after_view_rebuild(ctx);
             let _ = push_state();
+            // The page only runs when the tool window is on screen, so this is
+            // also "the user is looking at the panel": clear the unseen-SQL badge
+            // (API 1.21, `views.set-badge`).
+            crate::views::badge::panel_shown();
         }
+        // Tool-window visibility from the page's own `visibilitychange`
+        // (`web/log-panel.html`): the badge counts only what arrives off screen.
+        "panel-visible" => crate::views::badge::panel_shown(),
+        "panel-hidden" => crate::views::badge::panel_hidden(),
         "filter" => logs::filter(&message)?,
         "toggle-pause" => logs::toggle_pause_op()?,
         "clear" => logs::clear_op()?,
@@ -930,16 +1072,21 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "history" => history::run(&message)?,
         "history-open" => history::open(&message, ctx)?,
         "history-copy" => history::copy(&message)?,
-        "history-jump-java" => history::jump_java(&message)?,
-        "history-jump-xml" => history::jump_xml(&message)?,
+        // Both jumps carry `ctx`: a miss in the index is retried from disk
+        // (`indexer::locate`), and only a miss that survives that is reported
+        // (lane P28).
+        "history-jump-java" => history::jump_java(&message, ctx)?,
+        "history-jump-xml" => history::jump_xml(&message, ctx)?,
         "history-preview" => history::preview(&message)?,
         "history-preview-toggle" => history::preview_toggle(&message)?,
         // Row actions (lane L28): jump to the method / to the mapper XML, drop
         // the line, block the method. Each is a no-op when the row does not
         // state the dimension — the page disables those items, the host never
-        // guesses a target.
-        "jump-java" => logs::jump_java_op(&message)?,
-        "jump-xml" => logs::jump_xml_op(&message)?,
+        // guesses a target. The two jumps also carry `ctx` (lane P28): the
+        // index miss is retried from disk, and a miss that survives it is
+        // stated in Output instead of doing nothing.
+        "jump-java" => logs::jump_java_op(&message, ctx)?,
+        "jump-xml" => logs::jump_xml_op(&message, ctx)?,
         "delete-line" => logs::delete_line(&message)?,
         "block-method" => logs::block_method(&message)?,
         // The reference's row action of the same name: a rule from the row's
@@ -962,12 +1109,20 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // carries, reachable from the status bar where the user was told.
         "open-permissions" => logs::open_permissions()?,
         "capture-stop" => logs::capture_stop(ctx)?,
-        // The page retries a refused capture start every 2 s (lane A).
-        "capture-retry" => logs::capture_retry(ctx)?,
+        // `capture-retry` is gone (lane L1): the ladder is the host's own
+        // `schedule` beat now (`capture::retry`), so the page has nothing to
+        // tick. A refused start's next dial is an `Event::Timer`, not an op.
         // The page also ticks this while capture is on: the host's
         // `websocket-ready` fires per arriving frame, so a wake lost while the
-        // plugin was idle would leave staged frames unread.
-        "capture-poll" => logs::capture_poll()?,
+        // plugin was idle would leave staged frames unread. The 500 ms stays
+        // (plan §四): the frame wake is the real path and this is the fallback,
+        // so switching it to `schedule` would spend one of the 16 pending timers
+        // permanently for nothing. It is also a cheap place to notice a retry
+        // beat that died with its window.
+        "capture-poll" => {
+            crate::capture::retry::ensure_armed();
+            logs::capture_poll()?;
+        }
         // Follow (lane L26): the page reports a flip when the user scrolls
         // away from the bottom; "scroll to bottom" restores it.
         "follow" => logs::follow(&message)?,
@@ -1215,6 +1370,19 @@ java.sql.SQLException: Table 'demo.user' doesn't exist
 2026-11-25 21:00:02.002 DEBUG 4242 --- [nio-8080-exec-2] traceId=abc123 c.e.m.mapper.OrderMapper.findByUser : ==> Parameters: 1(Long)
 ";
 
+    /// The same shape with the logger printed **in full**.
+    ///
+    /// `SOURCED_LOG` keeps Spring's shortened package (`c.e.m.mapper`), which the
+    /// indexes match segment-wise but no disk path can be derived from; the
+    /// on-demand read (`indexer::locate`) turns a written name into
+    /// `com/example/myapp/mapper/UserMapper.java`, so the "index is empty, the
+    /// file is on disk" cases need the unabbreviated form — the one the demo
+    /// project's console actually prints.
+    pub(crate) const FULL_SOURCED_LOG: &str = "\
+2026-11-25 21:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] com.example.myapp.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?
+2026-11-25 21:00:01.002 DEBUG 4242 --- [nio-8080-exec-1] com.example.myapp.mapper.UserMapper.selectById : ==> Parameters: 1(Long)
+";
+
     pub(crate) const USER_MAPPER_JAVA: &str = "\
 package com.example.myapp.mapper;
 
@@ -1279,6 +1447,51 @@ mod tests {
         assert!(!raw.contains("<tr"), "no html markup in state");
     }
 
+    /// Lane capture-rearm, the wiring half: the page's `ready` is the only proof
+    /// the plugin gets that its view connection was rebuilt, so the recovery has
+    /// to hang off that arm. The decision itself (`desired_running` + the five
+    /// gates) has its own cases in `commands::capture_start`; a correct decision
+    /// that nothing calls recovers nothing, which is what this pins.
+    #[test]
+    fn the_panel_handshake_re_arms_capture_after_a_view_rebuild() {
+        let (host, _guard) = test_host();
+        crate::commands::capture_start::note_user_start();
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the baseline: the user asked for capture"
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let lines: Vec<String> = host.logs().into_iter().map(|(_, line)| line).collect();
+        // "re-dialling", not merely the marker: a *skip* note carries the marker
+        // too, and a skip is exactly the failure this test is here to catch.
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("capture-start (rearm)") && line.contains("re-dialling")),
+            "the `ready` arm never reached the re-arm's dial: {lines:?}"
+        );
+    }
+
+    /// The same arm, after the user stopped: the handshake arrives on every panel
+    /// load, so the wiring must not be the thing that undoes a stop either.
+    #[test]
+    fn the_panel_handshake_after_a_stop_leaves_capture_alone() {
+        let (host, _guard) = test_host();
+        crate::commands::capture_start::note_user_stop();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let lines: Vec<String> = host.logs().into_iter().map(|(_, line)| line).collect();
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("capture-start (rearm)")),
+            "a stopped capture was re-armed by a panel load: {lines:?}"
+        );
+        assert!(
+            !crate::commands::capture_start::desired_running(),
+            "the handshake turned the intent back on"
+        );
+    }
+
     #[test]
     fn the_state_carries_the_display_mode() {
         // The page owns the folding and branches on the pushed token, so the
@@ -1297,6 +1510,67 @@ mod tests {
             handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
             assert_eq!(state_of(&host)["displayMode"], mode, "{stored}");
         }
+    }
+
+    /// The console shape the 2026-12-05 acceptance used: standard logback
+    /// MyBatis rows, whose prefix is `==>  Preparing:` rather than a line head.
+    const LOGBACK_LOG: &str = "\
+2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?
+2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)
+2026-12-05 10:00:00.110 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : <==      Total: 1
+";
+
+    #[test]
+    fn an_unmatched_prefix_is_named_in_the_empty_state() {
+        // Guard (defect 1, panel half): before this, a mis-set `log.prefix`
+        // produced the ordinary "no statements yet" empty state and nothing
+        // else — the user could only conclude the plugin was broken.
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        set_log_text(LOGBACK_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["total"], 0, "nothing parses");
+        let notice = state["prefixNotice"].as_str().expect("a notice");
+        assert!(notice.contains("识别到 3 行疑似 MyBatis 日志"), "{notice}");
+        assert!(notice.contains("`Preparing2:`"), "{notice}");
+    }
+
+    #[test]
+    fn a_working_prefix_leaves_the_empty_state_plain() {
+        // The other half of the guard: the normal path must not grow a notice
+        // (and must not pay for the second scan).
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        set_log_text(LOGBACK_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["total"], 1, "the statement parses");
+        assert_eq!(state["prefixNotice"], Value::Null);
+    }
+
+    #[test]
+    fn the_truncation_segment_names_the_layer_the_cap_came_from() {
+        // Guard (defect 2, pageSize half): the acceptance read "5 did not
+        // persist" when the project layer simply held 5 and the page showed the
+        // global 200. Naming the layer is the fix.
+        let (host, _guard) = test_host();
+        host.set_setting("logs.pageSize", "2");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["truncated"], true);
+        // A stored value with no project entry is the global layer.
+        assert_eq!(state["counts"]["capScope"], "global");
+
+        host.add_file(
+            ".openidea/settings.toml",
+            "plugins = { \"songrenshuo.mybatis-sql-visualizer\" = { \"logs.pageSize\" = 2 } }\n",
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["capScope"], "project");
     }
 
     #[test]
@@ -2494,8 +2768,12 @@ mod tests {
             "twelve row actions + mute"
         );
         // An item is disabled exactly when the row does not state the dimension.
-        assert!(page.contains("enableItem('jump-java', !!(row && row.jump_file))"));
-        assert!(page.contains("enableItem('jump-xml', !!(row && row.xml_file))"));
+        // The two jumps ask for the row's source, not for a resolved file: the
+        // host reads the counterpart from disk on the click when the index has
+        // not fed it (lane P28), so gating them on `jump_file` / `xml_file` left
+        // both entries dead in a session whose index is still empty.
+        assert!(page.contains("enableItem('jump-java', !!(row && row.focus_key))"));
+        assert!(page.contains("enableItem('jump-xml', !!(row && row.focus_key))"));
         assert!(page.contains("enableItem('focus-method', !!(row && row.focus_key))"));
         assert!(page.contains("enableItem('focus-request', !!(row && row.request_id))"));
         assert!(page.contains("enableItem('block-method', !!(row && row.focus_key))"));
@@ -2936,13 +3214,23 @@ mod tests {
             !page.contains("Icon').hidden"),
             "an SVG's `hidden` is not a property: toggle the attribute"
         );
-        // Lane A: a refused capture start waits for the target application and
-        // the page retries every 2 s (`on-schedule` has a 60 s floor).
-        assert!(page.contains("function syncCaptureRetry(state)"));
-        assert!(page.contains("post({ op: 'capture-retry' })"));
-        assert!(page.contains("}, 2000);"));
-        assert!(page.contains("captureRetryTimer"));
+        // Lane A → lane L1 (API 1.21): a refused capture start waits for the
+        // target application and the **host** retries on a ladder
+        // (`capture::retry`, driven by `host::schedule`); the page renders the
+        // tier from `status.capture_waiting.retryMs` and owns no timer. The tiers
+        // themselves are pinned by `the_ladder_asks_the_host_for_2_4_8_then_10_seconds`.
         assert!(page.contains("s.capture_waiting"));
+        assert!(live_line(page, "function captureRetryDelayMs(waiting) {"));
+        assert!(
+            !live_line(page, "captureRetryTimer = setTimeout("),
+            "the page is pacing the retry again: `host::schedule` is the only \
+             timer that survives a closed window, and a page-side tier is a \
+             second copy of a value the host already owns"
+        );
+        assert!(
+            !live_line(page, "post({ op: 'capture-retry' })"),
+            "the page posts `capture-retry`, which the host no longer dispatches"
+        );
         // The drain tick: the host's `websocket-ready` is one-shot per arriving
         // frame, so a lost wake would leave frames staged forever. The page ticks
         // a drain while the enhanced channel is on.
@@ -2956,6 +3244,123 @@ mod tests {
         assert!(page.contains("right = L.followOff || ''"));
         // The scroll-to-bottom tooltip names the follow state too.
         assert!(page.contains("$('scrollEndBtn').title = follow ? (L.followOn"));
+    }
+
+    /// 车道 capture-button：「点关闭没反应」的两道守卫。
+    ///
+    /// Stop 点击原先**一帧都不画**：标签等宿主自己推的那一帧，而宿主在负载下
+    /// 可以晚几十秒（实测 0.3 s … 31.8 s），于是一个正常工作的停止和一个死按钮
+    /// 在用户眼里完全一样。两条守卫，都是后来改动很容易顺手删掉的那类：
+    ///
+    /// 1. 点击先画自己的一帧（`stopOptimistically` → 正在停止…）；
+    /// 2. 「同一时刻只允许一个 retry 在飞」，否则插件的命令队列会在点击前面堆
+    ///    起来（真机 A/B：22.4 s / 22.5 s 对 1.6 s / 2.1 s）。lane L1 之后这条
+    ///    由宿主侧的结构保证（下一拍只在拨号返回后才 arm），页面里那份在飞闸
+    ///    已删——所以这里反向守「它不许回来」。
+    #[test]
+    fn capture_button_stop_answers_the_click_and_bounds_the_retry_tick() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        // 1. 点击自己的一帧。
+        assert!(
+            live_line(page, "if (active) { stopOptimistically(); }"),
+            "the Stop click no longer paints its own frame: the label waits for \
+             the host's push again, and a late push reads as a dead button"
+        );
+        assert!(
+            live_line(page, "labelIconButton(captureBtn, L.captureStopping"),
+            "the stopping label is not bound to the button"
+        );
+        assert!(
+            live_line(page, "current.status.capture_waiting = null;"),
+            "the click no longer drops the local wait, so the retry tick keeps \
+             queueing dials behind the stop it just posted"
+        );
+        // 2. 「同一时刻只有一个 retry 在飞」这条现在是**结构性**的（lane L1）：
+        //    下一拍只在 `capture_start::retry` 返回之后才 arm，所以页面里那份
+        //    在飞闸（`captureRetryInFlight` + 8 s 过期）连同它的页面定时器一起
+        //    删掉了。它自己的守卫在 `capture::retry`（真 `MockHost` 的
+        //    `timers()` 驱动）。这里拦的是「又搬回页面」。
+        assert!(
+            !page.contains("captureRetryInFlight"),
+            "the in-flight latch is back in the page: it belongs to the host's \
+             ladder, where the next beat can only be armed after the dial returned"
+        );
+        assert!(
+            !page.contains("noteRetryAnswered"),
+            "the page is answering retry beats again"
+        );
+        // 标签文案在宿主侧，两种语言都得有；缺了按钮就只剩英文兜底。
+        assert!(
+            labels_json()["captureStopping"].is_string(),
+            "the stopping label is missing from the host's label map"
+        );
+    }
+
+    /// 车道 capture-retry-backoff → lane L1（API 1.21）：退避阶梯从页面
+    /// `setTimeout` 搬到宿主 `host::schedule`，页面只剩渲染。
+    ///
+    /// 档位本身（2 → 4 → 8 → 10 封顶、同 id 替换、停止时 cancel、两窗口不串）
+    /// 由 `capture::retry` 的真 `MockHost` 用例钉住——那是唯一能看到「插件到底
+    /// 向宿主申请了多少毫秒」的地方，静态读页面里的字面量证明不了这件事。
+    ///
+    /// 这里守的是**分层**，也就是后来最容易糊回去的那几处：
+    ///
+    /// 1. 页面不许再排定时器：`host::schedule` 才是能跨窗口存活的那个，
+    ///    页面里的一份档位是宿主已有值的第二份副本（就是两窗口互踩的根因）；
+    /// 2. 页面不许再投 `capture-retry`（宿主已不派发这个 op）；
+    /// 3. 档位数字必须来自宿主（`retryMs`），旧宿主没有这个字段时**不说**，
+    ///    不能印出 "retry in 0 s"。
+    #[test]
+    fn capture_retry_backs_off_from_2s_to_a_10s_cap() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+
+        // 1. 页面不再拥有阶梯。
+        assert!(
+            !live_line(page, "captureRetryTimer = setTimeout("),
+            "the retry ladder is back in the page: a per-webview tier is a second \
+             copy of a value the host already owns, and it is what made two open \
+             windows reset each other (2 s ↔ 4 s, 21 times in 40 s)"
+        );
+        assert!(
+            !page.contains("CAPTURE_RETRY_BACKOFF_MS"),
+            "the ladder tiers are still in the page; they live in \
+             `capture::retry::BACKOFF_MS` now"
+        );
+        // 2. 也不再投 op。
+        assert!(
+            !live_line(page, "post({ op: 'capture-retry' })"),
+            "the page posts an op the host no longer dispatches"
+        );
+        // 3. 数字来自宿主。
+        assert!(
+            live_line(page, "var ms = waiting ? Number(waiting.retryMs) : 0;"),
+            "the page stopped reading the host's tier (`retryMs`)"
+        );
+
+        // 状态栏的档位句：文案在宿主侧，缺了只剩英文兜底；**数字**也在宿主侧
+        // （lane L1 之后页面只渲染 `retryMs`），所以这里同时钉住「文案在」与
+        // 「页面读的是宿主给的档位、且没了就不写」。
+        assert!(
+            labels_json()["statusCaptureRetryNext"].is_string(),
+            "the retry-tier label is missing from the host's label map"
+        );
+        assert!(
+            live_line(page, "var tierMs = captureRetryDelayMs(waiting);"),
+            "the status bar no longer names the tier it is waiting on"
+        );
+        assert!(
+            live_line(
+                page,
+                ".replace('{secs}', String(Math.round(tierMs / 1000)));"
+            ),
+            "the tier is no longer filled into the sentence"
+        );
+        assert!(
+            live_line(page, "if (tierMs > 0) {"),
+            "an absent tier would print \"retry in 0 s\" instead of saying nothing"
+        );
     }
 
     /// 命中针的那一行必须是**活代码**，而不是注释。

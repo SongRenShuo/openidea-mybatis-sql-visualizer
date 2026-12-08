@@ -101,6 +101,9 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
             common::emit_showing(&text)?;
             Ok(None)
         }
+        // A refused `database.schema` is answered with the translated advice
+        // alone; the host's raw refusal still reaches Output.
+        Err(err) if err.capability.is_some() => common::fail_localized(err),
         Err(err) => common::fail(err),
     }
 }
@@ -225,14 +228,13 @@ pub(crate) fn within_cap(tables: &[TableSelection]) -> (&[TableSelection], usize
 
 /// The command's failure for a table the host would not describe. Shared with
 /// `generate-crud-files`, which reads the same metadata and fails the same way.
+///
+/// The detail stays the host's raw reason: a refused grant is reported through
+/// [`common::fail_localized`], whose body is the translated advice in
+/// `db.schema.unavailable` — appending the detail there would print the same
+/// instruction twice.
 pub(crate) fn unavailable(label: &str, error: &Error) -> CliError {
-    let err = CliError::new(
-        UNAVAILABLE_KEY,
-        format!(
-            "{label}: {error}; connect the data source in the Database tool window and grant \
-             `database.schema`"
-        ),
-    );
+    let err = CliError::new(UNAVAILABLE_KEY, format!("{label}: {error}"));
     // A refused `database.schema` is fixed in Settings, not by retyping the
     // command: mark it so the notification offers the permissions page.
     match error {
@@ -924,6 +926,27 @@ mod tests {
         );
         let text = output(&host);
         assert!(text.contains("database.schema"), "{text}");
+        let body = &boxes[0].notification.body;
+        assert!(
+            body.contains("database.schema") && body.contains("Permissions"),
+            "the box says where to tick: {body}"
+        );
+        // The box carries the translated advice alone: appending the host's
+        // English refusal would print the same instruction twice in Chinese.
+        assert!(
+            !body.contains("permission denied"),
+            "the raw host refusal stays in Output, not in the box: {body}"
+        );
+        // The panel opens at the top of a long list and the host exposes no deep
+        // link (`host::open_permissions()` takes no argument), so both
+        // translations have to name the page and say the entry is near the end.
+        for (locale, hint) in [("en", "scroll down"), ("zh", "往下翻")] {
+            let advice = crate::i18n::t_in(locale, UNAVAILABLE_KEY);
+            assert!(
+                advice.contains("Permissions") && advice.contains(hint),
+                "{locale}: the advice names the page and says to scroll: {advice}"
+            );
+        }
     }
 
     #[test]

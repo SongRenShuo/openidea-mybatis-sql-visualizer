@@ -424,6 +424,87 @@ fn hibernate_bare_sql_row_is_recognized() {
     assert_eq!(analysis.entries[0].family, Family::Hibernate);
 }
 
+// ---------------------------------------------------------------------------
+// Lane history-sql-source: a closed `/* … */` block stops collecting
+// ---------------------------------------------------------------------------
+// A multi-line comment block is opened as a statement (the SQL may follow the
+// `*/`). When it does not, the block used to stay "open" and swallow every row
+// behind it — a Javadoc `*/` followed by a Java method body became one "SQL"
+// entry per comment. These pin the close, and the shapes that must keep working.
+
+#[test]
+fn a_closed_comment_block_does_not_swallow_the_rows_behind_it() {
+    let analysis = parse_lines(&[
+        "/*",
+        " * the block carries no SQL",
+        " */",
+        "public class UserServiceImpl {",
+        "    @Override",
+        "    public List<User> list(User query) {",
+    ]);
+    assert!(
+        analysis.entries.is_empty(),
+        "a comment-only block makes no statement: {:?}",
+        analysis.entries
+    );
+}
+
+#[test]
+fn a_java_source_text_yields_no_sql_entries() {
+    // The file the report came from: nineteen Javadoc/method blocks, nineteen
+    // "statements" of Java source. Not one of them is SQL.
+    let analysis = parse_lines(&[crate::core::log::source_file::SERVICE_IMPL_FIXTURE]);
+    assert!(
+        analysis.entries.is_empty(),
+        "source text is not SQL: {:?}",
+        analysis
+            .entries
+            .iter()
+            .map(|entry| entry.sql.clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(!analysis.entries.iter().any(|entry| entry.has_sql()));
+}
+
+#[test]
+fn a_multiline_comment_block_that_does_carry_sql_still_parses() {
+    // The shape the comment branch exists for: the statement starts on the
+    // closing line. The fix must not cost this.
+    let analysis = parse_lines(&[
+        "/*",
+        "  load com.example.User",
+        " */ select id from users where id = ?",
+        "binding parameter [1] as [BIGINT] - [7]",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    assert_eq!(analysis.entries[0].sql, "select id from users where id = 7");
+    assert_eq!(analysis.entries[0].confidence, Confidence::Exact);
+}
+
+#[test]
+fn a_banner_block_above_a_bare_statement_still_parses_the_statement() {
+    let analysis = parse_lines(&[
+        "/* ===== application started ===== */",
+        "select id from users where id = 1",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    assert_eq!(analysis.entries[0].sql, "select id from users where id = 1");
+}
+
+#[test]
+fn a_banner_block_above_a_mybatis_row_keeps_the_mybatis_row() {
+    let analysis = parse_lines(&[
+        "/*",
+        " * ===== MyBatis console =====",
+        " */",
+        "==>  Preparing: SELECT id FROM users WHERE id = ?",
+        "==> Parameters: 1(Long)",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    assert_eq!(analysis.entries[0].family, Family::MyBatis);
+    assert_eq!(analysis.entries[0].sql, "SELECT id FROM users WHERE id = 1");
+}
+
 #[test]
 fn hibernate_multiline_sql_block() {
     let analysis = parse_lines(&[

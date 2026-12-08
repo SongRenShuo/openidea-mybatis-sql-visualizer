@@ -36,8 +36,9 @@
 
 ## 依赖与许可
 
-直接依赖只有 `serde` / `serde_json`（MIT/Apache-2.0）与 `openidea-plugin`（tag `v0.1.57`，
-插件 API 1.20；本仓 2026-12-04 随宿主 0.1.57 抬上来，上一档是 0.1.56 / 1.19）。
+直接依赖只有 `serde` / `serde_json`（MIT/Apache-2.0）与 `openidea-plugin`（tag `v0.1.58-nightly.20261205`，
+插件 API 1.21；本仓 2026-12-06 随宿主 nightly 抬上来，上一档是 `v0.1.57` / 1.20）。**1.21 目前只在 nightly**：
+`v0.1.58` 正式版未发，`^1.21` 的包在 0.1.57 正式版宿主上加载不了，所以 `2026.12.6` 暂不发行，等正式版 tag 出来再发。
 引擎 jar **不入库**：只钉 `engine/ENGINE_VERSION`（版本）与 `engine/ENGINE_VERSION.sha256`。
 agent jar **入库**（2026-12-01 更正，此前这里写成「不入库」）：`agent/mps-sql-agent.jar` 是
 `plugin.toml` 的 `javaAgents[].path` 指向的那份二进制，版本与 sha256 钉在 `agent/AGENT_VERSION`，
@@ -54,3 +55,8 @@ openidea-plugin check .        # 应打印上表计数并 ok
 cargo test --lib               # 704 passed / 1 ignored
 cargo test --test cases_parity # 150 例（144 绿 + 6 白名单）
 ```
+
+> 上面的计数与测试条数是 2026-11-25 首版注册时的快照，**此后各车道陆续加过命令 / 视图 / MCP 工具 / 设置项，
+> 早已不是现行读数**；要看现在登记了什么，以 `plugin.toml` 与 `openidea-plugin check .` 的实际输出为准。
+> 本文件只在依赖行上跟到了当前基线（2026-12-06），其余表格没有重新生成。
+> 另注：nightly release 不附 CLI 资产，`openidea-plugin check .` 要先从同 tag 源码构建 CLI 才跑得起来。

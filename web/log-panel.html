@@ -334,6 +334,14 @@
       color: var(--openidea-fg-muted); padding: 16px; text-align: center;
     }
     .empty .hint { font-size: 12px; opacity: 0.9; }
+    /* D1 (12-05): the one empty-state line that explains a failure (the log has
+       MyBatis rows the configured prefix cannot match) rather than an empty
+       application. It keeps the muted ink but loses the fade, and it is left
+       aligned so a long sentence with a prefix in backticks stays readable. */
+    .empty .prefixnotice {
+      opacity: 1; max-width: 640px; text-align: left;
+      color: var(--openidea-danger); font-family: var(--openidea-font-mono, monospace);
+    }
     /* B-18: the empty state's action row — the panel must never be a dead end. */
     .empty .emptyactions {
       display: flex; flex-wrap: wrap; gap: 6px;
@@ -1205,9 +1213,6 @@
       // `labels.sortOptions`; `time_asc` (capture order) is the default, like
       // the reference's `SortMode.TIME_ASC`.
       var sortMode = 'time_asc';
-      // Capture retry (lane A): the interval that re-dials a capture start the
-      // agent refused, or null when nothing is waiting.
-      var captureRetryTimer = null;
       // Drain tick while the enhanced channel is on (see syncCapturePoll).
       var capturePollTimer = null;
 
@@ -1364,7 +1369,6 @@
         // The scroll-to-bottom tooltip names the follow state; the aria-label
         // (set in updateLabels) stays the action name.
         $('scrollEndBtn').title = follow ? (L.followOn || '') : (L.scrollEnd || '');
-        syncCaptureRetry(state);
         syncCapturePoll(state);
       }
 
@@ -1387,22 +1391,64 @@
         updateLabels();
       }
 
-      // Capture retry (lane A): the platform gives the plugin a WebSocket
-      // client only, so the plugin dials the agent and the target application
-      // has to be up first (the reference IDE side owns a listening socket).
-      // A refused start is a waiting state; this ticks `capture-retry` every
-      // 2 s until the host clears it. `on-schedule` cannot do this: the host's
-      // shortest schedule is 60 s.
-      function syncCaptureRetry(state) {
-        var waiting = !!(state.status && state.status.capture_waiting);
-        if (waiting && !captureRetryTimer) {
-          captureRetryTimer = setInterval(function () {
-            post({ op: 'capture-retry' });
-          }, 2000);
-        } else if (!waiting && captureRetryTimer) {
-          clearInterval(captureRetryTimer);
-          captureRetryTimer = null;
+      // Optimistic capture stop (lane capture-button). The start answered the
+      // click from the very beginning; the stop did not — it painted nothing
+      // until the host's own frame arrived, and on a loaded host that frame can
+      // be tens of seconds late (measured 0.3 s … 31.8 s on the reporter's
+      // machine, see the retry latch below). A click that paints nothing is the
+      // bug report itself: 「点关闭没反应」. So the click paints "stopping…" in
+      // its own frame, and the host's next push settles it — same contract as
+      // `capturePending`, including the expiry for an answer that never comes.
+      var captureStopping = false;
+      var captureStoppingTimer = null;
+      function setCaptureStopping(on) {
+        captureStopping = !!on;
+        if (captureStoppingTimer) { clearTimeout(captureStoppingTimer); captureStoppingTimer = null; }
+        if (captureStopping) {
+          captureStoppingTimer = setTimeout(function () {
+            captureStoppingTimer = null;
+            setCaptureStopping(false);
+          }, 8000);
         }
+        updateLabels();
+      }
+
+      // Capture retry (lane A → lane L1, API 1.21): the platform gives the
+      // plugin a WebSocket client only, so the plugin dials the agent and the
+      // target application has to be up first (the reference IDE side owns a
+      // listening socket). A refused start is a waiting state and the host
+      // retries on a ladder: 2 s, 4 s, 8 s, then 10 s forever.
+      //
+      // **The ladder is not here any more.** It used to be a chained
+      // `setTimeout` in this file, because the host's only timer was
+      // `on-schedule` (60 s floor). API 1.21's `host::schedule` lets the plugin
+      // pace itself, and the tier moved to the host with it — see
+      // `src/capture/retry.rs`. Two measured reasons:
+      //
+      // - the wait is one process-wide value on the host, but every window ran
+      //   its own copy of the tier, so a push caused by the *other* window's
+      //   retry reset this one: the bar flipped between 2 s and 4 s 21 times in
+      //   40 s and never reached 8 or 10 (2026-12-05 19:05);
+      // - "one retry in flight at a time" is structural there: the next beat is
+      //   armed only after the dial returned, so a click can never queue behind a
+      //   retry (measured 22.4 s / 22.5 s for the Stop click when it could).
+      //
+      // What is left here is rendering: `status.capture_waiting.retryMs` is the
+      // wait before the beat now pending, and the status bar names it.
+      function captureRetryDelayMs(waiting) {
+        var ms = waiting ? Number(waiting.retryMs) : 0;
+        return ms > 0 ? ms : 0;
+      }
+
+      // The Stop click's own frame: drop the wait locally first, so the button
+      // stops claiming capture is on, then say what is happening. The host's
+      // `capture-stop` cancels the pending retry beat itself. Every part of this
+      // is overridden by the host's next push.
+      function stopOptimistically() {
+        if (current && current.status) {
+          current.status.capture_waiting = null;
+        }
+        setCaptureStopping(true);
       }
 
       // Drain while the enhanced channel is on. The host wakes the plugin with
@@ -1499,7 +1545,17 @@
         var status = (current && current.status) || {};
         var active = !!(status.agent_connected || status.capture_waiting);
         var captureBtn = $('captureBtn');
-        if (capturePending && !active) {
+        if (captureStopping) {
+          // Lane capture-button: the stop's own frame, painted before the host
+          // has answered (it can be seconds later). The glyph stays the stop
+          // square — the request is still "capture off" — but the label names
+          // the wait and a second click is refused.
+          captureBtn.disabled = true;
+          labelIconButton(captureBtn, L.captureStopping || 'Stopping…');
+          captureBtn.classList.remove('run');
+          setHidden($('captureRunIcon'), true);
+          setHidden($('captureStopIcon'), false);
+        } else if (capturePending && !active) {
           // Lane W17: the click's own frame. The button says what is happening
           // and refuses a second click until the host answers.
           labelIconButton(captureBtn, L.captureConnecting || 'Connecting…');
@@ -1654,6 +1710,18 @@
           hint.className = 'hint';
           hint.textContent = L.emptyHint;
           host.appendChild(hint);
+        }
+        // D1 (12-05): when the buffer parsed to nothing *and* the text carries
+        // MyBatis rows the configured prefix did not match, the host sends the
+        // whole sentence (count, prefix in force, which settings layer, and the
+        // fix). It is the only line here that explains a failure rather than an
+        // empty application, so it goes last and stays `textContent`.
+        var notice = current && current.prefixNotice;
+        if (notice) {
+          var why = document.createElement('div');
+          why.className = 'hint prefixnotice';
+          why.textContent = notice;
+          host.appendChild(why);
         }
         // The three entries. Each one posts/acts immediately: `capture-start`
         // is the enhanced channel (permission-gated, which is why the second and
@@ -2311,6 +2379,18 @@
         node.title = text;
       }
 
+      // API 1.21: the Run-console source's own explanation. The host sends a
+      // message key (`capture.run.*`), never a sentence, so the label map stays
+      // the one place the wording lives. An unknown key renders nothing rather
+      // than showing the key itself in a tooltip.
+      function runConsoleReason(key) {
+        if (key === 'capture.run.denied') { return L.runConsoleDenied || ''; }
+        if (key === 'capture.run.failed') { return L.runConsoleFailed || ''; }
+        if (key === 'capture.run.waiting') { return L.runConsoleWaiting || ''; }
+        if (key === 'capture.run.receiving') { return L.runConsoleReceiving || ''; }
+        return '';
+      }
+
       function updateStatus(state) {
         var s = state.status || {};
         var c = state.counts || {};
@@ -2318,6 +2398,13 @@
         var mid;
         if (c.truncated) {
           mid = (L.truncatedPrefix || '') + ' ' + c.cap;
+          // D3 (12-05): `counts.capScope` is `project` when the project's own
+          // settings file supplied `logs.pageSize`. The settings window reopens
+          // on `Global`, so without this the override reads as "my value did not
+          // persist". Only `project` is stated; global/default stay silent.
+          if (c.capScope === 'project' && L.capProject) {
+            mid += ' · ' + L.capProject;
+          }
         } else {
           mid = (L.totalPrefix || '') + ' ' + (c.total || 0) + ' ' + (L.totalSuffix || '');
         }
@@ -2333,12 +2420,61 @@
         } else if (s.capture_waiting) {
           // A refused capture start (lane A): the plugin is dialling, the target
           // application is not up yet. The port is the actionable detail.
-          right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
-            .replace('{port}', String(s.capture_waiting.port || ''));
+          // Lane capture-port-range: when the last round walked the whole window
+          // the port alone would hide that nine more were tried, so the bar says
+          // the range is taken instead.
+          var waiting = s.capture_waiting;
+          if (waiting.exhausted) {
+            // Two readings of a walked window: something else holds every port
+            // (allTaken), or nothing answered at all — the ordinary "the
+            // application has not started" case. Reporting the second as
+            // "all taken" states something false about the machine.
+            var sentence = waiting.allTaken
+              ? (L.statusCaptureExhausted || 'Ports {first}–{last} are all taken')
+              : (L.statusCaptureWindowIdle || 'Nothing listening on ports {first}–{last}');
+            right = sentence
+              .replace('{first}', String(waiting.first || ''))
+              .replace('{last}', String(waiting.last || ''));
+          } else {
+            right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
+              .replace('{port}', String(waiting.port || ''));
+          }
+          // Lane capture-retry-backoff: name the tier the ladder is on. Without
+          // it "still waiting" and "the page quietly stopped retrying" look the
+          // same, and 10 s between dials reads as a hang. A walked window keeps
+          // retrying too, so the tier is appended to both readings.
+          // Lane L1: the tier comes from the host (`retryMs`), because the
+          // ladder does too. No value means an older host: say nothing rather
+          // than print "retry in 0 s".
+          var tierMs = captureRetryDelayMs(waiting);
+          if (tierMs > 0) {
+            right += ' · ' + (L.statusCaptureRetryNext || 'retry in {secs} s')
+              .replace('{secs}', String(Math.round(tierMs / 1000)));
+          }
         } else if (s.follow === false) {
           right = L.followOff || '';
         } else if (s.agent_connected) {
           right = (L.statusAgentEventsPrefix || '') + ' ' + (s.agent_events || 0);
+          // Lane capture-port-range: the agent binds the first free port of the
+          // window, so a session can be on a neighbour of the pinned port. Say so
+          // — a bare `17891` next to a settings row that reads 17890 looks like a
+          // bug, which is exactly the confusion this lane removes. Appended, not
+          // substituted: the event count and the pid still belong on the bar.
+          var movedFrom = Number(s.capture_port_first);
+          var movedTo = Number(s.capture_port);
+          if (movedFrom > 0 && movedTo > 0 && movedTo !== movedFrom) {
+            // Two directions, two sentences: the scan can land above the setting
+            // (that port was taken) or below it (the window was empty and the
+            // agent sat on its own pinned port). Saying "was taken" in the second
+            // case names a busy port that is not busy.
+            var fellBack = movedTo < movedFrom;
+            var moved = fellBack
+              ? (L.statusCaptureFellBack || 'Agent is on {port} (nothing answered on {first})')
+              : (L.statusCaptureShifted || 'Port moved to {port} ({first} was taken)');
+            right += ' · ' + moved
+              .replace('{port}', String(movedTo))
+              .replace('{first}', String(movedFrom));
+          }
           // P17: the pid the agent announced in its HELLO, so the bar names the
           // process actually attached. Numbers only — the value is coerced, so
           // nothing from the wire can be read as markup. No pid (an older agent,
@@ -2358,15 +2494,33 @@
           // ended in the log fallback (no waiting, no socket, no further push).
           setCapturePending(false);
         }
+        // Lane capture-button: the host's frame settles the stop's own frame.
+        // Any push counts — a stop that lands as "waiting cancelled" carries no
+        // wait, and one that could not stop carries it again; either way the
+        // button must show what the host says rather than "stopping…" forever.
+        if (captureStopping) {
+          setCaptureStopping(false);
+        }
         var channel = s.capture_channel || 'log';
         var channelLabel = channel === 'agent'
           ? (L.statusChannelAgent || '')
-          : (channel === 'denied' ? (L.statusChannelDenied || '') : (L.statusChannelLog || ''));
+          : (channel === 'run_console'
+            ? (L.statusChannelRunConsole || '')
+            : (channel === 'denied' ? (L.statusChannelDenied || '') : (L.statusChannelLog || '')));
         if (channelLabel) { right = right ? (channelLabel + ' · ' + right) : channelLabel; }
         setText($('statusRight'), right);
         var rightNode = $('statusRight');
         rightNode.style.cursor = channel === 'denied' ? 'pointer' : '';
-        rightNode.title = channel === 'denied' ? (L.statusChannelAction || '') : '';
+        // API 1.21: the Run-console source explains itself on hover. `denied`
+        // keeps its "go grant it" title, which is a different promise.
+        var consoleState = s.run_console || null;
+        var consoleTitle = '';
+        if (channel === 'denied') {
+          consoleTitle = L.statusChannelAction || '';
+        } else if (consoleState && consoleState.reason) {
+          consoleTitle = runConsoleReason(consoleState.reason);
+        }
+        rightNode.title = consoleTitle;
       }
 
       // Tabs ----------------------------------------------------------------
@@ -2962,8 +3116,14 @@
       function openCtx(x, y, row) {
         ctxRow = row;
         ctxLine = row ? row.line : null;
-        enableItem('jump-java', !!(row && row.jump_file));
-        enableItem('jump-xml', !!(row && row.xml_file));
+        // The two jumps ask for the row's `class#method`, not for a file the
+        // host already resolved: when the index has not fed the counterpart
+        // yet (the state after a restart), the host reads it from disk on the
+        // click and says so if the project does not hold it either. Gating on
+        // `jump_file` / `xml_file` left both entries dead in exactly that
+        // session. A row that states no source still has nothing to jump to.
+        enableItem('jump-java', !!(row && row.focus_key));
+        enableItem('jump-xml', !!(row && row.focus_key));
         enableItem('focus-method', !!(row && row.focus_key));
         enableItem('focus-request', !!(row && row.request_id));
         enableItem('block-method', !!(row && row.focus_key));
@@ -3219,6 +3379,10 @@
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
         var active = !!(s.agent_connected || s.capture_waiting);
+        // Lane capture-button: the stop answers in one frame too (see
+        // `stopOptimistically`) — it used to paint nothing until the host's
+        // frame arrived, which is the reported 「点关闭没反应」.
+        if (active) { stopOptimistically(); }
         // Lane W17: the click answers in one frame. Starting can take a host
         // round-trip (dialling the agent), so the page paints "connecting…" and
         // disables the button itself; the state that comes back overrides it.
@@ -3388,7 +3552,15 @@
         var row = ctxRow;
         if (act === 'copy-sql') { post({ op: 'copy-line', line: ctxLine }); }
         else if (act === 'copy-time') { post({ op: 'copy-time', line: ctxLine }); }
-        else if (act === 'export') { openExportMenu(); return; }
+        else if (act === 'export') {
+          // The format popup opens under this very click; the document-level
+          // "close every layer" handler would shut it again on the same bubble,
+          // so the menu died before a format could be picked (2026-12-07
+          // acceptance: `#exportMenu.hidden` was true right after the click).
+          event.stopPropagation();
+          openExportMenu();
+          return;
+        }
         else if (act === 'jump-java') { post({ op: 'jump-java', line: ctxLine }); }
         else if (act === 'jump-xml') { post({ op: 'jump-xml', line: ctxLine }); }
         else if (act === 'focus-method' && row) { setFocus('method', row.focus_key); }
@@ -3453,6 +3625,13 @@
 
       selectTab('logs', false);
       post({ op: 'ready' });
+      // Tool-window badge (API 1.21 `views.set-badge`): the plugin counts SQL
+      // captured while this page is off screen. `ready` above already told it we
+      // are on screen; this keeps that honest when the tool window or the IDE
+      // window is hidden and shown again.
+      document.addEventListener('visibilitychange', function () {
+        post({ op: document.visibilityState === 'hidden' ? 'panel-hidden' : 'panel-visible' });
+      });
     })();
   </script>
 </body>

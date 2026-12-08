@@ -7,6 +7,12 @@
 //! pagination (the panel re-parses lazily, exactly as it does for live frames).
 //!
 //! The command does not fail when the file has no SQL: it says so with a key.
+//!
+//! What it **does** refuse is a source file: opening `UserServiceImpl.java` by
+//! mistake used to load the Java text as a log, "parse" nineteen statements out
+//! of its Javadoc blocks and save them into "SQL history" (lane
+//! history-sql-source). A source file is refused before anything is read into
+//! the buffer, so the panel keeps its rows and no snapshot is written.
 
 use std::fmt::Write as _;
 
@@ -14,7 +20,7 @@ use openidea_plugin::{Error, Invocation, host};
 
 use crate::capture::bridge;
 use crate::commands::common::{self, CliError};
-use crate::core::log::parse;
+use crate::core::log::{parse, source_file};
 use crate::views::log_panel;
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
@@ -23,28 +29,54 @@ pub const ID: &str = "capture-open-log";
 /// What the command accepts as `arg`.
 pub const USAGE: &str = "<log path> | @<log path>";
 
+/// The refusal of a source file (its sentence lives in the key's translation,
+/// hence [`common::fail_localized`]).
+pub const KEY_SOURCE_FILE: &str = "cmd.open_log.source_file";
+
 /// Dispatch entry.
+///
+/// No early return for a missing argument: the project-tree selection is the
+/// second source (see [`common::arg_or_selected`]), so "no argument" only means
+/// "look at what the user selected" until both are empty.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    if arg.map(str::trim).unwrap_or("").is_empty() {
-        return common::fail(common::missing_arg(USAGE));
-    }
     match open_log(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
             Ok(None)
         }
+        // The refusal says everything in the user's language, so the box carries
+        // that sentence alone; the path and what was detected stay in Output.
+        // No permission is involved, so it is not `fail_localized`'s
+        // permission-shaped box.
+        Err(err) if err.key == KEY_SOURCE_FILE => common::fail_translated(err),
         Err(err) => common::fail(err),
     }
 }
 
+/// Why this file is not a log, or `None` when it may be read as one.
+///
+/// Both answers (the name and the text) come from [`source_file`], the one
+/// judgement shared by everything that accepts a text as a log — `render-log`
+/// and `open-workbench` call the same function, so the four commands cannot
+/// drift apart on what "this is source, not data" means.
+fn not_a_log(path: &str, text: &str) -> Option<String> {
+    source_file::source_tell(path, text)
+}
+
 fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::required_arg(arg)?;
-    let path = arg.strip_prefix('@').unwrap_or(arg).trim();
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
     if path.is_empty() {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
-    let analysis = parse(&text, &bridge::parse_options());
+    if let Some(reason) = not_a_log(path, &text) {
+        return Err(CliError::new(KEY_SOURCE_FILE, reason));
+    }
+    // One derivation for the pass and for the mismatch probe below, so the
+    // prefix the notice names is the prefix that was really applied.
+    let options = bridge::parse_options();
+    let analysis = parse(&text, &options);
 
     log_panel::set_log_text(&text);
     // A loaded log becomes a history file (the reference's auto-saver); the
@@ -56,8 +88,10 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
     // The body is a packaged page: the host never re-renders it, so push the new
     // state explicitly (a freshly loaded page asks for it again with `ready`).
-    log_panel::push_state()
-        .map_err(|error| CliError::new(bridge::KEY_VIEW_UNAVAILABLE, error.to_string()))?;
+    // Best-effort: a push the host refuses means the page is gone, not that the
+    // log failed to load — the rows are already in the store, and the `ready`
+    // handshake re-asks for them.
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     // The panel chrome (status line) is host-drawn; ask for one refresh.
     host::refresh_view(log_panel::VIEW_ID);
 
@@ -71,6 +105,13 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         analysis.unparsed_lines.len()
     );
     if analysis.entries.is_empty() {
+        // D1 (12-05): `entries: 0` used to be the whole story even when the file
+        // was full of MyBatis rows the configured `log.prefix` could not match.
+        // The probe runs only here, and the panel's empty state shows the same
+        // sentence (one wording, two channels).
+        if let Some(notice) = crate::notice::prefix_notice(&text, &options) {
+            let _ = writeln!(out, "-- {notice}");
+        }
         let _ = writeln!(
             out,
             "-- no SQL entries found [{}]",
@@ -139,6 +180,42 @@ Parameters: 2(Long)
         assert_eq!(state["rows"].as_array().map(Vec::len), Some(2));
     }
 
+    /// P22: the live failure was `cmd.arg.missing` on a file the user had just
+    /// left-clicked and then right-clicked, so the selection has to load the
+    /// same file the argument form loads.
+    #[test]
+    fn commands_capture_open_log_uses_the_project_tree_selection() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        host.select_paths(&["/project/app.log"]);
+        run(&host.invocation(), None).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(
+            text.contains("-- capture-open-log: /project/app.log"),
+            "{text}"
+        );
+        assert!(text.contains("entries: 2"), "{text}");
+        assert_eq!(
+            host.revealed_views(),
+            [log_panel::VIEW_ID.to_string()],
+            "the panel still comes forward"
+        );
+    }
+
+    #[test]
+    fn commands_capture_open_log_still_needs_a_value_without_a_selection() {
+        let (host, _guard) = host_with_store_lock();
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
+        assert!(
+            host.output()[common::CHANNEL].contains(common::KEY_NO_ARG_SELECTION),
+            "Output explains that both sources were empty"
+        );
+    }
+
     #[test]
     fn commands_capture_open_log_accepts_the_at_form() {
         let (host, _guard) = host_with_store_lock();
@@ -157,6 +234,41 @@ Parameters: 2(Long)
         assert!(text.contains(bridge::KEY_OPEN_LOG_LIMITED), "{text}");
         assert!(text.contains("2 entries"), "{text}");
         assert!(text.contains("`logs.pageSize` (1)"), "{text}");
+    }
+
+    /// The 2026-12-05 fixture shape: standard logback MyBatis rows, matched by
+    /// `==>  Preparing:` rather than a line head.
+    const LOGBACK: &str = "\
+2026-12-05 10:00:00.100 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==>  Preparing: SELECT id, username FROM user WHERE id = ?
+2026-12-05 10:00:00.105 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : ==> Parameters: 1(Integer)
+2026-12-05 10:00:00.110 DEBUG 4242 --- [nio-8080-exec-1] c.s.m.m.UserMapper.selectById : <==      Total: 1
+";
+
+    #[test]
+    fn commands_capture_open_log_explains_an_unmatched_prefix() {
+        // Guard (defect 1, command half): `entries: 0` used to be the whole
+        // story. The Output now names the prefix in force and where to fix it.
+        let (host, _guard) = host_with_store_lock();
+        host.set_locale("zh-CN");
+        host.set_setting("log.prefix", "\"Preparing2:\"");
+        host.add_file("/project/app.log", LOGBACK);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains("entries: 0"), "{text}");
+        assert!(text.contains("识别到 3 行疑似 MyBatis 日志"), "{text}");
+        assert!(text.contains("`Preparing2:`"), "{text}");
+        assert!(text.contains(bridge::KEY_OPEN_LOG_NO_ENTRIES), "{text}");
+    }
+
+    #[test]
+    fn commands_capture_open_log_says_nothing_extra_when_the_prefix_matches() {
+        let (host, _guard) = host_with_store_lock();
+        host.set_locale("zh-CN");
+        host.add_file("/project/app.log", LOGBACK);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains("entries: 1"), "{text}");
+        assert!(!text.contains("疑似 MyBatis 日志"), "{text}");
     }
 
     #[test]
@@ -182,6 +294,132 @@ Parameters: 2(Long)
         assert!(
             host.output()[common::CHANNEL].contains(common::KEY_FILE_UNREADABLE),
             "the Output tab explains the failure"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Lane history-sql-source: a source file is not a log
+    // -----------------------------------------------------------------------
+    //
+    // `UserServiceImpl.java` opened by mistake used to be read as a log, and the
+    // parser "found" nineteen statements in it (one per Javadoc block). The
+    // command now refuses it before the buffer and the history see it.
+
+    /// The shape of the file that started the lane: a Spring `ServiceImpl` with
+    /// Javadoc'd Wrapper methods (one fixture for the three test modules).
+    use crate::core::log::source_file::SERVICE_IMPL_FIXTURE as JAVA_SERVICE;
+
+    /// The panel's rows, after a push the test asks for.
+    fn panel_state(host: &openidea_plugin::mock::MockHost) -> serde_json::Value {
+        crate::views::log_panel::push_state().expect("the mock view accepts a push");
+        crate::views::log_panel::test_support::state_of(host)
+    }
+
+    #[test]
+    fn commands_capture_open_log_refuses_a_java_source_by_its_name() {
+        let (host, _guard) = host_with_store_lock();
+        host.set_locale("zh-CN");
+        host.set_setting("log.autoSaveEnabled", "true");
+        host.add_file("/project/UserServiceImpl.java", JAVA_SERVICE);
+        // A real log is open in the panel: the refusal must leave it alone.
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let before = panel_state(&host)["rows"].as_array().unwrap().len();
+        assert_eq!(before, 2, "the premise: the real log is showing");
+
+        let err = run(&host.invocation(), Some("/project/UserServiceImpl.java")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        let out = &host.output()[common::CHANNEL];
+        assert!(out.contains(KEY_SOURCE_FILE), "{out}");
+        assert!(
+            out.contains("UserServiceImpl.java: source file extension"),
+            "Output names the path and what was detected: {out}"
+        );
+        // The box carries the translated sentence, not a key or the raw detail.
+        let notices = host.notifications();
+        let boxed = notices.last().expect("a notification");
+        assert_eq!(boxed.title, "命令执行失败", "{boxed:?}");
+        assert!(
+            boxed
+                .body
+                .contains("这是一个源码文件，不是导出的控制台日志"),
+            "{boxed:?}"
+        );
+        assert!(
+            host.notifications_with_actions().is_empty(),
+            "no permission can fix this, so no grant button is attached"
+        );
+
+        // The buffer still holds the real log: no rows were replaced.
+        let after = panel_state(&host);
+        assert_eq!(
+            after["rows"].as_array().unwrap().len(),
+            before,
+            "the refused file never reached the buffer: {after}"
+        );
+        // And no snapshot was written: the history holds the real log's only.
+        let storage = host.storage();
+        let snapshots: Vec<&String> = storage
+            .keys()
+            .filter(|key| key.starts_with("history.") && key.contains(".file."))
+            .collect();
+        assert_eq!(
+            snapshots.len(),
+            1,
+            "only the real log's snapshot exists: {snapshots:?}"
+        );
+        assert!(
+            storage
+                .values()
+                .all(|value| !value.contains("LambdaQueryWrapper")),
+            "no snapshot carries the Java text"
+        );
+    }
+
+    #[test]
+    fn commands_capture_open_log_refuses_source_text_behind_a_log_name() {
+        // The other half: the same file saved as `console.log` still is not a
+        // log, and the name cannot tell.
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/console.log", JAVA_SERVICE);
+        let err = run(&host.invocation(), Some("/project/console.log")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_SOURCE_FILE)),
+            "{err:?}"
+        );
+        let out = &host.output()[common::CHANNEL];
+        assert!(
+            out.contains("console.log: source signature"),
+            "Output says which tell fired: {out}"
+        );
+        assert!(host.view_messages().is_empty(), "no state was pushed");
+        assert!(
+            host.revealed_views().is_empty(),
+            "the panel was never opened"
+        );
+    }
+
+    #[test]
+    fn commands_capture_open_log_still_reads_a_sql_file_and_a_suffixless_log() {
+        // The guard must not turn into a whitelist: a saved `.sql` and a log
+        // with no suffix at all are both legitimate inputs.
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/statements.sql", "select id from users\n");
+        run(&host.invocation(), Some("/project/statements.sql")).unwrap();
+        assert!(
+            host.output()[common::CHANNEL].contains("entries: 1"),
+            "{}",
+            &host.output()[common::CHANNEL]
+        );
+        host.add_file("/project/catalina.out", LOG);
+        run(&host.invocation(), Some("/project/catalina.out")).unwrap();
+        assert!(
+            host.output()[common::CHANNEL].contains("entries: 2"),
+            "{}",
+            &host.output()[common::CHANNEL]
         );
     }
 }

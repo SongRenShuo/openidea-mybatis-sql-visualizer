@@ -1,5 +1,5 @@
-2026.12.3
-f862225f29124b83af494d03ed30b73d2346f17ef83e4a241b10c5b75f4fd5b1
+2026.12.5
+76d57c165a397e2384e6e1fca28db9ec1d9df31563466545d3e96059a4403168
 # agent/mps-sql-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。
 # 第 1 行起是值：第 1 行版本（入包日，YYYY.M.D）、第 2 行 sha256；其余 `#` 行是说明。
 # 校验：scripts/sync-agent-jar.sh --check（CI 的 static job 同跑），不符即红。
@@ -11,5 +11,5 @@ f862225f29124b83af494d03ed30b73d2346f17ef83e4a241b10c5b75f4fd5b1
 # Can-Redefine-Classes / Can-Retransform-Classes），所以版本行只能按同步日打；要追来源，看
 # 下面这行的源路径与 IntelliJ 仓的构建提交。
 #
-# 本次同步：F:\code\Java\Gitee\SongRenShuo\mybatis-plus-sql-visualizer\.worktrees\p17-agent-hello-binary\sub-projects\sql-visualizer-agent\build\dist\mps-sql-agent.jar
-#             409670 字节，2026-12-03T03:28:23Z
+# 本次同步：F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer/sub-projects/sql-visualizer-agent/build/dist/mps-sql-agent.jar
+#             410759 字节，2026-12-05T12:15:46Z

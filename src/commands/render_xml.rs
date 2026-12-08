@@ -34,7 +34,10 @@ pub const KEY_NO_STATEMENTS: &str = "render_xml.no_statements";
 pub fn run_with_arg(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match render(ctx, arg) {
         Ok(text) => {
-            common::emit(&text)?;
+            // `emit` alone writes the Output channel without bringing it up, so a
+            // right-click looked like it did nothing whenever Output was closed
+            // (2026-12-07 acceptance). Same call the CRUD/db commands already use.
+            common::emit_showing(&text)?;
             Ok(None)
         }
         Err(err) => common::fail(err),
@@ -42,8 +45,10 @@ pub fn run_with_arg(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String
 }
 
 fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::required_arg(arg)?;
-    let (path, statement) = split_arg(arg)?;
+    // A right-clicked mapper XML arrives as the selection when the host leaves
+    // `arg` empty, so the path has two sources (see `common::arg_or_selected`).
+    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+    let (path, statement) = split_arg(&arg)?;
     let xml = common::read_file(ctx, &path)?;
     let (set, issues) = MapperSet::load(&[(path.as_str(), xml.as_str())]);
     let ids = match statement {
@@ -221,12 +226,37 @@ mod tests {
         assert!(text.contains("/project/missing.xml"));
     }
 
+    /// P22: neither source is filled, so the error names both of them.
     #[test]
-    fn a_missing_argument_is_an_error_with_a_message_key() {
+    fn a_missing_argument_and_no_selection_is_an_error_with_a_message_key() {
         let host = MockHost::install();
         let err = run_with_arg(&host.invocation(), None).unwrap_err();
-        assert!(matches!(err, Error::Failed(ref text) if text.contains(common::KEY_MISSING_ARG)));
-        assert!(host.output()[CHANNEL].contains(common::KEY_MISSING_ARG));
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_NO_ARG_SELECTION)),
+            "{err:?}"
+        );
+        assert!(
+            host.output()[CHANNEL].contains(common::KEY_NO_ARG_SELECTION),
+            "{}",
+            &host.output()[CHANNEL]
+        );
+    }
+
+    /// P22: a right-clicked mapper XML arrives as the selection.
+    #[test]
+    fn a_right_clicked_mapper_renders_every_statement() {
+        let host = host_with_mapper();
+        host.select_paths(&["/project/UserMapper.xml"]);
+        run_with_arg(&host.invocation(), None).unwrap();
+        let text = &host.output()[CHANNEL];
+        assert!(
+            text.contains("-- com.example.UserMapper.findById (exact)"),
+            "{text}"
+        );
+        assert!(
+            compact(text).contains("UPDATE users SET name = ? WHERE id = ?"),
+            "{text}"
+        );
     }
 
     #[test]

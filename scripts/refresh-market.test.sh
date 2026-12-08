@@ -222,11 +222,12 @@ fi
 after="$(sha256sum "$work/guard.json" | cut -d' ' -f1)"
 [[ "$before" == "$after" ]] && ok "所有守卫失败后目标索引一字未动" || no "守卫失败却写了文件" "$before -> $after"
 
-# CLI 不存在（守卫之外的用法错误）。
-if run "CLI 不存在退出 1" 1 "cannot run" -- \
+# CLI 不存在：日常 job 故意不装 `openidea-plugin`（nightly 不带 CLI 资产），
+# 所以这里必须**成功**——合并退回纯 Python 实现，守卫照跑。
+if run "CLI 不存在时退回纯 Python 合并" 0 "merged in Python" -- \
   --official "$work/official.json" --index "$work/ours.json" --out "$work/w4.json" \
   --cli /nonexistent/openidea-plugin --min-plugins 1; then
-  ok "CLI 缺失 → 红"
+  ok "CLI 缺失 → 纯 Python 合并"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

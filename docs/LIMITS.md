@@ -18,7 +18,13 @@
    （`database.table.context`）与只读表结构（`database.describe-table`）开放给插件，本版据此提供
    **「Describe Table」**：右键表节点即可在 Output 面板看到列 / 索引 / 外键 / 注释的只读文本表。
    仍然做不到的是**在表节点上直接生成 CRUD 源码**：那需要写工程文件（`project.write`）并把结果落进
-   源码树，本版没有接；请在实体类上执行「生成 CRUD」，或把表结构贴进 `generate-crud`。
+   源码树，本版没有接。替代做法是**在实体类上执行「生成 CRUD」**：右键那个 `.java` →
+   「SQL Visualizer › Generate CRUD」（`.java` 上该子菜单只剩这一项，会被摊平成一项直接出现），
+   命令读实体自己的 `@TableName` / `@TableId` / `@TableField` / `@TableLogic` / `@Version`，
+   并把父类链上的字段一并合并；逻辑删除与乐观锁列按注解**指名的列**出语句，不按 `deleted`/`version`
+   这类命名约定去猜。普通 Java 类会被明确拒绝（提示「这不是 MyBatis-Plus 实体类」），不会生成猜表名的 SQL。
+   没有实体类时，把表结构按 JSON 贴进 `generate-crud`（`{"table","columns","pk","dialect"}`）。
+   已知差异：`@TableId(type = IdType.AUTO)` 的自增信息本版没读，所以 `INSERT` 的列清单会包含自增主键列。
    另两处仍受平台限制：结构只能读**已连接**的数据源（插件不替你连接），且每个元数据集合最多 4096 项
    （到达上限时输出会标注「可能还有更多」）。
 7. **F95 平台方言注册（DM 等 5 个方言）**：平台没有方言注册扩展点，新增方言无法让 IDE 自带的 SQL 功能认识；这些方言仅在插件自己的校验里生效（插件自带解析器）。
@@ -290,3 +296,35 @@
    直接 `unresolved`（`ognl.unsupported`）。原因是平台没有「这个常量类里那个字段等于什么」的来源：
    没有 PSI/类型解析，也没有编译期常量表，猜一个值等于在 SQL 里写一个不存在的常量。替代做法：把
    要比的值作为参数传进预览（`params` 里给该键），或在 `test` 里直接写条件。
+32. **`code.semantics` 只有 XML→Java 一个方向**（2026-12-06 登记，API 1.21）：`mapper-goto` 的解析
+   链路是「内存索引 → `code.semantics` → 磁盘回源」。`code.semantics` 能回答「XML 语句 id → Java
+   方法位置」，反过来 Java→XML 它答不了——Java 侧由 JDT/LemMinX 管，不在它的语义图里，所以仍走
+   磁盘回源 + Find-in-Files。`ensure_xml` 也还是两级（索引 → 磁盘），没有第三级。
+33. **`jdt://` 可读，但 jar 内的 mapper 不支持**（2026-12-06 登记）：`code.semantics` 返回的符号
+   路径能解析到 `jdt://` 开头的依赖 jar 内条目（路径可读），但**位置索引只收工程内的 `.java`**，
+   jar 里的 mapper 接口与 XML 不在索引范围内，跳转与预览都拿不到。替代做法：把依赖 jar 的源码解出来
+   作为工程的一部分，或直接把 XML 路径喂给 `render-xml`。
+34. **`sqlv_explain` 的成功路径仍 blocked**（2026-12-06 登记）：三个已知堵点——① 命令入口不接受
+   数据库连接参数，引擎拿不到 JDBC 连接；② 在命令内起 JVM 会被宿主 5 s 看门狗杀掉
+   （`crashed (1), restarting in 1s: timed out after 5s`），已撤回；③ 设置项 `engine.javaPath`
+   声明了但未接线。当前只有 MCP 的 `sqlv_explain`（由调用方自带连接参数）能走通。
+35. **inlay 列提示与列级诊断在生产不可达**（2026-12-06 登记）：`src/providers/inlay.rs` 的列提示与
+   `src/providers/diag.rs` 的列诊断都要经 `providers::set_column_lookup` 拿到「表 → 列」，
+   而该函数**没有任何生产调用方**——全仓只有 `inlay.rs:185` 的测试复位会调 `set_column_lookup(None)`。
+   结果是这两条能力只在单测里成立：真实工程里永远拿不到列名，提示与诊断一律不出现（也不会报错，
+   因为「没有 schema」被当成正常的缺省）。
+   这不是 bug，是**没接线**：`ColumnLookup` 是个裸函数指针 `fn(&str) -> Option<Vec<String>>`，
+   要接通得先有「进程级 schema 缓存 + 谁去填（`describe-table` 的结果？）+ 一个读缓存的函数」三件，
+   属新功能。当前替代做法：用「表结构」页签或 `sqlv_schema_context` 显式查列名。
+36. ~~**面板状态无法按窗口隔离——`post_view_message` 是广播**~~ → **已解锁（2026-12-08，宿主
+   `0.1.59-nightly.20261207`）**：上游按我们的 [#8420](https://github.com/l0ng-ai/openidea/issues/8420)
+   修了，[PR #8425](https://github.com/l0ng-ai/openidea/pull/8425)（merge `3dd6c76`）让
+   `HostApi::post_view_message` 带 `client: Option<&str>`，与 `open_terminal` / `reveal` / `set-badge`
+   同一套投递：**在窗口的命令或事件里推送只到那个窗口的 view**，没有窗口上下文（`activate`、后台任务）
+   时才仍按广播发。签名没变（`views.wit` 只补了注释），所以本仓的 `2026.12.7` 包直接受益，
+   不需要抬 SDK、不需要重新授权。
+   登记时的旧读数（留档）：两个工程同时等 agent 时，在 A 窗口点「启用增强捕获」，两个窗口的
+   `capture_waiting.attempts` 一起归 2 再一起往上爬（2 → 29 → 30）——那是读侧被广播抹平。
+   等待态的分表（`WaitKey` / `waiting_in(root)`）本来就是对的存储，现在用户也能看到隔离效果了。
+   **仍存在的边界**：捕获会话本身仍是进程级单例（§25），一次只盯一个应用；「各窗口各显示自己的
+   等待态」与「同时等两个应用」是两件事，后者仍未做。

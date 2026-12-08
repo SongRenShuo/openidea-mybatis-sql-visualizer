@@ -15,8 +15,12 @@ use crate::views::log_panel;
 pub const ID: &str = "capture-poll";
 
 /// Dispatch entry.
+///
+/// The drain is [`bridge::poll_and_rewait`], not `poll`: a manual poll that finds
+/// the agent gone puts the panel back on the waiting ladder exactly as the
+/// panel's own tick does (lane disconnect-rewait).
 pub fn run(_ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
-    match bridge::poll(log_panel::now_ms()) {
+    match bridge::poll_and_rewait(log_panel::now_ms()) {
         Ok(report) => {
             let mut out = String::new();
             let _ = writeln!(

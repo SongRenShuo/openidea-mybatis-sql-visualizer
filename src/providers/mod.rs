@@ -25,12 +25,15 @@
 //! and no column is reported unknown.
 
 pub mod debug;
+pub mod decorations;
 pub mod diag;
 pub mod gutter;
 pub mod hover;
 pub mod inject;
 pub mod inlay;
 pub mod nav;
+pub mod project_pane;
+pub mod rename;
 pub(crate) mod sqltext;
 
 use openidea_plugin::host;

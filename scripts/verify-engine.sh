@@ -17,8 +17,14 @@
 #   0  ok, or the pin is still pending (0.0.0-*: sidecar disabled, text mode only)
 #   2  engine/ENGINE_VERSION missing or not a plain semver
 #   3  jar not found
-#   4  engine/ENGINE_VERSION.sha256 missing or malformed (expected 64 hex chars)
+#   4  the pin cannot be trusted: ENGINE_VERSION.sha256 missing, empty,
+#      unreadable, multi-line, not 64 hex characters, or naming a jar other than
+#      mpsv-engine-<version>.jar
 #   5  sha256 mismatch (a corrupt or wrong-version jar)
+#
+# Exit 4 is deliberate over "let it slide": an unreadable pin used to end the
+# script as a bare `exit 1` from `set -e` with an empty digest in hand, which
+# reads exactly like a crash and says nothing about what is wrong.
 set -euo pipefail
 
 pin_only=0
@@ -52,18 +58,74 @@ fi
 # Jar selection: explicit argument, then $MPSV_ENGINE_JAR, then the repo-local jar.
 jar="${1:-${MPSV_ENGINE_JAR:-$root/engine/mpsv-engine-$version.jar}}"
 
-# Pin-only: validate the sha256 file itself and stop before any jar lookup.
-if [[ "$pin_only" == 1 ]]; then
-  if [[ ! -f "$sha_file" ]]; then
+# The pin, read once, loudly.
+#
+# `<hex>  <file name>` is the only accepted shape (`sha256sum` output). Every way
+# the read can go wrong ends as exit 4 with the reason on stderr — never as the
+# bare `exit 1` that `set -e` produces when `awk` or `tr` fails inside a command
+# substitution, which left the script holding an empty digest and saying nothing.
+read_pin() {
+  if [[ ! -e "$sha_file" ]]; then
     echo "engine: ENGINE_VERSION.sha256 missing (pin=$version): $sha_file" >&2
     exit 4
   fi
-  expected="$(awk '{print $1}' "$sha_file" | tr -d '[:space:]')"
-  if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
-    echo "engine: ENGINE_VERSION.sha256 is malformed (want 64 hex chars, got '$expected')" >&2
+  if [[ ! -f "$sha_file" ]]; then
+    echo "engine: ENGINE_VERSION.sha256 is not a regular file (pin=$version): $sha_file" >&2
     exit 4
   fi
-  echo "engine: pin ok ($version, ${expected,,}) — jar not checked (--pin-only)"
+  if [[ ! -s "$sha_file" ]]; then
+    echo "engine: ENGINE_VERSION.sha256 is empty (pin=$version): $sha_file" >&2
+    echo "  (record '<sha256>  mpsv-engine-$version.jar'; an empty pin trusts nothing)" >&2
+    exit 4
+  fi
+
+  local first rest
+  if ! first="$(head -n 1 "$sha_file" 2>/dev/null)"; then
+    echo "engine: ENGINE_VERSION.sha256 could not be read (pin=$version): $sha_file" >&2
+    exit 4
+  fi
+  if ! rest="$(tail -n +2 "$sha_file" 2>/dev/null)"; then
+    echo "engine: ENGINE_VERSION.sha256 could not be read (pin=$version): $sha_file" >&2
+    exit 4
+  fi
+  rest="${rest//[[:space:]]/}"
+  if [[ -n "$rest" ]]; then
+    echo "engine: ENGINE_VERSION.sha256 records more than one line (pin=$version)" >&2
+    echo "  (one pin, one digest: a second line is a second fact that can drift)" >&2
+    exit 4
+  fi
+
+  pin_digest="${first%%[[:space:]]*}"
+  pin_name=""
+  if [[ "$first" == *[[:space:]]* ]]; then
+    pin_name="${first#"$pin_digest"}"
+    pin_name="${pin_name#"${pin_name%%[![:space:]]*}"}"
+  fi
+  if [[ -z "${pin_digest//[[:space:]]/}" ]]; then
+    echo "engine: ENGINE_VERSION.sha256 records no digest (pin=$version): $sha_file" >&2
+    echo "  (record '<sha256>  mpsv-engine-$version.jar'; a blank pin trusts nothing)" >&2
+    exit 4
+  fi
+}
+
+# Pin-only: validate the sha256 file itself and stop before any jar lookup.
+if [[ "$pin_only" == 1 ]]; then
+  read_pin
+  expected="${pin_digest,,}"
+  if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "engine: ENGINE_VERSION.sha256 is malformed (want 64 hex chars, got '$pin_digest')" >&2
+    exit 4
+  fi
+  # The recorded file name is half the pin: a version bump that leaves the old
+  # name behind is the drift this catches (the digest alone cannot say which jar
+  # it describes).
+  want_name="mpsv-engine-$version.jar"
+  if [[ -n "$pin_name" && "$pin_name" != "$want_name" ]]; then
+    echo "engine: ENGINE_VERSION.sha256 names '$pin_name' but ENGINE_VERSION is $version" >&2
+    echo "  (want $want_name)" >&2
+    exit 4
+  fi
+  echo "engine: pin ok ($version, $expected) — jar not checked (--pin-only)"
   exit 0
 fi
 
@@ -73,20 +135,22 @@ if [[ ! -f "$jar" ]]; then
   exit 3
 fi
 
-if [[ ! -f "$sha_file" ]]; then
-  echo "engine: ENGINE_VERSION.sha256 missing (pin=$version): $sha_file" >&2
+read_pin
+expected="${pin_digest,,}"
+if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "engine: ENGINE_VERSION.sha256 is malformed (want 64 hex chars, got '$pin_digest')" >&2
   exit 4
 fi
 
-# First whitespace-delimited token is the hex digest (`<hex>  <file>` format).
-expected="$(awk '{print $1}' "$sha_file" | tr -d '[:space:]')"
-if [[ ! "$expected" =~ ^[0-9a-fA-F]{64}$ ]]; then
-  echo "engine: ENGINE_VERSION.sha256 is malformed (want 64 hex chars, got '$expected')" >&2
-  exit 4
+if ! actual="$(sha256sum "$jar" | awk '{print $1}')"; then
+  echo "engine: could not hash the jar (sha256sum failed): $jar" >&2
+  exit 5
 fi
-expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
-
-actual="$(sha256sum "$jar" | awk '{print $1}')"
+if [[ ! "$actual" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  echo "engine: sha256sum returned no digest for $jar (got '$actual')" >&2
+  exit 5
+fi
+actual="${actual,,}"
 
 if [[ "$expected" != "$actual" ]]; then
   echo "engine: sha256 mismatch — refusing to start a wrong/corrupt jar" >&2

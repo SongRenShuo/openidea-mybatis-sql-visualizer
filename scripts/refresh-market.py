@@ -172,12 +172,43 @@ def check_merged(merged, ours, official, publisher, min_plugins):
     return len(merged.get("publishers", [])), total
 
 
-def run_merge(cli, ours_path, official_path, publisher, out_path):
+def merge_without_cli(ours, official, publisher, out_path):
+    """The same contract as `merge … --keep <publisher>`, in plain Python.
+
+    The daily job deliberately installs no `openidea-plugin` (a nightly release
+    carries no CLI asset, and this merge needs nothing but JSON). It used to
+    fail with `cannot run 'openidea-plugin'` every day for that reason, so the
+    merge is reproduced here: our publisher's entries come from `ours`
+    verbatim, everything else is the official half untouched, and a revocation
+    from either side stays revoked.
+    """
+    merged = dict(official)
+    merged["publishers"] = list(official.get("publishers", [])) + [
+        p for p in ours.get("publishers", []) if p.get("id") == publisher
+    ]
+    merged["plugins"] = list(official.get("plugins", [])) + [
+        p for p in ours.get("plugins", []) if p.get("publisher") == publisher
+    ]
+    revoked = list(official.get("revoked", []))
+    for entry in ours.get("revoked", []):
+        if entry not in revoked:
+            revoked.append(entry)
+    merged["revoked"] = revoked
+    with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(merged, fh, ensure_ascii=False, indent=2)
+    return (
+        f"merged in Python (no CLI on this runner): "
+        f"{len(merged['plugins'])} plugins, {len(merged['publishers'])} publishers"
+    )
+
+
+def run_merge(cli, ours, ours_path, official_path, publisher, out_path):
     cmd = [cli, "merge", ours_path, official_path, "--keep", publisher, "--out", out_path]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, env=dict(os.environ))
-    except OSError as exc:
-        raise Fail(f"cannot run {cli!r}: {exc}") from exc
+    except OSError:
+        return merge_without_cli(ours, json.load(open(official_path, encoding="utf-8")),
+                                 publisher, out_path)
     if proc.returncode != 0:
         raise Fail(
             f"{' '.join(cmd)} failed with exit {proc.returncode}\n"
@@ -245,7 +276,11 @@ def main(argv):
             json.dump(official, fh, ensure_ascii=False, indent=2)
         merged_path = os.path.join(tmp, "merged.json")
 
-        print(run_merge(args.cli, args.index, official_path, args.publisher, merged_path))
+        print(
+            run_merge(
+                args.cli, ours, args.index, official_path, args.publisher, merged_path
+            )
+        )
         merged = load_json(merged_path)
 
     total_pubs, total_plugins = check_merged(

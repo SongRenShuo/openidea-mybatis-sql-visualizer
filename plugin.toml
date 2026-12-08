@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.3"
+version = "2026.12.8"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
@@ -10,14 +10,99 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.3 — Wrapper 预览按实体注解补注入：@TableLogic 追加逻辑删除条件，@Version 给联表 UPDATE 追加自增与版本条件
-2026.12.3 — 设置里「启动时自动开始监听」「自动保存历史 SQL」「自动下载引擎」三项过去只存值不生效，现在真正生效（自动保存默认关闭）
-2026.12.3 — 预览顶行不再把文件路径塞进「来源」：日志来源显示「出处: 类名#方法」；工具栏收成 4 个图标开关 + 3 个动作，窄窗不再挤爆
-2026.12.3 — 冷启动时索引按片让路、启动 30 秒内降配，gutter 图标不再因等待超过宿主 50 ms 预算而丢失
-2026.12.3 — SQL 历史「跳转 Java / 跳转 XML」失败不再静默：缺类名#方法、工程索引里找不到、打开失败三种都写明原因
-2026.12.3 — 修复实体继承父类时 Wrapper 条件整条丢掉；未写注解时驼峰转列名改为 MyBatis-Plus 朴素规则（URLPath → u_r_l_path）
-2026.12.3 — 设置页把 61 个本版用不了的项标成「（本版不可用）」并集中到页尾「未实现（本版）」分组
-2026.12.3 — 插件详情页改用 Markdown 长描述；权限被拒时通知带「打开权限面板」；日志面板齿轮直达设置页；本版要求 OpenIDEA 0.1.56 或更新"""
+change-notes = """2026.12.8 — 修自建市场索引的安装与更新：索引条目的 digest 一直填的是发行包的 sha256，而宿主比对的是「清单声明文件集」的内容摘要，两者不等就整包拒收（界面只有一句 the download does not match the marketplace's entry），已装的插件还会被移出安装目录；本版把 digest 按内容摘要回填，并加了算它的工具与两道守卫（digest 不得等于 sha256、条目能力集必须等于清单），从本仓索引安装与更新恢复
+
+2026.12.7 — 跨 mapper 扫描超过上限时拒绝整条重命名：以前按排序把其它命名空间的 mapper 截断到 256 个，第 257 个之后的文件不扫，带全限定引用的文件若恰好排在后面，重命名会报成功却漏改那条引用（运行期才 BindingException: Invalid bound statement）；现在其它命名空间的 mapper 文件总数超过 256 就直接取消本次重命名并说明原因，一条编辑都不产出，256 及以下照常工作
+
+2026.12.7 — 重命名同步「跨 mapper」的全限定嵌套引用：OrderMapper.xml 里 &lt;association select="com.acme.mapper.UserMapper.findById"&gt; 这种指向别的 mapper 的全限定引用，之前只在本命名空间的 XML 里找，改 UserMapper.findById 时它不会跟着改（OrderMapper 的 resultMap 每行都在解析一个不存在的语句）；现在会扫其它命名空间的 mapper（最多 256 个文件，排序后截断以保证确定性），只认全限定且前缀逐字节等于本命名空间的引用、只换尾段，别的命名空间里的裸名一律不动，读不到的文件跳过而不让整条 rename 失败
+
+2026.12.7 — 重命名 mapper 方法现在会同步 &lt;resultMap&gt; 里 &lt;association&gt;/&lt;collection&gt; 的 select="旧名"：此前只改 Java 声明与 &lt;select id&gt;，引用留在旧名而命令还报成功；裸名与本命名空间全限定都跟着改（只换尾段），异命名空间与 refid 不碰，另修同一 XML 因 / 与 \\ 两种分隔符路径被 plan 两次、编辑被拆到两个条目导致宿主只应用一条
+
+2026.12.7 — 修「导出可见行集」的格式弹层一开就被同一次点击关掉：click 里 openExportMenu() 后没 stopPropagation，同一次点击继续冒泡到 document 的「关闭所有浮层」，四个导出格式点不到；现在弹层留得住
+
+2026.12.7 — 工程树右键 mapper XML 上的「检查 SQL / 性能建议」是死项：这两个命令对以 &lt; 开头的文本一律拒（cmd.mapper_xml.not_sql），而 mapper XML 必然如此；这两项的菜单 when 去掉 .xml，只留 .sql
+
+2026.12.7 — 修工程树右键「还原 mapper XML / 检查 SQL / 性能建议 / 还原 SQL 日志」点完不置前：成功路径 emit → emit_showing，与「生成 CRUD」「Describe Table」同口径（Output 没开着时不再看起来毫无反应）
+
+2026.12.7 — 修增强捕获连不上钉在 17890 的 agent：宿主按 [[contributes.javaAgents]] 的 args=port=17890 把 agent 钉在 17890，capture.port 改成 17891 后插件只扫 17891–17900，两边永远错开；现在窗口扫完会兜底再试 17890
+
+2026.12.7 — 修增强捕获把别家的 WebSocket 当成自己的 agent：WS 升级成功后 250 ms 内收不到 HELLO 就断开、继续扫下一个端口，并报 capture.not_our_agent（端口上有服务在应答，但没回捕获握手），与「没有服务在监听」是两句不同的话
+
+2026.12.7 — 修端口回退时状态栏把话说成占用：capture.port 高于清单钉的端口时旧文案说「{first} 被占用」，可那儿什么都没有；现在说「agent 在端口 {port} 上（{first} 上没有服务）」，Output 侧同步改用 capture.start.deferred.backward
+
+2026.12.7 — 「生成 CRUD」支持 Java 实体类（对齐原版）：读 @TableName / @TableId / @TableField / @TableLogic / @Version 与父类链上的字段，逻辑删除列与乐观锁列按注解指名的列出语句，不按 deleted / version 这类命名约定去猜
+
+2026.12.7 — 修 Wrapper 预览的提示把话说错：实体其实有 @TableName 和部分 @TableField，旧文案却说成「没有」；现在说清是「部分字段没有 @TableField，列名按默认命名」，并列出哪些字段走了默认命名（前 6 个 + 「and N more」）
+
+2026.12.7 — 上一条提示从「未能还原的原因」挪到「说明」：SQL 已完整渲染出来，不该看起来像失败（置信度仍是 partial，没变）
+
+2026.12.7 — 修 SQL 历史里出现 Java 源码：日志的多行注释块关闭后，后面的正文曾被整段吞成一条「SQL」，一个真实的 UserServiceImpl.java 因此「解析」出 19 条假 SQL（现为 0 条）
+
+2026.12.7 — 修「捕捉 › 打开日志」把 .java 当日志读：读入后、解析前直接拒绝并说明该指向应用导出的日志文件，缓冲区与 SQL 历史都不再被源码污染
+
+2026.12.7 — 修「还原 SQL 日志」「检查 SQL」「性能建议」「打开工作台」对源码静默成功：不再报 entries: 0 / class: UNKNOWN / score: 0 (low)，也不再整份源码塞进预览框标成「精确」，改为说明这不是 SQL 文本
+
+2026.12.7 — 面板输入框里的 Wrapper 链现在真渲染出 SQL（此前被标成精确）；渲染不了时降级为「未解析」并提示去编辑器预览
+
+2026.12.7 — 修「生成 CRUD」对普通 Java 类报 cmd.json.invalid：现在提示「这不是 MyBatis-Plus 实体类」并说明它读哪些注解；读不到父类时也会提示「它声明的列可能缺失」
+
+2026.12.7 — 生成 CRUD 成功后自动切到 Output 页签，不再静默
+
+2026.12.7 — 工程树右键「SQL Visualizer」按文件类型收口：Java 类 2 项、mapper XML 4 项、SQL 与日志文件各 3 项；改前对 pom.xml、目录、Java 源码一样显示 8 项
+
+2026.12.7 — 「回滚方案」从工程树右键移除（它要的是一段 JSON 描述，工程树里没有对应的文件类型）：命令面板与 MCP sqlv_rollback_plan 照旧可用
+
+2026.12.7 — SQL 历史改为保存已渲染的 SQL 条目：打开即读，不再每次开页重新解析；参数已代进 SQL，来源只作副标题
+
+2026.12.7 — MCP 的 sqlv_history_search 与面板共用同一份历史判定（按条目匹配，不再按行），两边对「有哪些历史」只有一个答案
+
+2026.12.7 — .log 拒收文案指向真实菜单名「打开捕获日志」，空态提示指向真实按钮名「开始捕捉」
+
+2026.12.7 — 已知限制：从 2026.12.6 升级上来时，机器上已有的 SQL 历史（旧格式快照）不再出现在列表里；文件没被删除，界面也不再提示跳过（本版移除了旧数据兼容层）
+
+2026.12.7 — 已知限制：@TableId(type = IdType.AUTO) 的自增信息本版没读，INSERT 的列清单仍会包含自增主键列
+
+2026.12.6 — 捕获重试改由宿主定时器（schedule）驱动：面板不再自己轮询，退避档位只保留一份，两个工程窗口同开也不再互相重置
+
+2026.12.6 — 跳转优先问 IDE 的语言服务器（code.semantics）：重启后索引没回灌，也能从 mapper XML 跳到 Java 方法，不必先读一遍磁盘
+
+2026.12.6 — 新增「运行控制台直接捕获」：应用日志里的 SQL 不配 logback、不挂 agent 就能进面板（仅受信任工程；能力可拒，拒绝时其余捕获路径照常）
+
+2026.12.6 — 展开工程树目录时增量预热索引，缓解重启后大量文件没进索引的问题
+
+2026.12.6 — 语句 id 与方法名上新增带按钮的悬停卡（预览 / 跳转 / 检查）；运行控制台里的 SQL 行可直接点击还原
+
+2026.12.6 — SQL Visualizer 工具窗按钮上显示未查看的 SQL 条数
+
+2026.12.6 — Database 工具窗：表节点可「在查询控制台打开」「查看表数据」，并补上数据源 / schema / 列三级右键菜单
+
+2026.12.6 — 新增跨语言重命名：改 Mapper 接口方法名会同步改 XML 里的 statement id 与 resultMap 引用（只读 / 跨工程 / 冲突时拒绝并说明）
+
+2026.12.6 — 已知限制：本版需要 OpenIDEA 0.1.58-nightly（插件 API 1.21）及以上；0.1.57 正式版暂不可用，随 0.1.58 正式版一起发行
+
+2026.12.6 — 修「停止捕捉」点了要等 20 多秒才生效：点下去先给自己一帧，按钮和状态栏立即变化
+
+2026.12.6 — 修捕获重试把命令队列堆满：固定 2 秒改为指数退避（2 → 4 → 8 → 10 秒封顶），且同一时刻只允许一条重试在飞，点击不再排在重试后面
+
+2026.12.6 — 增强捕获端口支持动态顺延：默认端口被别的进程占用时，agent 在 10 个端口的窗口内改用下一个空闲端口，面板显示「已顺延到端口 N」；此前遇到占用直接放弃，面板只剩「未连接」
+
+2026.12.6 — 修端口窗口里没有服务在监听时被误报成「全被占用」：现在如实显示「端口 X–Y 内没有服务在监听」，只有真被别的进程接通才说占用
+
+2026.12.6 — 修两个工程窗口同开时退避失效：另一个窗口的推送不再把重试档位重置，退避能走完 2 → 4 → 8 → 10 秒
+
+2026.12.6 — 修工程树右键「打开捕获日志」「检查 SQL」等命令偶发「缺少参数」：没有显式参数时用当前选中的节点兜底
+
+2026.12.6 — 修命令明明执行成功却提示「命令执行失败」：通知面板刷新失败时只记日志，不再让命令报失败
+
+2026.12.6 — 修日志前缀与文件内容不匹配时静默显示 0 条：现在给出提示；设置窗重开时记住上次的作用域，全局页会标出「被项目覆盖」
+
+2026.12.6 — 修重启后「跳转到 Mapper」报未索引：目标文件不在索引里时按需从磁盘读取后再跳转，不用先改动文件；日志面板里的四个跳转（SQL 历史与日志行右键）同样生效，确实找不到时给出提示而不是没反应
+
+2026.12.6 — 引擎启动时如果本机 java 比引擎需要的版本旧（需要 JDK 17 及以上），明确提示原因和需要的版本，此前只显示「引擎启动失败」
+
+2026.12.6 — 验收作业法技能不再随插件分发，设置里的技能列表不会多出一条用不上的条目
+
+2026.12.6 — 已知限制：执行计划（EXPLAIN）的完整路径仍受限，命令不接受数据库连接，在命令里启动引擎会被宿主的超时终止；本版只改进了失败时的提示"""
 homepage = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer"
 license = "Apache-2.0"
 # Marketplace shelves (up to 3; the first is the primary one). `frameworks` is
@@ -32,11 +117,14 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-engines.openidea = "^1.20"
+# 1.21 只在 nightly（`v0.1.58-nightly.20261205`）里，所以本版装在 0.1.58-nightly
+# 宿主上，0.1.57 正式版加载不了——已接受（母计划 §零 方案 A），`2026.12.6` 暂不发行，
+# 等 `v0.1.58` 正式版一起发。已发布的 `2026.12.5` 不受影响。
+engines.openidea = "^1.21"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
-activation = ["on-command:*", "on-event:websocket-ready"]
+activation = ["on-command:*", "on-event:websocket-ready", "on-event:project-tree-expanded"]
 
 # What the code may do. The user approves these when installing.
 # - project.read: render and check statements against the project's mapper XML and
@@ -61,20 +149,53 @@ required = ["project.read", "events", "storage"]
 # database.schema (medium risk, API 1.20): reads column/index/foreign-key/comment
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
-# Describe Table.
 # project.write (high risk, API 1.20 lane): writes the entity, mapper interface and
 # mapper XML for a table you right-click in the Database tool window. It only
 # creates new files under the three configured roots, and skips every path that
 # already exists; refusing it prints the three files in Output instead.
-optional = ["clipboard", "clipboard.read", "process:java", "net:127.0.0.1", "editor.read", "database.schema", "project.write"]
 
+# Describe Table. API 1.21 widens it: the same grant also covers opening the
+# IDE's Query Console prefilled from a table node, and the schema/table listings
+# the panes use.
+# code.semantics (low risk, API 1.21): asks the running language server for
+# definitions, types, implementations, references and document outlines, so a
+# jump uses the IDE's own semantic model instead of the plugin's index. Trusted
+# projects only; refusing it leaves the disk re-read path working.
+# run.output (medium risk, API 1.21): subscribes to `run-output` and receives the
+# stdout/stderr of Run and Debug consoles, so capture needs neither a logback file
+# nor the agent. Trusted projects only; refusing it leaves both existing capture
+# paths working.
+# database.query (high risk, API 1.21): opens the IDE's native table data grid.
+# The host gates every plugin-issued SQL statement on this one grant, so it is
+# listed as high risk; this plugin only opens the grid, never runs a statement of
+# its own and never returns rows to the plugin. Refusing it only disables View
+# Table Data.
+#
+# Deliberately not declared, though API 1.21 adds the API surface: `views.set-badge`
+# is not a capability at all. `host::set_view_badge` needs no grant — it only
+# requires the view to be declared in `[[contributes.views]]` (plugins/README.md
+# "set_view_badge … no capability required"), and a name the SDK's `Capability`
+# enum does not know makes the whole manifest fail to parse.
+optional = [
+    "clipboard",
+    "clipboard.read",
+    "process:java",
+    "net:127.0.0.1",
+    "editor.read",
+    "database.schema",
+    "code.semantics",
+    "run.output",
+    "database.query",
+    "project.write",
+]
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
 # 也可以是贡献点派生的能力（`java.agent` ← `[[contributes.javaAgents]]`）——平台 PR #7101
 # 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
 # 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.20`（0.1.57 起）。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.21`
+# （1.21 只在 0.1.58-nightly 里）。每条 1–500 字符（宿主 MAX_CAPABILITY_REASON）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."
@@ -87,6 +208,10 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
 "project.write" = "Writes the entity, mapper interface and mapper XML for a table you right-click in the Database tool window. It only creates new files under the three directories and the package name you configure in Settings, and skips every path that already exists. Refusing it prints the three files in the Output tab instead of writing them."
+
+"code.semantics" = "Asks the running language server for definitions, types, implementations, references and document outlines, so a jump from a mapper XML statement to its Java method uses the IDE's own semantic model instead of the plugin's index. Refusing it falls back to reading the files from disk."
+"run.output" = "Subscribes to the stdout and stderr of the Run and Debug consoles in trusted projects, so the SQL your application logs is captured without pointing logback at a file or attaching the agent. Refusing it leaves both of those capture paths working."
+"database.query" = "Opens a table's data grid from the table you right-click in the Database tool window. The host gates every plugin-issued SQL statement on this one grant, which is why it is high risk; this plugin only opens the grid and never runs a statement of its own. Refusing it only disables opening the data grid."
 
 [[contributes.commands]]
 id = "render-xml"
@@ -126,6 +251,21 @@ category = "MyBatis SQL Visualizer"
 [[contributes.commands]]
 id = "generate-crud-files"
 title = "Generate CRUD Files"
+
+# API 1.21：在 IDE 原生 Query Console 里打开，**把语句填进去但不执行**。
+# 四个菜单（table / source / schema / column）共用这一条命令，参数是宿主
+# 为各层级拼的 JSON（`tables` / `sources` / `schemas` / `columns`），不含
+# 连接配置与凭据。用户按不按 Run 由用户自己决定。
+[[contributes.commands]]
+id = "open-query-console"
+title = "Open in Query Console"
+category = "MyBatis SQL Visualizer"
+
+# API 1.21：打开 IDE 原生的表数据网格（`database.query`，high risk）。数据行
+# 由 IDE 渲染，不经过本插件；本命令不自己执行任何 SQL。
+[[contributes.commands]]
+id = "view-table-data"
+title = "View Table Data"
 category = "MyBatis SQL Visualizer"
 
 [[contributes.commands]]
@@ -266,6 +406,17 @@ category = "MyBatis SQL Visualizer"
 command = "sql-to-java"
 key = "Alt+Shift+J"
 
+# Clickable SQL in the Run/Debug console (API 1.21 `host::set-console-links`).
+# The host matches a MyBatis `Preparing:` / `Parameters:` line and runs this
+# command with the console-link payload `{ text, line, argument }`; the command
+# pulls the SQL back out of the line and previews it. Nothing is captured or
+# stored by the link itself — it only turns a log line you already have into a
+# click.
+[[contributes.commands]]
+id = "console-sql"
+title = "Preview SQL from Console"
+category = "MyBatis SQL Visualizer"
+
 # Java agent (L7/L12): captures SQL from Application / Spring Boot / JAR
 # Application run configurations. Declaring it derives the high-risk java.agent
 # capability; refusing it leaves the log-file path. The transport switch is a
@@ -275,48 +426,85 @@ path = "agent/mps-sql-agent.jar"
 args = "port=17890,stackFrames=24"
 vmOptions = ["-Dmpsv.capture.transport=ws"]
 
-# Agent skill: how to accept this plugin inside a real IDE (readings, defect
-# ledger, package-page traps). Shows under Settings › Agents › Skills.
-[[contributes.skills]]
-path = "skills/openidea-ide-acceptance/SKILL.md"
+# 作者自用的验收作业法不再随包分发：它教的是「怎么验这个插件」，装插件的人看到
+# 设置 › 智能体 › 技能 里多出一条只会迷糊。文件保留在 .agents/skills/ 下供本仓
+# 开发/验收使用（与 ide-ui-acceptance、openidea-release-workflow 同处）。
 
 # Project view context menu: the first selected path becomes the command
 # argument, so a log file opens without typing a path.
+#
+# The host does not always fill `arg` for these entries — a file selected with
+# the left button and then right-clicked arrived with an empty `arg` and the
+# selection in `Invocation.selected_paths`, so every command here answered
+# `cmd.arg.missing` on a click that named a file. Every entry that needs a value
+# therefore reads `arg` first and the selection second
+# (`common::arg_or_selected`).
+#
+# Each entry is gated by file type. Without a `when` the submenu showed all
+# eight on `pom.xml`, on a directory and on `UserServiceImpl.java` alike, and
+# four of them answered a click on Java source with a *silently successful*
+# report (`check-sql` printed `class: UNKNOWN`, `perf-advice` `score: 0 (low)`,
+# `render-log` `entries: 0`, and `open-workbench` put the whole source file into
+# the preview box marked `exact`) — worse than an error, because it reads as
+# "checked, nothing wrong". The commands themselves also refuse such input now
+# (a content judgement, so a `.sql` that really holds Java is refused too);
+# this list keeps the entries off the files they were never meant for.
+#
+# `resourceExtname` carries its leading dot (`.java`, not `java`) and is empty
+# for a directory, so a directory shows none of these. The literal is a bare
+# token: the client's tokenizer accepts `.` inside an identifier
+# (`src/platform/context.ts:58`) and an unquoted value that is not `true`/
+# `false`/a number is compared as the string it spells (`:121-123`). Quoting
+# would work too; bare is what the host's own `when` examples use.
+#
+# `rollback-plan` is deliberately absent: its argument is a JSON description
+# (`{"sql", "table", "columns", "pk", "dialect"}`), which no file type in the
+# project tree naturally is. It stays a command (palette, MCP `sqlv_rollback_plan`)
+# and lives where the reference puts it — a button in the preview window.
 [[contributes.menus]]
 menu = "projectView.context"
 command = "capture-open-log"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .log || resourceExtname == .txt || resourceExtname == .out"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "render-xml"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .xml"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "check-sql"
 submenu = "SQL Visualizer"
+# `.xml` used to be here, but the command refuses any text that starts with `<`
+# (`cmd.mapper_xml.not_sql`): a mapper XML is exactly that, so the entry could
+# only ever produce an error. Render the XML first, or paste its SQL.
+when = "resourceExtname == .sql"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "perf-advice"
 submenu = "SQL Visualizer"
+# Same story as `check-sql` above: the command rejects `<…>` text, so `.xml`
+# could only produce the "this is XML, render it first" refusal.
+when = "resourceExtname == .sql"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "generate-crud"
 submenu = "SQL Visualizer"
-
-[[contributes.menus]]
-menu = "projectView.context"
-command = "rollback-plan"
-submenu = "SQL Visualizer"
+when = "resourceExtname == .java || resourceExtname == .json"
 
 [[contributes.menus]]
 menu = "projectView.context"
 command = "render-log"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .log || resourceExtname == .txt || resourceExtname == .out"
 
+# The one entry with no `when`: the workbench should open from anywhere. What
+# it must not do is pour a non-SQL file into the SQL input box — the command
+# leaves the box empty for a source file and says so in Output.
 [[contributes.menus]]
 menu = "projectView.context"
 command = "open-workbench"
@@ -348,6 +536,51 @@ command = "describe-table"
 [[contributes.menus]]
 menu = "database.table.context"
 command = "generate-crud-files"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "view-table-data"
+
+# API 1.21 adds the other three levels. Which command fits where is decided by
+# what each level actually names:
+#  - a data source names no schema and no table, so only "open a console on it"
+#    applies (`open_console`'s sql/schema stay empty);
+#  - a schema is exactly `open_console`'s third argument, so the console opens
+#    switched to it;
+#  - a column names its table, so it can both fill in a one-column SELECT and
+#    open that table's data grid.
+# `describe-table` stays on the table menu: it reads a table's structure, and a
+# source or a schema is not one.
+[[contributes.menus]]
+menu = "database.source.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.schema.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "open-query-console"
+
+[[contributes.menus]]
+menu = "database.column.context"
+command = "view-table-data"
+
+# API 1.21: a pane in the Project tool window. It is a *projection* of the
+# native tree (the host paints its children), so it cannot list mapper
+# statements — only files. What it does: every directory that holds MyBatis
+# files gets one `MyBatis` folder gathering them (mapper XML the statement index
+# knows, plus `*Mapper.java` / `*Dao.java`). Clicking one opens it exactly as in
+# the native tree. `weight = 10` puts it after the built-in panes.
+[[contributes.projectViewPanes]]
+id = "sqlv-mybatis"
+title = "SQL Visualizer"
+weight = 10
 
 # The single plugin tool window: SQL Visualizer on the right rail, as the
 # IntelliJ plugin's SQL Logs tool window. Its five tabs carry the workbench too
@@ -530,6 +763,15 @@ languages = ["xml", "java"]
 # guesses without a schema.
 [[contributes.providers]]
 kinds = ["diagnostics"]
+languages = ["xml", "java"]
+
+# Cross-language rename (API 1.21, `rename-provider`): renaming a mapper method
+# also renames the XML statement id it binds to (and the reverse), and renaming a
+# `<resultMap id>` updates every `resultMap=`/`extends=`/`@ResultMap` reference in
+# the same namespace. It refuses rather than guesses when the pair is ambiguous,
+# the id collides, or a file is outside the writable project root.
+[[contributes.providers]]
+kinds = ["rename"]
 languages = ["xml", "java"]
 
 # MCP tools (L9). Every tool is pure text/JSON: none reads the project, starts a

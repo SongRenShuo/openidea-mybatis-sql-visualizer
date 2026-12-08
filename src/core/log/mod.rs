@@ -19,6 +19,12 @@
 //! - [`parse_with_sources`] — the same pass plus per-entry provenance
 //!   (logger-derived class/method, thread, correlation id) in [`ParsedLog`].
 //! - [`Parser`] — streaming variant for the capture bridge.
+//! - [`prefix::detect`] — the "parsed nothing, but the text is MyBatis" probe a
+//!   caller runs **only** when a pass produced no entries (a mis-set
+//!   `log.prefix` used to be silent).
+//! - [`source_file::looks_like_source_text`] — "this text is a source file, not
+//!   a log": what the command, the history listing and the MCP history search
+//!   ask **before** parsing, so a `.java` never becomes SQL.
 //!
 //! No platform types, no `host::` calls; every shape is `serde`-serialisable so
 //! the panel and the MCP tools consume the same contract.
@@ -31,8 +37,10 @@ mod mybatis;
 mod p6spy;
 mod params;
 mod parser;
+pub mod prefix;
 mod restore;
 mod source;
+pub mod source_file;
 pub(crate) mod text;
 mod timestamp;
 

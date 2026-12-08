@@ -24,11 +24,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // `log.panel.empty` (lane A); the panel shows both in the muted status ink.
     // This build cannot read a run console (a platform limit), so the wording
     // names the two channels that really exist: the agent's enhanced capture
-    // (permission-gated) and manual pasting (permission-free).
+    // (permission-gated) and manual pasting (permission-free). The button it
+    // tells the reader to click is the toolbar's `view.logs.button.capture_start`
+    // ("Start capture" / 「开始捕捉」) — the earlier bare "Capture" named no
+    // control at all, the same defect as the stale menu path above.
     (
         "view.logs.empty.hint",
-        "Click Capture and start your application: enhanced capture connects automatically while the permission is granted. Without it, paste console logs into the \"Log to SQL\" tab — that restores SQL without any permission. For real parameters and exact timings, enable Enhanced Capture in Settings.",
-        "点「捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
+        "Click Start capture and start your application: enhanced capture connects automatically while the permission is granted. Without it, paste console logs into the \"Log to SQL\" tab — that restores SQL without any permission. For real parameters and exact timings, enable Enhanced Capture in Settings.",
+        "点「开始捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
     ),
     ("view.logs.paused", "Live refresh paused", "实时刷新已暂停"),
     ("view.logs.category.normal", "Normal", "普通"),
@@ -124,12 +127,82 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Waiting for the target application (port {port})",
         "等待目标应用启动（端口 {port}）",
     ),
+    // Lane capture-retry-backoff: the tier the retry ladder is on, appended to
+    // the waiting sentence above. `{secs}` is filled in by the page.
+    (
+        "view.logs.status.capture_retry_next",
+        "retry in {secs} s",
+        "{secs} 秒后重试",
+    ),
+    // Lane capture-port-range: the two states the window adds. The first is a
+    // connected session on a neighbour of the port the manifest pins; the second
+    // is the whole window walked with nothing answering. Both are complete
+    // sentences so the bar never reads as a bare port number.
+    (
+        "view.logs.status.capture_shifted",
+        "Port moved to {port} ({first} was taken)",
+        "已顺延到端口 {port}（{first} 被占用）",
+    ),
+    // The other direction: `capture.port` sits **above** the port the manifest
+    // pins, so the scan walks its own window first and only then falls back down
+    // to the agent's port. Saying "{first} was taken" here would be a lie — the
+    // window was empty, not busy (2026-12-07 field report: the bar read
+    // "已顺延到端口 17890（17891 被占用）" while nothing was on 17891).
+    (
+        "view.logs.status.capture_fell_back",
+        "Agent is on {port} (nothing answered on {first})",
+        "agent 在端口 {port} 上（{first} 上没有服务）",
+    ),
+    (
+        "view.logs.status.capture_exhausted",
+        "Ports {first}–{last} are all taken",
+        "端口 {first}–{last} 全被占用",
+    ),
+    // The other reading of a walked window: every port refused, so nothing is
+    // listening yet. Saying "all taken" here would be a false statement about
+    // the machine (seen on 2026-12-05: ten free ports reported as taken).
+    (
+        "view.logs.status.capture_window_idle",
+        "Nothing listening on ports {first}–{last}",
+        "端口 {first}–{last} 内没有服务在监听",
+    ),
     ("view.logs.status.total_prefix", "Total", "共"),
     ("view.logs.status.total_suffix", "rows", "条"),
     (
         "view.logs.status.truncated_prefix",
         "Truncated to cap",
         "已截断到上限",
+    ),
+    // D3 of the 2026-12-05 acceptance: the truncation segment names the layer
+    // `logs.pageSize` came from, because the settings window reopens on
+    // `Global` and an override then reads as "my value did not persist".
+    (
+        "view.logs.status.cap_project",
+        "overridden by the project",
+        "项目覆盖",
+    ),
+    // D1 of the same acceptance: the empty state (and both log commands) say
+    // why a MyBatis console parsed to nothing. Whole sentences on purpose —
+    // the panel renders them as-is, and the command Output prints the same text.
+    (
+        "log.prefix.mismatch",
+        "Found {0} line(s) that look like MyBatis log rows, but the current prefix is `{1}` and nothing matched.",
+        "识别到 {0} 行疑似 MyBatis 日志，但当前前缀是 `{1}`，未匹配。",
+    ),
+    (
+        "log.prefix.mismatch.hint",
+        "Set \"SQL prefix\" to `{0}` under Settings › Plugins › MyBatis SQL Visualizer › SQL Log, or set it back to the default `Preparing:`.",
+        "在 设置 › 插件 › MyBatis SQL Visualizer › SQL 日志 里把「SQL 前缀」改成 `{0}`，或改回默认值 `Preparing:`。",
+    ),
+    (
+        "log.prefix.mismatch.mixed",
+        "\"Lenient prefix\" is off as well: a prefix inside the line (`==>  Preparing:`) is not recognised, so turn that on too.",
+        "另外「启用混合前缀」是关闭的：`==>  Preparing:` 这种行内前缀不会被识别，需要一并开启。",
+    ),
+    (
+        "log.prefix.mismatch.project",
+        "That prefix comes from the project's own settings (.openidea/settings.toml), which override the global value.",
+        "这个前缀来自项目自己的设置（.openidea/settings.toml），它覆盖了全局值。",
     ),
     ("view.logs.badge.dedupe_prefix", "⨉", "⨉"),
     ("view.logs.badge.group_prefix", "×", "×"),
@@ -210,6 +283,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "开始捕捉",
     ),
     ("view.logs.button.capture_stop", "Stop capture", "停止捕捉"),
+    // Lane capture-button: the Stop click's own frame. The button paints this
+    // before the host has answered, because the answer can be seconds late and
+    // a click that paints nothing is the bug report itself.
+    (
+        "view.logs.button.capture_stopping",
+        "Stopping…",
+        "正在停止…",
+    ),
     (
         "view.logs.button.scroll_end",
         "Scroll to bottom",
@@ -519,6 +600,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "view.workbench.status.format_xml_skipped",
         "A mapper XML fragment is not SQL-formatted.",
         "mapper XML 片段不做 SQL 格式化。",
+    ),
+    (
+        "view.workbench.status.format_wrapper_skipped",
+        "Java wrapper code is not SQL-formatted.",
+        "Java Wrapper 代码不做 SQL 格式化。",
     ),
     (
         "view.workbench.status.format_unknown_dialect",
@@ -1206,6 +1292,43 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Go to the Mapper XML statement",
         "跳转到 Mapper XML 语句",
     ),
+    // API 1.21 hover-card actions (`decorations.set-actionable`): the markdown
+    // title and the buttons on the card.
+    ("cards.hover.title", "SQL statement", "SQL 语句"),
+    ("cards.action.preview", "Preview SQL", "预览 SQL"),
+    (
+        "cards.action.goto",
+        "Go to Mapper / XML",
+        "跳转 Mapper / XML",
+    ),
+    ("cards.action.check", "Check SQL", "检查 SQL"),
+    // API 1.21 console links (`host::set-console-links`): the tooltip on a
+    // clickable console line, and the command's own failure titles.
+    (
+        "console.link.preparing.tooltip",
+        "Click to preview this statement",
+        "点击预览该语句",
+    ),
+    (
+        "console.link.parameters.tooltip",
+        "Click to fill this statement's values in",
+        "点击为该语句填入参数",
+    ),
+    (
+        "console_sql.no_line",
+        "Nothing to preview",
+        "没有可预览的内容",
+    ),
+    (
+        "console_sql.parameters_only",
+        "Click the Preparing line first",
+        "请先点击 Preparing 行",
+    ),
+    (
+        "console_sql.not_sql",
+        "Not a MyBatis SQL line",
+        "不是 MyBatis 的 SQL 行",
+    ),
     ("nav.goto.failed.title", "Jump failed", "跳转失败"),
     (
         "nav.goto.not_indexed",
@@ -1281,10 +1404,60 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Capture started; waiting for the target application to start (port {port})",
         "已开始捕获，等待目标应用启动（端口 {port}）",
     ),
+    // Lane disconnect-rewait: the socket that had connected went away (the
+    // target application was killed). Same state as the sentence above — the
+    // panel waits on the same ladder — but a different cause, and a reader who
+    // is told "waiting for it to start" would go looking for a start that
+    // already happened.
+    (
+        "capture.start.disconnected",
+        "The capture connection went away; waiting for the target application to come back (port {port})",
+        "捕获连接已断开，正在等待目标应用重新启动（端口 {port}）",
+    ),
     (
         "capture.start.connected",
         "Connected to the target application (port {port})",
         "已接入目标应用（端口 {port}）",
+    ),
+    // Lane capture-port-range: the agent binds the first free port of the window
+    // its `port=` starts, so "connected" can be on a neighbour of the port the
+    // manifest pins. Both sentences name the window, because "port 17891" alone
+    // reads like a typo when every other surface says 17890.
+    (
+        "capture.start.deferred",
+        "Port {first} is taken by something else, so capture moved to {port} (the agent takes the first free port in {first}–{last})",
+        "端口 {first} 被别的进程占用，已顺延到 {port}（agent 会在 {first}–{last} 里取第一个空闲端口）",
+    ),
+    // The same move in the other direction: the scan started above the port the
+    // manifest pins and fell back down to it. Nothing was taken; the window was
+    // simply empty.
+    (
+        "capture.start.deferred.backward",
+        "Nothing answered on {first}, so capture fell back to {port} (the port the agent manifest pins)",
+        "端口 {first} 上没有服务，已回退到 {port}（agent 清单里钉的端口）",
+    ),
+    (
+        "capture.start.range_busy",
+        "No agent answered on ports {first}–{last} (the whole window was tried): free a port in it, or move both `capture.port` and the agent's `port=` to another 10-port window",
+        "端口 {first}–{last} 上都没有本插件的 agent（整个窗口已试过）：腾出窗口内任一端口，或把 `capture.port` 与 agent 的 `port=` 一起改到另一个 10 端口窗口",
+    ),
+    // Lane agent-hello-gate: a candidate answered the WebSocket upgrade and then
+    // said nothing. "Connected" would be a lie — the socket is up and no
+    // statement will ever arrive on it — so this sentence names the difference:
+    // something **is** there, it simply is not this plugin's agent.
+    (
+        "capture.not_our_agent",
+        "Port {port} answers, but it never said HELLO: that listener is not this plugin's SQL capture agent",
+        "端口 {port} 上有服务在应答，但它没有回捕获握手（HELLO），不是本插件的 SQL 捕获 agent",
+    ),
+    // Lane capture-budget: the automatic start skipped its dial on purpose
+    // because the host's time budget was already spent. A wait, not a failure —
+    // the panel's retry ladder finishes the job — so the text says which round
+    // was skipped instead of reading like an error.
+    (
+        "capture.start.budget",
+        "Automatic start skipped this round: the port probe already used up the time the host allows, so the plugin did not dial; the panel keeps retrying on a 2 s → 10 s backoff",
+        "本轮自动启动已跳过：端口探测已用掉宿主允许的时间预算，本次没有拨号；面板会按 2 秒 → 10 秒的退避继续重试",
     ),
     // A dial the host refused for a missing capability: waiting cannot fix it,
     // so the message names the capability and the fallback that still works.
@@ -1304,6 +1477,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.start.setting_off_hint",
         "Turn on Settings › SQL Log › Enhanced capture for the agent channel (a point-in-time run works too: capture-start still reads the row)",
         "想走 agent 通道请在 设置 › SQL 日志 › 增强捕获 打开该项（改了即刻生效，下次 capture-start 就按新值走）",
+    ),
+    // Lane capture-auto-arm-fix: a retry beat that fired but could not dial.
+    // The beat used to swallow this, so the ladder stopped with nothing in any
+    // log; the WARN body is this sentence, and the host's own error rides the
+    // Output tab (see `capture::retry::on_timer`).
+    (
+        "capture.start.retry_failed",
+        "The retry beat fired but could not dial; the wait stays, but this tick did not finish",
+        "重试拍子已触发但没能拨号；等待态仍在，但这一拍没走完",
     ),
     // Lane W17: the status bar's current-channel segment. The effective value
     // is `stored && granted`, so "not granted" is its own state, never "on".
@@ -1326,6 +1508,36 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "view.logs.status.channel_action",
         "Grant the permission",
         "去授权",
+    ),
+    // API 1.21: the Run console is a capture source of its own — the one the
+    // user does not have to set up (no logback file, no agent).
+    (
+        "view.logs.status.channel_run_console",
+        "Enhanced: Run console",
+        "增强捕获：运行控制台",
+    ),
+    // Why the console source is not feeding. Each is a state the plugin really
+    // reaches; none is an error dialog, because capture keeps working through
+    // the other paths.
+    (
+        "capture.run.denied",
+        "Run console capture is off: the run.output permission was declined. Grant it in Settings › Plugins, or keep using the log file or the agent.",
+        "运行控制台捕获未启用：run.output 权限被拒绝。可在「设置 › 插件」里授权，或继续用日志文件 / agent。",
+    ),
+    (
+        "capture.run.failed",
+        "Run console capture could not subscribe; this host may predate API 1.21. The log-file and agent paths still work.",
+        "运行控制台捕获订阅失败；本机宿主可能早于 API 1.21。日志文件与 agent 两条路径仍然可用。",
+    ),
+    (
+        "capture.run.waiting",
+        "Run console: subscribed, waiting for a run configuration to start. Output is only delivered for trusted projects.",
+        "运行控制台：已订阅，等待运行配置启动。仅受信任的工程才会投递输出。",
+    ),
+    (
+        "capture.run.receiving",
+        "Run console: reading the run output.",
+        "运行控制台：正在读取运行输出。",
     ),
     // Stopping while nothing is attached but the plugin is still waiting: the
     // generic "no WebSocket is open" reads like a mistake, because the user did
@@ -1414,6 +1626,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The agent stopped by itself: no CONFIG frame arrived within 15 seconds",
         "agent 自己停了：15 秒内没收到 CONFIG 帧",
     ),
+    // P22: a view push the host refused (`unknown WebSocket connection`) is
+    // logged, never reported — the command it followed had already succeeded.
+    // The English text is the whole line; the host log carries no locale.
+    (
+        "view.push.degraded",
+        "The view push was refused; the page re-asks for its state on its next handshake",
+        "视图推送被拒；页面下一次握手会重新取一次状态",
+    ),
     // Command output (T-D306 §3): the argument helpers, the byte cap and the
     // empty-result notes. `render_log.*` and `render_xml.*` sit here because
     // they are reported by the same `-- error [key]: detail` path.
@@ -1426,6 +1646,14 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.arg.empty",
         "The argument is empty; give a value",
         "参数是空的，请给出实际内容",
+    ),
+    // A `projectView.context` command with neither an argument nor a selection:
+    // the two ways the host can name a file are both empty, so the sentence says
+    // both of them instead of only "this command needs an argument".
+    (
+        "cmd.arg.missing_selection",
+        "This command needs a value: give it as the argument, or select a file in the project tree and run the command from its context menu",
+        "这条命令需要一个值：要么在参数里给出，要么在工程树里选中文件后用右键菜单执行",
     ),
     (
         "cmd.arg.title",
@@ -1444,6 +1672,52 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.file.unreadable",
         "The file could not be read; check that the path is inside the project and is a text file",
         "文件读不出来，请确认路径在工程内，且是文本文件",
+    ),
+    // `capture-open-log` on a source file: the command reads logs, and a
+    // `.java` loaded as one used to be "parsed" into SQL (lane history-sql-
+    // source). The sentence names what to point it at instead, so the refusal
+    // is actionable rather than a bare "no".
+    //
+    // It names the menu item by its manifest title (`plugin.toml` `Open Capture
+    // Log`, `locales/zh-CN.json` 「打开捕获日志」), not by a menu path: the old
+    // wording said 「捕捉 › 打开日志」 — a top-level menu that never existed and
+    // an item name that is not the one in the tree, so the reader could not
+    // follow it. `the_source_file_refusal_names_the_menu_item_it_points_at`
+    // reads both titles out of the manifest and the locale file, so a rename
+    // there fails here instead of shipping a sentence that points nowhere.
+    (
+        "cmd.open_log.source_file",
+        "This is a source file, not an exported console log. SQL Logs reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point Open Capture Log at the run console's output file instead.",
+        "这是一个源码文件，不是导出的控制台日志。「SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请对应用运行时导出的日志文件执行「打开捕获日志」。",
+    ),
+    // `check-sql` / `perf-advice` on a source file: both used to analyse the
+    // Java text and report success (`class: UNKNOWN`, `score: 0 (low)`), which
+    // reads as "checked, nothing wrong". The sentence names the alternative, so
+    // the refusal is a next step rather than a bare "no".
+    (
+        "cmd.source_file.not_sql",
+        "This is a source file, not SQL text. Check SQL and Performance Advice read SQL statements or a `.sql` file: run them on the statement file, or use SQL Preview to render the SQL from a Wrapper first.",
+        "这是一个源码文件，不是 SQL 文本。「检查 SQL」和「性能建议」分析的是 SQL 语句或 `.sql` 文件：请在 SQL 文件上执行，或先用「SQL 预览」从 Wrapper 生成 SQL。",
+    ),
+    // The mapper XML case: the SQL *is* there, it just has to be rendered before
+    // a text-level check can read it. Saying "not SQL" would be wrong.
+    (
+        "cmd.mapper_xml.not_sql",
+        "This is a mapper XML, not SQL text: the SQL is inside it. Render it first (Render Mapper XML) and check the rendered statements.",
+        "这是一个 mapper XML，不是 SQL 文本：SQL 在它里面。请先用「渲染 Mapper XML」展开，再检查展开后的语句。",
+    ),
+    // `generate-crud` on a Java class that is not a MyBatis-Plus entity. The
+    // reference hides its action for exactly these classes (`isMpEntity`), so
+    // the refusal explains what would make it one instead of "invalid JSON".
+    (
+        "cmd.crud.not_entity",
+        "This is not a MyBatis-Plus entity class, so there is no table to generate from. Generate CRUD reads @TableName / @TableId / @TableField / @TableLogic / @Version; for a bare table description use the JSON form instead.",
+        "这不是 MyBatis-Plus 实体类，没有可生成的表。「生成 CRUD」读的是 @TableName / @TableId / @TableField / @TableLogic / @Version；只有表结构时请改用 JSON 形式。",
+    ),
+    (
+        "cmd.crud.no_fields",
+        "This entity has no field that maps to a column, so there is nothing to generate. Only instance fields become columns: static, transient and collection fields are skipped.",
+        "这个实体没有可映射成列的字段，无法生成。只有实例字段会成为列：static、transient 与集合字段会被跳过。",
     ),
     (
         "cmd.project.missing",
@@ -1469,6 +1743,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "render_log.page_limited",
         "Only the first `logs.pageSize` entries are shown; raise logs.pageSize for more",
         "只显示前 `logs.pageSize` 条，想看更多请调大该设置",
+    ),
+    // `render-log` on a source file. It used to answer `entries: 0` — a report
+    // shaped like a successful read of a log with no SQL in it, so nobody could
+    // tell the file had never been a log.
+    (
+        "render_log.source_file",
+        "This is a source file, not an exported console log. Render SQL Log reads exported logs (MyBatis `Preparing:`/`Parameters:`, Hibernate, p6spy, JdbcTemplate): point it at the run console's output file instead.",
+        "这是一个源码文件，不是导出的控制台日志。「还原 SQL 日志」读的是导出的日志文件（MyBatis 的 `Preparing:`/`Parameters:`、Hibernate、p6spy、JdbcTemplate 等）：请指向应用运行时导出的日志文件。",
+    ),
+    // `generate-crud` on an entity whose parent class the index could not hand
+    // over: the column list may be short, and silence would present it as whole.
+    (
+        "generate_crud.unread_parent",
+        "an ancestor class could not be read, so the columns it declares may be missing here",
+        "父类读不出来，它声明的列可能缺失",
+    ),
+    // `open-workbench` deliberately leaves the SQL box empty for a non-SQL file.
+    // The box has no way to say why, so Output does.
+    (
+        "open_workbench.not_sql",
+        "The SQL box was left empty: the file you picked is not SQL. Open Workbench shows SQL text — use Render Mapper XML or SQL Preview to turn an XML or a Wrapper into statements first.",
+        "SQL 输入框留空：选中的文件不是 SQL。「打开工作台」展示的是 SQL 文本——请先用「渲染 Mapper XML」或「SQL 预览」把 XML / Wrapper 变成语句。",
     ),
     (
         "render_xml.no_statements",
@@ -1903,8 +2199,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "wrapper.column.derived",
-        "The table or some columns follow MyBatis-Plus defaults",
-        "表名或部分列名按 MyBatis-Plus 默认规则推导",
+        "The table name or some column names follow MyBatis-Plus defaults; fields without @TableField use default naming",
+        "表名或部分列名按 MyBatis-Plus 默认规则推导，未标注 @TableField 的字段按默认命名",
     ),
     (
         "wrapper.render.note",
@@ -1915,6 +2211,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.empty_fragment",
         "Nothing to render: the wrapper has no condition",
         "没有可渲染的内容：包装器没有条件",
+    ),
+    (
+        "wrapper.fragment_input",
+        "This is Java wrapper code, not SQL: open the chain in the editor and use Preview SQL, or click the gutter icon beside it",
+        "这是 Java Wrapper 代码，不是 SQL：请在编辑器里对该链用「预览 SQL」，或点击行号栏旁的 gutter 图标",
     ),
     // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
     // The three labels are the reference's texts verbatim: `default_true` says
@@ -2032,8 +2333,22 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // other tables in the same selection could be read.
     (
         "db.schema.unavailable",
-        "The table's structure could not be read: connect the data source in the Database tool window and grant the `database.schema` permission",
-        "读不到这张表的结构：请先在 Database 工具窗连上数据源，并授予 `database.schema` 权限",
+        "The table's structure could not be read: tick `database.schema` in Settings › Plugins › Installed › Permissions (scroll down — it sits near the end of the list), and keep the data source connected in the Database tool window",
+        "读不到这张表的结构：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.schema`（往下翻，它在列表靠后），并确认 Database 工具窗里的数据源已连接",
+    ),
+    // Open in Query Console / View Table Data (API 1.21). Both are the same kind
+    // of answer as `db.schema.unavailable`: nothing was opened, so the message
+    // is the advice. The console one names its own grant; the grid one names the
+    // high-risk `database.query`, which is a different tick-box.
+    (
+        "db.schema.console-unavailable",
+        "The Query Console could not be opened: tick `database.schema` in Settings › Plugins › Installed › Permissions (scroll down — it sits near the end of the list), and keep the data source connected in the Database tool window",
+        "打不开查询控制台：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.schema`（往下翻，它在列表靠后），并确认 Database 工具窗里的数据源已连接",
+    ),
+    (
+        "db.schema.data-unavailable",
+        "The table data could not be opened: tick `database.query` in Settings › Plugins › Installed › Permissions (it is a high-risk grant, near the end of the list), and keep the data source connected in the Database tool window",
+        "打不开表数据：在 设置 › 插件 › 已安装 › Permissions 里勾选 `database.query`（这是高风险权限，在列表靠后），并确认 Database 工具窗里的数据源已连接",
     ),
     // SQL → Java: the generator's own message keys. Without these the panel
     // printed the raw key (`gen.java.entity_required`) — seen in the live IDE
@@ -2569,6 +2884,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "引擎进程起不来，只能退回纯文本模式。检查本机 Java 是否可用。",
     ),
     (
+        "engine.java.unsupportedVersion",
+        "The `java` this machine runs is older than the engine jar's bytecode, so the engine cannot start and only plain-text mode is available. Install JDK 17 or newer, then point MPSV_ENGINE_JAVA (or JAVA_HOME) at it, or put that JDK first on PATH.",
+        "本机运行的 java 比引擎 jar 的字节码版本旧，引擎起不来，只能退回纯文本模式。装一个 JDK 17 或更高版本，再用 MPSV_ENGINE_JAVA（或 JAVA_HOME）指过去，或把它放到 PATH 最前面。",
+    ),
+    (
         "engine.handshake.failed",
         "The engine process started but did not answer the version handshake in time.",
         "引擎进程起来了，但没在时限内回应版本握手。重试一次；仍然失败就换回配套的引擎版本。",
@@ -3020,6 +3340,70 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "the selection is longer than one run reads; the tables past the cap were not attempted",
         "选中的表超过一次处理的上限，超出的表未处理",
     ),
+    // L6 rename (API 1.21). Every refusal is one of these sentences: a rename
+    // that cannot be proven safe stops with a reason instead of applying half
+    // of a mapper pair. The detail (a path or an id) is appended by
+    // `providers::rename`; the sentence itself stays here.
+    (
+        "rename.bad_name",
+        "That is not a valid Java identifier.",
+        "这不是合法的 Java 标识符。",
+    ),
+    (
+        "rename.not_a_target",
+        "The caret is not on a mapper method, a statement id or a result map id.",
+        "光标不在 Mapper 方法名、statement id 或 resultMap id 上。",
+    ),
+    (
+        "rename.read_only",
+        "This document is read-only, so it cannot be renamed:",
+        "这是只读文档，不能重命名：",
+    ),
+    (
+        "rename.no_project",
+        "The file is not inside an open project:",
+        "该文件不在任何打开的工程里：",
+    ),
+    (
+        "rename.cross_root",
+        "Refusing to rename across project roots:",
+        "跨工程根，拒绝重命名：",
+    ),
+    (
+        "rename.unreadable",
+        "Could not read the file to update, so its ranges cannot be checked:",
+        "读不到要改的文件，无法核对编辑范围：",
+    ),
+    (
+        "rename.conflict",
+        "The new name is already declared in this namespace:",
+        "这个命名空间里已经有同名声明：",
+    ),
+    (
+        "rename.ambiguous",
+        "The declaration is ambiguous (declared more than once in the namespace):",
+        "声明不唯一（同一命名空间里声明了多次）：",
+    ),
+    (
+        "rename.unpaired",
+        "The mapper interface has no method with that name, so the pair cannot be kept in step:",
+        "Mapper 接口里没有该方法，无法让两者保持一致：",
+    ),
+    (
+        "rename.no_interface",
+        "No mapper interface was found for this namespace, so renaming the id alone would break its callers:",
+        "这个命名空间找不到 Mapper 接口，只改 id 会让调用方失效：",
+    ),
+    // openidea-plugins#537, third review: the cross-mapper pass reads at most
+    // `MAX_CROSS_NAMESPACE_FILES` other-namespace mappers. If there are more, a
+    // fully qualified reference in the file just past the cap would keep the old
+    // id and only fail at runtime, so the whole rename is refused. The numbered
+    // detail (real count + cap) is appended by `providers::rename`.
+    (
+        "rename.scan_truncated",
+        "Refusing the rename: the other namespaces hold more mapper files than this pass may scan, so a fully qualified reference could be left on the old name.",
+        "拒绝重命名：其它命名空间的 mapper 文件数超过本次扫描上限，可能把全限定引用留在旧名上。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
@@ -3083,6 +3467,96 @@ mod tests {
             assert!(!en.is_empty(), "empty English text for {key}");
             assert!(!zh.is_empty(), "empty Chinese text for {key}");
         }
+    }
+
+    /// The manifest's `title` for command `id`, exactly as the host shows it in
+    /// the menus. Read from `plugin.toml`, not copied into the test: a rename
+    /// there has to break the sentence that names it, not the test.
+    fn manifest_title(id: &str) -> String {
+        let manifest = include_str!("../plugin.toml");
+        let entry = format!("id = \"{id}\"");
+        let start = manifest
+            .find(&entry)
+            .unwrap_or_else(|| panic!("plugin.toml declares no command `{id}`"));
+        let rest = &manifest[start + entry.len()..];
+        let title = rest
+            .split_once("title = \"")
+            .unwrap_or_else(|| panic!("plugin.toml declares no title for `{id}`"))
+            .1;
+        title[..title.find('"').expect("the title is quoted")].to_string()
+    }
+
+    /// The language pack's translation of menu title `title`, exactly as the
+    /// host renders it. Read from `locales/zh-CN.json` for the same reason.
+    fn localized_title(title: &str) -> String {
+        let pack = include_str!("../locales/zh-CN.json");
+        let entry = format!("\"{title}\": \"");
+        let start = pack
+            .find(&entry)
+            .unwrap_or_else(|| panic!("locales/zh-CN.json has no translation for `{title}`"));
+        let rest = &pack[start + entry.len()..];
+        rest[..rest.find('"').expect("the translation is quoted")].to_string()
+    }
+
+    /// A refusal that tells the reader which menu item to use must name that
+    /// item the way the menu spells it.
+    ///
+    /// It used to say 「捕捉 › 打开日志」 / `Capture › Open Log`: 「捕捉」 is a
+    /// top-level menu this plugin never had, and the item itself is 「打开捕获日志」
+    /// (`Open Capture Log`). Read literally, the instruction led nowhere.
+    #[test]
+    fn the_source_file_refusal_names_the_menu_item_it_points_at() {
+        // Literals, not `crate::commands::capture_open_log::{ID, KEY_SOURCE_FILE}`:
+        // `tests/l11_commands.rs` and `tests/l16_arg_entry.rs` compile this file
+        // through `#[path]` into a binary that has no `commands` module, so the
+        // test must not reach across the crate. The constants are the same
+        // strings; if either is renamed, `manifest_title` fails loudly below.
+        let id = "capture-open-log";
+        let key = "cmd.open_log.source_file";
+        let en_title = manifest_title(id);
+        let zh_title = localized_title(&en_title);
+        let en = t_in("en", key);
+        let zh = t_in("zh-CN", key);
+        assert!(
+            en.contains(&en_title),
+            "the English refusal must name the menu item `{en_title}`: {en}"
+        );
+        assert!(
+            zh.contains(&zh_title),
+            "the Chinese refusal must name the menu item 「{zh_title}」: {zh}"
+        );
+        // The stale path, spelled out so a well-meaning edit cannot bring it
+        // back: neither language may point at a menu that does not exist.
+        for stale in ["Capture ›", "捕捉 ›"] {
+            assert!(
+                !en.contains(stale),
+                "stale menu path `{stale}` is back: {en}"
+            );
+            assert!(
+                !zh.contains(stale),
+                "stale menu path `{stale}` is back: {zh}"
+            );
+        }
+    }
+
+    /// The panel's empty-state hint tells the reader to click a button; the
+    /// button has to be one the toolbar actually has (`Start capture` /
+    /// 「开始捕获」), not a name nobody can find.
+    #[test]
+    fn the_empty_state_hint_names_a_button_the_toolbar_has() {
+        let button = "view.logs.button.capture_start";
+        let en_button = t_in("en", button);
+        let zh_button = t_in("zh-CN", button);
+        let en = t_in("en", "view.logs.empty.hint");
+        let zh = t_in("zh-CN", "view.logs.empty.hint");
+        assert!(
+            en.contains(&en_button),
+            "the hint must name the toolbar button `{en_button}`: {en}"
+        );
+        assert!(
+            zh.contains(&zh_button),
+            "the hint must name the toolbar button 「{zh_button}」: {zh}"
+        );
     }
 
     #[test]
@@ -3205,6 +3679,10 @@ mod tests {
         "engine.download",
         "engine.explain",
         "engine.handshake",
+        // The whole key, not the `engine.java` family: `engine.javaPath` is a
+        // setting key (settings.rs) and would otherwise be swept in as a message
+        // key that has no text.
+        "engine.java.unsupportedVersion",
         "engine.sha256",
         "engine.spawn",
         "engine.version",

@@ -24,6 +24,7 @@ use openidea_plugin::{Error, EventKind, HttpRequest, Invocation, LogLevel};
 use serde_json::Value;
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
+use crate::capture::retry;
 use crate::capture::ws::{CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, WsConsumer, WsError};
 use crate::core::log::{LogEntry, ParseOptions, parse};
 use crate::settings;
@@ -47,8 +48,29 @@ pub const KEY_ALREADY_CONNECTED: &str = "capture.start.already_connected";
 pub const KEY_DENIED: &str = crate::capture::ws::KEY_DENIED;
 /// A capture start that could not dial yet: the panel waits and retries.
 pub const KEY_WAITING: &str = "capture.start.waiting";
+/// A capture that **had** connected and then lost its agent (the target
+/// application was killed). The panel goes back to waiting for it, on the same
+/// ladder a refused start uses (lane disconnect-rewait).
+pub const KEY_DISCONNECTED: &str = "capture.start.disconnected";
+/// An automatic start that spent its time budget before the dial and skipped
+/// this round on purpose (lane capture-budget). A wait, not a failure: the
+/// panel's 2 s tick dials for real.
+pub const KEY_BUDGET: &str = "capture.start.budget";
 /// A waiting capture start that finally connected.
 pub const KEY_CONNECTED: &str = "capture.start.connected";
+/// The agent was found further along the port window (lane capture-port-range):
+/// the port the manifest pins was taken, so the connection is on a neighbour.
+pub const KEY_DEFERRED: &str = "capture.start.deferred";
+
+/// The same "the port moved" line for the **other** direction: the scan started
+/// above the manifest's port and fell back down to it (nothing was taken).
+pub const KEY_DEFERRED_BACKWARD: &str = "capture.start.deferred.backward";
+/// The whole port window was walked and none of it is this plugin's agent.
+pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
+/// Something accepted the WebSocket upgrade on a candidate port but never said
+/// `HELLO`, so it is not this plugin's agent (lane agent-hello-gate). A port
+/// that answers the probe and the upgrade is not the same thing as our agent.
+pub const KEY_NOT_OUR_AGENT: &str = "capture.not_our_agent";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
 pub const KEY_FILE_HINT: &str = "capture.status.file_hint";
 pub const KEY_OPEN_LOG_LIMITED: &str = "capture.open_log.page_limited";
@@ -112,6 +134,59 @@ pub fn capture_url(port: u16) -> String {
     format!("ws://127.0.0.1:{port}{WS_PATH}")
 }
 
+/// How many ports one capture start tries, starting at the resolved one.
+///
+/// The agent's `port=` is the **first** port of a window this wide: when that
+/// port is taken (a stray `motty.exe` on 17890 is the case this lane opened
+/// with) the agent binds the next free one instead of giving up, and the plugin
+/// walks the same window looking for it. The agent's half of the contract is
+/// `WsSenderLoop.PORT_WINDOW` in the other repository —
+/// `the_window_is_ten_ports_from_the_resolved_port` pins this half, and
+/// `scripts/check-agent-port.sh` keeps the window's *start* equal in the three
+/// places it is written.
+///
+/// Ten, not a hundred: a scan costs one [`PROBE_TIMEOUT_MS`] probe per candidate
+/// in the worst case, and a click may not turn into a sweep of the whole
+/// ephemeral range.
+pub const PORT_SPAN: u16 = 10;
+
+/// The ports one scan tries, in order: `first`, then its neighbours.
+///
+/// Clamped at the top of the `u16` range instead of wrapping — a window that
+/// wrapped would probe 0 and 1, which the agent refuses (`port must be
+/// 1-65535`).
+pub fn port_window(first: u16) -> Vec<u16> {
+    (0..PORT_SPAN)
+        .filter_map(|offset| first.checked_add(offset))
+        .collect()
+}
+
+/// The window's last port, for the sentences that name both ends.
+pub fn port_window_end(first: u16) -> u16 {
+    port_window(first).last().copied().unwrap_or(first)
+}
+
+/// The candidates one scan actually tries: the configured window, then
+/// [`DEFAULT_PORT`] as a last resort.
+///
+/// The agent the host injects into a run configuration binds the port written
+/// in `[[contributes.javaAgents]] args` — a **static** `port=<n>`, which is
+/// [`DEFAULT_PORT`]. `capture.port` is a setting a user may move (17890 is a
+/// busy port on some machines), and the scan starts at the setting. Without the
+/// fallback, moving the setting by one makes the plugin probe 17891-17900 while
+/// the agent sits on 17890 — the panel then says "nothing is listening in
+/// 17891-17900" forever, and nothing points at the mismatch (2026-12-07).
+///
+/// Order is preserved so the user's setting still wins; the fallback only runs
+/// after its window is exhausted.
+pub fn probe_ports(first: u16) -> Vec<u16> {
+    let mut ports = port_window(first);
+    if !ports.contains(&DEFAULT_PORT) {
+        ports.push(DEFAULT_PORT);
+    }
+    ports
+}
+
 // ---------------------------------------------------------------------------
 // The enhanced-capture switch (lane W17)
 // ---------------------------------------------------------------------------
@@ -137,6 +212,9 @@ pub fn enhanced_enabled() -> bool {
 pub enum Channel {
     /// The agent socket is open.
     Agent,
+    /// No agent socket, but the Run console is subscribed (`run.output`, API
+    /// 1.21): the statements come from the console with no setup at all.
+    RunConsole,
     /// No agent socket; capture runs on the log-file fallback.
     Log,
     /// A dial was refused for a missing capability: the switch cannot take
@@ -149,15 +227,25 @@ impl Channel {
     pub fn token(self) -> &'static str {
         match self {
             Self::Agent => "agent",
+            Self::RunConsole => "run_console",
             Self::Log => "log",
             Self::Denied => "denied",
         }
     }
 }
 
-/// Connected wins, then a recorded denial, then the log fallback.
+/// The precedence rule: agent, then the Run console, then a recorded denial,
+/// then the log fallback.
+///
+/// The Run console sits above the denial because the two are different grants:
+/// a refused `net:127.0.0.1` says nothing about `run.output`, and capture is
+/// still live through the console in that case.
 pub fn channel() -> Channel {
-    channel_of(Stats::current().connected, denial().is_some())
+    channel_of(
+        Stats::current().connected,
+        crate::capture::run_output::subscribed(),
+        denial().is_some(),
+    )
 }
 
 /// The precedence rule itself, without touching the process-wide session slot.
@@ -165,9 +253,11 @@ pub fn channel() -> Channel {
 /// Kept separate so a test can pin "connected beats a stale denial" without
 /// reading a session another test may still hold (that read goes through the
 /// host socket handle and is not safe outside a live session).
-fn channel_of(connected: bool, denied: bool) -> Channel {
+fn channel_of(connected: bool, run_console: bool, denied: bool) -> Channel {
     if connected {
         Channel::Agent
+    } else if run_console {
+        Channel::RunConsole
     } else if denied {
         Channel::Denied
     } else {
@@ -203,9 +293,39 @@ pub fn clear_denial() {
 ///
 /// A refused dial otherwise burns the host's whole WebSocket handshake budget
 /// (4.75 s at the default 5 s command limit) before the panel can say
-/// "waiting"; a loopback round-trip that has not answered in 300 ms has no
+/// "waiting"; a loopback round-trip that has not answered in 120 ms has no
 /// listener worth waiting for.
-pub const PROBE_TIMEOUT_MS: u32 = 300;
+///
+/// 120 ms, not the 300 ms this was (lane capture-budget): the probe also runs
+/// inside the host's **500 ms** kill budget, because
+/// `crate::commands::capture_start::bootstrap` is called from `activate` and
+/// from every event batch. The host log shows what that costs —
+/// `crashed (1), restarting in 1s: timed out after 500ms`, with the probe alone
+/// taking **343 ms against a 300 ms request**. Windows' `connect_timeout` is
+/// "start a connect, then wait", so the requested value is a floor, not a
+/// promise; that overshoot is what the total-budget gate in `capture_start`
+/// covers, and this value keeps the ordinary case far away from the line.
+pub const PROBE_TIMEOUT_MS: u32 = 120;
+
+/// How long a dialled socket has to say `HELLO` before the scan calls it a
+/// foreign peer and walks on (lane agent-hello-gate).
+///
+/// **250 ms, not 500.** The agent measured itself at `HELLO +17ms` after the
+/// connection opens (`sub-projects/sql-visualizer-agent/.../SenderLoop.java`),
+/// and the frame this side can actually see is the binary re-send it writes the
+/// moment our `CONFIG` arrives (`WsSenderLoop.runSession`) — one loopback round
+/// trip on top of that. 250 ms is more than ten times the real cost, and it has
+/// to stay far away from the host's **500 ms** kill line: this wait runs inside
+/// `capture-start`, whose own budget is
+/// [`crate::commands::capture_start::AUTO_START_BUDGET_MS`] (400 ms) *after* the
+/// probe has already spent up to [`PROBE_TIMEOUT_MS`]. A 500 ms wait would leave
+/// nothing for the rest of the round and turn the identity gate into the very
+/// crash this plugin already fought (lane capture-budget).
+pub const HELLO_WAIT_MS: u64 = 250;
+/// How often the identity wait polls the socket while it waits. Small enough
+/// that a real agent's hello is acted on in a few tens of milliseconds, large
+/// enough that the wait is a handful of host calls rather than a busy loop.
+pub const HELLO_POLL_MS: u64 = 25;
 
 /// A bounded "is anything listening on the agent's port" precheck.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +361,386 @@ pub fn probe_agent_port(port: u16) -> Probe {
 }
 
 // ---------------------------------------------------------------------------
+// The port window (lane capture-port-range)
+// ---------------------------------------------------------------------------
+
+/// What one pass over [`port_window`] did.
+///
+/// The agent binds the first free port of the same window (see [`PORT_SPAN`]),
+/// so "find the agent" is "probe and dial the candidates in order" — and each
+/// way that can end is a variant here instead of an `Option` plus a flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scan {
+    /// A candidate answered and the dial went through. `tried` lists the ports
+    /// probed (and refused) before it, so an empty list means the primary port
+    /// answered — no deferral.
+    Connected {
+        port: u16,
+        socket: u64,
+        tried: Vec<u16>,
+    },
+    /// The time budget ran out before the window was finished; `next` is where
+    /// the following round starts (the panel's 2 s tick resumes there). `last`
+    /// is the last refusal of the round, if there was one — the caller with a
+    /// budget of its own reports the budget instead.
+    Paused {
+        next: u16,
+        tried: Vec<u16>,
+        last: Option<BridgeError>,
+    },
+    /// Every port in the window was tried and none of them is this agent.
+    /// A snapshot, not a verdict: the next round starts over at `first`,
+    /// because the target application may still be starting.
+    ///
+    /// `answered` is the ports something *did* accept a TCP connection on
+    /// (they are taken, just not by our agent). Empty means the whole window
+    /// refused: nothing is listening at all, which is the ordinary "the target
+    /// application has not started yet" case and must not be reported as
+    /// "ports are taken".
+    Exhausted {
+        tried: Vec<u16>,
+        answered: Vec<u16>,
+        last: BridgeError,
+    },
+    /// The host refused a probe or a dial for a missing capability.
+    Denied { capability: String },
+    /// A capture socket is already open.
+    AlreadyConnected,
+}
+
+/// The reason recorded when a probe found nothing listening on `port`.
+///
+/// Kept as a host-shaped string on purpose: it is the machine detail that goes
+/// into the Output line's parentheses, never the sentence the panel shows.
+fn nothing_listening(port: u16) -> BridgeError {
+    BridgeError::Ws(WsError::Host(format!(
+        "nothing answered on 127.0.0.1:{port} within {} ms",
+        PROBE_TIMEOUT_MS
+    )))
+}
+
+// ---------------------------------------------------------------------------
+// The identity gate (lane agent-hello-gate)
+// ---------------------------------------------------------------------------
+//
+// A successful WebSocket **upgrade** is not "connected to our agent": it is
+// "something answered". A service that happens to serve WebSocket on `/mpsv`
+// upgrades too, and then the plugin sits on a socket that will never send a
+// frame — the panel says「已连接」and no SQL ever appears, which is worse than
+// "not connected" because it looks healthy. The only proof of identity this
+// protocol carries is `HELLO` (`cmd` 4), which our agent writes on attach.
+//
+// **Order, and why it cannot be the other way round.** The agent's first `HELLO`
+// is a *text* frame; the host hands a plugin only *binary* inbound frames (see
+// `capture::ws`), and the agent re-sends `HELLO` as binary the moment the first
+// binary frame from us arrives — our `CONFIG` (`WsSenderLoop.runSession`). So
+// the CONFIG must be out before the wait can succeed; waiting first would turn
+// every real agent into a false peer.
+
+/// What the identity wait decoded on its way to the `HELLO`.
+///
+/// Normally nothing (see the order note above: the first frame a real agent makes
+/// visible *is* the hello). A peer that says something before its hello must not
+/// cost the session those frames, so they are carried into the session counters
+/// and the panel instead of being dropped with the handshake.
+#[derive(Default)]
+struct Handshake {
+    events: Vec<CaptureEvent>,
+    controls: usize,
+    /// The consumer's cumulative malformed count at the end of the wait.
+    bad_frames: u64,
+    health: Option<crate::capture::ws::AgentHealth>,
+}
+
+/// How the identity wait ended.
+enum Hello {
+    /// The socket said `HELLO`: this is our agent.
+    Seen(Handshake),
+    /// The wait ended with no `HELLO`: an upgrade is not an agent. The frames it
+    /// did decode are dropped with the socket — a peer that is not ours keeps
+    /// nothing of value.
+    Silent,
+    /// The caller's budget ran out mid-wait. **Not a verdict about the peer** —
+    /// the round cannot afford the answer, so it is reported as the ordinary
+    /// "skipped this round" pause and the next tick asks again. Calling it
+    /// "not our agent" on a real agent would close a healthy socket.
+    OutOfBudget,
+}
+
+/// What [`confirm_agent`] decided, and what the scan does with it.
+enum Identity {
+    /// `HELLO` arrived: the socket is this plugin's agent and stays open.
+    Ours,
+    /// The upgrade went through but no `HELLO` came. The socket is already
+    /// closed and out of the slot; `reason` is what the round records.
+    Foreign(BridgeError),
+    /// Identity is unproven because the round ran out of time. The socket is
+    /// closed and out of the slot; the round reports a pause, not a verdict.
+    OutOfBudget,
+}
+
+/// Sleeps `ms` without spinning on the host target.
+///
+/// The shipped component is `wasm32-wasip2`, where `std::thread::sleep` is a
+/// wasi primitive this plugin has never exercised — and a panic inside a safety
+/// net is the worst place to find out. The wasm build therefore burns the same
+/// wall-clock time on `Instant` (already used by the budget code); the host
+/// target, tests included, really sleeps.
+fn pause(ms: u64) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Waits up to [`HELLO_WAIT_MS`] for `HELLO`, one frame at a time.
+///
+/// `poll(1, 1)` is deliberate: one drain request, one decode. Anything the wait
+/// does not decode stays in the consumer's queue for the session's own drain, so
+/// the gate cannot swallow the first statements of a session that turns out to
+/// be ours; what it *does* decode comes back in the [`Handshake`].
+fn await_hello(
+    consumer: &mut WsConsumer,
+    out_of_time: &mut impl FnMut() -> bool,
+) -> Result<Hello, WsError> {
+    let mut handshake = Handshake::default();
+    let started = std::time::Instant::now();
+    loop {
+        if consumer.saw_hello() {
+            return Ok(Hello::Seen(handshake));
+        }
+        let outcome = consumer.poll(1, 1)?;
+        handshake.events.extend(outcome.events);
+        handshake.controls += outcome.controls.len();
+        handshake.bad_frames = outcome.bad_frames;
+        if outcome.health.is_some() {
+            handshake.health = outcome.health;
+        }
+        if consumer.saw_hello() {
+            return Ok(Hello::Seen(handshake));
+        }
+        if outcome.closed {
+            return Ok(Hello::Silent);
+        }
+        // The caller's budget is read before the gate's own deadline: it is the
+        // line the host kills a plugin over, and it is smaller than the wait
+        // whenever the round already spent itself on probes.
+        if out_of_time() {
+            return Ok(Hello::OutOfBudget);
+        }
+        if started.elapsed().as_millis() as u64 >= HELLO_WAIT_MS {
+            return Ok(Hello::Silent);
+        }
+        pause(HELLO_POLL_MS);
+    }
+}
+
+/// Counts a handshake's frames into the session, exactly the way
+/// [`poll_inner`] counts a poll's.
+fn absorb_handshake(session: &mut Session, handshake: Handshake) {
+    let bad_delta = handshake.bad_frames.saturating_sub(session.bad_frames);
+    session.bad_frames = handshake.bad_frames;
+    session.frames += handshake.events.len() as u64 + handshake.controls as u64 + bad_delta;
+    session.events += handshake.events.len() as u64;
+    if let Some(health) = handshake.health {
+        session.health = Some(health);
+    }
+    // Read back through the consumer, which is the authority on identity: the
+    // hello that passed the gate is now the session's, so the panel can name the
+    // process straight away instead of on its next tick.
+    session.agent_pid = session.consumer.agent_pid();
+    if !handshake.events.is_empty() {
+        let mut text = String::new();
+        for event in &handshake.events {
+            text.push_str(&event_text(event));
+        }
+        log_panel::append_text(&text);
+    }
+}
+
+/// Closes a socket that turned out not to be this plugin's agent and forgets it.
+///
+/// The close is explicit rather than "drop the struct": the host keeps the
+/// connection alive until the plugin closes it, so a foreign peer would otherwise
+/// hold one of the eight connection slots. Taking the session out of the slot is
+/// the other half — leaving it there would make the next candidate's dial answer
+/// `AlreadyConnected` for a socket nobody wants.
+fn discard_session(session: &mut Option<Session>) {
+    let Some(mut session) = session.take() else {
+        return;
+    };
+    let _ = session.consumer.close();
+}
+
+/// Decides whether the session `connect_at` just stored is this plugin's agent.
+///
+/// A socket that fails the gate is closed and forgotten here, so the caller only
+/// ever sees a verdict: the scan's `Ok` arm cannot hand out a socket that has not
+/// said `HELLO`.
+fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity {
+    let mut guard = slot();
+    let verdict = {
+        // No session: the dial that just succeeded was taken down underneath us
+        // (a stop, another window). There is nothing to prove and nothing to
+        // report — the caller's socket read is already stale.
+        let Some(session) = guard.as_mut() else {
+            return Identity::Ours;
+        };
+        let started = std::time::Instant::now();
+        let verdict = await_hello(&mut session.consumer, out_of_time);
+        let elapsed = started.elapsed().as_millis() as u64;
+        match verdict {
+            Ok(Hello::Seen(handshake)) => {
+                absorb_handshake(session, handshake);
+                // The one reading that answers "how long does a real agent need
+                // to say hello" on any machine, out of the box.
+                host::log(
+                    LogLevel::Warn,
+                    &format!("capture: HELLO on 127.0.0.1:{port} after {elapsed} ms"),
+                );
+                Identity::Ours
+            }
+            Ok(Hello::Silent) => Identity::Foreign(BridgeError::NotOurAgent { port }),
+            Ok(Hello::OutOfBudget) => Identity::OutOfBudget,
+            // The socket died mid-handshake (`await_hello` marks the consumer
+            // closed): no identity, and the transport's own error is the honest
+            // reason to record.
+            Err(error) => Identity::Foreign(BridgeError::Ws(error)),
+        }
+    };
+    if !matches!(verdict, Identity::Ours) {
+        discard_session(&mut guard);
+    }
+    verdict
+}
+
+/// Walks [`probe_ports`] from `from` and returns what stopped it.
+///
+/// `url_of` builds the dial URL for a candidate (production passes
+/// [`capture_url`]; the tests pass their `wss://` variant, because the mock host
+/// refuses `ws://` — the same reason every other dial test in this module uses
+/// `test_url`). `out_of_time` is the caller's budget gate.
+///
+/// Order matters and is the whole point of the lane:
+///
+/// 1. **Probe first, dial second.** A dial to a dead port burns the host's whole
+///    WebSocket handshake budget (4.75 s at the default 5 s command limit), so a
+///    candidate that answers nothing is never dialled.
+/// 2. **A listener is not necessarily our agent**, and neither is a peer that
+///    completes the WebSocket upgrade. The probe can only prove that *something*
+///    speaks HTTP on that port; a refused dial means "not ours", and so does a
+///    socket that upgrades but never says `HELLO` within [`HELLO_WAIT_MS`]
+///    (lane agent-hello-gate). Both move the scan on instead of reporting a
+///    fatal error — the second one used to be reported as **connected**, which is
+///    how the panel could say「已连接」over a socket that never carried a row.
+/// 3. **The budget is read before work starts**, at the two points where a cost
+///    begins (a new probe, and the dial). The round's *first* candidate is exempt
+///    from the probe gate: its probe is what tells "nothing is listening" from
+///    "the grant is missing", and skipping it would report a budget where the
+///    user needs the reason.
+pub fn dial_scanning(
+    project: &Project,
+    first: u16,
+    from: u16,
+    url_of: impl Fn(u16) -> String,
+    mut out_of_time: impl FnMut() -> bool,
+) -> Scan {
+    let window = probe_ports(first);
+    let start = window.iter().position(|port| *port == from).unwrap_or(0);
+    let mut tried: Vec<u16> = Vec::new();
+    let mut answered: Vec<u16> = Vec::new();
+    let mut last: Option<BridgeError> = None;
+    for (index, port) in window.into_iter().enumerate().skip(start) {
+        if index > start && out_of_time() {
+            return Scan::Paused {
+                next: port,
+                tried,
+                last,
+            };
+        }
+        match probe_agent_port(port) {
+            Probe::Denied(capability) => return Scan::Denied { capability },
+            Probe::NotListening => {
+                last = Some(nothing_listening(port));
+                tried.push(port);
+            }
+            Probe::Reachable => {
+                // Lane capture-budget's gate, moved to where the dial happens:
+                // the probe is the stage the plugin cannot bound (Windows'
+                // connect timeout returns late under load), so a chain that has
+                // already spent its budget does **not** dial.
+                if out_of_time() {
+                    return Scan::Paused {
+                        next: port,
+                        tried,
+                        last,
+                    };
+                }
+                match connect_at(project, &url_of(port), Some(first)) {
+                    Ok(socket) => {
+                        // The upgrade went through; the identity gate decides
+                        // whether that socket is this plugin's agent (lane
+                        // agent-hello-gate). A peer that is not one has already
+                        // been closed and forgotten, and joins the same
+                        // "answered, not ours" trail a refused dial leaves.
+                        match confirm_agent(port, &mut out_of_time) {
+                            Identity::Ours => {
+                                return Scan::Connected {
+                                    port,
+                                    socket,
+                                    tried,
+                                };
+                            }
+                            Identity::Foreign(error) => {
+                                last = Some(error);
+                                tried.push(port);
+                                answered.push(port);
+                            }
+                            // Unproven, not foreign: the round ran out of time
+                            // mid-wait. Report the ordinary pause so the panel's
+                            // next tick re-dials instead of this round lying
+                            // about the peer.
+                            Identity::OutOfBudget => {
+                                return Scan::Paused {
+                                    next: port,
+                                    tried,
+                                    last,
+                                };
+                            }
+                        }
+                    }
+                    Err(BridgeError::AlreadyConnected) => return Scan::AlreadyConnected,
+                    Err(error) => {
+                        if let Some(capability) = denied_capability(&error) {
+                            return Scan::Denied { capability };
+                        }
+                        // Something answered but it is not this agent: try the
+                        // next port rather than reporting a dial failure.
+                        // `answered` is what lets the status line tell "the
+                        // window is taken" from "nothing is listening yet".
+                        last = Some(error);
+                        tried.push(port);
+                        answered.push(port);
+                    }
+                }
+            }
+        }
+    }
+    Scan::Exhausted {
+        tried,
+        answered,
+        last: last.unwrap_or_else(|| nothing_listening(from)),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
 
@@ -249,8 +749,33 @@ pub fn probe_agent_port(port: u16) -> Probe {
 pub enum BridgeError {
     Ws(WsError),
     Port(PortError),
+    /// The automatic start had already spent its total budget when the probe
+    /// answered, so it did **not** dial (lane capture-budget). A skip on
+    /// purpose, not a transport failure: the panel's 2 s tick picks the dial up.
+    Budget {
+        elapsed_ms: u64,
+        budget_ms: u64,
+    },
     AlreadyConnected,
     NotConnected,
+    /// A socket that **had** connected went away while capture was running (lane
+    /// disconnect-rewait): the agent process was killed, so the drain answered
+    /// `closed` or failed. Not a refused dial — the target application was up and
+    /// is not any more — but the panel's answer is the same one: wait for it to
+    /// come back.
+    Disconnected {
+        port: u16,
+    },
+    /// A candidate accepted the WebSocket upgrade but never said `HELLO`, so it
+    /// is **not** this plugin's agent (lane agent-hello-gate).
+    ///
+    /// Distinguishable from a refused dial on purpose: `Ws(Host)` means nothing
+    /// completed the handshake (nothing is listening yet — the ordinary "start
+    /// the application" case), while this one means something **is** listening
+    /// and speaking WebSocket on the agent's path, and just is not ours.
+    NotOurAgent {
+        port: u16,
+    },
 }
 
 impl BridgeError {
@@ -258,8 +783,11 @@ impl BridgeError {
         match self {
             Self::Ws(error) => error.message_key(),
             Self::Port(error) => error.key,
+            Self::Budget { .. } => KEY_BUDGET,
             Self::AlreadyConnected => KEY_ALREADY_CONNECTED,
             Self::NotConnected => KEY_NOT_CONNECTED,
+            Self::Disconnected { .. } => KEY_DISCONNECTED,
+            Self::NotOurAgent { .. } => KEY_NOT_OUR_AGENT,
         }
     }
 
@@ -267,8 +795,21 @@ impl BridgeError {
         match self {
             Self::Ws(error) => error.to_string(),
             Self::Port(error) => error.detail.clone(),
+            Self::Budget {
+                elapsed_ms,
+                budget_ms,
+            } => format!("auto start skipped: budget {elapsed_ms} ms > {budget_ms} ms"),
             Self::AlreadyConnected => "one capture WebSocket is already open".to_string(),
             Self::NotConnected => "no capture WebSocket is open".to_string(),
+            Self::Disconnected { port } => {
+                format!(
+                    "the capture socket on 127.0.0.1:{port} went away while capture was running"
+                )
+            }
+            Self::NotOurAgent { port } => format!(
+                "127.0.0.1:{port} accepted the WebSocket upgrade but sent no HELLO within \
+                 {HELLO_WAIT_MS} ms, so it is not this plugin's agent"
+            ),
         }
     }
 
@@ -290,6 +831,30 @@ impl From<WsError> for BridgeError {
 struct Session {
     consumer: WsConsumer,
     port: u16,
+    /// The window's first port, i.e. what the start asked for. Equal to `port`
+    /// when the primary answered; different means the agent was found further
+    /// along the window (lane capture-port-range) and the panel says so.
+    port_first: u16,
+    /// The waiting-table key of the project whose start dialled this socket
+    /// (lane disconnect-rewait).
+    ///
+    /// A death is a fact about the **session**, not about whoever drains it, so
+    /// the wait a death puts back is filed under this key rather than under
+    /// [`WaitKey::here`]. The two differ in the case that matters: a
+    /// `websocket-ready` event served with no invoking window would file the wait
+    /// under [`WaitKey::NONE`], which the panel of the project that started
+    /// capture never reads — and the panel would show "capture off" again, which
+    /// is the defect this lane fixes.
+    key: WaitKey,
+    /// The socket died while capture was running and the return to the waiting
+    /// ladder has already been recorded.
+    ///
+    /// The dead session stays in the slot (its counters are what `capture-stop`
+    /// reports), so **every** following drain of it reports the death again —
+    /// the panel's 500 ms tick would re-record the wait and re-arm the ladder
+    /// each time, pushing the attempt count and the tier past anything the plan
+    /// pins. This is the latch that makes one death one record.
+    rewait_recorded: bool,
     url: String,
     /// Decoded frames (events + controls + malformed), cumulative.
     frames: u64,
@@ -308,6 +873,7 @@ struct Session {
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
 static SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
 static PROJECT_SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
+static CLOSED_SUBSCRIBED: OnceLock<Mutex<bool>> = OnceLock::new();
 
 fn slot() -> MutexGuard<'static, Option<Session>> {
     let mutex = SESSION.get_or_init(|| Mutex::new(None));
@@ -330,11 +896,22 @@ fn project_subscribed() -> MutexGuard<'static, bool> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn closed_subscribed() -> MutexGuard<'static, bool> {
+    let mutex = CLOSED_SUBSCRIBED.get_or_init(|| Mutex::new(false));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// A snapshot of the capture chain for `capture-status` and `capture-stop`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stats {
     pub connected: bool,
     pub port: Option<u16>,
+    /// The window's first port for this session: the resolved port the start
+    /// asked for. `port != port_first` means the agent was found further along
+    /// the window (lane capture-port-range).
+    pub port_first: Option<u16>,
     pub url: Option<String>,
     pub socket_id: Option<u64>,
     pub frames: u64,
@@ -353,6 +930,7 @@ impl Stats {
         Self {
             connected: !session.consumer.is_closed(),
             port: Some(session.port),
+            port_first: Some(session.port_first),
             url: Some(session.url.clone()),
             socket_id: Some(session.consumer.socket_id()),
             frames: session.frames,
@@ -404,7 +982,23 @@ impl Stats {
 
 /// Opens the one capture WebSocket and sends the initial `CONFIG` frame the
 /// agent watchdog expects. Returns the host socket id.
+///
+/// The window's first port is taken from the URL, i.e. a session opened here
+/// directly claims "no deferral".
+///
+/// **This is the transport seam, not the identity check.** It opens the socket
+/// and sends `CONFIG`; whether that socket is this plugin's agent is what
+/// [`dial_scanning`] asks with [`confirm_agent`] (lane agent-hello-gate). The
+/// production dials all go through the scan; this entry exists for the callers
+/// (and the tests) that want a socket without a window.
 pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
+    connect_at(project, url, None)
+}
+
+/// [`connect`] with the window's first port handed in, so the panel can tell
+/// "connected on the port we asked for" from "the agent was found further along
+/// the window" (lane capture-port-range).
+fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, BridgeError> {
     let mut guard = slot();
     if let Some(existing) = guard.as_ref()
         && !existing.consumer.is_closed()
@@ -425,8 +1019,19 @@ pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
         Err(error) => return Err(BridgeError::Ws(error)),
     };
     let endpoint = consumer.endpoint().clone();
+    let port = endpoint.port.unwrap_or(DEFAULT_PORT);
+    // A real agent writes `HELLO` the moment the session opens; the mock host has
+    // no agent behind the socket, so a test's armed reply stands in for it here
+    // (a no-op in the shipped component).
+    deliver_test_attach(consumer.socket_id(), port);
     let session = Session {
-        port: endpoint.port.unwrap_or(DEFAULT_PORT),
+        port,
+        // No scan (a direct dial) claims no deferral: the port is its own window.
+        port_first: first.unwrap_or(port),
+        // The project that dialled owns the connection, so a death puts the wait
+        // back where that project's panel reads it (lane disconnect-rewait).
+        key: WaitKey::of_project(project),
+        rewait_recorded: false,
         url: endpoint.url.clone(),
         frames: 0,
         events: 0,
@@ -456,6 +1061,89 @@ pub fn connect(project: &Project, url: &str) -> Result<u64, BridgeError> {
     Ok(id)
 }
 
+// ---------------------------------------------------------------------------
+// Test seam for the identity gate
+// ---------------------------------------------------------------------------
+
+// The mock agent's `HELLO`, delivered when a test asks for it.
+//
+// The SDK's mock `WebSocket::connect` hands back a socket with an empty inbound
+// queue and **no process behind it**, so the frame a real agent writes on attach
+// never arrives on its own — and the identity gate would then call every mock
+// agent a foreign peer. A test arms this with a handle to its own `MockHost` and
+// the dial runs it the moment the socket exists. Everything the gate is made of
+// — the wait, the drain, the decode, `saw_hello` — still runs for real; only the
+// frame's origin is a stand-in, and in `cargo test` the mock is the only place a
+// frame can come from at all.
+/// What the armed reply is called with: the socket the dial opened, and the port
+/// it reached (a test draws the false peer by port).
+#[cfg(test)]
+type AttachReply = Box<dyn Fn(u64, u16)>;
+
+#[cfg(test)]
+thread_local! {
+    static ATTACH_REPLY: std::cell::RefCell<Option<AttachReply>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The mock's host handle, shared with the reply hook (the SDK's `MockHost` is
+/// not `Clone`, and it has no "current host" accessor).
+#[cfg(test)]
+type SharedMockHost = std::rc::Rc<openidea_plugin::mock::MockHost>;
+
+/// Arms that reply: a dial that reaches one of `ports` gets a `HELLO`.
+///
+/// `ports` empty means **every** port. That is how a test draws the line this
+/// lane is about: a port *not* in the list upgrades and says nothing, which is
+/// exactly the false peer (`/mpsv` served by somebody else). `pid` `None`
+/// reproduces an older agent's hello (a body with nothing usable in it) — the
+/// case the gate must accept, because identity is "a hello came", not "the hello
+/// knew its pid".
+///
+/// Arm it **after** taking the test lock: [`test_guard`] clears whatever a
+/// previous test left here.
+#[cfg(test)]
+pub(crate) fn the_mock_agent_says_hello_on(host: &SharedMockHost, ports: &[u16], pid: Option<u32>) {
+    let host = std::rc::Rc::clone(host);
+    let ports = ports.to_vec();
+    ATTACH_REPLY.with(|reply| {
+        *reply.borrow_mut() = Some(Box::new(move |socket: u64, port: u16| {
+            if !ports.is_empty() && !ports.contains(&port) {
+                return;
+            }
+            let body = match pid {
+                Some(pid) => format!("{{\"pid\":{pid}}}"),
+                None => "{}".to_string(),
+            };
+            let frame = crate::capture::ws::encode_envelope(crate::capture::ws::CMD_HELLO, &body);
+            // The mock refuses a socket that is already gone; a test that took
+            // the socket down has nothing to answer, and that is not an error.
+            let _ = host.push_websocket_message(socket, frame.as_bytes());
+        }));
+    });
+}
+
+/// [`the_mock_agent_says_hello_on`] for the ordinary case: the agent is there,
+/// so every port it could be on answers.
+#[cfg(test)]
+pub(crate) fn the_mock_agent_says_hello(host: &SharedMockHost, pid: Option<u32>) {
+    the_mock_agent_says_hello_on(host, &[], pid);
+}
+
+/// Runs the armed reply, if any (see [`the_mock_agent_says_hello_on`]).
+#[cfg(test)]
+fn deliver_test_attach(socket: u64, port: u16) {
+    ATTACH_REPLY.with(|reply| {
+        if let Some(reply) = reply.borrow().as_ref() {
+            reply(socket, port);
+        }
+    });
+}
+
+/// The shipped component has no agent to stand in for: nothing to deliver.
+#[cfg(not(test))]
+fn deliver_test_attach(_socket: u64, _port: u16) {}
+
 fn refresh_policy() -> RefreshPolicy {
     let interval = settings::get_i64(
         "log.refreshIntervalMs",
@@ -476,10 +1164,14 @@ fn refresh_policy() -> RefreshPolicy {
 /// platform has no listening socket (the sandbox gives the plugin a WebSocket
 /// *client* only), so the plugin must dial the agent — which means the target
 /// application has to be up first. Rather than failing the click, a refused
-/// dial records this state and the panel retries every 2 s (a page
-/// `setInterval`; `on-schedule` has a 60 s floor).
+/// dial records this state and the panel retries on a backoff ladder (2 s, 4 s,
+/// 8 s, then 10 s forever — a page `setTimeout` chain; `on-schedule` has a 60 s
+/// floor).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Waiting {
+    /// The port the **next** round starts at: the candidate the following tick
+    /// will probe first. Equal to `first` once the window was walked (the next
+    /// round starts over).
     pub port: u16,
     pub url: String,
     /// How many dials have failed since the user asked to capture.
@@ -489,61 +1181,385 @@ pub struct Waiting {
     pub last_error: String,
     /// The last refusal's message key (`capture.ws.host_error`, …).
     pub last_key: String,
+    /// The window this start scans: `first` is the resolved port (the one the
+    /// manifest pins) and `last` its end. Both are the same number when no scan
+    /// ran, so the sentences below read "port N" instead of a range.
+    pub first: u16,
+    pub last: u16,
+    /// The ports the last round probed, in order. Empty for the click's first
+    /// frame and for a start that never reached a probe.
+    pub tried: Vec<u16>,
+    /// The last round walked the whole window without finding the agent, so the
+    /// status line names the range instead of a single port.
+    pub exhausted: bool,
+    /// Every port of the walked window was **answered by something else**, so
+    /// the range really is taken. `false` with `exhausted` means the window
+    /// refused every connection — nothing is listening yet, which is the
+    /// ordinary "the application has not started" case, not a busy window.
+    pub all_taken: bool,
 }
 
-static WAITING: OnceLock<Mutex<Option<Waiting>>> = OnceLock::new();
+impl Waiting {
+    /// The `{from}`–`{to}` text the sentences fill in; a single port when the
+    /// window was never walked (`first == last`).
+    pub fn range_text(&self) -> String {
+        if self.first == self.last {
+            self.first.to_string()
+        } else {
+            format!("{}–{}", self.first, self.last)
+        }
+    }
+}
 
-fn waiting_slot() -> MutexGuard<'static, Option<Waiting>> {
-    let mutex = WAITING.get_or_init(|| Mutex::new(None));
+// ---------------------------------------------------------------------------
+// Whose wait is it: one entry per project root
+// ---------------------------------------------------------------------------
+//
+// The wait used to be one process-wide `Option<Waiting>`, which is wrong the
+// moment two projects are open: the second project's first refused round
+// overwrote the first project's state (attempts and all), its stop cleared the
+// first project's record, and both panels read the same slot — so two windows
+// showed one project's port window and one project's attempt count. The table
+// below files each wait under its project root, so a wait belongs to the project
+// that started it.
+
+/// The key a wait is filed under: the project root, normalised.
+///
+/// Two spellings of the same root have to land on the same key, or the isolation
+/// is only half real: `F:\a\b` written by one host call and `f:/a/b/` by the next
+/// would be two entries, each showing half of the same project's state. See
+/// [`normalize_root`] for the rules.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WaitKey(String);
+
+impl WaitKey {
+    /// No project context: a call that serves no window (activation) or one whose
+    /// root cannot be read (`project.read` refused).
+    ///
+    /// A real key with real behaviour — a wait filed under it is read back only
+    /// by a call that also has no project — rather than "the one entry that
+    /// happens to be there".
+    pub const NONE: WaitKey = WaitKey(String::new());
+
+    /// The key of a project root, normalised (see [`normalize_root`]).
+    pub fn of_root(root: &str) -> Self {
+        Self(normalize_root(root))
+    }
+
+    /// The key of `project`; [`WaitKey::NONE`] when its root cannot be read.
+    ///
+    /// The read side degrades the same way ([`WaitKey::here`]), so a refused
+    /// `project.read` makes both sides fall back to the sentinel *together*
+    /// instead of leaving writes in one entry and reads in another.
+    pub fn of_project(project: &Project) -> Self {
+        match project.root() {
+            Ok(root) => Self::of_root(&root),
+            Err(_) => Self::NONE,
+        }
+    }
+
+    /// The key of the project of the window `ctx` serves.
+    pub fn of_ctx(ctx: &Invocation) -> Self {
+        ctx.project()
+            .map_or(Self::NONE, |project| Self::of_project(&project))
+    }
+
+    /// The key of the project of the window **this call** serves (API 1.18:
+    /// `host::invoking_project`, which unlike `project_of` tells overlapping
+    /// projects apart).
+    ///
+    /// This is what the read side uses: the panel state push and the drain that
+    /// follows a `capture-poll` are both calls the host makes on behalf of one
+    /// window, so "the waiting state" means *that* window's project's waiting
+    /// state. A call that serves no window reads the sentinel — nothing waiting —
+    /// rather than another project's.
+    pub fn here() -> Self {
+        host::invoking_project().map_or(Self::NONE, |project| Self::of_project(&project))
+    }
+
+    /// The normalised root, for log lines and tests. Empty for [`WaitKey::NONE`].
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this is the no-project sentinel.
+    pub fn is_none(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Normalises a project root into a table key.
+///
+/// 1. surrounding whitespace is dropped;
+/// 2. `\` becomes `/` (one separator);
+/// 3. runs of `/` collapse to one — except a UNC root's leading `//`;
+/// 4. one trailing `/` is dropped, but a bare root stays `/` (the empty string
+///    is [`WaitKey::NONE`], and `/` must not collapse into it);
+/// 5. a **Windows-shaped** root is lowercased: the host is case-insensitive
+///    there, so `F:\a\b` and `f:/a/b/` are the same project and must be the same
+///    key.
+///
+/// Step 5 is decided by the *shape* of the path (a `\`, a drive letter, or a
+/// UNC prefix), not by `cfg!(windows)`: a Unix root is case-**sensitive**, so
+/// folding `/home/Me/repo` and `/home/me/repo` together would merge two real
+/// projects — worse than the bug being fixed. Deciding by shape also lets the
+/// Windows rules be tested on a Linux build.
+pub fn normalize_root(root: &str) -> String {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let windows = trimmed.contains('\\')
+        || trimmed.as_bytes().get(1) == Some(&b':')
+        || trimmed.starts_with("//");
+    let slashed: String = trimmed
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
+    // `//server/share` is the one place two leading slashes carry meaning.
+    let (prefix, rest) = match slashed.strip_prefix("//") {
+        Some(rest) => ("//", rest),
+        None => ("", slashed.as_str()),
+    };
+    let mut out = String::with_capacity(slashed.len());
+    out.push_str(prefix);
+    let mut previous_slash = false;
+    for ch in rest.chars() {
+        if ch == '/' {
+            if previous_slash {
+                continue;
+            }
+            previous_slash = true;
+        } else {
+            previous_slash = false;
+        }
+        out.push(ch);
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    if windows { out.to_lowercase() } else { out }
+}
+
+/// One project's wait, plus when it was last written (the eviction order).
+#[derive(Debug, Clone)]
+struct Slot {
+    waiting: Waiting,
+    touched_ms: u64,
+}
+
+/// At most this many projects' waits are kept.
+///
+/// A safety net, not the main cleanup: a project that closes is reported by the
+/// host ([`on_project_closed`]) and its entry goes then. This bound only matters
+/// for a host that never delivers that event — it keeps the table finite without
+/// needing an expiry rule a *live* wait could trip over.
+pub const MAX_WAITED_PROJECTS: usize = 16;
+
+#[derive(Default)]
+struct Waits {
+    by_key: std::collections::BTreeMap<WaitKey, Slot>,
+}
+
+static WAITS: OnceLock<Mutex<Waits>> = OnceLock::new();
+
+fn waits_slot() -> MutexGuard<'static, Waits> {
+    let mutex = WAITS.get_or_init(|| Mutex::new(Waits::default()));
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// The pending capture start, if the last dial was refused.
+/// The pending capture start of **this call's** project (see [`WaitKey::here`]).
+///
+/// The read side: the panel state push and everything that drains into it ask
+/// this, so a window is shown its own project's wait and never another's.
 pub fn waiting() -> Option<Waiting> {
-    waiting_slot().clone()
+    waiting_in(&WaitKey::here())
 }
 
-/// Records one refused dial, bumping the attempt counter.
-pub fn mark_waiting(port: u16, url: &str, error: &BridgeError) -> Waiting {
-    let mut slot = waiting_slot();
-    let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts) + 1;
+/// The pending capture start of `key`.
+pub fn waiting_in(key: &WaitKey) -> Option<Waiting> {
+    waits_slot()
+        .by_key
+        .get(key)
+        .map(|slot| slot.waiting.clone())
+}
+
+/// The pending capture start of `project`.
+pub fn waiting_for(project: &Project) -> Option<Waiting> {
+    waiting_in(&WaitKey::of_project(project))
+}
+
+/// Whether **any** project is waiting for the target application.
+///
+/// Only the retry ladder asks this (`capture::retry`): the beat is one
+/// process-wide timer (`retry::TIMER_ID`), so "is there anything to pace" is a
+/// whole-table question. Nothing the panel displays reads it — a display read
+/// that took "any entry" is exactly the defect this table fixes.
+pub fn any_waiting() -> bool {
+    !waits_slot().by_key.is_empty()
+}
+
+/// Writes `waiting` under `key`, evicting the least recently touched project
+/// when the table is full (see [`MAX_WAITED_PROJECTS`]).
+fn store_waiting(key: &WaitKey, waiting: Waiting) -> Waiting {
+    let touched_ms = log_panel::now_ms();
+    {
+        let mut waits = waits_slot();
+        if !waits.by_key.contains_key(key) && waits.by_key.len() >= MAX_WAITED_PROJECTS {
+            // Least recently touched first; the key breaks ties so the choice is
+            // deterministic (and therefore testable).
+            let oldest = waits
+                .by_key
+                .iter()
+                .min_by(|(left_key, left), (right_key, right)| {
+                    (left.touched_ms, *left_key).cmp(&(right.touched_ms, *right_key))
+                })
+                .map(|(oldest_key, _)| oldest_key.clone());
+            if let Some(oldest) = oldest {
+                waits.by_key.remove(&oldest);
+            }
+        }
+        waits.by_key.insert(
+            key.clone(),
+            Slot {
+                waiting: waiting.clone(),
+                touched_ms,
+            },
+        );
+    }
+    waiting
+}
+
+/// Records one round that found no agent, bumping the attempt counter.
+///
+/// `first` is the window's start, `next` where the following round begins (equal
+/// to `first` when the window was walked), `tried` what this round probed and
+/// `exhausted` whether it walked the whole window. The URL is derived from `next`
+/// rather than passed in, so the recorded port and the recorded URL can never
+/// disagree.
+///
+/// Recording the wait is also what arms the retry ladder
+/// ([`retry::note_wait_began`]): this and [`mark_connecting`] are the only two
+/// places a wait begins, so the beat can never be missing while one exists.
+///
+/// `attempts` is the **project's** round counter: it reads back that project's
+/// previous entry, so two projects waiting at once each count their own rounds
+/// instead of continuing each other's.
+///
+/// `all_taken` used to be applied afterwards by a `with_all_taken` builder. It is
+/// an argument now because it is part of the same write — the builder existed to
+/// keep the call sites at five arguments, and they changed anyway when the key
+/// was added.
+pub fn mark_waiting(
+    key: &WaitKey,
+    first: u16,
+    next: u16,
+    tried: Vec<u16>,
+    exhausted: bool,
+    all_taken: bool,
+    error: &BridgeError,
+) -> Waiting {
+    let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts) + 1;
     let waiting = Waiting {
-        port,
-        url: url.to_string(),
+        port: next,
+        url: capture_url(next),
         attempts,
         last_error: error.detail(),
         last_key: error.message_key().to_string(),
+        first,
+        last: port_window_end(first),
+        tried,
+        exhausted,
+        all_taken,
     };
-    *slot = Some(waiting.clone());
+    // `store_waiting` releases the table before returning: the ladder takes its
+    // own lock and calls into the host, and holding one process-wide store across
+    // a host call is how a test deadlocks against `push_state`.
+    let waiting = store_waiting(key, waiting);
+    retry::note_wait_began(attempts);
     waiting
 }
 
 /// The click's **first frame**: a start is in progress, before the probe and the
 /// dial have answered.
 ///
-/// Not a refused dial, so it does not bump `attempts` — the probe's own
+/// Not a refused dial, so it does not bump `attempts` — the round's own
 /// [`mark_waiting`] is what counts as attempt 1. Painting this before the probe
 /// is what makes the button settle in one host round-trip instead of after the
-/// probe's 300 ms budget (real machine: 428 ms → the round-trip alone).
-pub fn mark_connecting(port: u16, url: &str) -> Waiting {
-    let mut slot = waiting_slot();
-    let attempts = slot.as_ref().map_or(0, |waiting| waiting.attempts);
+/// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
+pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
+    let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts);
     let waiting = Waiting {
-        port,
-        url: url.to_string(),
+        port: first,
+        url: capture_url(first),
         attempts,
         last_error: String::new(),
         last_key: KEY_WAITING.to_string(),
+        first,
+        last: port_window_end(first),
+        tried: Vec::new(),
+        exhausted: false,
+        all_taken: false,
     };
-    *slot = Some(waiting.clone());
+    let waiting = store_waiting(key, waiting);
+    // The click's own frame is the moment a wait begins, so the first beat is
+    // armed here rather than after the round: the retry then starts 2 s after the
+    // click, which is what the page's ladder did.
+    retry::note_wait_began(attempts);
     waiting
 }
 
-/// Forgets the pending capture start (a successful dial, or `capture-stop`).
-pub fn clear_waiting() {
-    *waiting_slot() = None;
+/// Forgets `key`'s pending capture start (a successful dial, or `capture-stop`).
+///
+/// The ladder's pending beat is cancelled only when **no** project is waiting any
+/// more: with two projects waiting, one project's stop must not cancel the beat
+/// that is pacing the other one. That is the second half of the defect this table
+/// fixes — the single slot's `clear_waiting()` used to end both.
+pub fn clear_waiting(key: &WaitKey) {
+    let emptied = {
+        let mut waits = waits_slot();
+        waits.by_key.remove(key);
+        waits.by_key.is_empty()
+    };
+    if emptied {
+        retry::note_wait_ended();
+    }
+}
+
+/// Forgets every project's wait.
+///
+/// Two callers, both deliberate and both process-wide on purpose: the test reset
+/// (a test must not inherit another test's entry) and `cache-clear` (the user
+/// asked to drop the runtime caches, and the pending starts are named in its
+/// output). No *automatic* path uses it — `capture-stop` forgets **its own**
+/// project's wait, which is the whole point of the table.
+pub fn clear_all_waiting() {
+    waits_slot().by_key.clear();
+    retry::note_wait_ended();
+}
+
+/// A project closed: its wait goes with it, so the table does not keep an entry
+/// for a project the host has already forgotten.
+///
+/// Driven by the host's own event (`EventKind::ProjectClosed`, the project root)
+/// — there is no need to guess at read time. Returns whether anything was
+/// dropped, so the caller-side log line only appears when something was.
+pub fn on_project_closed(root: &str) -> bool {
+    let key = WaitKey::of_root(root);
+    if waiting_in(&key).is_none() {
+        return false;
+    }
+    clear_waiting(&key);
+    host::log(
+        LogLevel::Info,
+        &format!(
+            "-- capture: project closed, forgot its waiting capture start [{}]",
+            key.as_str()
+        ),
+    );
+    true
 }
 
 /// The capability the host named when refusing the dial, if the refusal was a
@@ -558,33 +1574,78 @@ pub fn denied_capability(error: &BridgeError) -> Option<String> {
 
 /// One reconnect for the panel's 2 s tick.
 ///
+/// This is the **only** other place that walks the port window (the first is
+/// `capture-start`): a poll never probes, so the port a session is on is the
+/// cached answer for as long as the session lives.
+///
 /// `Ok(None)` means the connection is up (or there was nothing to retry);
-/// `Ok(Some(_))` means the dial was refused again and the returned state carries
-/// the new attempt count and reason. `Err` is reserved for a refusal retrying
-/// cannot fix (an invalid saved port), so the panel stops spinning.
+/// `Ok(Some(_))` means the round found nothing again and the returned state
+/// carries the new attempt count, the reason and where the next round starts.
+/// `Err` is reserved for a refusal retrying cannot fix (a permission denial), so
+/// the panel stops spinning.
 pub fn retry(project: &Project) -> Result<Option<Waiting>, BridgeError> {
-    let Some(current) = waiting() else {
+    retry_with(project, capture_url)
+}
+
+/// [`retry`] with the URL builder handed in: production passes [`capture_url`],
+/// and the tests pass their `wss://` variant because the mock host refuses the
+/// production scheme (the same seam [`dial_scanning`] has, for the same reason).
+fn retry_with(
+    project: &Project,
+    url_of: impl Fn(u16) -> String,
+) -> Result<Option<Waiting>, BridgeError> {
+    // The tick paces **this project's** wait: with two projects open, dialling
+    // because the other one is waiting would be a dial nobody asked for.
+    let key = WaitKey::of_project(project);
+    let Some(current) = waiting_in(&key) else {
         return Ok(None);
     };
-    match connect(project, &current.url) {
-        Ok(_) | Err(BridgeError::AlreadyConnected) => {
-            clear_waiting();
+    // A tick runs under the command's own limit, so it has no budget of its own:
+    // the window is walked to the end and the panel's next tick (or the stop
+    // click) is what ends the wait.
+    match dial_scanning(project, current.first, current.port, url_of, || false) {
+        Scan::Connected { .. } | Scan::AlreadyConnected => {
+            clear_waiting(&key);
             Ok(None)
         }
-        Err(BridgeError::Port(error)) => {
-            // A bad port never heals by retrying: drop the wait and let the
-            // caller surface the reason.
-            clear_waiting();
-            Err(BridgeError::Port(error))
+        Scan::Denied { capability } => {
+            // The grant ledger does not change while the panel ticks, so waiting
+            // would dress the refusal up as "the application is not up yet"
+            // forever.
+            clear_waiting(&key);
+            Err(BridgeError::Ws(WsError::Denied { capability }))
         }
-        Err(error @ BridgeError::Ws(WsError::Denied { .. })) => {
-            // Same for a permission denial: the grant ledger does not change
-            // while the panel ticks, so waiting would dress the refusal up as
-            // "the application is not up yet" forever.
-            clear_waiting();
-            Err(error)
+        Scan::Paused { next, tried, last } => {
+            // Only a budgeted round can pause, and a tick has no budget of its
+            // own: the arm is here so the state machine stays total. If it ever
+            // fires, the round's own refusal is the reason to show.
+            Ok(Some(mark_waiting(
+                &key,
+                current.first,
+                next,
+                tried,
+                false,
+                false,
+                &last.unwrap_or_else(|| nothing_listening(next)),
+            )))
         }
-        Err(error) => Ok(Some(mark_waiting(current.port, &current.url, &error))),
+        Scan::Exhausted {
+            tried,
+            answered,
+            last,
+        } => {
+            // A snapshot, not a verdict: the application may still be starting,
+            // so the next tick starts over at the window's first port.
+            Ok(Some(mark_waiting(
+                &key,
+                current.first,
+                current.first,
+                tried,
+                true,
+                !answered.is_empty(),
+                &last,
+            )))
+        }
     }
 }
 
@@ -648,12 +1709,43 @@ pub fn ensure_project_subscription() -> bool {
     }
 }
 
+/// Subscribes to `project-closed` once per process, so a closed project's wait
+/// entry is dropped when the host says the project is gone.
+///
+/// This is the cleanup the waiting table needs — the host really does report it
+/// (`EventKind::ProjectClosed` carries the project root, API 1.21), so the table
+/// does not have to guess from read patterns. A refusal is one WARN (an older
+/// host, or `events` withdrawn); the bound in [`MAX_WAITED_PROJECTS`] keeps the
+/// table finite either way.
+pub fn ensure_project_closed_subscription() -> bool {
+    let mut done = closed_subscribed();
+    if *done {
+        return false;
+    }
+    match host::subscribe(EventKind::ProjectClosed) {
+        Ok(()) => {
+            *done = true;
+            true
+        }
+        Err(error) => {
+            host::log(
+                LogLevel::Warn,
+                &format!("capture: project-closed subscription failed: {error}"),
+            );
+            false
+        }
+    }
+}
+
 /// Asks the agent to stop, closes the socket and returns the final statistics.
 ///
 /// A pending wait is dropped too: `capture-stop` while the plugin was still
-/// dialling must stop the panel's retry loop, not leave it spinning.
-pub fn disconnect() -> Result<Stats, BridgeError> {
-    clear_waiting();
+/// dialling must stop the panel's retry loop, not leave it spinning. Only the
+/// caller's project's wait — see [`WaitKey`].
+pub fn disconnect(key: &WaitKey) -> Result<Stats, BridgeError> {
+    // Only `key`'s wait: the caller is one window, and with two projects open a
+    // stop in one of them must not forget the other one's pending start.
+    clear_waiting(key);
     let mut guard = slot();
     let Some(mut session) = guard.take() else {
         return Err(BridgeError::NotConnected);
@@ -685,8 +1777,14 @@ pub fn disconnect() -> Result<Stats, BridgeError> {
 /// the previous test's project.
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
-    let _ = disconnect();
+    // Every project's wait, not one: the table is process-wide like the session,
+    // so a test must not inherit another test's project entry.
+    clear_all_waiting();
+    let _ = disconnect(&WaitKey::NONE);
     crate::commands::capture_start::reset_auto_start_for_tests();
+    // A previous test's armed `HELLO` belongs to its own `MockHost`: leaving it
+    // here would make the next test's gate wait for a reply nothing delivers.
+    ATTACH_REPLY.with(|reply| *reply.borrow_mut() = None);
 }
 
 /// Resets the capture session **without** taking the test lock. For tests that
@@ -696,7 +1794,8 @@ pub(crate) fn reset_for_tests() {
 /// not for the lock.)
 #[cfg(test)]
 pub(crate) fn reset_capture_for_tests() {
-    let _ = disconnect();
+    clear_all_waiting();
+    let _ = disconnect(&WaitKey::NONE);
     crate::commands::capture_start::reset_auto_start_for_tests();
 }
 
@@ -799,7 +1898,162 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
     }
+    // Tool-window badge (API 1.21): the statements this poll appended, counted
+    // the same way the panel counts rows. `note_entries` ignores them while the
+    // panel is on screen (see `views::badge`), so this is a no-op cost-wise when
+    // the user is watching, and one host call when they are not.
+    crate::views::badge::note_entries(report.entries);
     Ok(report)
+}
+
+/// Whether the open session really still answers, asked of the socket itself.
+///
+/// [`Stats::connected`] is a **stale bit**: it is `!consumer.is_closed()`, and
+/// `closed` only becomes true once a drain has failed. A panel whose webview was
+/// reloaded therefore leaves a session that reads "connected" while the host has
+/// already forgotten the socket — and `connect_at` would refuse the re-dial with
+/// `AlreadyConnected` on that stale bit. This is the one drain that turns the
+/// stale bit into an answer:
+///
+/// - a live socket answers `Ok` (and any frames the panel missed are appended to
+///   it on the way, which is the same work a `capture-poll` does);
+/// - a socket the host forgot answers `Err`, which marks the consumer closed
+///   (see `WsConsumer::poll`) and so lets the next dial through;
+/// - no session at all is `false`.
+///
+/// Lane capture-rearm: this is the "is there anything to re-arm?" half of the
+/// view-rebuild recovery. It is a *probe*, not a state change — it never records
+/// a wait, never pushes and never dials. That is why it calls [`poll`] and not
+/// [`poll_and_rewait`] (lane disconnect-rewait): a probe that recorded a wait
+/// would make the re-arm's own gates 2 and 5 fight each other — gate 2 would skip
+/// the direct re-dial because gate 5 had just created a wait for the ladder to
+/// pick up 2 s later.
+pub fn verify_session() -> bool {
+    if slot().is_none() {
+        return false;
+    }
+    match poll(log_panel::now_ms()) {
+        Ok(report) => !report.closed,
+        // `NotConnected` cannot happen (the slot was just read as occupied) and
+        // the host's own error is the reload case: either way there is nothing
+        // to keep.
+        Err(_) => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A socket that had connected and then went away (lane disconnect-rewait)
+// ---------------------------------------------------------------------------
+//
+// The defect this replaces: the ladder covered "the first dial was refused" and
+// nothing else. A session that had connected and then lost its agent — the JVM
+// was killed, `taskkill`, the machine went to sleep — left **nothing** behind:
+// `Stats::connected` turned false, no wait existed (the successful dial had
+// cleared it), and every re-dial path in the plugin is gated on a wait
+// (`capture::retry::on_timer` and `capture_start::retry` both return early when
+// `waiting` is `None`). The panel therefore read 「增强：未开启」 — the same thing
+// it shows for "the user never asked for capture" — and never dialled again.
+//
+// The two facts a death needs to be acted on are both already available at the
+// drain that notices it: the session knows which project dialled it, and
+// `capture_start` already keeps the user's standing intent (`desired_running`,
+// lane capture-rearm). So the fix is a state transition, not a new mechanism:
+// the wait comes back, and the existing ladder paces it exactly as it paces a
+// refused click.
+
+/// The drain entry point for the callers that can put capture back: [`poll`]
+/// plus, when the socket went away while capture was running, the return to the
+/// waiting ladder.
+///
+/// [`poll`] itself stays a pure drain because [`verify_session`] uses it as a
+/// probe (see its doc). The three real drain sites — the panel's 500 ms
+/// `capture-poll` tick, the manual `capture-poll` command and
+/// `websocket-ready` — call this one instead.
+pub fn poll_and_rewait(now_ms: u64) -> Result<PollReport, BridgeError> {
+    let outcome = poll(now_ms);
+    let dead = match &outcome {
+        Ok(report) => report.closed,
+        // Nothing was open: not a death, just nothing to drain.
+        Err(BridgeError::NotConnected) => false,
+        // A failed drain is a socket that is gone (see `WsConsumer::poll`).
+        Err(_) => true,
+    };
+    if dead {
+        // Recorded before the caller sees the result, so the state frame its
+        // push builds already carries the wait.
+        rewait_after_disconnect();
+    }
+    outcome
+}
+
+/// Puts the panel back on the "waiting for the target application" ladder after
+/// a socket that had connected went away.
+///
+/// Two gates, in this order:
+///
+/// 1. **The user's intent** ([`crate::commands::capture_start::desired_running`]).
+///    `false` from a fresh process and after an explicit stop — and a stop must
+///    stay a stop, so "capture was on and the socket died" is the only case that
+///    re-waits. `capture-stop` clears the intent **before** it touches the
+///    session, so a stop and a death can never be read as one another.
+/// 2. **One record per death** ([`Session::rewait_recorded`]). The dead session
+///    stays in the slot — its frame counters are what `capture-stop` reports —
+///    so every following drain of it reports the death again; without the latch
+///    the panel's 500 ms tick would bump `attempts` and re-arm the ladder on
+///    every tick.
+///
+/// `mark_waiting` is what arms the first beat (through
+/// [`retry::note_wait_began`]): `attempts` starts over at 1 because the
+/// successful dial cleared the previous wait, so the tier resets to its first
+/// value and the next dial is 2 s away — the plan's "arm the first beat, then
+/// climb 2 → 4 → 8 → 10 s as before".
+fn rewait_after_disconnect() -> Option<Waiting> {
+    if !crate::commands::capture_start::desired_running() {
+        return None;
+    }
+    // Read what the wait needs out of the session, then drop the guard: the
+    // waiting table takes its own lock and `retry::note_wait_began` calls into
+    // the host (`schedule`), and holding the session lock across either is how a
+    // test deadlocks against `push_state`.
+    let (key, first, port) = {
+        let mut guard = slot();
+        let session = guard.as_mut()?;
+        if session.rewait_recorded || !session.consumer.is_closed() {
+            return None;
+        }
+        session.rewait_recorded = true;
+        (session.key.clone(), session.port_first, session.port)
+    };
+    // A call that serves no window arms a beat the host accepts and never
+    // delivers (`retry::defer_arm`): the first beat is then left to the panel's
+    // next windowed call, exactly as the automatic start does.
+    let windowless = host::invoking_project().is_none();
+    let _deferred = windowless.then(retry::defer_arm);
+    // The window starts over at its first port: the agent that comes back binds
+    // the first free port from there again, so resuming at the port it died on
+    // could miss it. `exhausted`/`all_taken` stay false — no scan ran, so nothing
+    // about the window is known.
+    let error = BridgeError::Disconnected { port };
+    let waiting = mark_waiting(&key, first, first, Vec::new(), false, false, &error);
+    // Two readers, one line each: the host log keeps the greppable marker (the
+    // WARN level is what the host persists), and the Output tab gets the
+    // localized sentence — **appended**, like the re-arm's own lines, because an
+    // automatic recovery must not wipe the block the user is reading
+    // (`common::emit` clears the channel first).
+    host::log(
+        LogLevel::Warn,
+        &format!(
+            "-- capture: socket lost (port {port}); waiting for the target application again \
+             [{}] attempt {}",
+            KEY_DISCONNECTED, waiting.attempts
+        ),
+    );
+    let body = crate::i18n::t(KEY_DISCONNECTED).replace("{port}", &waiting.range_text());
+    let _ = host::output_append(
+        crate::commands::common::CHANNEL,
+        &crate::commands::common::capped(&format!("-- capture: {body} [{KEY_DISCONNECTED}]\n")),
+    );
+    Some(waiting)
 }
 
 /// The agent's newest self-report, if a heartbeat has arrived.
@@ -822,8 +2076,12 @@ pub fn agent_pid() -> Option<u32> {
 
 /// `websocket-ready` handler; never panics and never blocks. A stale event
 /// (no session, or a session that raced `capture-stop`) is silently ignored.
+///
+/// The drain is [`poll_and_rewait`], not [`poll`]: this is a real drain, and a
+/// socket that went away must put the panel back on the waiting ladder whichever
+/// of the three drain sites noticed it first (lane disconnect-rewait).
 pub fn on_websocket_ready(_ctx: &Invocation) -> Result<(), Error> {
-    match poll(log_panel::now_ms()) {
+    match poll_and_rewait(log_panel::now_ms()) {
         Ok(_) => Ok(()),
         Err(BridgeError::NotConnected) => Ok(()),
         Err(error) => {
@@ -1053,6 +2311,7 @@ mod tests {
     use crate::core::log::Confidence;
     use openidea_plugin::mock::MockHost;
     use serde_json::json;
+    use std::rc::Rc;
 
     /// The same guard `views::test_state_lock` hands out: one lock for the
     /// capture session, the panel rows and the workbench model.
@@ -1070,8 +2329,48 @@ mod tests {
         MockHost::install().with_capabilities(&["project.read", "events", "net:127.0.0.1"])
     }
 
+    /// [`install`] behind an `Rc`, for the tests that arm the mock agent's
+    /// `HELLO`: the reply hook outlives the call that arms it, so it needs a
+    /// handle of its own (the SDK mock has no "current host" accessor and
+    /// `MockHost` is not `Clone`). Everything else reads the same through
+    /// `Deref`.
+    fn install_shared() -> Rc<MockHost> {
+        Rc::new(install())
+    }
+
     fn project(host: &MockHost) -> Project {
         host.invocation().project().expect("the mock project")
+    }
+
+    /// The waiting-table key of the mock's current project — the same key the
+    /// production write side derives, so a test that seeds a wait and a read that
+    /// asks [`waiting`] (which resolves `WaitKey::here`) agree.
+    fn key(host: &MockHost) -> WaitKey {
+        WaitKey::of_project(&project(host))
+    }
+
+    /// Only `ports` answer the loopback probe; every other port refuses, which is
+    /// what a dead port does (a `connect` refused on loopback).
+    ///
+    /// The agent's own answer to a plain `GET` is a `400 Bad Request`
+    /// (`WsFrameCodec.rejectUpgrade`), i.e. *any* HTTP status counts as
+    /// "something is listening" — that is what `probe_agent_port` reports.
+    fn only_these_ports_answer(host: &MockHost, ports: &[u16]) {
+        let answer: Vec<String> = ports
+            .iter()
+            .map(|port| format!("http://127.0.0.1:{port}/"))
+            .collect();
+        host.on_fetch(move |request| {
+            if answer.contains(&request.url) {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 400,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            } else {
+                Err(Error::NotFound(format!("nothing on {}", request.url)))
+            }
+        });
     }
 
     fn event(
@@ -1158,24 +2457,47 @@ mod tests {
         // socket handle (STATUS_STACK_BUFFER_OVERRUN in the full run).
         clear_denial();
         assert_eq!(
-            channel_of(false, denial().is_some()),
+            channel_of(false, false, denial().is_some()),
             Channel::Log,
-            "no socket and no denial: the log fallback"
+            "no socket, no console and no denial: the log fallback"
         );
         note_denial("net:127.0.0.1");
         assert_eq!(
-            channel_of(false, denial().is_some()),
+            channel_of(false, false, denial().is_some()),
             Channel::Denied,
             "a stored `true` without the grant is not \"enhanced capture is on\""
         );
         assert_eq!(Channel::Denied.token(), "denied");
         assert_eq!(
-            channel_of(true, denial().is_some()),
+            channel_of(true, false, denial().is_some()),
             Channel::Agent,
             "a live socket wins over a stale denial"
         );
+        assert_eq!(
+            channel_of(true, true, denial().is_some()),
+            Channel::Agent,
+            "the agent still wins over the Run console: it carries the parameters"
+        );
         clear_denial();
-        assert_eq!(channel_of(false, denial().is_some()), Channel::Log);
+        assert_eq!(channel_of(false, false, denial().is_some()), Channel::Log);
+    }
+
+    /// `run.output` and `net:127.0.0.1` are different grants: a refused dial
+    /// says nothing about the console, so a subscribed console is still a live
+    /// capture source and outranks the denial.
+    #[test]
+    fn the_run_console_outranks_a_refused_dial() {
+        assert_eq!(
+            channel_of(false, true, true),
+            Channel::RunConsole,
+            "the console is live even though the agent dial was refused"
+        );
+        assert_eq!(Channel::RunConsole.token(), "run_console");
+        assert_eq!(
+            channel_of(false, false, true),
+            Channel::Denied,
+            "without the console the denial is what the panel must say"
+        );
     }
 
     #[test]
@@ -1452,10 +2774,13 @@ mod tests {
             BridgeError::AlreadyConnected
         );
 
-        let closed = disconnect().expect("disconnect");
+        let closed = disconnect(&key(&host)).expect("disconnect");
         assert!(!closed.connected);
         assert!(!Stats::current().connected);
-        assert_eq!(disconnect().unwrap_err(), BridgeError::NotConnected);
+        assert_eq!(
+            disconnect(&key(&host)).unwrap_err(),
+            BridgeError::NotConnected
+        );
     }
 
     #[test]
@@ -1500,6 +2825,233 @@ mod tests {
         assert!(Stats::current().last_error.is_some());
     }
 
+    // -- a socket that had connected and then went away (lane disconnect-rewait)
+    //
+    // The defect: the ladder only covered "the first dial was refused". Killing
+    // the agent of a **connected** session left no wait behind, and every re-dial
+    // path is gated on a wait, so the panel read 「增强：未开启」 and never dialled
+    // again. These cases pin the two gates that decide what a death means.
+
+    /// The click's standing intent, which is what `capture-start` records before
+    /// it dials. Spelled out so a case says *why* the intent is true.
+    fn capture_was_wanted() {
+        crate::commands::capture_start::note_user_start();
+    }
+
+    /// The agent's process is killed: the mock forgets the connection, which is
+    /// what the host does when the peer goes away.
+    ///
+    /// `Stats::connected` is still `true` right after this — it is
+    /// `!consumer.is_closed()`, and only a drain turns that stale bit into an
+    /// answer (see [`verify_session`]) — so the death is *observed* by the next
+    /// drain, which is exactly the mechanism under test. Asserting the stale bit
+    /// keeps the case honest: nothing below could be "already known".
+    fn kill_the_agent(host: &MockHost, socket: u64) {
+        host.close_websocket(socket)
+            .expect("the mock knows the socket");
+        assert!(
+            Stats::current().connected,
+            "the death is only visible to a drain, not to the stats bit"
+        );
+    }
+
+    /// The defect itself. A live session, the user wants capture, the agent dies
+    /// — the panel must go back to waiting **and arm the first beat**, so the
+    /// next dial is 2 s away and the existing ladder paces the rest.
+    #[test]
+    fn a_session_that_dies_goes_back_to_waiting_and_arms_the_first_beat() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        assert!(Stats::current().connected, "the baseline is a live socket");
+
+        kill_the_agent(&host, socket);
+        let report = poll_and_rewait(1_000).expect("the drain answers");
+        assert!(report.closed, "the peer's close is reported");
+
+        let waiting = waiting_in(&key(&host)).expect("a death waits for the agent to come back");
+        assert_eq!(waiting.attempts, 1, "one death is one round");
+        assert_eq!(
+            waiting.last_key, KEY_DISCONNECTED,
+            "the reason has to be the death, not a refused dial: {:?}",
+            waiting.last_error
+        );
+        assert_eq!(
+            (waiting.first, waiting.port),
+            (17890, 17890),
+            "the window starts over at the port the session was opened for"
+        );
+        assert!(
+            !waiting.exhausted && !waiting.all_taken,
+            "no scan ran, so nothing about the window is known: {waiting:?}"
+        );
+        // The first beat, at the ladder's first tier: the tier reset because
+        // `attempts` started over at 1, which is what "arm the first beat" means.
+        assert_eq!(
+            host.timers().get(retry::TIMER_ID),
+            Some(&2000),
+            "the death did not arm the first beat: {:?}",
+            host.timers()
+        );
+        // And the Output tab says *why* the panel went back to waiting — the
+        // state frame alone only shows the wait.
+        let output = host
+            .output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            output.contains(KEY_DISCONNECTED),
+            "the Output does not name the cause: {output:?}"
+        );
+    }
+
+    /// The other half of the rule, and the one that must never regress: an
+    /// explicit stop outlives the death. `capture-stop` clears the intent
+    /// **before** it touches the session, so a stop whose socket was already gone
+    /// still counts as the decision.
+    #[test]
+    fn an_explicit_stop_keeps_a_dead_session_dead() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        // The click, then the death, then the stop: the stop is the later
+        // decision, and it wins.
+        crate::commands::capture_start::note_user_stop();
+        kill_the_agent(&host, socket);
+        let report = poll_and_rewait(1_000).expect("the drain answers");
+        assert!(report.closed);
+        assert!(
+            waiting_in(&key(&host)).is_none(),
+            "an explicit stop was turned into a retry ladder"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "a beat was armed after an explicit stop: {:?}",
+            host.timers()
+        );
+    }
+
+    /// The same rule through the real command, which is how a user stops: the
+    /// session is closed by `capture-stop` itself, and a poll afterwards finds
+    /// nothing to wait for.
+    #[test]
+    fn a_stop_click_leaves_nothing_for_a_later_poll_to_re_wait() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        crate::commands::capture_stop::run(&host.invocation(), None).expect("the stop runs");
+        let error = poll_and_rewait(1_000).expect_err("nothing is open any more");
+        assert_eq!(error, BridgeError::NotConnected);
+        assert!(waiting_in(&key(&host)).is_none());
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
+    }
+
+    /// The panel ticks every 500 ms, and the dead session stays in the slot (its
+    /// counters are what `capture-stop` reports), so every tick drains the same
+    /// corpse. One death is **one** record: otherwise `attempts` climbs and the
+    /// ladder is re-armed on every tick.
+    #[test]
+    fn a_dead_session_is_recorded_once_however_often_it_is_drained() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+
+        for _ in 0..3 {
+            let _ = poll_and_rewait(1_000);
+        }
+
+        let waiting = waiting_in(&key(&host)).expect("the death waits");
+        assert_eq!(waiting.attempts, 1, "each tick recorded another round");
+        assert_eq!(
+            host.timers().get(retry::TIMER_ID),
+            Some(&2000),
+            "the pending beat was re-armed (or pushed back) by a later tick: {:?}",
+            host.timers()
+        );
+    }
+
+    /// The ladder still climbs after a death: the wait a death records is an
+    /// ordinary wait, so the beats are 2 s → 4 s → 8 s → 10 s. Without this the
+    /// fix would only have to arm *one* beat to look right.
+    #[test]
+    fn the_ladder_climbs_from_the_tier_a_death_armed() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+        let _ = poll_and_rewait(1_000);
+
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let pending = host.timers();
+            let delay = *pending
+                .get(retry::TIMER_ID)
+                .unwrap_or_else(|| panic!("no beat armed: {pending:?}"));
+            seen.push(delay);
+            let event = host
+                .fire_timer(retry::TIMER_ID)
+                .expect("the beat was armed");
+            let openidea_plugin::Event::Timer(id) = event else {
+                panic!("fire_timer returned {event:?}");
+            };
+            retry::on_timer(&host.invocation(), &id).expect("the beat dials");
+        }
+        assert_eq!(
+            seen,
+            vec![2000, 4000, 8000, 10000],
+            "a death has to be paced by the same ladder as a refused click"
+        );
+        // The wait is still there — the target application has not come back.
+        assert!(waiting_in(&key(&host)).is_some());
+    }
+
+    /// No session at all is not a death: a poll that finds nothing must not
+    /// invent a wait (and must not arm anything).
+    #[test]
+    fn a_poll_with_no_session_records_nothing() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let error = poll_and_rewait(1_000).expect_err("nothing is open");
+        assert_eq!(error, BridgeError::NotConnected);
+        assert!(waiting_in(&key(&host)).is_none());
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
+    }
+
+    /// `poll` stays a pure drain — the re-arm's `verify_session` gate depends on
+    /// it (`verify_session` is documented as "never records a wait"). If the
+    /// side effect moved into `poll`, that gate would create the very wait it
+    /// then refuses to act on, and a rebuilt view would recover 2 s late.
+    #[test]
+    fn the_plain_drain_records_no_wait_even_when_the_socket_is_gone() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        kill_the_agent(&host, socket);
+
+        assert!(!verify_session(), "a dead socket does not answer");
+        assert!(
+            waiting_in(&key(&host)).is_none(),
+            "the probe recorded a wait: the re-arm's gates would fight each other"
+        );
+        assert!(host.timers().is_empty(), "{:?}", host.timers());
+    }
+
     // -- agent pid (P17) ---------------------------------------------------
 
     /// The hello the agent sends on attach, in the exact envelope shape.
@@ -1529,7 +3081,7 @@ mod tests {
 
         // A pid belongs to one socket: stopping capture drops it, and the stats
         // `capture-stop` prints do not claim a process is still attached.
-        let closed = disconnect().expect("disconnect");
+        let closed = disconnect(&key(&host)).expect("disconnect");
         assert_eq!(closed.agent_pid, None);
         assert_eq!(agent_pid(), None);
         assert_eq!(Stats::current().agent_pid, None);
@@ -1544,7 +3096,7 @@ mod tests {
             .unwrap();
         poll_inner(1_000, &mut |_| {}).expect("poll");
         assert_eq!(agent_pid(), Some(111));
-        disconnect().expect("disconnect");
+        disconnect(&key(&host)).expect("disconnect");
 
         // The second session has not said hello yet: the old pid must not leak
         // into it, or the panel would name a process that is already gone.
@@ -1573,6 +3125,518 @@ mod tests {
         assert_eq!(report.controls, 1);
         assert_eq!(report.bad_frames, 0);
         assert_eq!(Stats::current().frames, 1);
+    }
+
+    // -- the port window (lane capture-port-range) -------------------------
+    //
+    // Every case here is a *deferral* case: the agent is not on the port the
+    // manifest pins, so "did the scan find it anyway" is the whole question. The
+    // mock refuses `ws://` (production's scheme), hence the injected `url_of`.
+
+    /// The window's shape is the contract with the agent's `PORT_WINDOW`: the
+    /// agent binds the first free port of `[port, port+9]`, so the plugin's own
+    /// window has to be the same ten ports, starting at the same number.
+    #[test]
+    fn the_window_is_ten_ports_from_the_resolved_port() {
+        assert_eq!(PORT_SPAN, 10, "the agent's window is ten ports wide");
+        assert_eq!(
+            port_window(DEFAULT_PORT),
+            (17890..=17899).collect::<Vec<u16>>(),
+            "17890 is the manifest's port, so the window is 17890-17899"
+        );
+        assert_eq!(port_window_end(DEFAULT_PORT), 17899);
+        assert_eq!(
+            port_window(17891).first().copied(),
+            Some(17891),
+            "a user-set port starts its own window"
+        );
+        // A window that would run off the top of the u16 range stops instead of
+        // wrapping to 0, which the agent refuses ("port must be 1-65535").
+        assert_eq!(port_window(65532), vec![65532, 65533, 65534, 65535]);
+        assert_eq!(port_window_end(65532), 65535);
+    }
+
+    /// The agent the host injects binds the manifest's **static** `port=`, which
+    /// is [`DEFAULT_PORT`]. A user who moves `capture.port` to 17891 (17890 is a
+    /// busy port on some machines) must still reach it — 2026-12-07 现场：面板
+    /// 一直说「17891-17900 内没有服务」，agent 其实就在 17890 上听着。
+    #[test]
+    fn the_scan_falls_back_to_the_declared_agent_port() {
+        let ports = probe_ports(17891);
+        assert_eq!(
+            ports.first().copied(),
+            Some(17891),
+            "the setting still goes first"
+        );
+        assert_eq!(
+            ports.last().copied(),
+            Some(DEFAULT_PORT),
+            "then the agent's own port"
+        );
+        assert_eq!(ports.len(), PORT_SPAN as usize + 1);
+
+        // A window that already covers it adds nothing.
+        assert_eq!(probe_ports(DEFAULT_PORT), port_window(DEFAULT_PORT));
+
+        // Below the default: the window runs 17880-17889, the fallback is 17890.
+        let below = probe_ports(17880);
+        assert_eq!(below.last().copied(), Some(17890));
+        assert_eq!(below.len(), PORT_SPAN as usize + 1);
+    }
+
+    /// The reported case: 17890 is taken by something that is not our agent, the
+    /// agent is on 17891. The scan has to find it and remember where it started.
+    #[test]
+    fn a_taken_primary_defers_to_the_next_free_port() {
+        let host = install_shared();
+        let _guard = guard();
+        // The agent that answers on 17891 says `HELLO`, as the real one does.
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[17891]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        match scan {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891, "the agent's port, not the pinned one");
+                assert_eq!(tried, vec![17890], "the taken port is recorded as tried");
+            }
+            other => panic!("expected a deferred connection, got {other:?}"),
+        }
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17891));
+        assert_eq!(
+            stats.port_first,
+            Some(DEFAULT_PORT),
+            "the window's start is what the panel compares against"
+        );
+        assert!(stats.connected);
+    }
+
+    /// "Something answers" is not "our agent answers": the probe only proves a
+    /// listener, the dial decides. A refused dial moves the scan on instead of
+    /// ending it — the `motty.exe` case, where the squatter may well speak HTTP.
+    #[test]
+    fn a_foreign_listener_is_skipped_instead_of_reported() {
+        let host = install_shared();
+        let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[17890, 17891]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            |port| {
+                if port == DEFAULT_PORT {
+                    // Production's scheme: the mock refuses it, i.e. a dial that
+                    // reached a listener which is not this plugin's agent.
+                    capture_url(port)
+                } else {
+                    test_url(port)
+                }
+            },
+            || false,
+        );
+        match scan {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891);
+                assert_eq!(
+                    tried,
+                    vec![17890],
+                    "the foreign listener was tried, then skipped"
+                );
+            }
+            other => panic!("expected the scan to move on, got {other:?}"),
+        }
+    }
+
+    // -- the identity gate (lane agent-hello-gate) --------------------------
+
+    /// The real-agent half: the socket that says `HELLO` **is** this plugin's
+    /// agent, and the scan reports it on the port it asked for — `tried` empty
+    /// means no candidate was skipped, which is what a false "not ours" would
+    /// break.
+    #[test]
+    fn an_agent_that_says_hello_is_connected_on_the_first_candidate() {
+        let host = install_shared();
+        let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, DEFAULT_PORT, "the agent is on the pinned port");
+                assert!(tried.is_empty(), "nothing was skipped: {tried:?}");
+            }
+            other => panic!("expected the agent to be found, got {other:?}"),
+        }
+        // The handshake's own frames belong to the session: the gate counts them
+        // and reads the identity straight through, so the panel can name the
+        // process without waiting for its next tick.
+        let stats = Stats::current();
+        assert!(stats.connected);
+        assert_eq!(stats.agent_pid, Some(4242), "the hello's pid survived");
+        assert_eq!(stats.frames, 1, "the hello is one frame, counted not lost");
+    }
+
+    /// The false connection this lane exists for: a service that serves WebSocket
+    /// on `/mpsv` **upgrades** and then never says a word. Before the gate the
+    /// scan called that "connected" and the panel sat on a socket that would never
+    /// carry a row; now the port joins `answered` (something *was* there) and the
+    /// scan walks on to the port that really answers as the agent.
+    #[test]
+    fn a_peer_that_upgrades_but_never_says_hello_is_answered_and_skipped() {
+        let host = install_shared();
+        let _guard = guard();
+        // The agent is on 17891. The socket on 17890 completes the upgrade (the
+        // mock accepts any `wss://127.0.0.1` dial) and stays silent.
+        the_mock_agent_says_hello_on(&host, &[17891], Some(4242));
+        only_these_ports_answer(&host, &[DEFAULT_PORT, 17891]);
+
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891, "the port that said hello");
+                assert_eq!(tried, vec![DEFAULT_PORT], "the silent peer was left behind");
+            }
+            other => panic!("expected the scan to move on to the agent, got {other:?}"),
+        }
+        // The false peer's socket was closed and taken out of the slot: the
+        // session that is open now is the one on 17891, with its own pid.
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17891));
+        assert_eq!(stats.port_first, Some(DEFAULT_PORT));
+        assert_eq!(stats.agent_pid, Some(4242));
+        // One socket per dial, and the false one is gone: the mock closed the
+        // first socket for us (see `discard_session`), so it cannot be read from.
+        let sockets = host.websockets();
+        assert!(
+            sockets.first().is_some_and(|socket| socket.closed),
+            "the silent peer's socket must be closed, not abandoned: {sockets:?}"
+        );
+    }
+
+    /// A window in which **everything** upgrades and nothing says hello: the
+    /// round has to end in `Exhausted` with `answered` full, and the reason has to
+    /// read "there is something there, it is not ours" — which is the opposite
+    /// reading of a free window ("nothing is listening yet", `answered` empty).
+    /// If those two collapsed into one sentence the user would be told to start an
+    /// application that is already up.
+    #[test]
+    fn a_window_of_false_peers_is_reported_as_answered_not_as_empty() {
+        let host = install_shared();
+        let _guard = guard();
+        // No `HELLO` anywhere: every port upgrades, none is the agent.
+        only_these_ports_answer(&host, &probe_ports(DEFAULT_PORT));
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        let taken = match scan {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => {
+                assert_eq!(
+                    answered,
+                    probe_ports(DEFAULT_PORT),
+                    "every port answered the upgrade, none said hello"
+                );
+                assert_eq!(tried, probe_ports(DEFAULT_PORT));
+                assert_eq!(
+                    last.message_key(),
+                    KEY_NOT_OUR_AGENT,
+                    "the reason names the false peer: {}",
+                    last.detail()
+                );
+                assert!(
+                    last.detail().contains("127.0.0.1:17899"),
+                    "and it names the last candidate: {}",
+                    last.detail()
+                );
+                assert!(
+                    crate::i18n::t(KEY_NOT_OUR_AGENT).contains("not this plugin's"),
+                    "the sentence says the listener is not ours"
+                );
+                assert!(!Stats::current().connected, "nothing was connected");
+                true
+            }
+            other => panic!("expected the window to be exhausted, got {other:?}"),
+        };
+        assert!(taken);
+
+        // The other reading of the same empty result: a window where nothing
+        // answers at all. Different key, different sentence, and no `answered`.
+        only_these_ports_answer(&host, &[]);
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Exhausted { answered, last, .. } => {
+                assert!(answered.is_empty(), "{answered:?}");
+                assert_eq!(last.message_key(), crate::capture::ws::KEY_HOST);
+                assert_ne!(
+                    crate::i18n::t(last.message_key()),
+                    crate::i18n::t(KEY_NOT_OUR_AGENT),
+                    "the two readings must not share a sentence"
+                );
+            }
+            other => panic!("expected the free window to be exhausted, got {other:?}"),
+        }
+    }
+
+    /// The budget is the line the host kills a plugin over, so the gate must not
+    /// spend it: a round that runs out of time mid-wait reports the ordinary pause
+    /// (`Paused`, the next tick re-dials) instead of either connecting on an
+    /// unproven socket or calling a possibly-real agent "not ours" and closing it.
+    #[test]
+    fn a_round_that_runs_out_of_time_mid_wait_pauses_without_a_verdict() {
+        let host = install_shared();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        // Both budget gates in front of the dial still say "go" (probe, then dial),
+        // and the line is crossed while the gate is waiting — which is the one
+        // place a wait can outlive the round.
+        let mut asked = 0_u32;
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || {
+                asked += 1;
+                asked > 2
+            },
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: DEFAULT_PORT,
+                tried: Vec::new(),
+                last: None,
+            },
+            "an unproven socket is a pause, not a verdict"
+        );
+        assert!(!Stats::current().connected, "and the socket was taken down");
+        assert!(
+            host.websockets().iter().all(|socket| socket.closed),
+            "an unproven socket must not be left open"
+        );
+    }
+
+    /// Nothing in the window answers: the whole window is walked (ten probes), the
+    /// last refusal is the recorded reason, and **no port is dialled** — a dial to
+    /// a dead port would spend the host's whole 4.75 s handshake budget.
+    #[test]
+    fn a_window_that_answers_nothing_is_reported_whole_and_never_dialled() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        match scan {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => {
+                assert!(
+                    answered.is_empty(),
+                    "nothing listens on a free window: {answered:?}"
+                );
+                assert_eq!(tried, port_window(DEFAULT_PORT), "all ten, in order");
+                assert!(
+                    last.detail().contains("127.0.0.1:17899"),
+                    "the reason names the last candidate: {}",
+                    last.detail()
+                );
+            }
+            other => panic!("expected the window to be exhausted, got {other:?}"),
+        }
+        assert_eq!(
+            host.requests().len(),
+            usize::from(PORT_SPAN),
+            "one probe per candidate"
+        );
+        assert!(
+            host.websockets().is_empty(),
+            "a port that answered nothing must never be dialled"
+        );
+        assert!(!Stats::current().connected);
+    }
+
+    /// The budget gate in front of the dial (lane capture-budget): a port that
+    /// answers is not dialled once the chain has spent its time, and the state
+    /// says where to resume — it does not lose the candidate.
+    #[test]
+    fn an_over_budget_scan_never_dials_and_keeps_its_candidate() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || true,
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: DEFAULT_PORT,
+                tried: Vec::new(),
+                last: None,
+            },
+            "the round stopped in front of the dial, not after it"
+        );
+        assert!(
+            host.websockets().is_empty(),
+            "the gate is in front of the dial, so nothing was opened"
+        );
+        assert!(!Stats::current().connected);
+    }
+
+    /// The budget gate between candidates: the first probe always runs (it is what
+    /// tells "nothing listening" from "grant missing"), and the scan then stops
+    /// before beginning a second one.
+    #[test]
+    fn an_over_budget_scan_stops_between_candidates() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || true,
+        );
+        assert_eq!(
+            scan,
+            Scan::Paused {
+                next: 17891,
+                tried: vec![17890],
+                last: Some(nothing_listening(17890)),
+            },
+            "one probe, then the gate, and the next candidate is kept"
+        );
+        assert_eq!(host.requests().len(), 1, "exactly one probe");
+    }
+
+    /// A paused round resumes at the candidate it stopped on, and a round that
+    /// walked the whole window starts over at the first port — the application may
+    /// still be starting, so "exhausted" is a snapshot, not a verdict.
+    #[test]
+    fn a_retry_resumes_where_it_stopped_and_rescans_after_the_window() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[]);
+
+        mark_waiting(
+            &key(&host),
+            DEFAULT_PORT,
+            17892,
+            vec![17890, 17891],
+            false,
+            false,
+            &nothing_listening(17891),
+        );
+        assert!(retry(&project(&host)).unwrap().is_some(), "still nothing");
+        let after = waiting().expect("the wait is kept");
+        assert_eq!(
+            after.tried,
+            (17892..=17899).collect::<Vec<u16>>(),
+            "the tick picked the window up where the paused round stopped"
+        );
+        assert!(after.exhausted, "and it walked the rest of the window");
+        assert_eq!(
+            after.port, DEFAULT_PORT,
+            "the following round starts over at the first port"
+        );
+        assert_eq!(after.attempts, 2, "the tick counts as one more round");
+    }
+
+    /// The tick can land on a neighbour too, and the session records where the
+    /// window began — that is what the panel compares to say "port moved".
+    #[test]
+    fn a_retry_that_lands_on_a_neighbour_records_where_the_window_started() {
+        let host = install_shared();
+        let _guard = guard();
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[17893]);
+
+        mark_waiting(
+            &key(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert!(
+            retry_with(&project(&host), test_url).unwrap().is_none(),
+            "the tick found the agent and cleared the wait"
+        );
+        assert!(waiting().is_none());
+        let stats = Stats::current();
+        assert_eq!(stats.port, Some(17893));
+        assert_eq!(stats.port_first, Some(DEFAULT_PORT));
+    }
+
+    /// The scan runs on a start and a retry — **not** on a poll. A session's port
+    /// is the cached answer for as long as the session lives, which is what keeps
+    /// the per-frame path free of probes.
+    #[test]
+    fn a_poll_never_probes_the_window() {
+        let host = install();
+        let _guard = guard();
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+        connect(&project(&host), &test_url(DEFAULT_PORT)).expect("connect");
+        let probes = host.requests().len();
+
+        host.push_websocket_message(1, &frame("select 1")).unwrap();
+        poll_inner(1_000, &mut |_| {}).expect("poll");
+        assert_eq!(
+            host.requests().len(),
+            probes,
+            "a drain of queued frames must not touch the port window"
+        );
+        assert_eq!(Stats::current().port, Some(DEFAULT_PORT));
     }
 
     // -- throttle state machine -------------------------------------------
@@ -1661,5 +3725,263 @@ mod tests {
         assert_eq!(opts.time_prefix, "duration:");
         assert!(!opts.hibernate_enabled);
         assert!(!opts.jdbc_enabled);
+    }
+
+    // -- the waiting table: one entry per project (lane waiting-per-project) --
+
+    /// Two projects waiting at once keep their own state: the second start must
+    /// not overwrite the first one's port window or attempt count, which is what
+    /// the single process-wide slot did.
+    #[test]
+    fn two_projects_keep_their_own_waiting_state() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            17892,
+            vec![17890, 17891],
+            false,
+            false,
+            &nothing_listening(17891),
+        );
+        let a_first = waiting_in(&a).expect("project A waits");
+        assert_eq!(a_first.attempts, 1);
+
+        // Project B starts waiting: A's record must be untouched.
+        let b_first = mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(b_first.attempts, 1, "B counts its own first round");
+
+        let a_after = waiting_in(&a).expect("A still waits");
+        assert_eq!(a_after.port, 17892, "B's round overwrote A's port");
+        assert_eq!(a_after.attempts, 1, "B's round bumped A's attempts");
+        assert_eq!(a_after.tried, vec![17890, 17891]);
+        assert_eq!(
+            waiting_in(&b).map(|waiting| waiting.port),
+            Some(DEFAULT_PORT)
+        );
+
+        // And A's next round continues A's count, not B's.
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(waiting_in(&a).map(|waiting| waiting.attempts), Some(2));
+        assert_eq!(waiting_in(&b).map(|waiting| waiting.attempts), Some(1));
+    }
+
+    /// One project's stop forgets that project's wait and leaves the other one
+    /// waiting — and, because a wait still exists, does not cancel the beat that
+    /// is pacing it.
+    #[test]
+    fn clearing_one_project_leaves_the_other_waiting() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+        let refusal = nothing_listening(DEFAULT_PORT);
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        assert!(any_waiting());
+
+        clear_waiting(&b);
+        assert!(waiting_in(&b).is_none(), "B's stop forgot B");
+        assert!(waiting_in(&a).is_some(), "B's stop forgot A as well");
+        assert_eq!(
+            waiting_in(&a).map(|waiting| waiting.attempts),
+            Some(1),
+            "A's attempt count survived B's stop"
+        );
+
+        // The last one out still ends the ladder.
+        clear_waiting(&a);
+        assert!(!any_waiting());
+    }
+
+    /// `F:\a\b` and `f:/a/b/` are the same project, so they are the same key: a
+    /// wait filed under one spelling is read back under the other.
+    #[test]
+    fn the_same_root_spelled_differently_is_one_key() {
+        let _host = install();
+        let _guard = guard();
+        assert_eq!(normalize_root(r"F:\a\b"), "f:/a/b");
+        assert_eq!(normalize_root("f:/a/b/"), "f:/a/b");
+        assert_eq!(normalize_root("F:/A/B"), "f:/a/b");
+        assert_eq!(normalize_root(r" F:\a\b\ "), "f:/a/b");
+        // A Unix root is case-sensitive: folding it would merge two projects.
+        assert_eq!(normalize_root("/home/Me/repo/"), "/home/Me/repo");
+        // A bare root must not collapse into the sentinel.
+        assert_eq!(normalize_root("/"), "/");
+        assert_eq!(normalize_root("   "), "");
+
+        let written = WaitKey::of_root(r"F:\a\b");
+        mark_waiting(
+            &written,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        let read = WaitKey::of_root("f:/a/b/");
+        assert_eq!(read, written, "the two spellings are one key");
+        let seen = waiting_in(&read).expect("the wait is read back under the other spelling");
+        assert_eq!(seen.attempts, 1);
+        // And a second round through the *other* spelling bumps the same entry.
+        mark_waiting(
+            &read,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(
+            waiting_in(&written).map(|waiting| waiting.attempts),
+            Some(2),
+            "the second spelling started a second entry"
+        );
+    }
+
+    /// A project whose root cannot be read degrades to the sentinel on **both**
+    /// sides, so nothing is filed under (or read from) another project's entry.
+    #[test]
+    fn a_project_without_a_readable_root_falls_back_to_the_sentinel() {
+        // No `project.read`: `Project::root()` is refused.
+        let host = MockHost::install().with_capabilities(&["events"]);
+        let _guard = guard();
+        let project = project(&host);
+        assert_eq!(WaitKey::of_project(&project), WaitKey::NONE);
+
+        let real = WaitKey::of_root("/projects/a");
+        mark_waiting(
+            &real,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        mark_waiting(
+            &WaitKey::NONE,
+            DEFAULT_PORT,
+            17891,
+            Vec::new(),
+            false,
+            false,
+            &nothing_listening(DEFAULT_PORT),
+        );
+        assert_eq!(
+            waiting_in(&real).map(|waiting| waiting.port),
+            Some(DEFAULT_PORT),
+            "the sentinel write reached a real project's entry"
+        );
+        assert_eq!(
+            waiting_in(&WaitKey::NONE).map(|waiting| waiting.port),
+            Some(17891)
+        );
+        // Clearing the sentinel leaves the real project alone.
+        clear_waiting(&WaitKey::NONE);
+        assert!(waiting_in(&real).is_some());
+    }
+
+    /// The host reports a closed project, and its wait entry goes with it — the
+    /// cleanup that keeps the table from holding projects the host has forgotten.
+    #[test]
+    fn closing_a_project_forgets_its_wait() {
+        let _host = install();
+        let _guard = guard();
+        let a = WaitKey::of_root("/projects/a");
+        let b = WaitKey::of_root("/projects/b");
+        let refusal = nothing_listening(DEFAULT_PORT);
+        mark_waiting(
+            &a,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+        mark_waiting(
+            &b,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &refusal,
+        );
+
+        assert!(on_project_closed("/projects/a"), "the entry was there");
+        assert!(waiting_in(&a).is_none(), "the closed project's wait stayed");
+        assert!(waiting_in(&b).is_some(), "closing A forgot B");
+        // A project that was not waiting is not news.
+        assert!(!on_project_closed("/projects/c"));
+    }
+
+    /// The table is bounded: a host that never delivers `project-closed` must not
+    /// let it grow one entry per project the user ever started capture in.
+    #[test]
+    fn the_waiting_table_is_bounded() {
+        let _host = install();
+        let _guard = guard();
+        let refusal = nothing_listening(DEFAULT_PORT);
+        let total = MAX_WAITED_PROJECTS + 2;
+        for index in 0..total {
+            let key = WaitKey::of_root(&format!("/projects/{index}"));
+            mark_waiting(
+                &key,
+                DEFAULT_PORT,
+                DEFAULT_PORT,
+                Vec::new(),
+                true,
+                false,
+                &refusal,
+            );
+        }
+        let kept = waits_slot().by_key.len();
+        assert!(
+            kept <= MAX_WAITED_PROJECTS,
+            "{kept} entries kept, the bound is {MAX_WAITED_PROJECTS}"
+        );
+        // The newest entry is always the one that was just written.
+        let newest = WaitKey::of_root(&format!("/projects/{}", total - 1));
+        assert!(waiting_in(&newest).is_some(), "the newest wait was evicted");
     }
 }

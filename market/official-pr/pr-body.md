@@ -1,7 +1,7 @@
 # Add MyBatis SQL Visualizer to the plugin marketplace
 
 **Plugin id:** `songrenshuo.mybatis-sql-visualizer`
-**Version:** 2026.12.3
+**Version:** 2026.12.5
 **Repository:** https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer
 **Mirror:** https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer
 **License:** Apache-2.0 (see `LICENSE` and `NOTICE`)
@@ -30,8 +30,8 @@ Short clips from the actual IDE (GIF; mp4/webp next to them in `assets/demo/`):
 
 ## Package
 
-- `songrenshuo.mybatis-sql-visualizer-2026.12.3.oiplugin`（包内 id 与登记 id 一致）
-- sha256: `f61d95b7a70e4b2be8c54cc1a5d0398da94078ffacd46c64c63124c0fddd1e32`（CI、GitHub 资产、Gitee 资产三方一致）
+- `songrenshuo.mybatis-sql-visualizer-2026.12.5.oiplugin`（包内 id 与登记 id 一致）
+- sha256: `62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39`（CI、GitHub 资产、Gitee 资产三方一致）
 - Built with `openidea-plugin` 0.1.56, plugin API 1.19, Rust 1.98.1 (wasm32-wasip2).
 - 22 commands, 12 read-only MCP tools, 8 settings pages.
 
@@ -56,7 +56,7 @@ and never opens a network connection except to the agent's loopback socket.
 
 - Local: `cargo test` — **2803 passed, 4 ignored** (3 lib ignores + the jar e2e that needs `MPSV_ENGINE_JAR`); `cargo fmt --all --check` clean;
   `openidea-plugin build` and `openidea-plugin check` both `ok` at plugin API 1.19.
-- CI: `release.yml` on tag `2026.12.3` — build + sign + pack + sha256 check + both mirrors; all jobs green, digest `f61d95b7…`.
+- CI: `release.yml` on tag `2026.12.3` — build + sign + pack + sha256 check + both mirrors; all jobs green, digest `e146b581…`.
 - Real IDE: pending the package-level real-device walkthrough on 2026.12.3 (install, five tabs, static renders, capture, settings, MCP); result will be added before this PR is opened.
 
 ## Third-party notices

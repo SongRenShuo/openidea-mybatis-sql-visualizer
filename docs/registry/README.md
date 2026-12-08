@@ -28,10 +28,14 @@
 ## 提 PR 的具体步骤
 
 **第一步已经完成**：正式版 `2026.12.3` 已发布（CI 构建），双端 sha256
-`f61d95b7a70e4b2be8c54cc1a5d0398da94078ffacd46c64c63124c0fddd1e32` 一致，包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
+`e146b58140cc5dce249529bc0d8135c8223e20a2ed878f2aa7253ac42dc60bad` 一致，包内 `id = "songrenshuo.mybatis-sql-visualizer"`。
 
 **2026-12-03 已发正式版 `2026.12.3`**（版本号已去后缀）。下一步：用 CI 那轮的 sha256
 回填 `[[versions]]`，用户真机验收通过后再提 PR。
+
+**2026-12-05 已发正式版 `2026.12.5`**：双端 sha256
+`62dbaaf6c5ace06be2af7057c12a7ccae35089a44a4ea42fbce81673d7d9bb39`（1,635,094 B），
+`[[versions]]` 已追加该条；提 PR 时以 `2026.12.5` 为准（`2026.12.3` 那条保留作历史）。
 
 为什么不能拿旧包凑：宿主与登记仓都要求「包内 id = 登记 id」：
 
@@ -124,4 +128,8 @@ Check SQL 与 Performance Advice 那 21 条规则对应 `linters`）。
 `market/official-pr/registry-entry.json`（提交给登记仓的负载）、`market/index.json`（自建索引快照）。
 其中 `registry-entry.json` 与 `index.json` 的 `version` / `sha256` 仍在发版后按 CI 打印值回填——
 这两个文件现在按**下一版**（`^1.20`、三分类）预填，不代表已发布的 `2026.12.3` 包。
+
+> 2026-12-06：master 的清单已是 `engines.openidea = "^1.21"`（SDK `v0.1.58-nightly.20261205`），
+> 而已发布的 `2026.12.5` 是 `^1.20`。`registry-entry.json` / `index.json` 里这两个预填值**尚未跟着改**——
+> 改它们属于发行动作，要等用户同意，并且要先确认 `v0.1.58` 正式版已发（否则 `^1.21` 的包在 0.1.57 宿主上装不了）。
 

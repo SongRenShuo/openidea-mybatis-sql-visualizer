@@ -23,19 +23,28 @@
 //! is intentional: an engine test must never pass without an engine.
 
 /// End-to-end handshake + `check` round-trip over stdin/stdout JSON lines.
+///
+/// The JVM and the argv come from the crate's own resolution
+/// (`sidecar::resolve_java_native` + `sidecar::engine_command`) instead of a
+/// second copy of `JAVA_HOME`-then-`java` here: a test that picks its JVM
+/// differently from the plugin can pass on a machine where the plugin cannot
+/// start at all.
 #[test]
 #[ignore = "requires MPSV_ENGINE_JAR and a jar built with a --stdio dispatcher (pending)"]
 fn jar_stdio_round_trip() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
 
-    let jar = std::env::var("MPSV_ENGINE_JAR").expect("set MPSV_ENGINE_JAR to the engine jar");
-    let java = std::env::var("JAVA_HOME")
-        .map(|home| format!("{home}/bin/java"))
-        .unwrap_or_else(|_| "java".to_string());
+    use openidea_plugin_mybatis_plus_sql_visualizer::sidecar::{
+        engine_command, resolve_java_native,
+    };
 
-    let mut child = Command::new(java)
-        .args(["-jar", &jar, "--stdio"])
+    let jar = std::env::var("MPSV_ENGINE_JAR").expect("set MPSV_ENGINE_JAR to the engine jar");
+    let java = resolve_java_native();
+    let (program, args) = engine_command(&java, &jar);
+
+    let mut child = Command::new(program)
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

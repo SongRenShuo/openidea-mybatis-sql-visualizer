@@ -17,7 +17,7 @@
 //! shortening (`c.e.m.mapper.UserMapper`). An ambiguous answer is `None` — the
 //! panel never picks one of several.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::XmlFacts;
 use super::java_methods::dotted_suffix_matches;
@@ -62,6 +62,11 @@ pub struct XmlStatementIndex {
     /// interface's jump to its XML needs the file even when the file holds no
     /// statement yet (T-D308 §1.C).
     namespaces: HashMap<String, Vec<String>>,
+    /// The paths that declare a `<mapper namespace>`: the Project tool window
+    /// pane groups exactly these (a `pom.xml` or a log config in the same folder
+    /// is not one), and a project-wide scan of `namespaces` per child would be
+    /// O(#namespaces) on every directory the pane paints.
+    mappers: HashSet<String>,
     skipped: usize,
 }
 
@@ -88,6 +93,23 @@ impl XmlStatementIndex {
     /// path over budget.
     pub fn skipped_files(&self) -> usize {
         self.skipped
+    }
+
+    /// True when `path` declares a `<mapper namespace>` (statements or not).
+    ///
+    /// The Project tool window pane ([`crate::providers::project_pane`]) asks
+    /// this per XML child, so it is a set lookup rather than a scan of every
+    /// namespace the project has.
+    pub fn is_mapper_file(&self, path: &str) -> bool {
+        self.mappers.contains(path)
+    }
+
+    /// True once [`MAX_FILES`] files contribute, so a new path would be refused.
+    ///
+    /// The project-tree warm-up ([`super::tree`]) asks this before reading a
+    /// file: a read the index is going to refuse is a read worth not spending.
+    pub fn at_capacity(&self) -> bool {
+        self.files.len() >= MAX_FILES
     }
 
     /// Indexes one mapper XML. Returns how many statements it added.
@@ -142,6 +164,7 @@ impl XmlStatementIndex {
             if !recorded.iter().any(|known| known == path) {
                 recorded.push(path.to_owned());
             }
+            self.mappers.insert(path.to_owned());
             // The file is registered before its statements so an interface's
             // jump to its mapper XML works while the slices are still running.
             self.files.entry(path.to_owned()).or_default();
@@ -192,6 +215,7 @@ impl XmlStatementIndex {
         let Some(slots) = self.files.remove(path) else {
             return 0;
         };
+        self.mappers.remove(path);
         self.namespaces.retain(|_, files| {
             files.retain(|known| known != path);
             !files.is_empty()
@@ -262,6 +286,28 @@ impl XmlStatementIndex {
     pub fn lookup_unique(&self, namespace: &str, id: &str) -> Option<&XmlStatementLocation> {
         let only = self.lookup(namespace, id);
         (only.len() == 1).then(|| only[0])
+    }
+
+    /// Every mapper XML file the index holds, sorted by path.
+    ///
+    /// [`Self::files_for_namespace`] answers "who declares *this* namespace";
+    /// the rename provider also needs "everybody else", because a statement id
+    /// can be referenced fully qualified from another mapper's XML
+    /// (`<association select="com.acme.mapper.UserMapper.findById">`). Those
+    /// references live in files this index has but no namespace query returns.
+    ///
+    /// Read-only on purpose: the fields stay what the jump and the panel
+    /// already rely on, so nothing that asserts on this struct's shape moves.
+    /// Paths are returned as fed (the caller normalises before de-duplicating).
+    pub fn all_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .namespaces
+            .values()
+            .flat_map(|files| files.iter().map(String::as_str))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// The mapper XML files that declare `namespace`, sorted by path.
@@ -384,6 +430,40 @@ mod tests {
             index
                 .lookup_unique("com.example.mapper.UserMapper", "findById")
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn all_files_lists_every_mapper_of_every_namespace_once() {
+        let mut index = XmlStatementIndex::new();
+        index.add_file("/project/UserMapper.xml", MAPPER);
+        index.add_file(
+            "/project/OrderMapper.xml",
+            r#"<mapper namespace="com.example.mapper.OrderMapper">
+  <select id="findOrders">select 2</select>
+</mapper>"#,
+        );
+        // A mapper with no statement is still a file a rename has to look at.
+        index.add_file(
+            "/project/EmptyMapper.xml",
+            r#"<mapper namespace="com.example.mapper.EmptyMapper"/>"#,
+        );
+        // A non-mapper XML contributes nothing (it is not skipped either).
+        index.add_file("/project/pom.xml", "<project/>");
+
+        assert_eq!(
+            index.all_files(),
+            vec![
+                "/project/EmptyMapper.xml",
+                "/project/OrderMapper.xml",
+                "/project/UserMapper.xml",
+            ],
+            "every namespace's file once, sorted, non-mappers excluded"
+        );
+        assert_eq!(
+            index.files_for_namespace("com.example.mapper.UserMapper"),
+            vec!["/project/UserMapper.xml"],
+            "the namespace query still answers one namespace only"
         );
     }
 
