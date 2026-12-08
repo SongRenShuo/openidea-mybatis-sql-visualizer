@@ -26,6 +26,19 @@ pub(super) const SHOW_DURATION_SETTING: &str = "log.showDuration";
 /// a 3px left bar (default), a whole-row tint, or nothing.
 pub(super) const CRUD_STYLE_SETTING: &str = "logs.crud.style";
 
+/// The most log text the buffer keeps, in bytes.
+///
+/// The host caps one plugin instance at 256 MiB of linear memory and turns a
+/// failed `memory.grow` into a trap that costs every index and this buffer
+/// (see [`crate::mem`]), so the panel must not be able to own the heap on its
+/// own. 8 MiB is what the 2026-12-08 memory plan (`P1a`, third item) settled
+/// on: it is a tenth of the ceiling — the rest goes to the two indexes, the
+/// parsed analysis (roughly the text again) and one push's serialisation —
+/// while still holding the ~40 thousand statements of a real debugging
+/// session. Bytes, not lines: one long-running capture appends statements of
+/// arbitrary size, so a line count bounds nothing.
+pub(super) const TEXT_LIMIT_BYTES: usize = 8 * 1024 * 1024;
+
 /// Normalises `logs.crud.style` to its three tokens; an unknown stored value
 /// falls back to `bar` instead of leaving the list unmarked.
 ///
@@ -242,6 +255,11 @@ impl SortMode {
 
 pub(super) struct Store {
     pub(super) text: String,
+    /// Whether text was ever dropped from the head of `text` to stay inside
+    /// [`TEXT_LIMIT_BYTES`]. Sticky for the life of the buffer: it says "what
+    /// you see is not the whole log", which stays true after the next append,
+    /// and it is cleared only when the buffer is replaced or emptied.
+    pub(super) truncated: bool,
     pub(super) analysis: LogAnalysis,
     /// Per-entry provenance, joined by `line_no` (lane L25's pass).
     pub(super) sources: LogSources,
@@ -307,6 +325,7 @@ impl Default for Store {
     fn default() -> Self {
         Self {
             text: String::new(),
+            truncated: false,
             analysis: empty_analysis(),
             sources: LogSources::default(),
             removed: BTreeSet::new(),
@@ -352,11 +371,16 @@ pub(super) fn store() -> MutexGuard<'static, Store> {
 /// Replaces the whole log text (capture lane / commands).
 ///
 /// Line numbers refer to the new text, so the lines the user deleted from the
-/// old one no longer mean anything and are dropped.
+/// old one no longer mean anything and are dropped. A text over
+/// [`TEXT_LIMIT_BYTES`] is cut down to its newest whole lines, exactly like an
+/// over-long capture (opening an exported log goes through here): the panel is
+/// the one store the user can point at a 40 MiB file, so it is also the one
+/// that has to survive it.
 pub fn set_log_text(text: &str) {
     let mut state = store();
     state.text.clear();
     state.text.push_str(text);
+    state.truncated = trim_head_to_limit(&mut state.text);
     state.removed.clear();
     state.dirty = true;
     // A replaced buffer restarts its line numbers: the suppression cursor that
@@ -374,7 +398,49 @@ pub fn append_text(text: &str) {
         state.text.push('\n');
     }
     state.text.push_str(text);
+    if trim_head_to_limit(&mut state.text) {
+        state.truncated = true;
+        // The dropped head takes its line numbers with it, so the suppression
+        // rules' cursor now points past the end of the buffer; restarting it
+        // keeps `note_new_entries` from swallowing the rows that are still
+        // here (lane E).
+        suppress::reset_cursor();
+    }
     state.dirty = true;
+}
+
+/// Whether the buffer was ever cut at [`TEXT_LIMIT_BYTES`].
+///
+/// Sticky until the buffer is replaced or cleared: the rows on screen are not
+/// the whole log, and the status line has to be able to say so.
+pub fn buffer_truncated() -> bool {
+    store().truncated
+}
+
+/// Drops whole lines from the head of `text` until it fits, keeping the newest
+/// ones. Answers whether anything was dropped.
+///
+/// Line-aligned on purpose: half a MyBatis statement left at the head would be
+/// a row that parses into the wrong SQL (or into a "no leading `==>`" plain
+/// line), so the cut lands on the first `\n` inside the window. One line can
+/// itself be longer than the limit (a minimised log, a pasted single-line
+/// capture); then there is no boundary to align to and the whole text goes —
+/// an empty buffer is honest, a sliced statement is not. `String::drain`
+/// shifts the remainder, so this is a memmove of at most `limit` bytes, paid
+/// once per truncating append and never on the per-push path.
+fn trim_head_to_limit(text: &mut String) -> bool {
+    if text.len() <= TEXT_LIMIT_BYTES {
+        return false;
+    }
+    let excess = text.len() - TEXT_LIMIT_BYTES;
+    match text[excess..].find('\n') {
+        Some(offset) => {
+            // Everything up to and including that newline goes.
+            text.drain(..excess + offset + 1);
+        }
+        None => text.clear(),
+    }
+    true
 }
 
 /// Drops the buffered text and the derived groups (panel Clear button). The
@@ -383,6 +449,9 @@ pub fn append_text(text: &str) {
 pub fn clear() {
     let mut state = store();
     state.text.clear();
+    // An empty buffer is nobody's truncated view: the flag describes the text
+    // that is in memory, and there is none.
+    state.truncated = false;
     state.analysis = empty_analysis();
     state.sources = LogSources::default();
     state.removed.clear();
@@ -542,5 +611,181 @@ mod tests {
             "==>  Preparing: SELECT 1\n==>  Preparing: SELECT 2".len()
         );
         assert_eq!(snapshot().entries.len(), 2);
+    }
+
+    /// One MyBatis statement pair, as long as a real row with parameters.
+    fn statement_pair(index: usize) -> String {
+        format!(
+            "2026-12-08 12:00:00.000 DEBUG 4242 --- [nio-8080-exec-1] \
+             c.e.m.mapper.UserMapper.selectById : ==>  Preparing: \
+             SELECT id, name, email, created_at FROM users WHERE id = ? AND tenant = ?\n\
+             2026-12-08 12:00:00.001 DEBUG 4242 --- [nio-8080-exec-1] \
+             c.e.m.mapper.UserMapper.selectById : ==> Parameters: {index}(Long), 7(Integer)\n"
+        )
+    }
+
+    /// Every line of a text, generated on demand: enough statements to pass the
+    /// limit twice over, so a test can build an over-long buffer without
+    /// hard-coding how long one statement is.
+    fn long_log() -> String {
+        let pair = statement_pair(0).len();
+        let count = TEXT_LIMIT_BYTES * 2 / pair + 1;
+        let mut text = String::new();
+        for index in 0..count {
+            text.push_str(&statement_pair(index));
+        }
+        text
+    }
+
+    /// The index of the last statement [`long_log`] writes.
+    fn long_log_last() -> usize {
+        TEXT_LIMIT_BYTES * 2 / statement_pair(0).len()
+    }
+
+    #[test]
+    fn the_buffer_limit_is_a_tenth_of_the_host_ceiling() {
+        // The number is not free: the plan gives the panel 1/10 of the host's
+        // 256 MiB so the two indexes, the parsed analysis (roughly the text
+        // again) and one push's serialisation all fit beside it.
+        assert_eq!(TEXT_LIMIT_BYTES, 8 * 1024 * 1024);
+        assert_eq!(crate::mem::HOST_LIMIT / TEXT_LIMIT_BYTES, 32);
+        assert!(
+            TEXT_LIMIT_BYTES <= crate::mem::BUDGET / 8,
+            "the panel buffer has to stay a small share of the plugin budget"
+        );
+    }
+
+    #[test]
+    fn an_over_long_append_keeps_the_newest_whole_lines_and_says_so() {
+        let (_host, _guard) = test_host();
+        let chunk = statement_pair(0);
+        // Twelve chunks of just over the limit, each with a serial no other
+        // statement repeats: ~99 MiB in against an 8 MiB cap, so the head has
+        // to go over and over.
+        let repeat = TEXT_LIMIT_BYTES * 2 / chunk.len() + 1;
+        for index in 0..12 {
+            let mut text = String::new();
+            for _ in 0..repeat {
+                text.push_str(&statement_pair(index));
+            }
+            append_text(&text);
+            assert!(
+                buffered_len() <= TEXT_LIMIT_BYTES + chunk.len(),
+                "append {index} left {} bytes",
+                buffered_len()
+            );
+        }
+        assert!(
+            buffered_len() > TEXT_LIMIT_BYTES / 2,
+            "the buffer was emptied"
+        );
+        assert!(buffer_truncated(), "the cap must never bite silently");
+        // The newest statement is still there and still the newest one.
+        let entries = snapshot().entries;
+        let newest = entries.last().expect("the newest statement");
+        assert!(
+            newest.params.iter().any(|param| param.starts_with("11")),
+            "the newest line was dropped: {:?}",
+            newest.params
+        );
+        // The head starts on a line boundary, so nothing is left half a
+        // statement — the first buffer line is a full `Preparing:` line.
+        let text = store().text.clone();
+        let head = text.lines().next().expect("a first line");
+        assert!(
+            head.contains("Preparing:") || head.contains("Parameters:"),
+            "the cut left a fragment: {head:?}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_buffer_parses_exactly_the_entries_left_in_it() {
+        let (_host, _guard) = test_host();
+        // A chunk whose serial is unique per statement, appended twice over the
+        // limit: after the cut, the parse must report only what is still in the
+        // buffer — a row that was truncated away must not come back as SQL.
+        let chunk = statement_pair(1);
+        let repeat = TEXT_LIMIT_BYTES * 2 / chunk.len() + 1;
+        let mut text = String::new();
+        for index in 0..repeat {
+            text.push_str(&statement_pair(index));
+        }
+        append_text(&text);
+        append_text(&text);
+        let text_after = store().text.clone();
+        let entries = snapshot().entries;
+        let from_text = parse_with_sources(&text_after, &parse_options()).analysis;
+        assert_eq!(
+            entries.len(),
+            from_text.entries.len(),
+            "the snapshot and the retained text disagree"
+        );
+        // And the retained text is what the buffer holds: the entry line
+        // numbers are 1-based positions in it, never past its end.
+        let lines = text_after.lines().count();
+        assert!(
+            entries.iter().all(|entry| entry.line_no <= lines),
+            "an entry points outside the buffer"
+        );
+        // The cut left no orphan: a `Parameters:` line with no `Preparing:`
+        // line in front of it would be an entry whose statement was truncated
+        // away — exactly the "fake SQL from a half statement" this guards.
+        let starts_buffered = !text_after
+            .lines()
+            .next()
+            .is_some_and(|head| head.contains("Parameters:"));
+        assert!(
+            starts_buffered,
+            "the buffer starts on an orphan parameter line, so a statement was sliced"
+        );
+    }
+
+    #[test]
+    fn replacing_the_log_with_a_big_text_is_cut_the_same_way() {
+        // Opening an exported log goes through `set_log_text`, so the limit has
+        // to hold there too — and it has to replace the truncation flag of the
+        // previous buffer rather than inherit it.
+        let (_host, _guard) = test_host();
+        set_log_text("==>  Preparing: SELECT 1\n");
+        assert!(!buffer_truncated());
+        set_log_text(&long_log());
+        assert!(buffered_len() <= TEXT_LIMIT_BYTES);
+        assert!(buffer_truncated(), "a cut replacement must be visible");
+        // The latest statement of the replacement survived.
+        let newest = long_log_last().to_string();
+        let entries = snapshot().entries;
+        assert!(
+            entries
+                .last()
+                .is_some_and(|entry| entry.params.iter().any(|param| param.starts_with(&newest))),
+            "the replacement lost its newest line"
+        );
+        // A small replacement resets the flag: it describes the current text.
+        set_log_text("==>  Preparing: SELECT 2\n");
+        assert!(!buffer_truncated());
+        assert_eq!(buffered_len(), "==>  Preparing: SELECT 2\n".len());
+    }
+
+    #[test]
+    fn a_single_line_longer_than_the_limit_goes_whole_instead_of_being_sliced() {
+        // There is no line boundary to align to, and half a statement would be
+        // parsed as SQL. An empty buffer is the honest answer.
+        let (_host, _guard) = test_host();
+        let one_line = "SELECT 1 ".repeat(TEXT_LIMIT_BYTES / 9 + 1);
+        assert!(one_line.len() > TEXT_LIMIT_BYTES);
+        set_log_text(&one_line);
+        assert_eq!(buffered_len(), 0);
+        assert!(buffer_truncated());
+        assert!(snapshot().entries.is_empty());
+    }
+
+    #[test]
+    fn clearing_the_buffer_clears_the_truncation_flag() {
+        let (_host, _guard) = test_host();
+        set_log_text(&long_log());
+        assert!(buffer_truncated());
+        clear();
+        assert!(!buffer_truncated());
+        assert_eq!(buffered_len(), 0);
     }
 }

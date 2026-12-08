@@ -468,11 +468,68 @@ pub fn formatted_sql(sql: &str, dialect_name: &str) -> String {
 /// rebuilt on every push (capture ticks every 500 ms) and a long buffer would
 /// re-run the lexer for every row each time. The cache is bounded so a long
 /// session cannot grow it without limit.
+///
+/// Two bounds, because one is not enough. The entry count caps the bookkeeping
+/// (a key, two `String`s, a `HashMap` slot — ~150 B of overhead per entry);
+/// the byte count caps what the entries *hold*, and each entry is two complete
+/// SQL statements, so 512 realistic statements is a few MiB but 512 long ones
+/// would be tens. Whichever bound is hit first clears the map: a cache that
+/// empties every few pushes still pays for itself (the alternative is the lexer
+/// once per row per push), and it can never be the store that fills the heap.
 const LIST_TEXT_CACHE_LIMIT: usize = 512;
 
-fn list_text_cache() -> &'static Mutex<HashMap<String, (String, String)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (String, String)>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// What the cached display texts may hold, in bytes — both `String`s of every
+/// entry, keys included. 4 MiB is the share the 2026-12-08 memory plan
+/// (`P1a`, fourth item) gives this cache out of the 256 MiB ceiling: it is a
+/// memo, never the only copy, so it must stay far below the panel buffer's own
+/// 8 MiB ([`super::state::TEXT_LIMIT_BYTES`]).
+const LIST_TEXT_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The memo, with the running byte total the two bounds are checked against.
+struct ListTextCache {
+    entries: HashMap<String, (String, String)>,
+    /// Summed length of every key and value held; kept in step with `entries`
+    /// so a bound check is one comparison, not a walk.
+    bytes: usize,
+}
+
+impl ListTextCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn get(&self, key: &str) -> Option<&(String, String)> {
+        self.entries.get(key)
+    }
+
+    /// Whether one more entry of this size would cross a bound.
+    fn is_full(&self, key_bytes: usize, value_bytes: usize) -> bool {
+        self.entries.len() >= LIST_TEXT_CACHE_LIMIT
+            || self
+                .bytes
+                .saturating_add(key_bytes)
+                .saturating_add(value_bytes)
+                > LIST_TEXT_CACHE_BYTES
+    }
+
+    fn insert(&mut self, key: String, value: (String, String)) {
+        let held = key.len() + value.0.len() + value.1.len();
+        self.bytes = self.bytes.saturating_add(held);
+        self.entries.insert(key, value);
+    }
+}
+
+fn list_text_cache() -> &'static Mutex<ListTextCache> {
+    static CACHE: OnceLock<Mutex<ListTextCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(ListTextCache::new()))
 }
 
 /// [`list_display_sql`] with the per-statement memo.
@@ -493,7 +550,7 @@ pub fn cached_list_display_sql(sql: &str, mode: &str, dialect_name: &str) -> (St
     let mut cache = list_text_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if cache.len() >= LIST_TEXT_CACHE_LIMIT {
+    if cache.is_full(key.len(), value.0.len() + value.1.len()) {
         cache.clear();
     }
     cache.insert(key, value.clone());
