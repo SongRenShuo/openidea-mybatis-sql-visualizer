@@ -658,10 +658,9 @@ mod tests {
         // again) and one push's serialisation all fit beside it.
         assert_eq!(TEXT_LIMIT_BYTES, 8 * 1024 * 1024);
         assert_eq!(crate::mem::HOST_LIMIT / TEXT_LIMIT_BYTES, 32);
-        assert!(
-            TEXT_LIMIT_BYTES <= crate::mem::BUDGET / 8,
-            "the panel buffer has to stay a small share of the plugin budget"
-        );
+        // Compile-time: the panel buffer has to stay a small share of the
+        // plugin budget, so a budget edit that breaks the ratio fails the build.
+        const { assert!(TEXT_LIMIT_BYTES <= crate::mem::BUDGET / 8) };
     }
 
     #[test]

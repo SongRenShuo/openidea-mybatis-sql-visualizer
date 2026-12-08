@@ -169,6 +169,14 @@ struct Interned {
     name_ids: HashMap<Box<str>, u32>,
 }
 
+/// One dedup table after a compaction: its surviving entries, the text → id
+/// map rebuilt for exactly those, and the old id → new id map the caller applies
+/// to its rows and lookup maps.
+///
+/// An alias, not a struct: the three move together and nothing reads them apart,
+/// and a named tuple would only add `.0`/`.1` at every call site.
+type RebuiltTable = (Vec<Box<str>>, HashMap<Box<str>, u32>, HashMap<u32, u32>);
+
 impl Interned {
     /// The id of `value` in `table`, adding it when it is new.
     fn intern(value: &str, table: &mut Vec<Box<str>>, ids: &mut HashMap<Box<str>, u32>) -> u32 {
@@ -219,10 +227,7 @@ impl Interned {
     ///
     /// One pass per table, no per-row clone of a `String`: only the entries that
     /// survived are copied, and the rows themselves are plain numbers.
-    fn rebuild(
-        table: &[Box<str>],
-        kept: &HashSet<u32>,
-    ) -> (Vec<Box<str>>, HashMap<Box<str>, u32>, HashMap<u32, u32>) {
+    fn rebuild(table: &[Box<str>], kept: &HashSet<u32>) -> RebuiltTable {
         let mut fresh: Vec<Box<str>> = Vec::with_capacity(kept.len());
         let mut ids: HashMap<Box<str>, u32> = HashMap::with_capacity(kept.len());
         let mut remap: HashMap<u32, u32> = HashMap::with_capacity(kept.len());

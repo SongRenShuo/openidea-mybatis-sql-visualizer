@@ -1034,17 +1034,11 @@ mod tests {
     /// copies it makes are already spending what the stores were promised.
     #[test]
     fn the_read_limit_stays_below_the_headroom() {
-        assert!(
-            MAX_READ_BYTES < crate::mem::HEADROOM,
-            "a permitted read has to fit inside the headroom: {MAX_READ_BYTES} vs {}",
-            crate::mem::HEADROOM
-        );
-        // And it may not exceed the reserve one operation is allowed to need:
-        // a single read is exactly one such operation.
-        assert!(
-            MAX_READ_BYTES <= crate::mem::ADMIT_RESERVE,
-            "one read must fit in one operation's reserve"
-        );
+        // Compile-time: a permitted read has to fit inside the headroom, and a
+        // single read is exactly one operation, so it may not exceed that
+        // operation's reserve either. Constants, so a bad edit fails the build.
+        const { assert!(MAX_READ_BYTES < crate::mem::HEADROOM) };
+        const { assert!(MAX_READ_BYTES <= crate::mem::ADMIT_RESERVE) };
     }
 
     #[test]

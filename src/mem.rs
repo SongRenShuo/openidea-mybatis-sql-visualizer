@@ -125,15 +125,14 @@ mod tests {
 
     #[test]
     fn the_budget_leaves_room_for_the_host_and_one_more_operation() {
-        assert!(
-            BUDGET < HOST_LIMIT,
-            "the plugin must not own the whole heap"
-        );
+        // Compile-time, not a runtime check: these relations are constants, so a
+        // bad edit has to fail the build rather than one test (and a plain
+        // `assert!` on constants is what `clippy::assertions_on_constants` bans).
+        // The plugin must not own the whole heap.
+        const { assert!(BUDGET < HOST_LIMIT) };
         assert_eq!(BUDGET + HEADROOM, HOST_LIMIT);
-        assert!(
-            HEADROOM >= ADMIT_RESERVE,
-            "the reserve has to fit inside the headroom: {HEADROOM} < {ADMIT_RESERVE}"
-        );
+        // The reserve has to fit inside the headroom.
+        const { assert!(HEADROOM >= ADMIT_RESERVE) };
     }
 
     #[test]

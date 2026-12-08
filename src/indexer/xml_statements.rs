@@ -1095,11 +1095,9 @@ mod tests {
         // gate rather than on 200k rows (a quarter-million `Row`s is a slow
         // unit test that proves nothing a smaller one does not).
         assert_eq!(MAX_STATEMENTS, 200_000);
-        assert!(
-            MAX_STATEMENTS * ROW_HEAP < MAX_BYTES,
-            "the statement cap must bite before the byte cap on bare rows, \
-             otherwise one of the two is dead weight"
-        );
+        // Compile-time: the statement cap must bite before the byte cap on bare
+        // rows, otherwise one of the two is dead weight.
+        const { assert!(MAX_STATEMENTS * ROW_HEAP < MAX_BYTES) };
     }
 
     /// Interning is shared, so the same id in ten files allocates once — and the
