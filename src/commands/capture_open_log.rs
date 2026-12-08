@@ -70,6 +70,12 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
     let text = common::read_file(ctx, path)?;
+    // This command parses the whole text in **one** call (`parse` below, then
+    // the panel's copy and a snapshot); a file big enough to burn the host's
+    // per-call CPU budget is refused here instead of taking the instance down
+    // with it (host log 2026-12-08 08:13:05: a 12.1 MiB log, `exceeded its CPU
+    // budget (5000000000 fuel per call)`).
+    common::ensure_parseable(path, text.len())?;
     if let Some(reason) = not_a_log(path, &text) {
         return Err(CliError::new(KEY_SOURCE_FILE, reason));
     }
