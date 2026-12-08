@@ -125,7 +125,10 @@ mod tests {
 
     #[test]
     fn the_budget_leaves_room_for_the_host_and_one_more_operation() {
-        assert!(BUDGET < HOST_LIMIT, "the plugin must not own the whole heap");
+        assert!(
+            BUDGET < HOST_LIMIT,
+            "the plugin must not own the whole heap"
+        );
         assert_eq!(BUDGET + HEADROOM, HOST_LIMIT);
         assert!(
             HEADROOM >= ADMIT_RESERVE,
@@ -136,7 +139,11 @@ mod tests {
     #[test]
     fn a_page_is_the_wasm_granularity() {
         assert_eq!(PAGE, 0x10000);
-        assert_eq!(HOST_LIMIT % PAGE, 0, "the ceiling is a whole number of pages");
+        assert_eq!(
+            HOST_LIMIT % PAGE,
+            0,
+            "the ceiling is a whole number of pages"
+        );
     }
 
     #[test]
