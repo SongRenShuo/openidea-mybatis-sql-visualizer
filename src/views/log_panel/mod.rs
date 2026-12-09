@@ -2222,12 +2222,30 @@ mod tests {
             "history-back",
             "history-refresh",
             "history-copy",
+            "history-preview",
             "history-preview-toggle",
             "history-jump-java",
             "history-jump-xml",
         ] {
             assert!(page.contains(op), "missing history op {op}");
         }
+        // D-组 regression: clicking a history entry must post `history-preview`
+        // unconditionally. The old `if (historyTab.preview)` guard made the first
+        // click only add `.selected`, leaving `#histPreviewBody` on its placeholder
+        // (D23 passed 2026-12-07, so this is a regression, not the design).
+        // Assert the unguarded call: `histSelected = el;` immediately followed by
+        // the post, with no `if (historyTab.preview)` between them.
+        assert!(
+            live_line(page, "post({ op: 'history-preview', line: line });"),
+            "a history-entry click never asks for the quick preview"
+        );
+        // The post must be live code, not inside an `if (historyTab.preview)` guard
+        // (a comment mentioning the guard is fine; `live_line` skips those).
+        assert!(
+            live_line(page, "post({ op: 'history-preview', line: line });")
+                && !live_line(page, "if (historyTab.preview) {"),
+            "the click still gates the preview post behind `if (historyTab.preview)`"
+        );
         // The preview tab's ops carry the `preview-` prefix (lane L23), so the
         // log panel can route them without colliding with its own names. Lane
         // L42 moved the workbench into `web/preview.js`, so most of them live
