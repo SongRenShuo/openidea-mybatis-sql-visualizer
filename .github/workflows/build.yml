@@ -89,6 +89,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # tests/demo_e2e.rs asserts real files in the sibling demo repo and panics
+      # when it is missing (deliberately: "缺件必须显式失败，绝不静默跳过").
+      # The repo is public, so clone it next to the workspace at the pinned
+      # revision — `demo_root()` looks for `../mybatis-plus-sql-visualizer-demo`.
+      # Bump the revision here when the fixtures the tests read change.
+      - name: Checkout demo fixtures
+        run: |
+          git clone --quiet --no-checkout \
+            https://github.com/${{ github.repository_owner }}/mybatis-plus-sql-visualizer-demo.git \
+            ../mybatis-plus-sql-visualizer-demo
+          git -C ../mybatis-plus-sql-visualizer-demo checkout --quiet \
+            a5435af92cb6d46fb655eec95bc3a254e4d8f949
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
