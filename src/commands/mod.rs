@@ -23,6 +23,7 @@ pub mod db_menu;
 pub mod describe_table;
 pub mod explain;
 pub mod generate_crud;
+pub mod generate_crud_files;
 pub mod index_stats;
 pub mod mapper_goto;
 pub mod mapper_preview;

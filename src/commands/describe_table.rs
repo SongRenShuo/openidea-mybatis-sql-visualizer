@@ -108,7 +108,18 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
-fn describe(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
+/// The selection both table-node commands accept: `describe-table` here and
+/// `generate-crud-files` in [`crate::commands::generate_crud_files`], which sits
+/// on the same `database.table.context` menu and therefore gets the same
+/// argument.
+///
+/// Parsing and validation are shared so the two commands cannot disagree about
+/// what a well-formed selection is — a malformed entry is refused before the
+/// first host call, never turned into a "not found" that blames the data source.
+pub(crate) fn parse_selection(
+    ctx: &Invocation,
+    arg: Option<&str>,
+) -> Result<Vec<TableSelection>, CliError> {
     let tables = common::json_arg::<Argument>(ctx, arg)?.into_tables();
     if tables.is_empty() {
         return Err(CliError::new(
@@ -116,12 +127,15 @@ fn describe(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
             format!("the selection lists no table; expected `{USAGE}`"),
         ));
     }
-    // Validated before the first host call: a malformed entry must not turn
-    // into a "not found" from the host, which would blame the data source.
     validate(&tables)?;
+    Ok(tables)
+}
+
+fn describe(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
+    let tables = parse_selection(ctx, arg)?;
 
     let project = common::project(ctx)?;
-    let (shown, skipped) = describable(&tables);
+    let (shown, skipped) = within_cap(&tables);
     let mut text = String::new();
     let _ = writeln!(
         text,
@@ -200,8 +214,11 @@ fn validate(tables: &[TableSelection]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// The tables this command will read, plus how many it had to drop.
-fn describable(tables: &[TableSelection]) -> (&[TableSelection], usize) {
+/// The tables a command will read, plus how many it had to drop: the host
+/// reports at most [`MAX_ENTRIES`] entries per collection, so a longer selection
+/// is more than one command can read. Shared with `generate-crud-files`, which
+/// pays the same per-table cost.
+pub(crate) fn within_cap(tables: &[TableSelection]) -> (&[TableSelection], usize) {
     if tables.len() <= MAX_ENTRIES {
         (tables, 0)
     } else {
@@ -209,13 +226,14 @@ fn describable(tables: &[TableSelection]) -> (&[TableSelection], usize) {
     }
 }
 
-/// The command's failure for a table the host would not describe.
+/// The command's failure for a table the host would not describe. Shared with
+/// `generate-crud-files`, which reads the same metadata and fails the same way.
 ///
 /// The detail stays the host's raw reason: a refused grant is reported through
 /// [`common::fail_localized`], whose body is the translated advice in
 /// `db.schema.unavailable` — appending the detail there would print the same
 /// instruction twice.
-fn unavailable(label: &str, error: &Error) -> CliError {
+pub(crate) fn unavailable(label: &str, error: &Error) -> CliError {
     let err = CliError::new(UNAVAILABLE_KEY, format!("{label}: {error}"));
     // A refused `database.schema` is fixed in Settings, not by retyping the
     // command: mark it so the notification offers the permissions page.
@@ -476,7 +494,7 @@ struct Selection {
 /// describe the node the user right-clicked and are shown in the heading.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct TableSelection {
+pub(crate) struct TableSelection {
     #[serde(alias = "source_id")]
     source_id: String,
     #[serde(default)]
@@ -486,7 +504,7 @@ struct TableSelection {
     #[serde(default)]
     schema: String,
     #[serde(default)]
-    table: String,
+    pub(crate) table: String,
     /// `table`, `view` or `materializedView`.
     #[serde(default)]
     kind: Option<String>,
@@ -496,7 +514,7 @@ struct TableSelection {
 
 impl TableSelection {
     /// The host call's argument, field for field.
-    fn reference(&self) -> DatabaseTableRef {
+    pub(crate) fn reference(&self) -> DatabaseTableRef {
         DatabaseTableRef {
             source_id: self.source_id.clone(),
             catalog: self.catalog.clone(),
@@ -506,13 +524,13 @@ impl TableSelection {
     }
 
     /// `schema.table`, or the bare table name when the source has no schema.
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         reference_label(&self.schema, &self.table)
     }
 
     /// ` (kind=table, driver=postgres, source=pg:inventory)` — only the parts
     /// the argument actually carried.
-    fn details(&self) -> String {
+    pub(crate) fn details(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
         for (name, value) in [("kind", &self.kind), ("driver", &self.driver)] {
             if let Some(value) = value.as_deref().map(one_line)
@@ -847,7 +865,7 @@ mod tests {
                 ..selection()
             })
             .collect::<Vec<_>>();
-        let (shown, skipped) = describable(&tables);
+        let (shown, skipped) = within_cap(&tables);
         assert_eq!(shown.len(), MAX_ENTRIES);
         assert_eq!(skipped, 1);
         assert_eq!(

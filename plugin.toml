@@ -165,6 +165,11 @@ required = ["project.read", "events", "storage"]
 # database.schema (medium risk, API 1.20): reads column/index/foreign-key/comment
 # metadata of a table you right-click in the Database tool window. It never
 # returns rows or credentials and never executes SQL; refusing it only disables
+# project.write (high risk, API 1.20 lane): writes the entity, mapper interface and
+# mapper XML for a table you right-click in the Database tool window. It only
+# creates new files under the three configured roots, and skips every path that
+# already exists; refusing it prints the three files in Output instead.
+
 # Describe Table. API 1.21 widens it: the same grant also covers opening the
 # IDE's Query Console prefilled from a table node, and the schema/table listings
 # the panes use.
@@ -197,6 +202,7 @@ optional = [
     "code.semantics",
     "run.output",
     "database.query",
+    "project.write",
 ]
 # 能力用途说明（API 1.19，随 OpenIDEA 0.1.56 到货）：每条一句「插件自己怎么说」，显示在授权
 # 对话框与「设置 › 插件」详情里，位于宿主说明下方。键可以是上面 required / optional 里的能力名，
@@ -217,6 +223,8 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "editor.read" = "Reads the current editor's selection when preview-sql runs without arguments. Refusing it keeps every argument form working."
 "java.agent" = "Attaches the capture agent to the Application, Spring Boot and JAR run configurations you start, so the SQL your app really executes comes back over a loopback socket with real parameters and timings. Declining it disables enhanced capture; pasting console logs into the log-to-SQL tab still works."
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
+"project.write" = "Writes the entity, mapper interface and mapper XML for a table you right-click in the Database tool window. It only creates new files under the three directories and the package name you configure in Settings, and skips every path that already exists. Refusing it prints the three files in the Output tab instead of writing them."
+
 "code.semantics" = "Asks the running language server for definitions, types, implementations, references and document outlines, so a jump from a mapper XML statement to its Java method uses the IDE's own semantic model instead of the plugin's index. Refusing it falls back to reading the files from disk."
 "run.output" = "Subscribes to the stdout and stderr of the Run and Debug consoles in trusted projects, so the SQL your application logs is captured without pointing logback at a file or attaching the agent. Refusing it leaves both of those capture paths working."
 "database.query" = "Opens a table's data grid from the table you right-click in the Database tool window, and lets EXPLAIN send a read-only plan statement to an already-connected source through the host. The host gates every plugin-issued SQL statement on this one grant, which is why it is high risk; EXPLAIN is read-only and never uses ANALYZE. Refusing it disables the grid and host EXPLAIN."
@@ -252,6 +260,13 @@ category = "MyBatis SQL Visualizer"
 id = "describe-table"
 title = "Describe Table"
 category = "MyBatis SQL Visualizer"
+
+# API 1.20 + project.write：Database 工具窗表节点右键，按 MyBatis-Plus 惯例生成
+# 实体 / Mapper 接口 / Mapper XML 三个文件。参数与 describe-table 是同一份宿主
+# JSON `{"tables":[…]}`。
+[[contributes.commands]]
+id = "generate-crud-files"
+title = "Generate CRUD Files"
 
 # API 1.21：在 IDE 原生 Query Console 里打开，**把语句填进去但不执行**。
 # 四个菜单（table / source / schema / column）共用这一条命令，参数是宿主
@@ -552,6 +567,12 @@ submenu = "SQL Visualizer"
 [[contributes.menus]]
 menu = "database.table.context"
 command = "describe-table"
+
+# 同一个表节点菜单上的第二条：读结构、生成源码。宿主对每条菜单项逐项求值，
+# 所以两条并列而不是收进子菜单（子菜单键存在，但两条并列点击路径最短）。
+[[contributes.menus]]
+menu = "database.table.context"
+command = "generate-crud-files"
 
 [[contributes.menus]]
 menu = "database.table.context"

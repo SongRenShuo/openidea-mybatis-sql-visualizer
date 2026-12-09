@@ -151,6 +151,41 @@
       "maximum": 100000,
       "description": "列表里一条语句最多显示多少字符（默认 180，超出以「…」收尾）。完整语句仍保留在存储里，复制与导出不受影响。"
     },
+    "gen.java.package": {
+      "type": "string",
+      "title": "生成源码的包名（空则不生成）",
+      "group": "SQL → Java",
+      "default": "",
+      "description": "生成 CRUD 文件时写进 Java 文件的包名；留空则整批拒绝、一个文件都不写（本版不猜包名）。实体与 Mapper 接口共用这一个包名，只是根目录可以不同。"
+    },
+    "gen.java.entityDir": {
+      "type": "string",
+      "title": "实体根目录（相对工程根）",
+      "group": "SQL → Java",
+      "default": "src/main/java",
+      "description": "实体文件的根目录，相对工程根；文件落在该目录下按包名展开的路径里。留空、写绝对路径或用 `..` 爬出工程根都会整批拒绝。"
+    },
+    "gen.java.mapperDir": {
+      "type": "string",
+      "title": "Mapper 接口根目录（相对工程根）",
+      "group": "SQL → Java",
+      "default": "src/main/java",
+      "description": "Mapper 接口的根目录，相对工程根，规则与实体根目录相同；默认与实体同目录，因为两者同包。"
+    },
+    "gen.java.mapperXmlDir": {
+      "type": "string",
+      "title": "Mapper XML 根目录（相对工程根）",
+      "group": "SQL → Java",
+      "default": "src/main/resources/mapper",
+      "description": "Mapper XML 的根目录，相对工程根；XML 直接落在该目录下、不再按包名展开（绑定靠 namespace，resources 目录不是包树）。"
+    },
+    "gen.java.tablePrefix": {
+      "type": "string",
+      "title": "表前缀（推导类名时去掉，如 t_、sys_）",
+      "group": "SQL → Java",
+      "default": "",
+      "description": "推导类名时先去掉的表前缀：t_user → User。留空则整个表名转驼峰（sys_role → SysRole）。"
+    },
     "dialect.mode": {
       "type": "string",
       "title": "方言模式（本版不可用）",

@@ -158,6 +158,7 @@ impl Plugin for Main {
             commands::explain::ID => commands::explain::run(ctx, arg),
             commands::perf_advice::ID => commands::perf_advice::run(ctx, arg),
             commands::generate_crud::ID => commands::generate_crud::run(ctx, arg),
+            commands::generate_crud_files::ID => commands::generate_crud_files::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
             commands::open_query_console::ID => commands::open_query_console::run(ctx, arg),
             commands::view_table_data::ID => commands::view_table_data::run(ctx, arg),

@@ -131,6 +131,7 @@ openidea-plugin link .         # 之后 Settings › Plugins › Reload
 | `process:java`（可选） | 高 | 启动钉住版本且校验 sha256 的引擎 jar（`engine/ENGINE_VERSION`），用于 Wrapper 渲染与 EXPLAIN 语句包装，同时承载 Java agent 挂载。拒绝它降级成纯文本模式，其他功能都在。 |
 | `net:127.0.0.1`（可选） | 中 | 以客户端身份连 Java agent 的回环捕获 WebSocket（沙箱没有裸 socket）。拒绝它仍有日志文件路径。 |
 | `editor.read`（可选） | 中 | `preview-sql` 不带参数时读当前编辑器的选区或全文。拒绝它仍可用路径 + 语句 id 与右键入口。 |
+| `project.write`（可选） | 高 | 右键表节点生成实体 / Mapper 接口 / Mapper XML 三个文件；只在你配置的三个目录与包名下**新建**，已存在的路径一律跳过，拒绝时只把内容打到输出页、一个文件都不写。 |
 | `database.schema`（可选） | 中 | 读你在 Database 工具窗右键的表的结构（列/索引/外键/注释），给「Describe Table」用；只读已连接的数据源，不返回行数据与凭据、不执行 SQL、不替你连接。拒绝它只有该命令不可用。 |
 | `java.agent`（派生，可选） | 高 | 由 `[[contributes.javaAgents]]` 自动派生，不能在清单里声明。把捕获 agent 挂到 Application / Spring Boot / JAR Application 启动的 JVM 上，录制应用本来就在执行的 SQL；数据不出本机，拒绝仍可用「日志转 SQL」粘贴还原。Permissions 页会显示插件自己的说明：平台按 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088) 修复（PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101)，OpenIDEA 0.1.57 起可给派生能力写 reason），本仓已补上这条 reason。 |
 
