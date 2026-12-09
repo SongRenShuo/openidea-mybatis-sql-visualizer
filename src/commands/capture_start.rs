@@ -436,11 +436,11 @@ fn connect_with(
             // panel's 2 s tick keeps re-scanning from the first port, because the
             // target application may still be starting.
             //
-            // `answered` separates the two readings of "walked": a window where
-            // something else holds every port is taken, a window where nothing
-            // answered at all is simply waiting for the application.
-            let waiting =
-                bridge::mark_waiting(&key, port, port, tried, true, !answered.is_empty(), &last);
+            // `answered` separates the readings of "walked": only a window
+            // answered on every candidate is taken. One false peer among free
+            // ports is `capture.not_our_agent`, not "all ports occupied" (H7).
+            let all_taken = bridge::all_ports_taken(&tried, &answered);
+            let waiting = bridge::mark_waiting(&key, port, port, tried, true, all_taken, &last);
             let _ = writeln!(
                 out,
                 "-- capture-start: {} [{}] ({})",
@@ -448,23 +448,23 @@ fn connect_with(
                 bridge::KEY_WAITING,
                 waiting.last_error,
             );
-            let _ = writeln!(
-                out,
-                "-- capture-start: {} [{}]",
-                range_busy_text(waiting.first, waiting.last),
-                bridge::KEY_RANGE_BUSY,
-            );
-            // Lane agent-hello-gate: the window was not empty — something
-            // accepted the upgrade on the agent's path and never said `HELLO`.
-            // That reading is the opposite of "nothing is listening yet", and it
-            // is the one that sends a reader looking at the wrong application, so
-            // it is said in the user's language instead of only in the machine
-            // detail above (which is English on purpose).
-            if waiting.last_key == bridge::KEY_NOT_OUR_AGENT {
-                // The port named is one something really answered on (the first
-                // of them), not the window: "somebody is on 17890" is what the
+            if waiting.status_key() == bridge::KEY_STATUS_RANGE_BUSY {
+                let _ = writeln!(
+                    out,
+                    "-- capture-start: {} [{}]",
+                    range_busy_text(waiting.first, waiting.last),
+                    bridge::KEY_RANGE_BUSY,
+                );
+            }
+            // Lane agent-hello-gate / H7: something accepted the upgrade on the
+            // agent's path and never said `HELLO`. That reading is the opposite
+            // of "nothing is listening yet" and of "the whole window is taken",
+            // so it gets its own key in both Output and the status bar.
+            if waiting.status_key() == bridge::KEY_STATUS_NOT_OUR_AGENT {
+                // The port named is the one that answered, not the window or the
+                // port the next retry dials: "somebody is on 17891" is what the
                 // reader has to act on.
-                let port = answered.first().copied().unwrap_or(port);
+                let port = waiting.reason_port.unwrap_or(port);
                 let _ = writeln!(
                     out,
                     "-- capture-start: {} [{}]",
@@ -1438,8 +1438,8 @@ mod tests {
             "the line names the window and the wait: {text}"
         );
         assert!(
-            text.contains(bridge::KEY_RANGE_BUSY),
-            "and it says the window is taken, not just that one port is: {text}"
+            !text.contains(bridge::KEY_RANGE_BUSY),
+            "a window where nothing answered is not taken: {text}"
         );
         assert!(
             text.contains("nothing answered on 127.0.0.1:17899"),
@@ -1452,6 +1452,7 @@ mod tests {
         assert_eq!(waiting.port, 17890);
         assert_eq!((waiting.first, waiting.last), (17890, 17899));
         assert!(waiting.exhausted, "the whole window was tried");
+        assert_eq!(waiting.status_key(), bridge::KEY_STATUS_WINDOW_IDLE);
         assert_eq!(waiting.tried, bridge::port_window(17890));
         assert_eq!(waiting.attempts, 1);
         assert!(!waiting.last_error.is_empty(), "the reason is kept");

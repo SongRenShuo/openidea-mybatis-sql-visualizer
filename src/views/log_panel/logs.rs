@@ -1614,6 +1614,38 @@ mod tests {
             "a port answered by something else makes the window taken: {state}"
         );
 
+        // H7: a silent WS on one port among free ports must reach the page as
+        // the identity verdict, not as the "whole window is occupied" sentence.
+        // The status bar only sees this state; it cannot re-derive identity.
+        let _ = crate::capture::bridge::mark_waiting(
+            &crate::capture::bridge::WaitKey::of_ctx(&host.invocation()),
+            17890,
+            17890,
+            vec![17890, 17891],
+            true,
+            false,
+            &crate::capture::bridge::BridgeError::NotOurAgent { port: 17891 },
+        );
+        crate::views::log_panel::push_state().unwrap();
+        let state = state_of(&host);
+        let waiting = &state["status"]["capture_waiting"];
+        assert_eq!(
+            waiting["statusKey"],
+            crate::capture::bridge::KEY_STATUS_NOT_OUR_AGENT,
+            "the page must receive the verdict key: {waiting}"
+        );
+        assert_eq!(waiting["reasonPort"], 17891, "{waiting}");
+        assert_ne!(
+            waiting["statusKey"],
+            crate::capture::bridge::KEY_STATUS_RANGE_BUSY,
+            "one listener is not a taken window: {waiting}"
+        );
+        assert_ne!(
+            waiting["statusKey"],
+            crate::capture::bridge::KEY_STATUS_WINDOW_IDLE,
+            "a listener answered, so the window is not idle: {waiting}"
+        );
+
         handle_panel_message(&host, "{\"op\":\"capture-stop\"}").unwrap();
         let state = state_of(&host);
         assert_eq!(

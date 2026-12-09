@@ -166,6 +166,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Nothing listening on ports {first}–{last}",
         "端口 {first}–{last} 内没有服务在监听",
     ),
+    // H7: a listener that completed the WebSocket upgrade but never said
+    // `HELLO` is neither "all ports taken" nor "nothing listening". The status
+    // bar names the one port that answered so the reader can look at the right
+    // process; the longer Output sentence (`capture.not_our_agent`) explains the
+    // missing handshake.
+    (
+        "view.logs.status.capture_not_our_agent",
+        "Port {port} answers, but it is not our capture agent",
+        "端口 {port} 上有服务在应答，但不是本插件的捕获 agent",
+    ),
     ("view.logs.status.total_prefix", "Total", "共"),
     ("view.logs.status.total_suffix", "rows", "条"),
     (

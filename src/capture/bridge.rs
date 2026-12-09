@@ -71,6 +71,15 @@ pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
 /// `HELLO`, so it is not this plugin's agent (lane agent-hello-gate). A port
 /// that answers the probe and the upgrade is not the same thing as our agent.
 pub const KEY_NOT_OUR_AGENT: &str = "capture.not_our_agent";
+/// The status bar's short sentence for the same verdict as
+/// [`KEY_NOT_OUR_AGENT`]. The Output line spells out the missing `HELLO`; the
+/// bar only has room for "something is on this port, but it is not ours".
+pub const KEY_STATUS_NOT_OUR_AGENT: &str = "view.logs.status.capture_not_our_agent";
+/// The status bar's sentence for a window that really was answered on every
+/// candidate (as opposed to one foreign listener among free ports).
+pub const KEY_STATUS_RANGE_BUSY: &str = "view.logs.status.capture_exhausted";
+/// The status bar's sentence for a window where nothing listened at all.
+pub const KEY_STATUS_WINDOW_IDLE: &str = "view.logs.status.capture_window_idle";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
 pub const KEY_FILE_HINT: &str = "capture.status.file_hint";
 pub const KEY_OPEN_LOG_LIMITED: &str = "capture.open_log.page_limited";
@@ -400,6 +409,10 @@ pub enum Scan {
     Exhausted {
         tried: Vec<u16>,
         answered: Vec<u16>,
+        /// The reason worth reporting, not necessarily the last candidate's:
+        /// a peer that upgraded without `HELLO` outranks a later "nothing
+        /// answered", so a single false peer among free ports still says
+        /// `capture.not_our_agent` (H7).
         last: BridgeError,
     },
     /// The host refused a probe or a dial for a missing capability.
@@ -417,6 +430,31 @@ fn nothing_listening(port: u16) -> BridgeError {
         "nothing answered on 127.0.0.1:{port} within {} ms",
         PROBE_TIMEOUT_MS
     )))
+}
+
+/// Whether the window was answered on **every** candidate.
+///
+/// One foreign listener among nine free ports is not a taken window (H7): the
+/// old `!answered.is_empty()` test made the bar say「端口 17891–17900 全被占用」
+/// for a single WebSocket on 17891. Only a full window earns that sentence.
+pub(crate) fn all_ports_taken(tried: &[u16], answered: &[u16]) -> bool {
+    !tried.is_empty() && answered.len() == tried.len()
+}
+
+/// Records one failed candidate, keeping the most useful reason.
+///
+/// A `NotOurAgent` verdict is evidence about a *service*, while a later
+/// "nothing answered" is only evidence about a free port. Overwriting the
+/// former with the latter hid `capture.not_our_agent` whenever the false peer
+/// was not the last candidate in the window (H7).
+fn note_failure(last: &mut Option<BridgeError>, error: BridgeError) {
+    let keep_prior_identity = last
+        .as_ref()
+        .is_some_and(|prior| prior.message_key() == KEY_NOT_OUR_AGENT)
+        && error.message_key() != KEY_NOT_OUR_AGENT;
+    if !keep_prior_identity {
+        *last = Some(error);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +706,7 @@ pub fn dial_scanning(
         match probe_agent_port(port) {
             Probe::Denied(capability) => return Scan::Denied { capability },
             Probe::NotListening => {
-                last = Some(nothing_listening(port));
+                note_failure(&mut last, nothing_listening(port));
                 tried.push(port);
             }
             Probe::Reachable => {
@@ -699,7 +737,7 @@ pub fn dial_scanning(
                                 };
                             }
                             Identity::Foreign(error) => {
-                                last = Some(error);
+                                note_failure(&mut last, error);
                                 tried.push(port);
                                 answered.push(port);
                             }
@@ -725,7 +763,7 @@ pub fn dial_scanning(
                         // next port rather than reporting a dial failure.
                         // `answered` is what lets the status line tell "the
                         // window is taken" from "nothing is listening yet".
-                        last = Some(error);
+                        note_failure(&mut last, error);
                         tried.push(port);
                         answered.push(port);
                     }
@@ -788,6 +826,16 @@ impl BridgeError {
             Self::NotConnected => KEY_NOT_CONNECTED,
             Self::Disconnected { .. } => KEY_DISCONNECTED,
             Self::NotOurAgent { .. } => KEY_NOT_OUR_AGENT,
+        }
+    }
+
+    /// The port this reason names, when it names one. The status bar uses it
+    /// to point at the listener that answered instead of the port the next
+    /// retry will dial.
+    pub fn port(&self) -> Option<u16> {
+        match self {
+            Self::NotOurAgent { port } | Self::Disconnected { port } => Some(*port),
+            _ => None,
         }
     }
 
@@ -1193,10 +1241,14 @@ pub struct Waiting {
     /// status line names the range instead of a single port.
     pub exhausted: bool,
     /// Every port of the walked window was **answered by something else**, so
-    /// the range really is taken. `false` with `exhausted` means the window
-    /// refused every connection — nothing is listening yet, which is the
-    /// ordinary "the application has not started" case, not a busy window.
+    /// the range really is taken. `false` with `exhausted` means at least one
+    /// port refused — which may be the ordinary "nothing is listening yet"
+    /// case, or one false peer among free ports (H7).
     pub all_taken: bool,
+    /// The port the recorded reason names, when it names one. For
+    /// `NotOurAgent` this is the listener that upgraded without `HELLO`, not
+    /// the port the next retry will dial.
+    pub reason_port: Option<u16>,
 }
 
 impl Waiting {
@@ -1207,6 +1259,23 @@ impl Waiting {
             self.first.to_string()
         } else {
             format!("{}–{}", self.first, self.last)
+        }
+    }
+
+    /// The locale key the status bar uses for this wait.
+    ///
+    /// The identity verdict comes first: a service that answered but is not our
+    /// agent is different from both a free window and a fully taken one, and
+    /// `all_taken` alone cannot say which (H7).
+    pub fn status_key(&self) -> &'static str {
+        if self.last_key == KEY_NOT_OUR_AGENT {
+            KEY_STATUS_NOT_OUR_AGENT
+        } else if self.exhausted && self.all_taken {
+            KEY_STATUS_RANGE_BUSY
+        } else if self.exhausted {
+            KEY_STATUS_WINDOW_IDLE
+        } else {
+            KEY_WAITING
         }
     }
 }
@@ -1473,6 +1542,7 @@ pub fn mark_waiting(
         tried,
         exhausted,
         all_taken,
+        reason_port: error.port(),
     };
     // `store_waiting` releases the table before returning: the ladder takes its
     // own lock and calls into the host, and holding one process-wide store across
@@ -1502,6 +1572,7 @@ pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
         tried: Vec::new(),
         exhausted: false,
         all_taken: false,
+        reason_port: None,
     };
     let waiting = store_waiting(key, waiting);
     // The click's own frame is the moment a wait begins, so the first beat is
@@ -1636,13 +1707,14 @@ fn retry_with(
         } => {
             // A snapshot, not a verdict: the application may still be starting,
             // so the next tick starts over at the window's first port.
+            let all_taken = all_ports_taken(&tried, &answered);
             Ok(Some(mark_waiting(
                 &key,
                 current.first,
                 current.first,
                 tried,
                 true,
-                !answered.is_empty(),
+                all_taken,
                 &last,
             )))
         }
@@ -3432,6 +3504,137 @@ mod tests {
             }
             other => panic!("expected the free window to be exhausted, got {other:?}"),
         }
+    }
+
+    /// H7 guard: the three peers a user can actually meet must land in three
+    /// different buckets, with three different status keys and sentences.
+    /// The defect was the middle case: one silent WebSocket on the first port,
+    /// nine free ports after it, and the bar said the whole window was taken
+    /// while no `capture.not_our_agent` ever reached the Output.
+    #[test]
+    fn three_peers_get_three_distinct_status_verdicts() {
+        let host = install_shared();
+        let _guard = guard();
+        let wait_key = key(&host);
+
+        // 1. The real agent: `HELLO` on 17891 wins immediately, no wait exists.
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[17891]);
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, 17891);
+                assert_eq!(tried, vec![17890], "the free pinned port is skipped");
+            }
+            other => panic!("expected a real-agent connection, got {other:?}"),
+        }
+        assert_eq!(KEY_CONNECTED, "capture.start.connected");
+        assert_eq!(Stats::current().agent_pid, Some(4242));
+        assert!(
+            waiting_in(&wait_key).is_none(),
+            "no wait for a connected agent"
+        );
+        let _ = disconnect(&wait_key);
+        // Disarm the mock's `HELLO` reply: the next peer is a silent one.
+        reset_for_tests();
+
+        // 2. The reported case: 17891 upgrades and stays silent; 17892-17900
+        // and 17890 refuse. The identity verdict must survive the later
+        // "nothing answered" reasons and outrank the partial `answered` list.
+        only_these_ports_answer(&host, &[17891]);
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        let (tried, answered, last) = match scan {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => (tried, answered, last),
+            other => panic!("expected the false peer to be skipped, got {other:?}"),
+        };
+        assert_eq!(answered, vec![17891], "only one port answered");
+        assert_eq!(last.message_key(), KEY_NOT_OUR_AGENT);
+        assert_eq!(last.port(), Some(17891));
+        let all_taken = all_ports_taken(&tried, &answered);
+        assert!(
+            !all_taken,
+            "one listener is not a taken window: {tried:?} / {answered:?}"
+        );
+        let foreign = mark_waiting(
+            &wait_key,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            tried,
+            true,
+            all_taken,
+            &last,
+        );
+        assert_eq!(foreign.last_key, KEY_NOT_OUR_AGENT);
+        assert_eq!(foreign.reason_port, Some(17891));
+        assert_eq!(foreign.status_key(), KEY_STATUS_NOT_OUR_AGENT);
+        let status = crate::i18n::t(foreign.status_key());
+        assert!(
+            status.contains("not our capture agent") || status.contains("不是本插件"),
+            "the bar says it is not ours: {status}"
+        );
+        assert!(
+            !status.contains("全被占用") && !status.contains("all taken"),
+            "and never claims a busy window: {status}"
+        );
+        assert!(!Stats::current().connected);
+        clear_waiting(&wait_key);
+        reset_for_tests();
+
+        // 3. Nothing listening: same exhausted shape, different verdict and a
+        // different sentence. No port was dialled, so there is no false peer.
+        only_these_ports_answer(&host, &[]);
+        let scan = dial_scanning(
+            &project(&host),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            test_url,
+            || false,
+        );
+        let (tried, answered, last) = match scan {
+            Scan::Exhausted {
+                tried,
+                answered,
+                last,
+            } => (tried, answered, last),
+            other => panic!("expected a free window, got {other:?}"),
+        };
+        assert!(answered.is_empty());
+        assert_eq!(last.message_key(), crate::capture::ws::KEY_HOST);
+        assert_ne!(last.message_key(), KEY_NOT_OUR_AGENT);
+        let all_taken = all_ports_taken(&tried, &answered);
+        let idle = mark_waiting(
+            &wait_key,
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            tried,
+            true,
+            all_taken,
+            &last,
+        );
+        assert_eq!(idle.reason_port, None);
+        assert_eq!(idle.status_key(), KEY_STATUS_WINDOW_IDLE);
+        // `i18n::t` resolves locale from the host; tests may see either language.
+        let idle_text = crate::i18n::t(idle.status_key());
+        assert!(
+            idle_text.contains("没有服务在监听") || idle_text.contains("Nothing listening"),
+            "unexpected idle status text: {idle_text}"
+        );
+        assert_ne!(idle.status_key(), foreign.status_key());
     }
 
     /// The budget is the line the host kills a plugin over, so the gate must not

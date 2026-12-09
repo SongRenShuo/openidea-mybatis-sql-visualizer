@@ -2426,15 +2426,24 @@
           // the port alone would hide that nine more were tried, so the bar says
           // the range is taken instead.
           var waiting = s.capture_waiting;
-          if (waiting.exhausted) {
-            // Two readings of a walked window: something else holds every port
-            // (allTaken), or nothing answered at all — the ordinary "the
-            // application has not started" case. Reporting the second as
-            // "all taken" states something false about the machine.
-            var sentence = waiting.allTaken
-              ? (L.statusCaptureExhausted || 'Ports {first}–{last} are all taken')
-              : (L.statusCaptureWindowIdle || 'Nothing listening on ports {first}–{last}');
-            right = sentence
+          // H7: the host names the sentence; the page must not guess from
+          // `allTaken`. One foreign WebSocket among free ports answers a port
+          // without being "the whole window is occupied" or "nothing listens".
+          var statusKey = waiting.statusKey;
+          if (statusKey === 'view.logs.status.capture_not_our_agent') {
+            var reasonPort = Number(waiting.reasonPort || waiting.port || 0);
+            right = (L.statusCaptureNotOurAgent ||
+              'Port {port} answers, but it is not our capture agent')
+              .replace('{port}', String(reasonPort));
+          } else if (waiting.exhausted &&
+            (statusKey === 'view.logs.status.capture_exhausted' ||
+              (!statusKey && waiting.allTaken))) {
+            right = (L.statusCaptureExhausted || 'Ports {first}–{last} are all taken')
+              .replace('{first}', String(waiting.first || ''))
+              .replace('{last}', String(waiting.last || ''));
+          } else if (waiting.exhausted &&
+            (statusKey === 'view.logs.status.capture_window_idle' || !statusKey)) {
+            right = (L.statusCaptureWindowIdle || 'Nothing listening on ports {first}–{last}')
               .replace('{first}', String(waiting.first || ''))
               .replace('{last}', String(waiting.last || ''));
           } else {

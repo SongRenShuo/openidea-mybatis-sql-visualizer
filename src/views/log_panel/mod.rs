@@ -460,6 +460,13 @@ fn build_state() -> Value {
                 "last": waiting.last,
                 "tried": waiting.tried,
                 "exhausted": waiting.exhausted,
+                // H7: the page renders the sentence named by this key rather
+                // than guessing from `allTaken`. A single false peer among free
+                // ports is not a busy window and not an idle one either.
+                "statusKey": waiting.status_key(),
+                // The listener that answered without `HELLO`, when there is
+                // one; the bar names it instead of the next retry's port.
+                "reasonPort": waiting.reason_port,
                 // Whether "walked" means "something else holds every port" or
                 // "nothing answered at all": only the first is a busy window.
                 "allTaken": waiting.all_taken,
@@ -760,6 +767,10 @@ fn labels_base() -> Value {
         "statusCaptureFellBack": t("view.logs.status.capture_fell_back"),
         "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
         "statusCaptureWindowIdle": t("view.logs.status.capture_window_idle"),
+        // H7: a listener that upgraded but never said HELLO. The bar names the
+        // port and says it is not ours; it does not claim the whole window is
+        // taken or that nothing is listening.
+        "statusCaptureNotOurAgent": t("view.logs.status.capture_not_our_agent"),
         // P16: the gear's answer while the host builds the settings window
         // (the first build in a process can take seconds on the platform side).
         "settingsOpening": t("view.logs.settings.opening"),
@@ -3450,6 +3461,37 @@ mod tests {
         assert!(
             live_line(page, "if (tierMs > 0) {"),
             "an absent tier would print \"retry in 0 s\" instead of saying nothing"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_renders_the_identity_verdict_from_the_host_key() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        assert!(
+            labels_json()["statusCaptureNotOurAgent"].is_string(),
+            "the bar has no sentence for a listener that is not our agent"
+        );
+        assert!(
+            live_line(
+                page,
+                "statusKey === 'view.logs.status.capture_not_our_agent'"
+            ),
+            "the page still guesses identity from allTaken"
+        );
+        assert!(
+            live_line(
+                page,
+                "var reasonPort = Number(waiting.reasonPort || waiting.port || 0);"
+            ),
+            "the bar does not name the port that answered"
+        );
+        assert_eq!(
+            labels_json()["statusCaptureNotOurAgent"],
+            serde_json::json!(crate::i18n::t(
+                crate::capture::bridge::KEY_STATUS_NOT_OUR_AGENT
+            )),
+            "the visible bar sentence must be the host's locale text"
         );
     }
 
