@@ -1,7 +1,7 @@
 {
   "title": "sqlv_explain",
   "type": "object",
-  "description": "Format an EXPLAIN result as a tree or table, or produce one. With execute=true the statement is sent to the connection in `connection` and a read-only EXPLAIN is run through the bundled engine: only one SELECT / WITH / VALUES / TABLE statement is accepted, and anything else is refused before a process starts. Without `result` and without execute the tool returns unresolved.",
+  "description": "Format an EXPLAIN result as a tree or table, or produce one. With execute=true the main path uses a host already-connected data source: give `sourceId`, or omit it when exactly one source is connected (it is then selected and named in the result). `connection` is the legacy sidecar path and is mutually exclusive with `sourceId`. Only one SELECT / WITH / VALUES / TABLE statement is accepted; writes are refused before any SQL is sent, ANALYZE is never used, and MySQL/MariaDB + PostgreSQL are supported (Oracle and SQL Server are refused structurally). Without `result` and without execute the tool returns unresolved.",
   "additionalProperties": false,
   "properties": {
     "result": {
@@ -15,7 +15,7 @@
     },
     "execute": {
       "type": "boolean",
-      "description": "Run a read-only EXPLAIN through the bundled engine instead of formatting a supplied result. Needs sql and connection. Without a usable engine the result is unresolved (engine.explain.unavailable), never a fabricated plan."
+      "description": "Run a read-only EXPLAIN instead of formatting a supplied result. Needs sql plus either sourceId (host path, main route) or connection (legacy sidecar route); giving both is invalid. Without a usable plan the result is unresolved, never a fabricated plan."
     },
     "sql": {
       "type": "string",
@@ -24,7 +24,12 @@
     },
     "dialect": {
       "type": "string",
-      "description": "Dialect label for the plan (MySQL when absent): MySQL, PostgreSQL, MariaDB, Oracle, SQL Server. It also picks the JDBC URL shape when the connection is given as host + database."
+      "description": "Dialect label for the plan (MySQL when absent). On the host path the connected source's own driver wins; this is the fallback when it is empty. On the sidecar path it also picks the JDBC URL shape for host + database."
+    },
+    "sourceId": {
+      "type": "string",
+      "description": "Id of an already-connected host data source (execute=true only). Explicit wins; omit it when exactly one source is connected and it will be selected and named in the result. Several connected sources without this field are an error listing them. Mutually exclusive with `connection`; no credentials are accepted or stored.",
+      "minLength": 1
     },
     "connection": {
       "type": "object",
@@ -73,8 +78,14 @@
         "required": ["execute"]
       },
       "then": {
-        "required": ["sql", "connection"],
-        "not": { "required": ["result"] }
+        "required": ["sql"],
+        "anyOf": [{ "required": ["sourceId"] }, { "required": ["connection"] }],
+        "not": {
+          "anyOf": [
+            { "required": ["result"] },
+            { "required": ["sourceId", "connection"] }
+          ]
+        }
       }
     },
     {

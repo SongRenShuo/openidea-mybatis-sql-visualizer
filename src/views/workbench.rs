@@ -4526,7 +4526,14 @@ public class User {
         assert!(output.starts_with("-- explain"), "{output}");
         assert!(output.contains("verdict: read-only"), "{output}");
         assert!(output.contains("[engine.explain.unavailable]"), "{output}");
-        assert!(output.contains("connection: none configured"), "{output}");
+        assert!(
+            output.contains("connection: 没有已连接数据源；请先在 Database 工具窗连接一个源"),
+            "the degrade names the real reason: {output}"
+        );
+        assert!(
+            !output.contains("connection: none configured"),
+            "the stale 'no setting' claim must be gone: {output}"
+        );
     }
 
     #[test]

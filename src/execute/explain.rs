@@ -13,6 +13,11 @@
 //! keyword-based and deterministic; the message text itself is never shown raw
 //! (the UI maps [`ExplainError::message_key`] to localized prose).
 
+// The host-executed EXPLAIN path lives beside this module so it shares the
+// pure gate/model without a second module registration outside this write set.
+#[path = "host_explain.rs"]
+pub mod host_explain;
+
 use serde::{Deserialize, Serialize};
 
 use crate::sidecar::lifecycle::{DegradeReason, EngineHandle};
@@ -577,6 +582,19 @@ pub fn validate_live_sql(sql: &str) -> Result<(), ExplainError> {
             ),
         )),
     }
+}
+
+/// The single read-only statement underneath any `EXPLAIN` wrapper.
+///
+/// Host callers run the shared gate with [`validate_live_sql`] and then use
+/// this to build a dialect-specific EXPLAIN. Stripping here (not forwarding
+/// the caller's text) is what keeps `ANALYZE` — which really executes the
+/// query — out of the statement sent to the database.
+pub fn read_only_query(sql: &str) -> Result<&str, ExplainError> {
+    validate_live_sql(sql)?;
+    let statements = split_top_level_statements(sql);
+    debug_assert_eq!(statements.len(), 1, "the gate admitted exactly one");
+    Ok(strip_explain_prefix(statements[0]).trim())
 }
 
 /// Split at top-level `;`, skipping string literals and comments.

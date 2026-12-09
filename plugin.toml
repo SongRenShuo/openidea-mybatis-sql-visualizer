@@ -219,7 +219,7 @@ storage = "Keeps the SQL history tab's snapshots in the plugin's own store: at m
 "database.schema" = "Reads column, index, foreign-key and comment metadata of a table you right-click in the Database tool window. It never returns rows or credentials and never executes SQL. Refusing it only disables Describe Table."
 "code.semantics" = "Asks the running language server for definitions, types, implementations, references and document outlines, so a jump from a mapper XML statement to its Java method uses the IDE's own semantic model instead of the plugin's index. Refusing it falls back to reading the files from disk."
 "run.output" = "Subscribes to the stdout and stderr of the Run and Debug consoles in trusted projects, so the SQL your application logs is captured without pointing logback at a file or attaching the agent. Refusing it leaves both of those capture paths working."
-"database.query" = "Opens a table's data grid from the table you right-click in the Database tool window. The host gates every plugin-issued SQL statement on this one grant, which is why it is high risk; this plugin only opens the grid and never runs a statement of its own. Refusing it only disables opening the data grid."
+"database.query" = "Opens a table's data grid from the table you right-click in the Database tool window, and lets EXPLAIN send a read-only plan statement to an already-connected source through the host. The host gates every plugin-issued SQL statement on this one grant, which is why it is high risk; EXPLAIN is read-only and never uses ANALYZE. Refusing it disables the grid and host EXPLAIN."
 
 [[contributes.commands]]
 id = "render-xml"
