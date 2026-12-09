@@ -3367,6 +3367,48 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Refusing the rename: the other namespaces hold more mapper files than this pass may scan, so a fully qualified reference could be left on the old name.",
         "拒绝重命名：其它命名空间的 mapper 文件数超过本次扫描上限，可能把全限定引用留在旧名上。",
     ),
+    (
+        "generate_crud.dialog_unavailable",
+        "The CRUD dialog could not be opened; the statements are in Output.",
+        "CRUD 弹框无法打开，语句已写入 Output。",
+    ),
+    // The `sqlv-crud` chooser: the reference's candidate list (type to filter,
+    // click to preview) and its result pane, in one declared dialog shell.
+    ("view.crud.filter", "Filter statements…", "过滤语句…"),
+    (
+        "view.crud.note",
+        "Select a statement to see its SQL. Type to filter the list.",
+        "选择一条语句查看 SQL；输入文字可过滤列表。",
+    ),
+    (
+        "view.crud.empty",
+        "No statements generated.",
+        "没有生成语句。",
+    ),
+    ("view.crud.params", "Parameters", "参数"),
+    ("view.crud.copy", "Copy SQL", "复制 SQL"),
+    ("view.crud.close", "Close", "关闭"),
+    ("view.crud.kind.select_all", "SELECT all", "查询全部"),
+    ("view.crud.kind.select_by_id", "SELECT by id", "按主键查询"),
+    (
+        "view.crud.kind.select_by_id_logic_delete",
+        "SELECT by id (not deleted)",
+        "按主键查询（未删除）",
+    ),
+    ("view.crud.kind.insert", "INSERT", "插入"),
+    ("view.crud.kind.update_by_id", "UPDATE by id", "按主键更新"),
+    (
+        "view.crud.kind.update_by_id_versioned",
+        "UPDATE by id (versioned)",
+        "按主键更新（乐观锁）",
+    ),
+    ("view.crud.kind.delete_by_id", "DELETE by id", "按主键删除"),
+    (
+        "view.crud.kind.logic_delete_by_id",
+        "Logic delete by id",
+        "按主键逻辑删除",
+    ),
+    ("view.crud.kind.batch_insert", "Batch INSERT", "批量插入"),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

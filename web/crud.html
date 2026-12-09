@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Generate CRUD SQL</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      font: var(--openidea-font-size, 13px)/1.4 var(--openidea-font-ui, sans-serif);
+      color: var(--openidea-fg);
+      background: var(--openidea-bg);
+      overflow: hidden;
+    }
+    .crud-root { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+    .crud-top {
+      display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
+      padding: 6px 8px; border-bottom: 1px solid var(--openidea-border);
+    }
+    .crud-top input {
+      flex: 1 1 auto; min-width: 120px; padding: 4px 6px;
+      color: var(--openidea-fg); background: var(--openidea-bg-input);
+      border: 1px solid var(--openidea-border); border-radius: 3px; font: inherit;
+    }
+    .crud-top input:focus { border-color: var(--openidea-accent); outline: none; }
+    .crud-count { flex: 0 0 auto; color: var(--openidea-fg-muted); font-size: 11px; }
+    .crud-split { display: flex; flex: 1 1 auto; min-height: 0; }
+    .crud-list {
+      flex: 0 0 38%; min-width: 210px; overflow: auto;
+      border-right: 1px solid var(--openidea-border);
+    }
+    .crud-item {
+      display: flex; flex-direction: column; gap: 2px; width: 100%;
+      padding: 6px 8px; background: none; color: var(--openidea-fg);
+      border: none; border-bottom: 1px solid var(--openidea-border);
+      font: inherit; text-align: left; cursor: pointer;
+    }
+    .crud-item:hover { background: var(--openidea-bg-hover); }
+    .crud-item.selected { background: var(--openidea-bg-selected); }
+    .crud-item:focus-visible { box-shadow: inset 0 0 0 1px var(--openidea-accent); outline: none; }
+    .crud-item .crud-label { font-weight: 600; }
+    .crud-item .crud-first {
+      font-family: var(--openidea-font-mono, monospace); font-size: 11px;
+      color: var(--openidea-fg-muted); white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis;
+    }
+    .crud-detail { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; padding: 8px; gap: 6px; }
+    .crud-note { color: var(--openidea-fg-muted); font-size: 11px; }
+    .crud-head { font-weight: 600; word-break: break-word; }
+    .crud-sql {
+      flex: 1 1 auto; min-height: 0; margin: 0; padding: 6px 8px; overflow: auto;
+      white-space: pre-wrap; word-break: break-word;
+      font-family: var(--openidea-font-mono, monospace); font-size: 12px;
+      color: var(--openidea-fg); background: var(--openidea-bg-input);
+      border: 1px solid var(--openidea-border); border-radius: 3px;
+    }
+    .crud-params { color: var(--openidea-fg-muted); font-size: 11px; word-break: break-word; }
+    .crud-actions { display: flex; justify-content: flex-end; gap: 6px; flex: 0 0 auto; }
+    .crud-actions button {
+      padding: 4px 10px; font: inherit; color: var(--openidea-fg);
+      background: var(--openidea-bg-input);
+      border: 1px solid var(--openidea-border); border-radius: 3px; cursor: pointer;
+    }
+    .crud-actions button:hover { background: var(--openidea-bg-hover); }
+  </style>
+</head>
+<body>
+  <!-- Every control is built by web/crud.js; the declared dialog draws only
+       the title bar and close button. The same module is mounted by tests. -->
+  <script type="module" src="./crud.js"></script>
+</body>
+</html>

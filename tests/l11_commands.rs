@@ -69,6 +69,15 @@ mod settings;
 // sources through `#[path]`: it needs the message table as well.
 #[path = "../src/i18n.rs"]
 mod i18n;
+// `generate-crud` now posts to a declared dialog as well as writing Output.
+// Compile that view's source here and expose it under `crate::views` so the
+// command shell resolves its `crate::views::crud` import; no other view is
+// needed by this harness.
+#[path = "../src/views/crud.rs"]
+pub mod views_crud;
+mod views {
+    pub use crate::views_crud as crud;
+}
 // `render-log` prints the shared "your prefix did not match" sentence, which
 // lives at the crate root (`src/notice.rs`) because the panel shows it too. It
 // reaches only `core`, `i18n` and `settings`, all of which are in this binary.

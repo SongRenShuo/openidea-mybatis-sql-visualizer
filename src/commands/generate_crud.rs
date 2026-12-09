@@ -18,12 +18,19 @@
 //! mistake the user never made.
 //!
 //! All generation is [`crate::core::r#gen::crud`]; this module only formats its
-//! statements.
+//! statements. The formatted text still goes to Output byte for byte, but it
+//! is no longer the only surface: the same statements are posted to the
+//! `sqlv-crud` dialog, which is revealed instead of the Output tab. Output is
+//! raised only when the dialog cannot be opened (Find Action with no window,
+//! or a `views::reveal` refusal).
+//!
+//! Both context menus — `projectView.context` and `editor.context` — run this
+//! one command, so there is no second generation path to keep in sync.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use openidea_plugin::{Error, Invocation};
+use openidea_plugin::{Error, Invocation, host};
 use serde::Deserialize;
 
 use crate::analyze::entity::{self, EntityModel};
@@ -33,6 +40,8 @@ use crate::core::r#gen::{
     ColumnPick, ColumnSpec, CrudKind, CrudOptions, CrudStatement, TableSpec, crud, crud_with,
 };
 use crate::core::log::source_file;
+use crate::i18n::t;
+use crate::views::crud::{self, CrudArtifact, CrudCandidate};
 
 /// Matches `[[contributes.commands]] id` in `plugin.toml`.
 pub const ID: &str = "generate-crud";
@@ -51,6 +60,8 @@ pub const KEY_NO_FIELDS: &str = "cmd.crud.no_fields";
 /// declares may be missing, and saying nothing would present a partial set as
 /// the whole table.
 pub const KEY_UNREAD_PARENT: &str = "generate_crud.unread_parent";
+/// Output status line written when the dialog could not be opened.
+pub const KEY_DIALOG_UNAVAILABLE: &str = "generate_crud.dialog_unavailable";
 
 #[derive(Debug, Clone, Deserialize)]
 struct GenerateCrudInput {
@@ -71,16 +82,7 @@ struct GenerateCrudInput {
 /// `.java` entity through [`generate_from_entity`].
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match generate(ctx, arg) {
-        // The statements have no other surface — they exist only in Output — and
-        // this command is started from the project tree or Find Action, so the
-        // tab is raised instead of quietly written: `emit` alone left a
-        // right-click looking like it had done nothing (the tab is an editor-area
-        // page that does not come forward by itself). Same surface as the sibling
-        // `describe-table` on the same submenu.
-        Ok(text) => {
-            common::emit_showing(&text)?;
-            Ok(None)
-        }
+        Ok(artifact) => deliver(artifact, || host::reveal_view(crud::VIEW_ID)),
         // The two entity refusals are whole sentences in the key's translation;
         // the path and what was detected stay in Output.
         Err(err) if err.key == KEY_NOT_ENTITY || err.key == KEY_NO_FIELDS => {
@@ -90,8 +92,58 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
-fn generate(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
-    let arg = common::arg_or_selected(ctx, arg, USAGE)?;
+/// Sends one generation to the dialog, keeping Output as the degraded surface.
+///
+/// `reveal` is injected so the fallback branch is testable: the mock host has
+/// no way to refuse `reveal_view`. The successful path writes the same Output
+/// text as before but does **not** raise the tab, then posts the artifact and
+/// reveals only `sqlv-crud`. When the reveal is refused (no invoking window,
+/// or a host that does not know the dialog), the Output tab is raised again
+/// and a status line says why; the statements are never lost.
+fn deliver(
+    artifact: CrudArtifact,
+    reveal: impl FnOnce() -> Result<(), Error>,
+) -> Result<Option<String>, Error> {
+    let text = artifact.text.clone();
+    common::emit(&text)?;
+    let pushed = crud::push(&artifact);
+    common::push_view_best_effort(crud::VIEW_ID, pushed);
+    match reveal() {
+        Ok(()) => Ok(None),
+        Err(error) => {
+            let status = format!(
+                "\n-- generate-crud: dialog unavailable [{KEY_DIALOG_UNAVAILABLE}]: {error}\n"
+            );
+            host::output_append(common::CHANNEL, &status)?;
+            #[cfg(test)]
+            common::reveal_trace::record(common::CHANNEL);
+            host::output_reveal(common::CHANNEL)?;
+            Ok(None)
+        }
+    }
+}
+
+fn generate(ctx: &Invocation, arg: Option<&str>) -> Result<CrudArtifact, CliError> {
+    let arg = match common::arg_or_selected(ctx, arg, USAGE) {
+        Ok(arg) => arg,
+        // The editor context menu passes no argument and no selected paths: the
+        // host keeps the focused editor as the invocation context (the same
+        // shape `preview-sql` reads). Use that file, or keep the original
+        // "no argument and no selection" refusal when there is no editor.
+        Err(err) => {
+            let Some(editor) = ctx.editor() else {
+                return Err(err);
+            };
+            let path = editor.path();
+            if !path.to_ascii_lowercase().ends_with(".java") {
+                return Err(CliError::new(
+                    KEY_NOT_ENTITY,
+                    format!("{path}: not a Java entity class"),
+                ));
+            }
+            path
+        }
+    };
     if let Some(path) = entity_path(&arg) {
         return generate_from_entity(ctx, &path);
     }
@@ -103,17 +155,51 @@ fn generate(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         &input.pk,
     );
     let statements = crud(&spec, &input.dialect).map_err(|err| common::gen_error(&err))?;
+    let header = format!("-- generate-crud: {} ({})", input.table, input.dialect);
+    Ok(artifact_of(
+        &input.table,
+        &input.dialect,
+        &header,
+        &[],
+        &statements,
+    ))
+}
 
+/// Builds the dialog artifact and the legacy Output text from one statement
+/// list. The text is produced exactly as before (same header, same `-- <kind>`
+/// lines, same `params:` lines), so switching the visible surface cannot change
+/// a byte of the generated SQL a caller reads from Output. Candidates follow
+/// the generator's order; nothing here re-sorts or hides a statement.
+fn artifact_of(
+    table: &str,
+    dialect: &str,
+    header: &str,
+    unread: &[String],
+    statements: &[CrudStatement],
+) -> CrudArtifact {
     let mut text = String::new();
-    let _ = writeln!(
-        text,
-        "-- generate-crud: {} ({})",
-        input.table, input.dialect
-    );
-    for statement in &statements {
+    let _ = writeln!(text, "{header}");
+    for name in unread {
+        let _ = writeln!(text, "-- unread parent: {name} [{KEY_UNREAD_PARENT}]");
+    }
+    let candidates = statements
+        .iter()
+        .map(|statement| CrudCandidate {
+            id: kind_label(statement.kind).to_string(),
+            label: t(kind_title_key(statement.kind)),
+            sql: statement.sql.clone(),
+            params: statement.params.clone(),
+        })
+        .collect::<Vec<_>>();
+    for statement in statements {
         append_statement(&mut text, statement);
     }
-    Ok(text)
+    CrudArtifact {
+        table: table.to_string(),
+        dialect: dialect.to_string(),
+        text,
+        candidates,
+    }
 }
 
 /// The `.java` path `arg` names, or `None` when it names a table description.
@@ -133,7 +219,7 @@ fn entity_path(arg: &str) -> Option<String> {
 }
 
 /// The CRUD statements of the entity class in `path`.
-fn generate_from_entity(ctx: &Invocation, path: &str) -> Result<String, CliError> {
+fn generate_from_entity(ctx: &Invocation, path: &str) -> Result<CrudArtifact, CliError> {
     let java = common::read_file(ctx, path)?;
     let class = class_name(path, &java);
     let (parents, unread) = parent_bodies(ctx, &class, path, &java);
@@ -172,20 +258,19 @@ fn generate_from_entity(ctx: &Invocation, path: &str) -> Result<String, CliError
     // on `is_deleted`.
     let statements =
         crud_with(&spec, &dialect, &options_of(&model)).map_err(|err| common::gen_error(&err))?;
-
-    let mut text = String::new();
-    let _ = writeln!(
-        text,
+    // The entity route has always named the class in its header; keep that
+    // byte for byte rather than switching to the bare table name.
+    let header = format!(
         "-- generate-crud: {} -> {} ({})",
         model.class_name, model.table, dialect
     );
-    for name in &unread {
-        let _ = writeln!(text, "-- unread parent: {name} [{KEY_UNREAD_PARENT}]");
-    }
-    for statement in &statements {
-        append_statement(&mut text, statement);
-    }
-    Ok(text)
+    Ok(artifact_of(
+        &model.table,
+        &dialect,
+        &header,
+        &unread,
+        &statements,
+    ))
 }
 
 /// The class name to parse `path` as: the type the file declares, else its
@@ -329,6 +414,21 @@ fn kind_label(kind: CrudKind) -> &'static str {
     }
 }
 
+/// The dialog's short, translated statement title for one generator kind.
+fn kind_title_key(kind: CrudKind) -> &'static str {
+    match kind {
+        CrudKind::SelectAll => "view.crud.kind.select_all",
+        CrudKind::SelectById => "view.crud.kind.select_by_id",
+        CrudKind::Insert => "view.crud.kind.insert",
+        CrudKind::UpdateById => "view.crud.kind.update_by_id",
+        CrudKind::UpdateByIdVersioned => "view.crud.kind.update_by_id_versioned",
+        CrudKind::DeleteById => "view.crud.kind.delete_by_id",
+        CrudKind::SelectByIdLogicDelete => "view.crud.kind.select_by_id_logic_delete",
+        CrudKind::LogicDeleteById => "view.crud.kind.logic_delete_by_id",
+        CrudKind::BatchInsert => "view.crud.kind.batch_insert",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +436,37 @@ mod tests {
 
     fn text(host: &MockHost) -> String {
         host.output()[common::CHANNEL].clone()
+    }
+
+    /// The byte-for-byte Output text of the one-table input below, frozen
+    /// before this lane changed the visible surface.
+    fn expected_output() -> &'static str {
+        "\
+-- generate-crud: user (mysql)
+
+-- select_all
+SELECT `id`, `name` FROM `user`
+
+-- select_by_id
+SELECT `id`, `name` FROM `user` WHERE `id` = ?
+params: id
+
+-- insert
+INSERT INTO `user` (`id`, `name`) VALUES (?, ?)
+params: id, name
+
+-- update_by_id
+UPDATE `user` SET `name` = ? WHERE `id` = ?
+params: name, id
+
+-- delete_by_id
+DELETE FROM `user` WHERE `id` = ?
+params: id
+
+-- batch_insert
+INSERT INTO `user` (`id`, `name`) VALUES (?, ?), (?, ?)
+params: id, name, id, name
+"
     }
 
     /// P22: a right-clicked `.json` table description arrives as the selection
@@ -358,14 +489,11 @@ mod tests {
         assert!(text.contains("DELETE FROM `user` WHERE `id` = ?"), "{text}");
     }
 
-    /// The result has to be *visible*, not merely written.
-    ///
-    /// Output is an editor-area page that the host does not raise on its own, so
-    /// `emit` alone left the user looking at an unchanged screen after a
-    /// right-click (measured on a real IDE). The visible signal is the reveal:
-    /// `emit_showing`, once, on this command's channel.
+    /// A successful run opens the CRUD dialog, and does **not** raise Output.
+    /// The Output text is still written for the degraded path and for callers
+    /// that read it, but a right-click must land on the dialog (A5).
     #[test]
-    fn a_successful_run_reveals_the_output_tab() {
+    fn a_successful_run_reveals_the_crud_dialog_not_the_output_tab() {
         let host = MockHost::install();
         common::reveal_trace::take();
         run(
@@ -373,15 +501,130 @@ mod tests {
             Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
         )
         .unwrap();
-        assert!(
-            text(&host).contains("-- generate-crud: user (mysql)"),
-            "the statements still go to Output"
+        assert_eq!(
+            text(&host),
+            expected_output(),
+            "the Output text is unchanged"
         );
         assert_eq!(
-            common::reveal_trace::take(),
-            [common::CHANNEL.to_owned()],
-            "a successful run must bring the Output tab forward"
+            host.revealed_views(),
+            [crud::VIEW_ID.to_string()],
+            "the dialog, not the tool window, is the visible surface"
         );
+        assert!(
+            common::reveal_trace::take().is_empty(),
+            "Output must not be brought forward on the dialog path"
+        );
+        let messages = host.view_messages();
+        let (view, raw) = messages.last().expect("the dialog payload");
+        assert_eq!(view, crud::VIEW_ID);
+        assert!(raw.contains("\"op\":\"crud-state\""), "{raw}");
+        assert!(raw.contains("\"table\":\"user\""), "{raw}");
+    }
+
+    /// The degraded surface of plan §3 step 4: when there is no window to
+    /// reveal into (Find Action without an editor) or the host cannot open the
+    /// declared dialog, Output is raised again and says why.
+    #[test]
+    fn a_refused_reveal_falls_back_to_output_with_a_status_line() {
+        let host = MockHost::install();
+        common::reveal_trace::take();
+        let artifact = generate(
+            &host.invocation(),
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .unwrap();
+        deliver(artifact, || Err(Error::Failed("no invoking window".into()))).unwrap();
+        let out = text(&host);
+        assert!(out.contains("-- generate-crud: user (mysql)"), "{out}");
+        assert!(
+            out.contains("[generate_crud.dialog_unavailable]"),
+            "the status line names the key: {out}"
+        );
+        assert!(
+            out.contains("no invoking window"),
+            "the host reason survives: {out}"
+        );
+        assert_eq!(common::reveal_trace::take(), [common::CHANNEL.to_owned()]);
+        assert!(
+            host.revealed_views().is_empty(),
+            "there is no dialog to reveal"
+        );
+    }
+
+    /// A6: the candidate list is the generator's own statement list, in the
+    /// generator's own order, with no extra or re-sorted row. This repo's core
+    /// emits six base statements (the sixth is `batch_insert`); a logic-delete
+    /// column adds `select_by_id_logic_delete` and `logic_delete_by_id`, and a
+    /// version column adds `update_by_id_versioned`, in core order.
+    #[test]
+    fn candidates_follow_the_generator_order_and_count() {
+        let host = MockHost::install();
+        let plain = generate(
+            &host.invocation(),
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            plain
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "select_all",
+                "select_by_id",
+                "insert",
+                "update_by_id",
+                "delete_by_id",
+                "batch_insert",
+            ]
+        );
+        assert_eq!(plain.candidates.len(), plain.text.matches("\n-- ").count());
+
+        host.add_file("/project/SysUser.java", SYS_USER);
+        let entity = generate(&host.invocation(), Some("/project/SysUser.java")).unwrap();
+        assert_eq!(
+            entity
+                .candidates
+                .iter()
+                .map(|candidate| candidate.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "select_all",
+                "select_by_id",
+                "select_by_id_logic_delete",
+                "insert",
+                "update_by_id",
+                "update_by_id_versioned",
+                "delete_by_id",
+                "logic_delete_by_id",
+                "batch_insert",
+            ]
+        );
+        assert_eq!(
+            entity.candidates.len(),
+            entity.text.matches("\n-- ").count()
+        );
+    }
+
+    /// A7: the dialog path must not change a single byte of the text Output
+    /// used to carry. The literal below is the pre-change Output of one table
+    /// description, including header, statement labels and param lines.
+    #[test]
+    fn the_dialog_path_keeps_the_output_text_byte_for_byte() {
+        let host = MockHost::install();
+        let expected = expected_output();
+        let artifact = generate(
+            &host.invocation(),
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .unwrap();
+        assert_eq!(artifact.text, expected);
+        // Every candidate's SQL is a verbatim statement from that same text.
+        for candidate in &artifact.candidates {
+            assert!(expected.contains(&candidate.sql), "{candidate:?}");
+        }
     }
 
     #[test]
@@ -577,6 +820,41 @@ public class Plain {
             "{text}"
         );
         assert!(text.contains("-- logic_delete_by_id"), "{text}");
+    }
+
+    /// The `editor.context` route: the host passes **no** argument and **no**
+    /// selected paths, only the focused editor (uiPoints.tsx:236 of the pinned
+    /// host). Without this fallback the new menu entry would report
+    /// `cmd.no_arg_selection` every time it was clicked.
+    #[test]
+    fn a_right_click_inside_an_entity_editor_generates_the_crud() {
+        let host = MockHost::install();
+        host.add_file("/project/SysUser.java", SYS_USER);
+        host.open_editor("/project/SysUser.java", "java", SYS_USER, &[]);
+        run(&host.invocation(), None).unwrap();
+        let out = text(&host);
+        assert!(
+            out.contains("-- generate-crud: SysUser -> sys_user"),
+            "the editor file is the entity: {out}"
+        );
+        assert!(out.contains("-- logic_delete_by_id"), "{out}");
+    }
+
+    /// A3's command-side half: with no `when` on the editor entry, a plain Java
+    /// class still shows the menu item but must answer with the whole refusal,
+    /// never an empty SQL or a JSON error.
+    #[test]
+    fn a_right_click_inside_a_non_entity_editor_is_refused_as_not_an_entity() {
+        let host = MockHost::install();
+        host.add_file("/project/Plain.java", PLAIN_POJO);
+        host.open_editor("/project/Plain.java", "java", PLAIN_POJO, &[]);
+        let err = run(&host.invocation(), None).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(KEY_NOT_ENTITY)),
+            "{err:?}"
+        );
+        assert!(text(&host).contains(KEY_NOT_ENTITY));
+        assert!(host.revealed_views().is_empty(), "no dialog on a refusal");
     }
 
     #[test]

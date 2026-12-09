@@ -56,11 +56,18 @@ const PAGES = [
   { page: 'web/preview.html', rust: ['src/views/workbench.rs'], normalize: stripPreviewPrefix },
   { page: 'web/preview.js', rust: ['src/views/workbench.rs'], normalize: stripPreviewPrefix },
   { page: 'web/suppress.html', rust: ['src/views/suppress.rs'] },
+  { page: 'web/crud.html', rust: ['src/views/crud.rs'] },
+  { page: 'web/crud.js', rust: ['src/views/crud.rs'], normalize: stripCrudPrefix },
 ];
 
 /** 预览页的 op 带 `preview-` 前缀，workbench.rs 分派前会剥掉（见上面注释）。 */
 function stripPreviewPrefix(op) {
   return op.replace(/^preview-?/, '');
+}
+
+/** CRUD chooser 的 op 带 `crud-` 前缀，crud.rs 分派前按裸名匹配。 */
+function stripCrudPrefix(op) {
+  return op.replace(/^crud-?/, '');
 }
 
 // ---------------------------------------------------------------------------

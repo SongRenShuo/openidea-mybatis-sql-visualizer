@@ -534,6 +534,18 @@ menu = "editor.context"
 command = "preview-sql-diff"
 submenu = "SQL Visualizer"
 
+# The reference registers `GenerateCrudSqlFromEntity` in both EditorPopupMenu
+# and ProjectViewPopupMenu, letting its `update()` decide whether the caret is
+# on a MyBatis-Plus entity. This port uses the same command for both entries.
+# No `when`: the host evaluates `when` for `editor.context` without the
+# `resourceExtname` key (src/features/plugins/uiPoints.tsx:210 of the pinned
+# host 593875bef), so a `.java` clause would hide this entry everywhere. A
+# non-entity class is refused by the command's `KEY_NOT_ENTITY` sentence.
+[[contributes.menus]]
+menu = "editor.context"
+command = "generate-crud"
+submenu = "SQL Visualizer"
+
 # `database.table.context` is the 1.20 point that only appears on table, view and
 # materialized-view nodes, so no `when` is needed: all three should be readable.
 # A mixed selection (columns, folders) simply does not show these commands.
@@ -619,6 +631,18 @@ height = 520
 id = "sqlv-preview"
 title = "SQL Preview"
 web = "web/preview.html"
+width = 900
+height = 600
+
+# The CRUD chooser: the reference's JBPopup candidate list and non-modal
+# `SqlPreviewDialog` merged into one declared shell. The page lists every
+# generated statement (type to filter, click to select), then renders the
+# chosen SQL in the same window — no second modal for picking. `generate-crud`
+# posts `{op:"crud-state"}` here and reveals this id; it never reveals Output.
+[[contributes.dialogs]]
+id = "sqlv-crud"
+title = "Generate CRUD SQL"
+web = "web/crud.html"
 width = 900
 height = 600
 

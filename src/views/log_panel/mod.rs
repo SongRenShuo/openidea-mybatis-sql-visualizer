@@ -1344,6 +1344,9 @@ impl Views for crate::Main {
             // too, and the host still asks for the view: a `NotFound` here would
             // leave the dialog blank. Empty chrome, like the preview dialog.
             suppress::VIEW_ID => Ok(View::new(Body::Html(String::new()))),
+            // The CRUD chooser is a declared dialog too (`web/crud.html` draws
+            // every control); a `NotFound` here would leave it blank.
+            crate::views::crud::VIEW_ID => Ok(View::new(Body::Html(String::new()))),
             other => Err(Error::NotFound(format!("view {other}"))),
         }
     }
@@ -1360,6 +1363,9 @@ impl Views for crate::Main {
             // The suppression manager is a declared dialog (lane E): its page's
             // messages and `closed` event arrive here, under its own id.
             suppress::VIEW_ID => suppress::handle_event(event, ctx),
+            // The CRUD dialog's `crud-*` messages and `closed` event route to
+            // its own store; this panel only owns the plugin's `Views` impl.
+            crate::views::crud::VIEW_ID => crate::views::crud::handle_event(event, ctx),
             other => Err(Error::NotFound(format!("view {other}"))),
         }
     }
