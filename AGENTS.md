@@ -59,6 +59,7 @@
 - **不擅自 push / 建 tag / 发 Release**：需用户明确授权。
 - GitHub 推送走 `gh` 凭据（本机已 `gh auth setup-git`，不弹 GCM）；Gitee 用仓库级令牌，**新仓必须在令牌的「选择仓库」范围内**，否则 403 且提示同「无权限」。
 - 禁止裸推到未配置的 remote；`github` remote 固定 https。
+- **推送前用 `rebase`，不要 `merge`**：`badge.yml`（master gate 完成后刷新 `assets/badge/gate.svg`）与 `market-refresh.yml`（每日 03:17 UTC 刷新 `market/index.json`）会各自以 `github-actions[bot]` 身份直接推 master，本地推送因此常被 non-fast-forward 拒。正确处理是 `git fetch` 后 rebase 本地**未推**提交到远端顶端（两者只碰单个文件，不会冲突），保持历史线性；不要 `git merge github/master` 制造多余的 merge 节点。两者都不要关：badge 是仓内 SVG（IDE 预览不拉远程图），market 必须每日合并官方索引，否则新插件永远进不来。
 
 ## 能力（capabilities）
 
