@@ -131,11 +131,19 @@
    口径）。运行时表达式**按「成立」渲染**（MP 的 `condition` 缺省 true），条件行尾标「恒真·缺省」，
    整条渲染降 `partial`——**预览 SQL 与运行期实际执行的语句可能差这一个过滤条件**，因为它是否参与
    要到运行期才知道。字面量 `true`/`false` 分别标「恒真」/「恒假」，`false` 不参与渲染。
-4. **EXPLAIN 只在引擎侧真执行**：平台 `database` 不执行 SQL，所以执行面只有 sidecar 的 JVM。
-   引擎 jar 现在自带 **PostgreSQL JDBC 42.7.1（BSD-2）** 与 **mssql-jdbc 12.4.2（MIT）**，
-   支持对 PostgreSQL / SQL Server 跑**只读** `EXPLAIN`（PG 返回 JSON、SQL Server 返回 ShowPlan XML）；
-   写语句、DDL、多语句一律结构化拒绝，连接只读 + 查询超时。MySQL/MariaDB 仍不执行：
-   Connector/J 是 GPLv2+FOSS、H2 是 MPL/EPL，均不在许可白名单内。schema 自省仍不做，
+4. **EXPLAIN 可经宿主已连接数据源执行（API 1.21）**：平台 `database` 自 1.21 起有
+   `execute-query`（仅作用于已连接源、需高风险 `database.query` 授权、max-rows 钳在 1..=1000），
+   执行面不再只有 sidecar 的 JVM。宿主路径复用 `validate_live_sql` 只读闸，**先 gate 再包装**：
+   MySQL/MariaDB 发 `EXPLAIN <sql>`，PostgreSQL 发 `EXPLAIN (FORMAT JSON) <sql>`，
+   永不 `EXPLAIN ANALYZE`（会真执行）；Oracle / SQL Server 结构化拒绝——宿主单次
+   `execute-query` 拿不到它们的计划（Oracle 要再读 `PLAN_TABLE`，SQL Server 计划在第二结果集），
+   不假装拿到。`sourceId` 显式给就用；没给且只有一个已连接源则静默选用并明说「已选用 XXX」；
+   多源且没给则报「请指定 sourceId」并列出可选源。`has_more` 写进 `truncated`，大计划不声称完整。
+   sidecar 路径保留给调用方自带 `connection`（每次传 JDBC URL / 账号密码，不落盘）：引擎 jar
+   自带 **PostgreSQL JDBC 42.7.1（BSD-2）** 与 **mssql-jdbc 12.4.2（MIT）**，对 PostgreSQL /
+   SQL Server 跑**只读** `EXPLAIN`（PG 返回 JSON、SQL Server 返回 ShowPlan XML）；MySQL/MariaDB
+   的 sidecar 仍不执行，Connector/J 是 GPLv2+FOSS、H2 是 MPL/EPL，均不在许可白名单内。
+   写语句、DDL、多语句一律结构化拒绝，连接只读 + 查询超时。schema 自省仍不做，
    `sqlv_schema_context` 只格式化调用方给的结构；`sqlv_explain` 缺结果时返回 `unresolved`。
 5. **schema 由调用方提供**：`sqlv_schema_context` 格式化入参里的表/列/索引，不做数据库自省；
    诊断与 inlay 在没有列清单时一律不出结果（宁可不报，也不误报）。

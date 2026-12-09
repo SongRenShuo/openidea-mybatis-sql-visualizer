@@ -16,9 +16,11 @@
 //! `readOnly` stays true: `EXPLAIN` is a plan, not an execution, and the tool
 //! cannot be talked into running anything else.
 
+use openidea_plugin::{Project, host};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
+use crate::execute::explain::host_explain::{HostPlan, HostPlanError, select_source, wrap_explain};
 use crate::execute::explain::{self, ExplainResult};
 use crate::mcp::contract::{invalid, parse_args, success};
 use crate::sidecar::proto::{ConnSpec, DEFAULT_EXPLAIN_TIMEOUT_MS};
@@ -128,7 +130,11 @@ struct Args {
     /// The dialect label and, for `host`+`database` connections, the URL shape.
     #[serde(default)]
     dialect: Option<String>,
-    /// Where to run it (`execute: true` only).
+    /// Where to run it (`execute: true` only): the host's already-connected
+    /// source id. Mutually exclusive with `connection`.
+    #[serde(default, rename = "sourceId", alias = "source_id")]
+    source_id: Option<String>,
+    /// Where to run it (`execute: true` only), via the bundled engine.
     #[serde(default)]
     connection: Option<ConnectionArg>,
 }
@@ -142,8 +148,8 @@ pub fn run(arguments: &str) -> String {
     if args.execute {
         return execute(&args);
     }
-    if args.sql.is_some() || args.connection.is_some() {
-        return invalid("sql and connection only apply with execute=true");
+    if args.sql.is_some() || args.connection.is_some() || args.source_id.is_some() {
+        return invalid("sql, sourceId and connection only apply with execute=true");
     }
     match args.result {
         None | Some(Value::Null) => success(
@@ -179,7 +185,8 @@ pub fn run(arguments: &str) -> String {
     }
 }
 
-/// The `execute: true` branch: really run the plan through the sidecar.
+/// The `execute: true` branch: either the host's connected source (the main
+/// path) or the caller's own JDBC connection through the bundled sidecar.
 ///
 /// Every outcome is `confidence`-tagged: only a plan the database produced is
 /// `exact`. A refusal keeps `executed: false` so the caller can tell "we never
@@ -193,9 +200,9 @@ fn execute(args: &Args) -> String {
     else {
         return invalid("execute=true needs sql");
     };
-    let Some(connection) = args.connection.as_ref() else {
-        return invalid("execute=true needs connection (url, or host and database)");
-    };
+    if args.source_id.is_some() && args.connection.is_some() {
+        return invalid("give either sourceId (host source) or connection (sidecar), not both");
+    }
     let dialect = args
         .dialect
         .as_deref()
@@ -203,7 +210,118 @@ fn execute(args: &Args) -> String {
         .filter(|dialect| !dialect.is_empty())
         .unwrap_or("MySQL")
         .to_string();
-    let url = match connection.jdbc_url(&dialect) {
+    if args.connection.is_some() {
+        return execute_sidecar(args, sql, &dialect);
+    }
+    execute_host(args, sql, &dialect)
+}
+
+/// The project this MCP call serves. Commands have an `Invocation`; a tool call
+/// does not, so prefer the invoking window and fall back to a single open
+/// project. More than one open project is never guessed.
+fn host_project() -> Result<Project, String> {
+    if let Some(project) = host::invoking_project() {
+        return Ok(project);
+    }
+    match host::projects() {
+        Ok(projects) if projects.len() == 1 => Ok(projects.into_iter().next().unwrap()),
+        Ok(projects) if projects.is_empty() => {
+            Err("no project is open, so no connected source can be listed".to_string())
+        }
+        Ok(projects) => Err(format!(
+            "{} projects are open; invoke the tool from the IDE window that owns the source",
+            projects.len()
+        )),
+        Err(error) => Err(format!("{error:?}")),
+    }
+}
+
+/// The host path: source resolution, gate-then-wrap, one execute-query.
+fn execute_host(args: &Args, sql: &str, dialect: &str) -> String {
+    let project = match host_project() {
+        Ok(project) => project,
+        Err(reason) => return invalid(format!("host EXPLAIN needs one open project: {reason}")),
+    };
+    let sources = match project.connected_data_sources() {
+        Ok(sources) => sources,
+        Err(error) => {
+            return unresolved(
+                args,
+                "explain.error.connection",
+                format!("cannot list connected sources: {error:?}"),
+            );
+        }
+    };
+    let (source, driver) = match select_source(args.source_id.as_deref(), &sources) {
+        Ok(choice) => {
+            let driver = choice
+                .driver()
+                .map(str::to_string)
+                .or_else(|| {
+                    args.source_id
+                        .as_deref()
+                        .and_then(|id| sources.iter().find(|source| source.source_id == id))
+                        .map(|source| source.driver.clone())
+                        .filter(|driver| !driver.trim().is_empty())
+                })
+                .unwrap_or_else(|| dialect.to_string());
+            (choice, driver)
+        }
+        Err(HostPlanError::AmbiguousSources(list)) => {
+            return invalid(format!(
+                "请指定 sourceId；可选源 / specify sourceId; available: {}",
+                list.join(", ")
+            ));
+        }
+        Err(error) => return invalid(error.reason()),
+    };
+    let wrapped = match wrap_explain(sql, &driver) {
+        Ok(wrapped) => wrapped,
+        Err(error) => return unresolved(args, error.message_key(), error.reason()),
+    };
+    let plan = match HostPlan::execute(&project, &source, &wrapped) {
+        Ok(plan) => plan,
+        Err(error) => return unresolved(args, error.message_key(), error.reason()),
+    };
+    let mut data = json!({
+        "available": true,
+        "executed": true,
+        "format": match plan.format {
+            explain::ExplainFormat::Json => "json",
+            explain::ExplainFormat::Xml => "xml",
+            explain::ExplainFormat::Text => "text",
+        },
+        "dialect": plan.dialect,
+        "source_id": plan.source.source_id(),
+        "rows": plan.rows.len(),
+        "truncated": plan.truncated(),
+        "text": plan.table_text(),
+    });
+    if let Some(note) = plan.source.auto_note() {
+        data["selected"] = json!(note);
+    }
+    success("exact", data)
+}
+
+fn unresolved(args: &Args, key: &str, detail: String) -> String {
+    success(
+        "unresolved",
+        json!({
+            "available": false,
+            "executed": false,
+            "format": args.format.unwrap_or(Layout::Table).as_str(),
+            "text": "",
+            "message_keys": [key],
+            "detail": detail,
+        }),
+    )
+}
+
+/// The original sidecar route, kept unchanged for callers that pass their own
+/// `connection` instead of a host source id.
+fn execute_sidecar(args: &Args, sql: &str, dialect: &str) -> String {
+    let connection = args.connection.as_ref().expect("dispatched on connection");
+    let url = match connection.jdbc_url(dialect) {
         Ok(url) => url,
         Err(reason) => return invalid(reason),
     };
@@ -216,7 +334,7 @@ fn execute(args: &Args) -> String {
             .unwrap_or(DEFAULT_EXPLAIN_TIMEOUT_MS)
             .clamp(500, 600_000),
     };
-    match explain::run_explain(sql, &dialect, &conn) {
+    match explain::run_explain(sql, dialect, &conn) {
         ExplainResult::Plan(plan) => success(
             "exact",
             json!({
@@ -402,15 +520,201 @@ fn indent(depth: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use openidea_plugin::mock::MockHost;
+    use openidea_plugin::{ConnectedDataSource, DatabaseQueryColumn, DatabaseQueryResult};
 
     fn call(args: Value) -> Value {
         serde_json::from_str(&run(&args.to_string())).expect("valid JSON")
+    }
+
+    fn source(id: &str, driver: &str) -> ConnectedDataSource {
+        ConnectedDataSource {
+            source_id: id.into(),
+            name: format!("DB {id}"),
+            driver: driver.into(),
+            database: None,
+        }
+    }
+
+    fn plan_result() -> DatabaseQueryResult {
+        DatabaseQueryResult {
+            columns: vec![DatabaseQueryColumn {
+                name: "id".into(),
+                type_name: "bigint".into(),
+            }],
+            rows: vec![vec![Some("42".into())]],
+            affected: None,
+            has_more: false,
+            elapsed_ms: 9,
+        }
+    }
+
+    fn host_with(
+        sources: Vec<ConnectedDataSource>,
+        result: Option<DatabaseQueryResult>,
+    ) -> MockHost {
+        let host = MockHost::install();
+        host.set_connected_data_sources("/project", sources);
+        for source in sources_owned() {
+            if let (Some(result), Ok(wrapped)) = (&result, wrap_explain("SELECT 1", &source.driver))
+            {
+                host.set_database_query_result(
+                    "/project",
+                    &source.source_id,
+                    &wrapped.sql,
+                    result.clone(),
+                );
+            }
+        }
+        host
+    }
+
+    fn sources_owned() -> Vec<ConnectedDataSource> {
+        let project = host::invoking_project().unwrap();
+        project.connected_data_sources().unwrap()
+    }
+
+    // ---- sourceId: the host path (拍板 1 / 4) ----
+
+    #[test]
+    fn a_source_id_uses_the_host_and_returns_the_real_rows() {
+        let _host = host_with(vec![source("mysql-1", "mysql")], Some(plan_result()));
+        let response = call(json!({
+            "execute": true,
+            "sql": "SELECT 1",
+            "sourceId": "mysql-1",
+            "dialect": "MySQL"
+        }));
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["confidence"], "exact", "{response}");
+        assert_eq!(response["data"]["executed"], true, "{response}");
+        assert_eq!(response["data"]["source_id"], "mysql-1", "{response}");
+        assert_eq!(response["data"]["format"], "text", "{response}");
+        assert_eq!(response["data"]["rows"], 1, "{response}");
+        assert_eq!(response["data"]["truncated"], false, "{response}");
+        let text = response["data"]["text"].as_str().unwrap();
+        assert!(text.contains("id") && text.contains("42"), "{text}");
+    }
+
+    #[test]
+    fn a_single_connected_source_is_selected_and_named() {
+        let _host = host_with(vec![source("only", "mysql")], Some(plan_result()));
+        let response = call(json!({ "execute": true, "sql": "SELECT 1" }));
+        assert_eq!(response["confidence"], "exact", "{response}");
+        assert_eq!(response["data"]["source_id"], "only", "{response}");
+        assert!(
+            response["data"]["selected"]
+                .as_str()
+                .is_some_and(|note| note.contains("已选用 DB only")),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn several_sources_without_a_source_id_are_refused_with_the_list() {
+        let _host = host_with(vec![source("a", "mysql"), source("b", "postgresql")], None);
+        let response = call(json!({ "execute": true, "sql": "SELECT 1" }));
+        assert_eq!(response["error"]["code"], "invalid_arguments", "{response}");
+        let reason = response["error"]["detail"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(reason.contains("请指定 sourceId"), "{reason}");
+        assert!(
+            reason.contains("a (DB a)") && reason.contains("b (DB b)"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn source_id_and_connection_are_mutually_exclusive() {
+        let _host = host_with(vec![source("mysql-1", "mysql")], Some(plan_result()));
+        let response = call(json!({
+            "execute": true,
+            "sql": "SELECT 1",
+            "sourceId": "mysql-1",
+            "connection": { "url": "jdbc:mysql://db/app" }
+        }));
+        assert_eq!(response["error"]["code"], "invalid_arguments", "{response}");
+    }
+
+    #[test]
+    fn an_unknown_argument_field_is_still_rejected() {
+        let response = call(json!({
+            "execute": true,
+            "sql": "SELECT 1",
+            "sourceId": "mysql-1",
+            "sourceid": "mysql-2"
+        }));
+        assert_eq!(response["error"]["code"], "invalid_arguments", "{response}");
+    }
+
+    #[test]
+    fn a_write_with_a_source_id_is_refused_before_any_host_call() {
+        let _host = host_with(vec![source("mysql-1", "mysql")], None);
+        let response = call(json!({
+            "execute": true,
+            "sql": "DELETE FROM users",
+            "sourceId": "mysql-1"
+        }));
+        assert_eq!(response["confidence"], "unresolved", "{response}");
+        assert_eq!(response["data"]["executed"], false, "{response}");
+        let keys = response["data"]["message_keys"]
+            .as_array()
+            .expect("message keys")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(
+            keys.contains(&"explain.reject.writeStatement"),
+            "{response}"
+        );
+    }
+
+    #[test]
+    fn has_more_is_reported_in_the_mcp_result() {
+        let mut result = plan_result();
+        result.has_more = true;
+        let _host = host_with(vec![source("mysql-1", "mysql")], Some(result));
+        let response = call(json!({
+            "execute": true,
+            "sql": "SELECT 1",
+            "sourceId": "mysql-1"
+        }));
+        assert_eq!(response["data"]["truncated"], true, "{response}");
+    }
+
+    #[test]
+    fn oracle_is_refused_structurally_instead_of_pretending_a_plan() {
+        let _host = host_with(vec![source("ora", "oracle")], Some(plan_result()));
+        let response = call(json!({
+            "execute": true,
+            "sql": "SELECT 1",
+            "sourceId": "ora"
+        }));
+        assert_eq!(response["confidence"], "unresolved", "{response}");
+        assert_eq!(response["data"]["executed"], false, "{response}");
+        let keys = response["data"]["message_keys"]
+            .as_array()
+            .expect("message keys")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        assert!(keys.contains(&"explain.reject.dialect"), "{response}");
+        assert!(
+            response["data"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("execute-query")),
+            "{response}"
+        );
     }
 
     // ---- execute=true: the gate (裁决 4) ----
 
     #[test]
     fn execute_needs_a_statement_and_a_connection() {
+        // The host path may now answer `sql`-only calls, so this old gate test
+        // needs a mock with no connected sources: "no source" is still invalid.
+        let _host = MockHost::install();
         for args in [
             json!({ "execute": true }),
             json!({ "execute": true, "sql": "  " }),
