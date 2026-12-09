@@ -183,6 +183,13 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Truncated to cap",
         "已截断到上限",
     ),
+    // I-组 gap: the 8 MiB buffer cap. Stated when the oldest lines were dropped
+    // even though the row count is under `logs.pageSize`.
+    (
+        "view.logs.status.buffer_truncated",
+        "Buffer full, oldest lines dropped",
+        "缓冲已满，已丢弃最早的行",
+    ),
     // D3 of the 2026-12-05 acceptance: the truncation segment names the layer
     // `logs.pageSize` came from, because the settings window reopens on
     // `Global` and an override then reads as "my value did not persist".

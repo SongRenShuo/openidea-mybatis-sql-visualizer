@@ -2407,6 +2407,12 @@
           if (c.capScope === 'project' && L.capProject) {
             mid += ' · ' + L.capProject;
           }
+        } else if (c.bufferTruncated) {
+          // The 8 MiB buffer cap (`counts.bufferTruncated`): the oldest lines
+          // were dropped to stay inside the buffer, even though the row count
+          // is under `logs.pageSize`. Stating it keeps a 12 MB log from
+          // looking complete.
+          mid = (L.bufferTruncated || 'Buffer full, oldest lines dropped');
         } else {
           mid = (L.totalPrefix || '') + ' ' + (c.total || 0) + ' ' + (L.totalSuffix || '');
         }
@@ -2885,9 +2891,11 @@
         for (var i = 0; i < rows.length; i++) { rows[i].classList.remove('selected'); }
         el.classList.add('selected');
         histSelected = el;
-        if (historyTab.preview) {
-          post({ op: 'history-preview', line: line });
-        }
+        // 单击条目即回填快速预览（D23 原行为）：后端 `history::preview` 会一并
+        // 把 `preview` 打开并记住 `preview_line`，所以不必先点开关。此前
+        // `if (historyTab.preview)` 守卫让首次单击只加 `.selected`、不发请求，
+        // `#histPreviewBody` 停在占位语——是回归，不是设计。
+        post({ op: 'history-preview', line: line });
       }
 
       function openHistoryMenu(event, entry) {

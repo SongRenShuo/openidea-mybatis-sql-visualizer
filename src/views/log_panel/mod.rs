@@ -810,6 +810,10 @@ fn labels_base() -> Value {
         "totalPrefix": t("view.logs.status.total_prefix"),
         "totalSuffix": t("view.logs.status.total_suffix"),
         "truncatedPrefix": t("view.logs.status.truncated_prefix"),
+        // The 8 MiB buffer's own cap (`counts.bufferTruncated`): the page states
+        // it when the oldest lines were dropped even though the row count is
+        // under `logs.pageSize`, so a 12 MB log no longer looks complete.
+        "bufferTruncated": t("view.logs.status.buffer_truncated"),
         // D3: the truncation segment's suffix while `counts.capScope` is
         // `project` — the page states where the cap came from.
         "capProject": t("view.logs.status.cap_project"),
@@ -2218,12 +2222,30 @@ mod tests {
             "history-back",
             "history-refresh",
             "history-copy",
+            "history-preview",
             "history-preview-toggle",
             "history-jump-java",
             "history-jump-xml",
         ] {
             assert!(page.contains(op), "missing history op {op}");
         }
+        // D-组 regression: clicking a history entry must post `history-preview`
+        // unconditionally. The old `if (historyTab.preview)` guard made the first
+        // click only add `.selected`, leaving `#histPreviewBody` on its placeholder
+        // (D23 passed 2026-12-07, so this is a regression, not the design).
+        // Assert the unguarded call: `histSelected = el;` immediately followed by
+        // the post, with no `if (historyTab.preview)` between them.
+        assert!(
+            live_line(page, "post({ op: 'history-preview', line: line });"),
+            "a history-entry click never asks for the quick preview"
+        );
+        // The post must be live code, not inside an `if (historyTab.preview)` guard
+        // (a comment mentioning the guard is fine; `live_line` skips those).
+        assert!(
+            live_line(page, "post({ op: 'history-preview', line: line });")
+                && !live_line(page, "if (historyTab.preview) {"),
+            "the click still gates the preview post behind `if (historyTab.preview)`"
+        );
         // The preview tab's ops carry the `preview-` prefix (lane L23), so the
         // log panel can route them without colliding with its own names. Lane
         // L42 moved the workbench into `web/preview.js`, so most of them live
@@ -3492,6 +3514,33 @@ mod tests {
                 crate::capture::bridge::KEY_STATUS_NOT_OUR_AGENT
             )),
             "the visible bar sentence must be the host's locale text"
+        );
+    }
+
+    #[test]
+    fn the_status_bar_states_the_buffer_cap_even_when_the_row_count_is_under_the_page_size() {
+        // I-组 gap: the 8 MiB buffer drops the oldest lines but the row count
+        // stays under `logs.pageSize`, so `counts.truncated` is false and the
+        // bar used to say "共 N 条" — a 12 MB log looked complete. The page now
+        // reads `counts.bufferTruncated` and the host ships a sentence for it.
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        assert!(
+            labels_json()["bufferTruncated"].is_string(),
+            "the bar has no sentence for the 8 MiB buffer cap"
+        );
+        assert_eq!(
+            labels_json()["bufferTruncated"],
+            serde_json::json!(crate::i18n::t("view.logs.status.buffer_truncated")),
+            "the visible buffer sentence must be the host's locale text"
+        );
+        assert!(
+            live_line(page, "} else if (c.bufferTruncated) {"),
+            "the page never branches on counts.bufferTruncated"
+        );
+        assert!(
+            live_line(page, "mid = (L.bufferTruncated ||"),
+            "the branch does not put the buffer sentence on the bar"
         );
     }
 
