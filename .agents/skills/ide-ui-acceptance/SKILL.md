@@ -1,6 +1,6 @@
 ---
 name: ide-ui-acceptance
-description: OpenIDEA 插件 UI 真机验收（CDP）+ 从 IntelliJ 原版仓移植的通用验收法。当用户说「真机验收」「验一下 gutter 图标」「跑 B 组验收」「图标没出来」「预览点不出来」「CDP 验收」「先跑静态门禁再验」时使用。要点：①先跑零成本静态门禁再动 GUI；②只有「启动首屏文档」有插件视觉层，所以一个夹具一次重启；③渲染 ≠ 接线 ≠ 生效 三层判据；④一整棵「同名文件/锚点命中注释/Ctrl+G 模态/预览落在哪」的误判清单。
+description: OpenIDEA 插件 UI 真机验收（CDP）+ 从 IntelliJ 原版仓移植的通用验收法。当用户说「真机验收」「验一下 gutter 图标」「跑 B 组验收」「图标没出来」「预览点不出来」「点不动/点不中」「CDP 验收」「先跑静态门禁再验」时使用。要点：①先跑零成本静态门禁再动 GUI；②只有「启动首屏文档」有插件视觉层，所以一个夹具一次重启；③渲染 ≠ 接线 ≠ 生效 三层判据，改代码再加第四层反向验证（守活代码，防注释假绿）；④一整棵「同名文件/锚点命中注释/Ctrl+G 模态/预览落在哪」的误判清单；⑤点宿主 UI 的三个前提——视口 CSS 像素坐标、工具窗 hidden 要先点 stripe 显示、宿主快捷键脚本发键到不了只能真人按。
 ---
 
 # OpenIDEA 插件 UI 真机验收
@@ -55,6 +55,23 @@ grep -a 'mpsv-timing] kind=gutter' "$LOCALAPPDATA/ai.l0ng.openidea/logs/openidea
 | ② 接线 | 键 → 访问器 → 生产调用方 | 静态图（本仓 `settings/*.json` 八个页 ↔ `src/settings.rs` 的 key ↔ 面板控件字段）；门禁/守卫覆盖 |
 | ③ 生效 | 跑起来真的读到新值 | **只能真机**：改值 → 切到别的页/关对话框 → 回来仍是新值 → 还原。抽查取「跨分区 + 一个下拉 + 一个数字/文本框」 |
 
+### 2.5 改代码时的第四层：反向验证（守卫正在守吗）
+
+修完缺口后「测试绿」只说明用例没红，不说明它守住了东西。必做一次反向验证：把实现改坏（退回缺陷态）→
+**用例必须恰好红、且红在预期断言上** → 还原 → 复绿。
+
+红色没出现时，先怀疑断言而不是「实现有冗余」：
+
+- `page.contains("post({ op: '…' })")` 会命中**注释里**的同一行 → 用 `live_line`（命中行非注释、针前无 `//`）
+  或结构断言（按函数切段，断言守卫分支不是活代码）。
+- 断言了「字符串存在」但改坏后字符串仍在、只是被包进守卫里 → 改成断言**结构**
+  （如 `!live_line(page, "if (historyTab.preview) {")`）。
+- i18n 新 key：`TABLE`（`src/i18n.rs`，`known_keys()` 的真源）与 `locales/*.json` 是两份，只改一处
+  `every_key_literal_that_reaches_a_reader_has_text` 就红。
+
+> 判据（本仓 `LESSONS.md` L9/L10）：反向验证必须真的见过红一次；本地绿 ≠ CI 绿——
+> 读仓外夹具的测试要么钉进 `tests/fixtures/`，要么 CI 里显式 clone 并钉 revision。
+
 ## 3 起一个可 CDP 的实例 + 基础探针
 
 ```bash
@@ -75,6 +92,30 @@ c.eval("document.title")
 tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的 SQL` / `跳转到 Mapper XML 语句` / `跳转到 Mapper 接口 / 对应方法`。
 
 **按锚点定位图标**：找 `.cm-line` 里含锚点的 y，取 `|icon.y - y|` 最小；同行常见两枚（预览在左、跳转在右），按 tooltip 区分。
+
+## 3.5 点宿主 UI 的三个前提（不满足就会「点哪都不中」）
+
+每次点击前按顺序过这三条，能省掉一整轮瞎猜：
+
+1. **元素在可见容器里。** `[data-toolwindow=...]` 有 DOM ≠ 可见：查 `w.hidden` 与
+   `getComputedStyle(w).display`。隐藏时先点右侧 stripe 按钮显示：
+
+   ```js
+   [...document.querySelectorAll('[class*=_stripeButton_]')]
+     .find(x => x.getAttribute('aria-label') === '数据库').click()
+   ```
+
+   显示后 `hidden=false, display:flex`，工具窗内的 chevron / 右键才有意义。工具窗开合是会话级状态，
+   重启后可能变，**每次重新确认**。
+
+2. **用视口 CSS 像素坐标。** 取 `getBoundingClientRect()` 中心直接传给 `Input.dispatchMouseEvent`；
+   不要用 `GetWindowRect` / `ClientToScreen` 换算屏幕坐标——那套结果是给 `pyautogui` 用的，混用必偏。
+   点完先 `document.elementFromPoint(x,y)?.outerHTML` 自检命中；不是目标元素就重取 rect。
+
+3. **接受「脚本发键到不了宿主命令层」这个边界。** 快捷键（`Alt+Shift+Q` / `Alt+Shift+J` / 打开设置窗）
+   的映射在宿主 Rust 侧；`pyautogui.hotkey`、分步 keyDown、`SendKeys` 三路实测都 0 命中（DPI 96、窗口已前台、
+   编辑器已聚焦都排除过）。这类项**交真人按一次**，或用 Keymap 设置页 / `plugin.toml` 静态核对绑定归属，
+   不要用脚本反复重试烧时间。
 
 ## 4 读预览（两种容器，先确认在哪）
 
@@ -115,6 +156,10 @@ tooltip：`预览 SQL` / `预览该注解的 SQL` / `预览该 Wrapper 转换的
 | （原版）Swing 菜单要真实鼠标 | **同精神**：`el.click()` 能弹菜单但**不执行命令**；菜单项必须用 `Input.dispatchMouseEvent` 点，且用「状态是否变化」判命令跑没跑 |
 | 树节点单击只选中、双击才展开 | 本仓同理，且**双击是切换**：对已展开的节点再双击会收起，后续按 `data-tree-key` 找下一级全部落空 |
 | 命令产物可能不在当前视图 | 本仓 `host.output()` 落在编辑器区页签（`输出：…`），`emit` 不自动弹；点完没有任何变化 ≠ 命令失败，先看 §7.6 的页签比对 |
+| 坐标要对**当前视口**算，窗口一动就全偏 | 本仓更明确：`Input.dispatchMouseEvent` 的 `x/y` 是**视口 CSS 像素**，别掺 `GetWindowRect`/`ClientToScreen`。同一枚页签按屏幕坐标 `(378,129)` 点不中、传 `getBoundingClientRect()` 中心 `(359,62)` 一次成。点不中先 `elementFromPoint` 自检（见 §3.5） |
+| 工具窗可能是隐藏态 | 本仓 `[data-toolwindow=...]` 能查到 DOM 却 `hidden:true / display:none`，此时所有点击都落空（`elementFromPoint` 命中别层）。先点右侧 `[class*=_stripeButton_]`（按 `aria-label` 选）显示，再展开/右键（见 §3.5） |
+| Swing 全局快捷键只能真键盘 | **同病且更绝**：本仓快捷键映射在宿主 Rust 侧，`pyautogui.hotkey`、分步 keyDown、`SendKeys` 三路都到不了命令层（宿主日志 0 命中）。快捷键项交真人按，或静态核对 `plugin.toml` 的 `[[contributes.keybindings]]` + Keymap 设置页 |
+| 前一个窗口的读数会串 | 本仓面板 iframe 可能有**多个实例**（主窗/弹窗各一），空实例 `#list .row` 为 0、状态栏显示「增强：未开启」。先按 `rows > 0` 或 `#statusRight` 含「agent 通道」过滤，否则会把空壳判成「功能没生效」 |
 
 其余本仓专属坑：切 tab 用 JS `.click()`（`aria-selected` 恒 false）；多窗口时 `cdp.targets()` 有多个 page，先按 `title` 选对窗口；`Page.captureScreenshot` 只能对 page 用。
 
