@@ -69,20 +69,26 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     if path.is_empty() {
         return Err(CliError::new(common::KEY_EMPTY_ARG, "no log file path"));
     }
+    // The whole chain runs inside a task — including `read_file`, so a >32 MiB
+    // read is metered by the task's 60 s budget rather than the bare call's 5 s.
+    // Outside one, the host meters this command's single call against 5e9 fuel
+    // and a 1.5 MiB log already spends it (`crashed … exceeded its CPU budget`,
+    // P33). Inside a task the host does not meter that way — measured 2026-12-08
+    // on the same machine: 2, 12, 30 and 50 MiB logs all opened with no crash,
+    // and the 50 MiB one peaked at 144 MiB of heap (under the 160 MiB budget)
+    // with the panel cut at 8 MiB. So the size ceiling is memory again, not CPU,
+    // and the 1 MiB gate that stood in for the task is gone.
+    //
+    // Early exits below (`read_file` error, `not_a_log`) are safe: `Task` is a
+    // WIT resource whose drop ends it (`wit/events.wit` "dropping it ends it" →
+    // host `task_end`), and the host also ends every open task when the call
+    // returns (runtime.rs "Tasks don't outlive the call that began them").
+    let task = host::begin_task(&crate::i18n::t("capture.open_log.task"), false);
     let text = common::read_file(ctx, path)?;
     if let Some(reason) = not_a_log(path, &text) {
         return Err(CliError::new(KEY_SOURCE_FILE, reason));
     }
 
-    // The whole chain runs inside a task: outside one, the host meters this
-    // command's single call against 5e9 fuel and a 1.5 MiB log already spends
-    // it (`crashed … exceeded its CPU budget`, P33). Inside a task the host
-    // does not meter that way — measured 2026-12-08 on the same machine: 2, 12,
-    // 30 and 50 MiB logs all opened with no crash, and the 50 MiB one peaked at
-    // 144 MiB of heap (under the 160 MiB budget) with the panel cut at 8 MiB.
-    // So the size ceiling is memory again, not CPU, and the 1 MiB gate that
-    // stood in for the task is gone.
-    let task = host::begin_task(&crate::i18n::t("capture.open_log.task"), false);
     let options = bridge::parse_options();
     let analysis = parse(&text, &options);
     task.report(1, Some(3), None);
@@ -305,6 +311,32 @@ Parameters: 2(Long)
             host.output()[common::CHANNEL].contains(common::KEY_FILE_UNREADABLE),
             "the Output tab explains the failure"
         );
+    }
+
+    /// The task starts before `read_file`, so an early exit (here: `read_file`
+    /// refused by a missing capability) still runs inside a task — and that task
+    /// must be ended, not left spinning. This pins `begin_task`'s position: if it
+    /// moves back after `read_file`, the early-exit path opens no task and this
+    /// count drops to zero.
+    #[test]
+    fn commands_capture_open_log_begins_its_task_before_reading_and_ends_it_on_early_exit() {
+        let guard = crate::views::test_state_lock();
+        crate::views::log_panel::reset_for_tests();
+        // No `project.read`: `read_file` returns Err after `begin_task` already ran.
+        let host = openidea_plugin::mock::MockHost::install().with_capabilities(&[]);
+        let err = run(&host.invocation(), Some("/project/app.log")).unwrap_err();
+        assert!(
+            matches!(err, Error::Failed(ref text) if text.contains(common::KEY_FILE_UNREADABLE)
+                || text.contains("project.read")),
+            "the read is refused before a task can finish parsing: {err:?}"
+        );
+        let tasks = host.tasks();
+        assert_eq!(tasks.len(), 1, "the early exit still runs inside one task");
+        assert!(
+            tasks[0].ended,
+            "the task from the early exit was left running (leaked)"
+        );
+        drop(guard);
     }
 
     // -----------------------------------------------------------------------
