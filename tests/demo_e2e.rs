@@ -36,6 +36,18 @@ fn read(rel: &str) -> String {
         .unwrap_or_else(|e| panic!("夹具缺失/不可读: {} ({e})", path.display()))
 }
 
+/// A fixture that lives **in this repo** under `tests/fixtures/`, not in the
+/// demo repo. Used for files the demo repo gitignores (`*.log`): they exist in a
+/// developer's working copy but never reach a CI checkout, so a test that read
+/// them from `demo_root()` passed locally and failed on every runner.
+fn read_local(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("本仓夹具缺失/不可读: {} ({e})", path.display()))
+}
+
 fn mysql() -> &'static dialect::Dialect {
     // 名字是 "MySQL"（大小写敏感）；`resolve` 会归一化，面板走的就是它。
     dialect::resolve("mysql").expect("mysql dialect 必须存在")
@@ -926,7 +938,8 @@ fn probe_check_sql() {
 
 #[test]
 fn n17_real_log_parses_nine_entries() {
-    let text = read("mybatis-plus-demo/panel-acceptance-20261205.log");
+    // 本仓内置（demo 仓 `*.log` 被 gitignore，CI checkout 拿不到）：见 `read_local`。
+    let text = read_local("panel-acceptance-20261205.log");
     let analysis = log::parse(&text, &log::ParseOptions::default());
     assert_eq!(
         analysis.entries.len(),

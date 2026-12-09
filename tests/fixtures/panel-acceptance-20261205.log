@@ -1,0 +1,27 @@
+2026-12-05 10:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.selectUserListByXml : ==>  Preparing: SELECT id,username,email,status FROM user WHERE status = ? AND age >= ? ORDER BY id DESC
+2026-12-05 10:00:01.002 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.UserMapper.selectUserListByXml : ==> Parameters: 1(Integer), 18(Integer)
+2026-12-05 10:00:01.004 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.UserMapper.selectUserListByXml : <==      Total: 3
+2026-12-05 10:00:01.100 DEBUG 4242 --- [nio-8080-exec-1] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : ==>  Preparing: SELECT * FROM user WHERE id = ?
+2026-12-05 10:00:01.101 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : ==> Parameters: 1(Integer)
+2026-12-05 10:00:01.102 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : <==      Total: 1
+2026-12-05 10:00:01.200 DEBUG 4242 --- [nio-8080-exec-1] Preparing2: cn.song.mybatisplusdemo.mapper.OrderMapper.selectOrdersByCondition : ==>  Preparing: SELECT id,order_no,user_id,amount FROM orders WHERE order_no = ? AND status IN (?,?)
+2026-12-05 10:00:01.201 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.OrderMapper.selectOrdersByCondition : ==> Parameters: NO20261130001(String), 1(Integer), 2(Integer)
+2026-12-05 10:00:01.203 DEBUG 4242 --- [nio-8080-exec-1] cn.song.mybatisplusdemo.mapper.OrderMapper.selectOrdersByCondition : <==      Total: 1
+2026-12-05 10:00:01.300 DEBUG 4242 --- [nio-8080-exec-2] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.updateUserByXml : ==>  Preparing: UPDATE user SET username = ?, age = ? WHERE id = ?
+2026-12-05 10:00:01.301 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.updateUserByXml : ==> Parameters: zhaoliu(String), 28(Integer), 7(Long)
+2026-12-05 10:00:01.306 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.updateUserByXml : <==    Updates: 1
+2026-12-05 10:00:01.400 DEBUG 4242 --- [nio-8080-exec-2] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.insertByAnnotation : ==>  Preparing: INSERT INTO user(username, password, age, status) VALUES (?, ?, ?, ?)
+2026-12-05 10:00:01.401 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.insertByAnnotation : ==> Parameters: wangwu(String), pwd(String), 30(Integer), 1(Integer)
+2026-12-05 10:00:01.403 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.insertByAnnotation : <==    Updates: 1
+2026-12-05 10:00:01.500 DEBUG 4242 --- [nio-8080-exec-2] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.deleteByAnnotationId : ==>  Preparing: DELETE FROM user WHERE id = ?
+2026-12-05 10:00:01.501 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.deleteByAnnotationId : ==> Parameters: 99(Integer)
+2026-12-05 10:00:01.502 DEBUG 4242 --- [nio-8080-exec-2] cn.song.mybatisplusdemo.mapper.UserMapper.deleteByAnnotationId : <==    Updates: 1
+2026-12-05 10:00:02.100 DEBUG 4242 --- [nio-8080-exec-3] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : ==>  Preparing: SELECT * FROM user WHERE id = ?
+2026-12-05 10:00:02.101 DEBUG 4242 --- [nio-8080-exec-3] cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : ==> Parameters: 9(Integer)
+2026-12-05 10:00:03.640 DEBUG 4242 --- [nio-8080-exec-3] cn.song.mybatisplusdemo.mapper.UserMapper.selectByAnnotationId : <==      Total: 1
+2026-12-05 10:00:04.000 DEBUG 4242 --- [nio-8080-exec-4] Preparing2: cn.song.mybatisplusdemo.mapper.DepartmentMapper.selectByChoose : ==>  Preparing: SELECT id, name, code, parent_id, sort FROM department WHERE code = ?
+2026-12-05 10:00:04.001 DEBUG 4242 --- [nio-8080-exec-4] cn.song.mybatisplusdemo.mapper.DepartmentMapper.selectByChoose : ==> Parameters: D001(String)
+2026-12-05 10:00:04.005 DEBUG 4242 --- [nio-8080-exec-4] cn.song.mybatisplusdemo.mapper.DepartmentMapper.selectByChoose : <==      Total: 2
+2026-12-05 10:00:04.100 DEBUG 4242 --- [nio-8080-exec-4] Preparing2: cn.song.mybatisplusdemo.mapper.UserMapper.selectUserBatchByIds : ==>  Preparing: SELECT id,username FROM user WHERE id IN (?,?,?)
+2026-12-05 10:00:04.101 DEBUG 4242 --- [nio-8080-exec-4] cn.song.mybatisplusdemo.mapper.UserMapper.selectUserBatchByIds : ==> Parameters: 1(Long), 2(Long), 3(Long)
+2026-12-05 10:00:04.107 DEBUG 4242 --- [nio-8080-exec-4] cn.song.mybatisplusdemo.mapper.UserMapper.selectUserBatchByIds : <==      Total: 3
