@@ -6,6 +6,17 @@
 //
 // All controls are created from TEMPLATE so this file owns the ids it references
 // (scripts/check-web-contract.mjs checks a module against its own source).
+//
+// Rendering contract for SQL (guarded by the "CRUD SQL highlight wiring" section
+// of scripts/check-web-contract.mjs):
+//   1. #crudSql and .crud-first are painted only through the shared highlighter's
+//      `into` — never `textContent` — so SELECT/INSERT/UPDATE use the same token
+//      classes as the preview page. The placeholder for an empty dialog stays
+//      plain text: it is a label, not SQL.
+//   2. `installStyles` injects the token CSS once per document; the highlighter
+//      builds its spans with `textContent`, so no SQL text can become markup.
+
+import { into as highlightInto, installStyles } from './sql-highlight.js';
 
 const TEMPLATE = `
 <div class="crud-root">
@@ -37,6 +48,9 @@ function post(message) {
 
 export function mountCrud(root) {
   root.innerHTML = TEMPLATE;
+  const doc = root.ownerDocument || document;
+  // The token classes are CSS variables supplied by the host, same as preview.
+  installStyles(doc);
   const state = { labels: {}, artifact: null, selected: null, filter: '' };
 
   function $(id) { return root.querySelector('#' + id); }
@@ -65,7 +79,9 @@ export function mountCrud(root) {
     const table = (state.artifact && state.artifact.table) || '';
     const dialect = (state.artifact && state.artifact.dialect) || '';
     setText('crudHead', table + ' · ' + candidate.label + ' (' + dialect + ')');
-    setText('crudSql', candidate.sql);
+    // `into` clears the node and appends spans built with textContent: the SQL
+    // stays selectable/copyable and can never turn into markup.
+    if ($('crudSql')) highlightInto($('crudSql'), candidate.sql);
     const params = candidate.params || [];
     setText(
       'crudParams',
@@ -94,7 +110,7 @@ export function mountCrud(root) {
       label.textContent = candidate.label || candidate.id;
       const first = document.createElement('span');
       first.className = 'crud-first';
-      first.textContent = firstLine(candidate.sql);
+      highlightInto(first, firstLine(candidate.sql));
       item.appendChild(label);
       item.appendChild(first);
       item.addEventListener('click', function () {

@@ -497,11 +497,61 @@ for (const key of whitelist.keys()) {
   failures.push(`DYNAMIC_IDS 里的 ${key.replace('\u0000', ' → ')} 已经没人引用了，删掉它`);
 }
 
+// ---------------------------------------------------------------------------
+// 3. CRUD SQL 高亮接线契约
+// ---------------------------------------------------------------------------
+//
+// cargo 完全看不到 web/，语法门禁也只证明「能解析」：删掉 import、把
+// highlightInto 换回 textContent、或者把 HTML 的 type="module" 改成普通脚本，
+// 前两道门依然全绿，弹框里的 SQL 却退回纯文本（用户截图里的缺陷）或直接抛
+// ReferenceError。下面六条各自独立成例：改错一处恰好一条红，还原即复绿。
+let highlightChecks = 0;
+function checkHighlightWiring() {
+  const jsPath = join(ROOT, 'web/crud.js');
+  const htmlPath = join(ROOT, 'web/crud.html');
+  const js = existsSync(jsPath) ? readFileSync(jsPath, 'utf8') : '';
+  const html = existsSync(htmlPath) ? readFileSync(htmlPath, 'utf8') : '';
+  const code = stripComments(js);
+  const cases = [
+    {
+      name: 'web/crud.js imports { into as highlightInto, installStyles } from ./sql-highlight.js',
+      ok: /import\s*\{[^}]*\binto\s+as\s+highlightInto\b[^}]*,\s*installStyles\b[^}]*\}\s*from\s*['"]\.\/sql-highlight\.js['"]/.test(code),
+    },
+    {
+      name: 'web/crud.js installs the shared token styles',
+      ok: /\binstallStyles\s*\(\s*[A-Za-z_$][\w$]*\s*\)/.test(code),
+    },
+    {
+      name: 'web/crud.js paints #crudSql through highlightInto, not textContent',
+      ok: /highlightInto\s*\(\s*\$\(\s*['"]crudSql['"]\s*\)\s*,/.test(code)
+        && !/setText\(\s*['"]crudSql['"]\s*,\s*candidate\.sql/.test(code),
+    },
+    {
+      name: 'web/crud.js paints .crud-first through highlightInto, not textContent',
+      ok: /highlightInto\s*\(\s*first\s*,\s*firstLine\s*\(/.test(code)
+        && !/first\.textContent\s*=/.test(code),
+    },
+    {
+      name: 'web/crud.html loads crud.js as an ES module',
+      ok: /<script\s+type\s*=\s*["']module["']\s+src\s*=\s*["']\.\/crud\.js["']\s*>\s*<\/script>/i.test(html),
+    },
+    {
+      name: 'web/crud.html declares ./sql-highlight.js as a module dependency',
+      ok: /<link\s+rel\s*=\s*["']modulepreload["']\s+href\s*=\s*["']\.\/sql-highlight\.js["']\s*>/i.test(html),
+    },
+  ];
+  for (const c of cases) {
+    highlightChecks++;
+    if (!c.ok) failures.push(`${c.name}: CRUD SQL 高亮接线断了`);
+  }
+}
+checkHighlightWiring();
+
 if (failures.length) {
   for (const f of failures) console.error(`error: ${f}`);
-  console.error(`check-web-contract: ${failures.length} 处契约破了（${opChecks} 个 op / ${idChecks} 个 id）`);
+  console.error(`check-web-contract: ${failures.length} 处契约破了（${opChecks} 个 op / ${idChecks} 个 id / ${highlightChecks} 条高亮接线）`);
   process.exit(1);
 }
 
-console.log(`check-web-contract: ok（${opChecks} 个 op / ${idChecks} 个 id）`);
+console.log(`check-web-contract: ok（${opChecks} 个 op / ${idChecks} 个 id / ${highlightChecks} 条高亮接线）`);
 process.exit(0);

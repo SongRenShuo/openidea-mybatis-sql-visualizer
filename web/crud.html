@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Generate CRUD SQL</title>
+  <!-- crud.js is an ES module and imports ./sql-highlight.js itself (the same
+       module chain as preview.html -> preview.js -> sql-highlight.js), so no
+       second script tag is needed here — a classic script cannot import. This
+       preload is only a hint; the import in crud.js stays authoritative. -->
+  <link rel="modulepreload" href="./sql-highlight.js">
   <style>
     * { box-sizing: border-box; }
     html, body { height: 100%; }
@@ -70,7 +75,8 @@
 </head>
 <body>
   <!-- Every control is built by web/crud.js; the declared dialog draws only
-       the title bar and close button. The same module is mounted by tests. -->
+       the title bar and close button. The same module is mounted by tests.
+       type="module" is what lets crud.js import the shared highlighter. -->
   <script type="module" src="./crud.js"></script>
 </body>
 </html>
