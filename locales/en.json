@@ -143,6 +143,7 @@
   "view.logs.status.total_prefix": "Total",
   "view.logs.status.total_suffix": "rows",
   "view.logs.status.truncated_prefix": "Truncated to cap",
+  "view.logs.status.buffer_truncated": "Buffer full, oldest lines dropped",
   "view.logs.badge.dedupe_prefix": "⨉",
   "view.logs.badge.group_prefix": "×",
   "view.logs.menu.copy_sql": "Copy SQL",

@@ -2407,6 +2407,12 @@
           if (c.capScope === 'project' && L.capProject) {
             mid += ' · ' + L.capProject;
           }
+        } else if (c.bufferTruncated) {
+          // The 8 MiB buffer cap (`counts.bufferTruncated`): the oldest lines
+          // were dropped to stay inside the buffer, even though the row count
+          // is under `logs.pageSize`. Stating it keeps a 12 MB log from
+          // looking complete.
+          mid = (L.bufferTruncated || 'Buffer full, oldest lines dropped');
         } else {
           mid = (L.totalPrefix || '') + ' ' + (c.total || 0) + ' ' + (L.totalSuffix || '');
         }

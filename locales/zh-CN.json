@@ -143,6 +143,7 @@
   "view.logs.status.total_prefix": "共",
   "view.logs.status.total_suffix": "条",
   "view.logs.status.truncated_prefix": "已截断到上限",
+  "view.logs.status.buffer_truncated": "缓冲已满，已丢弃最早的行",
   "view.logs.badge.dedupe_prefix": "⨉",
   "view.logs.badge.group_prefix": "×",
   "view.logs.menu.copy_sql": "复制 SQL",
