@@ -17,12 +17,14 @@
 //! `cmd.json.invalid` ("check the structure and the quotes"), which describes a
 //! mistake the user never made.
 //!
-//! All generation is [`crate::core::r#gen::crud`]; this module only formats its
-//! statements. The formatted text still goes to Output byte for byte, but it
-//! is no longer the only surface: the same statements are posted to the
-//! `sqlv-crud` dialog, which is revealed instead of the Output tab. Output is
+//! All generation is [`crate::core::r#gen::crud`]; this module shapes its
+//! statement list to the original action's five (or six with `@TableLogic`)
+//! entries before formatting it. That same text goes to Output and the
+//! `sqlv-crud` dialog, which is revealed instead of the Output tab; Output is
 //! raised only when the dialog cannot be opened (Find Action with no window,
-//! or a `views::reveal` refusal).
+//! or a `views::reveal` refusal). The core's extension statements stay
+//! available to callers that ask for them explicitly — they are simply not
+//! part of this command's reference-aligned product.
 //!
 //! Both context menus — `projectView.context` and `editor.context` — run this
 //! one command, so there is no second generation path to keep in sync.
@@ -95,11 +97,14 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// Sends one generation to the dialog, keeping Output as the degraded surface.
 ///
 /// `reveal` is injected so the fallback branch is testable: the mock host has
-/// no way to refuse `reveal_view`. The successful path writes the same Output
-/// text as before but does **not** raise the tab, then posts the artifact and
-/// reveals only `sqlv-crud`. When the reveal is refused (no invoking window,
-/// or a host that does not know the dialog), the Output tab is raised again
-/// and a status line says why; the statements are never lost.
+/// no way to refuse `reveal_view`. The successful path writes the
+/// reference-shaped Output text but does **not** raise the tab, then posts the
+/// artifact and reveals only `sqlv-crud`. The host delivers to mounted frames
+/// only, so this pre-reveal push may be dropped; the page's `crud-ready`
+/// handshake asks for the retained artifact again once the dialog exists.
+/// When the reveal is refused (no invoking window, or a host that does not
+/// know the dialog), the Output tab is raised again and a status line says why;
+/// the statements are never lost.
 fn deliver(
     artifact: CrudArtifact,
     reveal: impl FnOnce() -> Result<(), Error>,
@@ -155,6 +160,7 @@ fn generate(ctx: &Invocation, arg: Option<&str>) -> Result<CrudArtifact, CliErro
         &input.pk,
     );
     let statements = crud(&spec, &input.dialect).map_err(|err| common::gen_error(&err))?;
+    let statements = reference_statements(statements);
     let header = format!("-- generate-crud: {} ({})", input.table, input.dialect);
     Ok(artifact_of(
         &input.table,
@@ -200,6 +206,56 @@ fn artifact_of(
         text,
         candidates,
     }
+}
+
+/// Shapes the generator's output into the reference's original five statements
+/// (six with `@TableLogic`) without touching the generator itself.
+///
+/// `core::gen::crud` deliberately keeps its three C-22 extensions and its
+/// logic-delete survival guard: other callers rely on them. The `generate-crud`
+/// command, however, is the original IntelliJ action's port, where
+/// `CrudSqlGenerator.kt:37-47` emits SELECT_ALL / SELECT_BY_PK / INSERT /
+/// UPDATE / DELETE and only appends LOGIC_DELETE when the entity declares one.
+/// `@Version` changes the UPDATE in place instead of adding a statement.
+///
+/// So: fold `update_by_id_versioned` into the single `update_by_id` slot, drop
+/// the two other extensions, and strip the trailing `AND <logic> = <alive>`
+/// guard from `logic_delete_by_id`. The core API and its tests stay untouched.
+fn reference_statements(statements: Vec<CrudStatement>) -> Vec<CrudStatement> {
+    let versioned = statements
+        .iter()
+        .find(|statement| statement.kind == CrudKind::UpdateByIdVersioned)
+        .cloned();
+    let mut out = Vec::with_capacity(6);
+    for mut statement in statements {
+        match statement.kind {
+            CrudKind::SelectByIdLogicDelete | CrudKind::BatchInsert => continue,
+            CrudKind::UpdateByIdVersioned => continue,
+            CrudKind::UpdateById => {
+                if let Some(versioned) = &versioned {
+                    out.push(CrudStatement {
+                        kind: CrudKind::UpdateById,
+                        sql: versioned.sql.clone(),
+                        params: versioned.params.clone(),
+                    });
+                } else {
+                    out.push(statement);
+                }
+            }
+            CrudKind::LogicDeleteById => {
+                // The core guard is the last ` AND ` in the WHERE clause, even
+                // for a composite primary key (whose predicate has its own
+                // ` AND ` separators). The reference's soft-delete has no
+                // survival predicate: `UPDATE t SET d = 1 WHERE pk = ?`.
+                if let Some(at) = statement.sql.rfind(" AND ") {
+                    statement.sql.truncate(at);
+                }
+                out.push(statement);
+            }
+            _ => out.push(statement),
+        }
+    }
+    out
 }
 
 /// The `.java` path `arg` names, or `None` when it names a table description.
@@ -258,6 +314,7 @@ fn generate_from_entity(ctx: &Invocation, path: &str) -> Result<CrudArtifact, Cl
     // on `is_deleted`.
     let statements =
         crud_with(&spec, &dialect, &options_of(&model)).map_err(|err| common::gen_error(&err))?;
+    let statements = reference_statements(statements);
     // The entity route has always named the class in its header; keep that
     // byte for byte rather than switching to the bare table name.
     let header = format!(
@@ -438,8 +495,8 @@ mod tests {
         host.output()[common::CHANNEL].clone()
     }
 
-    /// The byte-for-byte Output text of the one-table input below, frozen
-    /// before this lane changed the visible surface.
+    /// The reference-shape Output text of the one-table input below: five
+    /// statements, with the core's `batch_insert` extension filtered out.
     fn expected_output() -> &'static str {
         "\
 -- generate-crud: user (mysql)
@@ -462,10 +519,6 @@ params: name, id
 -- delete_by_id
 DELETE FROM `user` WHERE `id` = ?
 params: id
-
--- batch_insert
-INSERT INTO `user` (`id`, `name`) VALUES (?, ?), (?, ?)
-params: id, name, id, name
 "
     }
 
@@ -504,7 +557,7 @@ params: id, name, id, name
         assert_eq!(
             text(&host),
             expected_output(),
-            "the Output text is unchanged"
+            "the Output carries the reference-shaped statement list"
         );
         assert_eq!(
             host.revealed_views(),
@@ -552,11 +605,10 @@ params: id, name, id, name
         );
     }
 
-    /// A6: the candidate list is the generator's own statement list, in the
-    /// generator's own order, with no extra or re-sorted row. This repo's core
-    /// emits six base statements (the sixth is `batch_insert`); a logic-delete
-    /// column adds `select_by_id_logic_delete` and `logic_delete_by_id`, and a
-    /// version column adds `update_by_id_versioned`, in core order.
+    /// A6: the command's reference-aligned shape is the original five
+    /// statements, or six when the entity declares `@TableLogic`. `@Version`
+    /// changes the one UPDATE in place; none of the core's three C-22
+    /// extensions leaks into the product.
     #[test]
     fn candidates_follow_the_generator_order_and_count() {
         let host = MockHost::install();
@@ -577,7 +629,6 @@ params: id, name, id, name
                 "insert",
                 "update_by_id",
                 "delete_by_id",
-                "batch_insert",
             ]
         );
         assert_eq!(plain.candidates.len(), plain.text.matches("\n-- ").count());
@@ -593,18 +644,89 @@ params: id, name, id, name
             [
                 "select_all",
                 "select_by_id",
-                "select_by_id_logic_delete",
                 "insert",
                 "update_by_id",
-                "update_by_id_versioned",
                 "delete_by_id",
                 "logic_delete_by_id",
-                "batch_insert",
             ]
         );
         assert_eq!(
             entity.candidates.len(),
             entity.text.matches("\n-- ").count()
+        );
+    }
+
+    /// A6 guard: the count alone can pass for the wrong reason (six different
+    /// statements), so pin the exact ids and the no-guard soft-delete too.
+    #[test]
+    fn the_reference_statement_set_is_five_or_six_without_core_extensions() {
+        let host = MockHost::install();
+        let plain = generate(
+            &host.invocation(),
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .unwrap();
+        let plain_ids = plain
+            .candidates
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(plain_ids.len(), 5, "{plain_ids:?}");
+        assert_eq!(
+            plain_ids,
+            [
+                "select_all",
+                "select_by_id",
+                "insert",
+                "update_by_id",
+                "delete_by_id"
+            ]
+        );
+
+        host.add_file("/project/SysUser.java", SYS_USER);
+        let entity = generate(&host.invocation(), Some("/project/SysUser.java")).unwrap();
+        let entity_ids = entity
+            .candidates
+            .iter()
+            .map(|candidate| candidate.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(entity_ids.len(), 6, "{entity_ids:?}");
+        assert_eq!(
+            entity_ids,
+            [
+                "select_all",
+                "select_by_id",
+                "insert",
+                "update_by_id",
+                "delete_by_id",
+                "logic_delete_by_id"
+            ]
+        );
+        for extension in [
+            "select_by_id_logic_delete",
+            "update_by_id_versioned",
+            "batch_insert",
+        ] {
+            assert!(
+                !plain.text.contains(extension),
+                "{extension} must not reach Output: {}",
+                plain.text
+            );
+            assert!(
+                !entity.text.contains(extension),
+                "{extension} must not reach Output: {}",
+                entity.text
+            );
+        }
+        let soft_delete = entity.candidates.last().expect("the sixth statement");
+        assert_eq!(
+            soft_delete.sql,
+            "UPDATE `sys_user` SET `is_deleted` = 1 WHERE `id` = ?"
+        );
+        assert!(
+            !soft_delete.sql.contains(" AND "),
+            "the reference has no alive-row guard: {}",
+            soft_delete.sql
         );
     }
 
@@ -789,19 +911,24 @@ public class Plain {
             text.contains("DELETE FROM `sys_user` WHERE `id` = ?"),
             "{text}"
         );
-        // The two families the annotations name — the whole point of `crud_with`.
+        // The annotations still decide which columns are touched; their
+        // reference shapes are the one versioned UPDATE and the one guardless
+        // soft-delete, not extra statement rows.
         assert!(text.contains("-- logic_delete_by_id"), "{text}");
         assert!(
-            text.contains(
-                "UPDATE `sys_user` SET `is_deleted` = 1 WHERE `id` = ? AND `is_deleted` = 0"
-            ),
+            text.contains("UPDATE `sys_user` SET `is_deleted` = 1 WHERE `id` = ?\n"),
             "{text}"
         );
-        assert!(text.contains("-- update_by_id_versioned"), "{text}");
+        assert!(
+            !text.contains("`is_deleted` = 0"),
+            "the reference soft-delete has no alive-row guard: {text}"
+        );
+        assert!(text.contains("-- update_by_id\n"), "{text}");
         assert!(
             text.contains("SET `user_name` = ?, `rev` = `rev` + 1 WHERE `id` = ? AND `rev` = ?"),
             "{text}"
         );
+        assert!(!text.contains("-- update_by_id_versioned"), "{text}");
         // The JSON parser must not have been reached.
         assert!(!text.contains(common::KEY_JSON_INVALID), "{text}");
     }

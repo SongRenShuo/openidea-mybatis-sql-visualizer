@@ -9,6 +9,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use openidea_plugin::Plugin as _;
+use openidea_plugin::mock::MockHost;
+use openidea_plugin::views::{ViewEvent, Views};
+use openidea_plugin_mybatis_plus_sql_visualizer::{Main, views::crud};
+
 fn manifest() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin.toml");
     std::fs::read_to_string(&path).unwrap_or_else(|err| panic!("{}: {err}", path.display()))
@@ -144,4 +149,47 @@ fn the_generate_crud_command_is_still_declared_once() {
         commands, 1,
         "do not fork the generation logic into a second command"
     );
+}
+
+/// The real seam: the command pushes before the dialog frame exists, so the
+/// host has no listener to deliver to yet. The page asks again with
+/// `crud-ready`; the plugin must answer on the `sqlv-crud` view after the shell
+/// is revealed, through the same `Views::handle` entry the host calls.
+#[test]
+fn crud_ready_handshake_is_answered_on_the_revealed_dialog() {
+    let host = MockHost::install();
+    let ctx = host.invocation();
+    let mut plugin = Main;
+    plugin
+        .run_command(
+            "generate-crud",
+            &ctx,
+            Some(r#"{"table":"user","columns":["id","name"],"pk":["id"],"dialect":"mysql"}"#),
+        )
+        .expect("the command succeeds");
+    assert_eq!(host.revealed_views(), [crud::VIEW_ID.to_string()]);
+
+    let before = host.view_messages();
+    assert_eq!(before.len(), 1, "one pre-reveal push: {before:?}");
+    assert_eq!(before[0].0, crud::VIEW_ID);
+
+    plugin
+        .handle(
+            crud::VIEW_ID,
+            ViewEvent::Message(r#"{"op":"crud-ready"}"#.into()),
+            &ctx,
+        )
+        .expect("the page's handshake is routed to the CRUD view");
+
+    let after = host.view_messages();
+    assert_eq!(
+        after.len(),
+        before.len() + 1,
+        "the dropped pre-reveal push must be repaired after the dialog mounts: {after:?}"
+    );
+    let (view, raw) = after.last().expect("a fresh state push");
+    assert_eq!(view, crud::VIEW_ID);
+    let state: serde_json::Value = serde_json::from_str(raw).expect("valid JSON");
+    assert_eq!(state["op"], "crud-state");
+    assert_eq!(state["artifact"]["table"], "user");
 }

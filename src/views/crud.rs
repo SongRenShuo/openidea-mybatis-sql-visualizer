@@ -127,11 +127,20 @@ pub fn handle_event(event: ViewEvent, _ctx: &Invocation) -> Result<(), Error> {
     };
     let message: Value =
         serde_json::from_str(&text).map_err(|error| Error::Invalid(error.to_string()))?;
-    match message
+    let op = message
         .get("op")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-    {
+        .unwrap_or_default();
+    // The page prefixes every op (`crud-ready`, `crud-select`) so it shares one
+    // channel with the other views; this handler owns the CRUD dialog, so the
+    // prefix is stripped exactly as `views::workbench` strips `preview-` before
+    // matching `preview-ready`. The first state push happens before the dialog
+    // frame exists (the host only delivers to a mounted frame), so answering
+    // the page's `crud-ready` is what actually paints the dialog — compare
+    // `workbench::handle_dialog_event`, which re-pushes on every message.
+    let op = op.strip_prefix("crud").unwrap_or(op);
+    let op = op.strip_prefix('-').unwrap_or(op);
+    match op {
         "ready" => post_state(),
         "select" => {
             let id = message
@@ -216,6 +225,46 @@ mod tests {
             2
         );
         assert!(message["selected"].is_null());
+    }
+
+    #[test]
+    fn crud_ready_handshake_repushes_state_after_the_dialog_mounts() {
+        let _guard = test_lock();
+        let host = MockHost::install();
+        push(&sample()).unwrap();
+        let before = host.view_messages();
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0].0, VIEW_ID);
+
+        // The real host drops that first push: `post_view_message` only reaches
+        // listeners of a mounted frame, and the command pushes before `reveal`.
+        // What the page actually posts once its script runs is this exact op.
+        let page = include_str!("../../web/crud.js");
+        assert!(
+            page.contains("post({ op: 'crud-ready' });"),
+            "the handshake must stay in the shipped page"
+        );
+
+        // Feed the exact page op to this view's handler. The companion
+        // integration test drives it through `Views::handle` as the host does.
+        handle_event(
+            ViewEvent::Message(r#"{"op":"crud-ready"}"#.into()),
+            &host.invocation(),
+        )
+        .expect("the page's handshake is answered");
+
+        let after = host.view_messages();
+        assert_eq!(
+            after.len(),
+            before.len() + 1,
+            "the dropped pre-reveal push must be repaired by the handshake: {after:?}"
+        );
+        let (view, raw) = after.last().expect("a fresh state push");
+        assert_eq!(view, VIEW_ID);
+        let state: Value = serde_json::from_str(raw).expect("valid JSON");
+        assert_eq!(state["op"], "crud-state");
+        assert_eq!(state["artifact"]["table"], "sys_user");
+        assert_eq!(state["artifact"]["candidates"].as_array().unwrap().len(), 2);
     }
 
     #[test]
