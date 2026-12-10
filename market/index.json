@@ -14714,7 +14714,7 @@
     {
       "id": "songrenshuo.mybatis-sql-visualizer",
       "name": "MyBatis SQL Visualizer",
-      "version": "2026.12.9",
+      "version": "2026.12.10",
       "description": "Write code without starting the app and still see the exact SQL the database will receive.\n\n- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in\n- Jump between a Mapper interface and its XML statements; hover a statement line to preview it\n- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection\n- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed\n- Five tabs and 12 read-only MCP tools\n\nWhen a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the \"log to SQL\" paste path working.\n",
       "descriptionLocales": {
         "zh-CN": "写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。\n\n- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数\n- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览\n- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测\n- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜\n- 五个页签、12 个只读 MCP 工具\n\n某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。\n"
@@ -14723,8 +14723,8 @@
         "songrenshuo"
       ],
       "publisher": "songrenshuo",
-      "download": "https://gitee.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.9/songrenshuo.mybatis-sql-visualizer-2026.12.9.oiplugin",
-      "digest": "ddcef744fa75c1a2b31a7526a6d201fa808c7b3c0ad0b62ebe932b11c9a88167",
+      "download": "https://gitee.com/{SongRenShuo}/openidea-mybatis-sql-visualizer/releases/download/2026.12.10/songrenshuo.mybatis-sql-visualizer-2026.12.10.oiplugin",
+      "digest": "dd22ce303d2a9837f70f7c0e46ee617757a8809a3a65274e9ee6d310c20cc699",
       "capabilities": [
         "project.read",
         "events",

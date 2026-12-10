@@ -101,3 +101,9 @@ sha256 = "2ac977adcb7cbb4bbeb76997b0f04e0e7da7e5abad130ff906576898f88fe428"
 version = "2026.12.9"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.9/songrenshuo.mybatis-sql-visualizer-2026.12.9.oiplugin"
 sha256 = "1e2c3fa66ca4eb979c73d561fa7548b41cd1e535b33d939802dab7ed9116edbc"
+
+# 2026.12.10：修复增强捕获「运行控制台」通道不刷面板；capture-status 补诊断行。
+[[versions]]
+version = "2026.12.10"
+package = "https://github.com/{SongRenShuo}/openidea-mybatis-sql-visualizer/releases/download/2026.12.10/songrenshuo.mybatis-sql-visualizer-2026.12.10.oiplugin"
+sha256 = "dd22ce303d2a9837f70f7c0e46ee617757a8809a3a65274e9ee6d310c20cc699"

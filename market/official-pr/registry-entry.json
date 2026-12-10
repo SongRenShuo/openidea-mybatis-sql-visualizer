@@ -1,15 +1,15 @@
 {
-  "_status": "ready: 2026.12.8 实包值与 2026-12-08 的 CI 包一致（sha256 2ac977adcb7c…，digest 是清单声明文件集的内容摘要 2d7bb9d747f6…）。官方市场 PR 按用户 2026-12-05 指示暂不提交。",
+  "_status": "ready: 2026.12.10 实包值（本地下载实算 = CI 自报 = Gitee 附件，三方一致 sha256 dd22ce303d2a…）；官方市场 PR 待用户指示，暂不提交",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
-  "version": "2026.12.8",
+  "version": "2026.12.10",
   "description": "Renders MyBatis mapper XML, annotation SQL, iBatis 2.x, MyBatis-Plus wrappers and SQL logs into executable SQL, and checks a statement before it reaches a database. Every result carries exact/partial/unresolved confidence; unresolved never produces SQL.",
   "authors": [
     "songrenshuo"
   ],
   "publisher": "songrenshuo",
-  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.8/songrenshuo.mybatis-sql-visualizer-2026.12.8.oiplugin",
-  "digest": "2d7bb9d747f67b87b999e3d923a2fe7a147e80ef826ef47a70903fb2ac24d26d",
+  "download": "https://github.com/{SongRenShuo}/openidea-mybatis-sql-visualizer/releases/download/2026.12.10/songrenshuo.mybatis-sql-visualizer-2026.12.10.oiplugin",
+  "digest": "dd22ce303d2a9837f70f7c0e46ee617757a8809a3a65274e9ee6d310c20cc699",
   "capabilities": [
     "project.read",
     "events",
