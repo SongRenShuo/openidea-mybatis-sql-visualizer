@@ -1770,8 +1770,15 @@ mod tests {
 
     /// A beat for a foreign id is left alone: the ladder owns its own id, and the
     /// router in `handle_events` asks each of them in turn.
+    ///
+    /// The slot is process-wide, so this reset has to hold the shared lock like
+    /// every other test that touches it. Without it the reset landed **inside**
+    /// another test's burst and zeroed its counters mid-stream
+    /// (`a_console_burst_is_drawn_by_the_deferred_refresh_beat` read `chunks: 11,
+    /// lines: 111` instead of 12/120, intermittently, ~1 full-suite run in 2).
     #[test]
     fn a_foreign_refresh_beat_id_is_not_ours() {
+        let _lock = crate::views::test_state_lock();
         reset_for_tests();
         assert!(!on_timer(crate::capture::retry::TIMER_ID));
         assert!(!on_timer("something.else"));

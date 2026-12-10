@@ -610,6 +610,26 @@ struct AutoStart {
     /// event, so "the first chunk starts capture" needs this: without it the
     /// second chunk spends a second probe on a socket that is already open.
     auto_runs: std::collections::HashMap<String, String>,
+    /// The run each root's capture was **stopped for** by the user's own stop
+    /// ([`note_user_stop`]): the run whose remaining console chunks must not put
+    /// capture back.
+    ///
+    /// The stop is a decision about *the run the user was watching*, and only
+    /// about it: the button goes back to 「捕捉」 and stays there while that run's
+    /// console keeps streaming, and the project's **next** run starts capture
+    /// again (`log.autoCaptureOnStart`). [`AutoStart::auto_runs`] cannot carry
+    /// that on its own — it is the de-duplication record of a *start*, and the
+    /// stop used to delete it, so the very next chunk of the run the user had
+    /// just stopped read as a new run: it withdrew the stop marker, ran the
+    /// whole chain, and (with `log.enhancedCapture` off, where the chain's
+    /// switch-off branch returns `Ok` without dialling) set
+    /// [`AutoStart::desired_running`] back to `true`. The field reading is
+    /// exactly that: `capture-stop: click waiting=false closed=false` followed by
+    /// the button stuck on 停止捕捉 for the rest of the run (2026-12-10, H3-b).
+    ///
+    /// Keyed by run id, not by a per-root "stopped" flag, because the flag must
+    /// lift itself: a new run id is the user running the project again.
+    stopped_runs: std::collections::HashMap<String, String>,
     /// The roots whose current run **this hook** started. [`on_run_exited`] reads
     /// it to tell the reference's two exit branches apart: the auto-started run
     /// stops capture, a hand-started one keeps waiting.
@@ -845,6 +865,11 @@ fn say_passive_once(key: &str, line: &str) -> bool {
 /// Called once per `run-output` event, i.e. once per console chunk; the run id
 /// de-duplicates, so only a run's first chunk starts anything.
 ///
+/// The other half of "the run is the confirmation" is the stop: a stop pressed
+/// **while** a run is streaming is about that run, so its remaining chunks are
+/// ignored ([`AutoStart::stopped_runs`]) and the confirmation only counts again
+/// for the next run's id.
+///
 /// Returns `true` when this call started the chain.
 pub fn on_run_output(root: &str, run_id: &str) -> bool {
     if !crate::settings::auto_capture_on_start() || run_id.is_empty() {
@@ -854,6 +879,22 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
         .auto_runs
         .get(root)
         .is_some_and(|seen| seen == run_id)
+    {
+        return false;
+    }
+    // The run the user stopped: its remaining chunks are the *same* run they
+    // stopped, and a chunk is not a new decision. This has to come **before**
+    // [`clear_suppressed`], which is the whole defect: withdrawing the stop
+    // marker per chunk reopened the channel the stop had just closed, and the
+    // chain behind it set [`AutoStart::desired_running`] back — with
+    // `log.enhancedCapture` off, `connect` returns `Ok` from its switch-off
+    // branch without dialling, so nothing failed on the way (2026-12-10, H3-b).
+    // A different run id misses this guard and starts capture again, which is
+    // the `log.autoCaptureOnStart` half: the next run is the user saying "now".
+    if auto_start_slot()
+        .stopped_runs
+        .get(root)
+        .is_some_and(|stopped| stopped == run_id)
     {
         return false;
     }
@@ -1096,7 +1137,16 @@ pub fn note_user_stop() {
     state.desired_running = false;
     state.user_armed = false;
     state.started_by_auto.clear();
-    state.auto_runs.clear();
+    // Which run the stop is about: the one each root is running right now, i.e.
+    // the record [`on_run_output`] keeps for de-duplication. It moves to
+    // [`AutoStart::stopped_runs`] rather than being dropped, because the console
+    // keeps streaming after the click and every further chunk of the *same* run
+    // used to re-enter the chain, withdraw the stop marker and reopen the
+    // channel (2026-12-10, H3-b — the button stayed on 停止捕捉 for the whole
+    // run). `extend`, not a wholesale replace: another window's stop record is
+    // not this click's to forget.
+    let current = std::mem::take(&mut state.auto_runs);
+    state.stopped_runs.extend(current);
 }
 
 /// The user asked for capture again (click or keybinding): the stop decision is
@@ -1110,6 +1160,10 @@ pub fn note_user_start() {
     let mut state = auto_start_slot();
     state.desired_running = true;
     state.user_armed = true;
+    // A click is the user asking for capture **again**, so no run is "the run I
+    // stopped" any more: the record only exists to keep a stopped run's own
+    // chunks from reopening the channel, and the user has just reopened it.
+    state.stopped_runs.clear();
 }
 
 /// Whether the user still wants capture running (lane capture-rearm).
@@ -2469,6 +2523,127 @@ mod tests {
         assert!(
             on_run_output("/project", "run-5"),
             "a different run (the next one) starts capture again"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // A stop is about the run it was pressed in (2026-12-10, H3-b)
+    // -----------------------------------------------------------------
+    //
+    // The field defect: with `log.enhancedCapture` off, 「停止捕捉」 closed the
+    // agent channel only, and the *same* run's next console chunk walked the
+    // chain again (the stop had deleted the run's de-duplication record, and the
+    // chunk withdrew the stop marker), so `desired_running` came back and the
+    // button stayed on 停止捕捉 for the rest of the run. These three cases are the
+    // semantics the fix has to hold: same run → stays stopped, next run → starts
+    // again, and the frame the page repaints from says so.
+
+    /// The switch off is what the field reading was taken on, and it is also the
+    /// worst case for this bug: `connect`'s switch-off branch returns `Ok`
+    /// without dialling, so nothing fails on the way and the chunk's chain
+    /// silently restores the intent.
+    fn switch_off_and_auto_on(host: &MockHost) {
+        host.set_setting(AUTO_SETTING, "true");
+        host.set_setting(bridge::ENHANCED_SETTING, "false");
+    }
+
+    /// A stop keeps the run-console channel shut for the rest of the run it was
+    /// pressed in.
+    #[test]
+    fn a_stop_keeps_the_run_console_channel_closed_for_the_same_run() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        switch_off_and_auto_on(&host);
+
+        assert!(
+            on_run_output("/project", "run-1"),
+            "the first chunk starts capture"
+        );
+        assert!(console_capture_on(), "and that is the gate open");
+
+        note_user_stop();
+        assert!(!console_capture_on(), "the stop shuts the gate");
+
+        let restarted = on_run_output("/project", "run-1");
+        // The symptom first: this is the gate the page's `run_console.gated`
+        // reads, so it is the button the user sees.
+        assert!(
+            !console_capture_on(),
+            "the channel the stop closed was reopened by the same run's own \
+             console output: the button can never go back to 捕捉"
+        );
+        assert!(
+            !restarted,
+            "a chunk of the run the user just stopped is not a new start"
+        );
+        assert!(
+            suppressed(),
+            "and the stop marker must survive those chunks too"
+        );
+    }
+
+    /// …and it does not survive the next run: a new `runId` is the user running
+    /// the project again, which is `log.autoCaptureOnStart`'s confirmation.
+    #[test]
+    fn a_stop_does_not_survive_the_next_run() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        switch_off_and_auto_on(&host);
+
+        assert!(on_run_output("/project", "run-1"), "the run starts capture");
+        note_user_stop();
+        assert!(
+            !on_run_output("/project", "run-1"),
+            "the run the stop was pressed in stays stopped"
+        );
+        assert!(
+            !console_capture_on(),
+            "and that is the same run, not the next one"
+        );
+
+        assert!(
+            on_run_output("/project", "run-2"),
+            "the next run of the project starts capture again"
+        );
+        assert!(
+            console_capture_on(),
+            "so the console gate is open for the new run"
+        );
+        assert!(!suppressed(), "and the run withdrew the stop marker");
+    }
+
+    /// The button: the page paints 「停止捕捉」 from `run_console.gated`, so the
+    /// first frame pushed after a stop has to carry `gated: true` — even when the
+    /// stopped run's console is still streaming into the same push interval.
+    #[test]
+    fn a_stop_clears_the_button_state_on_the_next_push() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        switch_off_and_auto_on(&host);
+
+        assert!(on_run_output("/project", "run-1"), "capture is on");
+        note_user_stop();
+        // The chunk that used to reopen the channel, then the push the panel
+        // repaints from (what `capture-stop` does right after its own stop).
+        let restarted = on_run_output("/project", "run-1");
+        log_panel::push_state().unwrap();
+
+        let frame = host
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == log_panel::VIEW_ID)
+            .map(|(_, message)| message)
+            .next_back()
+            .expect("the push produced a state frame");
+        let state: serde_json::Value = serde_json::from_str(&frame).expect("state is JSON");
+        assert_eq!(
+            state["status"]["run_console"]["gated"], true,
+            "the frame the page is left holding still opens the console, so the \
+             button stays on 停止捕捉: {frame}"
+        );
+        assert!(
+            !restarted,
+            "and the chunk behind that frame started nothing"
         );
     }
 
