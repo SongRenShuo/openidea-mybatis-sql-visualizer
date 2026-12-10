@@ -640,8 +640,7 @@ pub fn on_event(event: &Event) -> bool {
                     // so the frame is also pushed straight through the bridge.
                     // The throttle above still caps this to one frame per window.
                     host::refresh_view(log_panel::VIEW_ID);
-                    let _ =
-                        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+                    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
                 }
                 // Merged into the window that is still open: the batch is
                 // flushed by the beat, and it is the beat — not a later event —
@@ -730,7 +729,7 @@ pub fn on_timer(id: &str) -> bool {
     };
     if matches!(action, RefreshAction::Refresh { .. }) {
         host::refresh_view(log_panel::VIEW_ID);
-        let _ = common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     }
     // A tick that found the window still open — or the panel paused — leaves the
     // batch pending, and a beat is what will flush it.
