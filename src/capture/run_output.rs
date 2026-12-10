@@ -39,6 +39,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use openidea_plugin::host;
 use openidea_plugin::{Context, Error, Event, EventKind};
 
+use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
 use crate::subscription::Retry;
 use crate::views::log_panel;
 
@@ -349,6 +350,11 @@ struct Slot {
     /// ladder and the dedupe live in [`crate::subscription`], shared with the
     /// `project-tree-expanded` guard.
     retry: Retry,
+    /// The panel refresh throttle (lane T4-4's state machine): every fed batch
+    /// asks it, and only the window's first change repaints. Without this the
+    /// console path repainted once (on the first line) and never again, so the
+    /// rows were in the buffer while the webview kept showing the empty state.
+    refresh: RefreshState,
 }
 
 impl Default for Slot {
@@ -363,6 +369,7 @@ impl Default for Slot {
             long_lines: 0,
             reassembler: Reassembler::new(),
             retry: Retry::new(),
+            refresh: RefreshState::new(RefreshPolicy::default()),
         }
     }
 }
@@ -566,7 +573,19 @@ pub fn stats() -> Stats {
 pub fn on_event(event: &Event) -> bool {
     let suppressed = crate::capture::bridge::channel() == crate::capture::bridge::Channel::Agent
         || !crate::commands::capture_start::console_capture_on();
-    on_event_with(event, suppressed, &mut log_panel::append_text)
+    let before = slot().lines;
+    let fed = on_event_with(event, suppressed, &mut log_panel::append_text);
+    if fed && !suppressed {
+        let added = (slot().lines.saturating_sub(before)) as usize;
+        if added > 0 {
+            let now = (real_clock)();
+            let action = slot().refresh.on_items(added, now);
+            if matches!(action, RefreshAction::Refresh { .. }) {
+                host::refresh_view(log_panel::VIEW_ID);
+            }
+        }
+    }
+    fed
 }
 
 /// Where a chunk's finished text goes. An alias, like [`Clock`] and [`Dial`], so
@@ -986,6 +1005,50 @@ mod tests {
     /// what [`a_refused_grant_is_not_retried_on_every_event`] measures. Every
     /// real attempt writes exactly one line (a `Warn`, or a `Debug` once the
     /// reason is known), so the two readings agree.
+    /// The console source must repaint on **every** throttle window, not only
+    /// on the first line: the rows land in the panel buffer (`append_text`), and
+    /// without a `refresh_view` the webview keeps showing the empty state — the
+    /// bug H8 hit on a real machine (rows in the buffer, `rows=0` in the DOM).
+    #[test]
+    fn console_batches_repaint_the_panel_after_the_first_line() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["run.output"]);
+        reset_for_tests();
+        // The switch is what gates the console feed; a real click sets it too.
+        crate::commands::capture_start::note_user_start();
+        let first = other(
+            EVENT_KIND,
+            &body(
+                "run-1",
+                "stdout",
+                "==>  Preparing: SELECT 1
+",
+            ),
+        );
+        assert!(on_event(&first));
+        // Past the 250 ms throttle window, so the second batch is a new window.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let second = other(
+            EVENT_KIND,
+            &body(
+                "run-1",
+                "stdout",
+                "==>  Preparing: SELECT 2
+",
+            ),
+        );
+        assert!(on_event(&second));
+        let refreshed = host.refreshed_views();
+        let ours = refreshed
+            .iter()
+            .filter(|view| view.as_str() == log_panel::VIEW_ID)
+            .count();
+        assert!(
+            ours >= 2,
+            "the second batch must repaint too, not just the first line: {refreshed:?}"
+        );
+    }
+
     #[test]
     fn handle_events_leaves_one_failure_line_not_one_per_batch() {
         // The plain lock (the slot is process-wide); `bridge::test_guard()` would

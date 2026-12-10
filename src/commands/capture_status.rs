@@ -75,6 +75,16 @@ fn status_text(stats: &bridge::Stats) -> String {
     if let Some(error) = &stats.last_error {
         let _ = writeln!(out, "-- last error: {error}");
     }
+    // The Run-console source is a separate subscription from the socket: when
+    // neither is live this line is the only way to tell "subscribed but the
+    // switch is off" (suppressed climbing) from "never subscribed" (skipped 0,
+    // state none). T4-2: it reads the same slot the panel renders.
+    let run = crate::capture::run_output::stats();
+    let _ = writeln!(
+        out,
+        "-- run-console: state={:?} chunks={} lines={} skipped={} suppressed={} pending={}",
+        run.state, run.chunks, run.lines, run.skipped, run.suppressed, run.pending
+    );
     out
 }
 
