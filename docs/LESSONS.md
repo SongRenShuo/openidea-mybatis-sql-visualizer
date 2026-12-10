@@ -100,3 +100,18 @@ command = …")` 因此全部失配，表现为「plugin.toml 里明明有这一
 所以只在某条 manifest 断言上暴露。
 
 > 见 `docs/验收文档/20261209-0115-2026.12.9-全功能验收记录.md` 的 exists 修复段
+
+## L12 `badge.yml` 在 gate 结论变化时由 bot 自动推 master，push 前不 fetch 必被 non-fast-forward 挡
+
+gate 失败/恢复后，`badge.yml`（github-actions[bot]）会自动提交一次
+`chore(badge): 刷新 gate 徽章`（只改 `assets/badge/gate.svg`），直接落在 master 上。
+本地若在此之后提交并 push，GitHub 会拒收，只打印
+`! [rejected] master -> master (fetch first)` / `hint: See the 'Note about fast-forwards'`——
+**这行不是「成功提示」，是拒绝**。本次 `git push github master 2>&1 | tail -1` 恰好只留下这行、
+把成功行截掉，导致误判为「已推送」：实际 Gitee 同步了、GitHub 停在 bot 提交上。
+判据：push 后必须核对 `git ls-remote <remote> master` 的短 hash 与本地 `git rev-parse HEAD` 相等，
+不能只看 push 输出末尾。
+修法：`git fetch github master && git rebase github/master`（不是 merge），
+再把旧提交重放后的新 hash 双推；Gitee 侧因 hash 变化需 `--force-with-lease`（只替换自己那条）。
+
+> 2026-12-10 `b4098e3`（rebase 前是 `d5c4174`，GitHub 停在 bot 的 `ebfe8b8`）
