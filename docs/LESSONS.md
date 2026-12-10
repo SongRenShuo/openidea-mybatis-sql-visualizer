@@ -79,3 +79,24 @@
 
 > 见 `docs/经验总结/20261210-0340-真机验收CDP坐标系与宿主交互边界-经验总结.md`
 
+## L11 `io.open(..., "w")` 在 Windows 把 LF 写成 CRLF，`include_str!` 的 manifest 断言会假红
+
+Python 脚本改版本号/文案时用 `io.open(path, "w", encoding="utf-8").write(...)`，Windows 上默认
+`newline=None` 会把每个 `
+` 转成 `
+`；`.gitattributes` 的 `eol=lf` 只管 git 收付，
+**工作区文件仍是 CRLF**。`include_str!("../../plugin.toml")` 原样读字节，测试里的
+`contains("menu = …
+command = …")` 因此全部失配，表现为「plugin.toml 里明明有这一条，测试说没有」，
+`git diff` 还可能是空的（git 那边已按 LF 规范化），只有 `git status` 报 M。
+用 Python 复核还会被二次骗到——`open(..., encoding="utf-8")` 默认 universal newlines 把 `
+` 读成 `
+`，
+只有 `open(f, "rb")` 才看得见真字节。
+判据：改完文本文件跑 `python -c "print(b'
+' in open('plugin.toml','rb').read())"`；写文件一律
+`newline="
+"`（或 `"wb"` 写字节）。`cargo fmt` 不修这个，`release-smoke.sh --fast` 又跳过全量测试，
+所以只在某条 manifest 断言上暴露。
+
+> 见 `docs/验收文档/20261209-0115-2026.12.9-全功能验收记录.md` 的 exists 修复段
