@@ -192,6 +192,84 @@ pub(super) fn apply(args: &[String], connector: Connector, ctx: &mut Ctx) -> Out
     })
 }
 
+/// `exists("select …")` / `exists("select …", v…)` / `exists(cond, "select …", v…)`
+/// — the caller wrote the whole sub-select; `{i}` bindings fill in place and a
+/// runtime binding becomes `?`.
+///
+/// Reference: `QueryWrapperParser.parseExists` + `parseRawTemplate`. The
+/// reference's arity guard is **at least one argument**, never `== 1`: MP's
+/// `Join` declares `exists(String, Object...)`, so a two-argument call
+/// (`exists("… {0}", v)`) is the same method with one binding, not an
+/// unsupported shape. The 2026-12-10 real-machine reading
+/// (`WrapperFullCoverageServiceImpl#listByApplyParams`) had the old
+/// `args.len() == 1` guard drop the whole clause as
+/// `[wrapper.unsupported_method]`; a boolean prefix (`exists(cond, "sql", v)`)
+/// is three or more arguments and keeps its toggle.
+pub(super) fn exists_op(
+    name: &str,
+    args: &[String],
+    connector: Connector,
+    ctx: &mut Ctx,
+) -> Outcome {
+    // The flag prefix: `exists(cond, "sql", …)` — three or more arguments with
+    // a boolean/runtime first one. Two arguments keep the first as the
+    // template (the reference's `args.size >= 2 &&` rule minus the fragment
+    // case, exactly as `compare_sql` reads it).
+    let mut rest: &[String] = args;
+    let mut flag = None;
+    let mut flag_source = None;
+    if rest.len() > 2
+        && let Some(kind) = rest
+            .first()
+            .and_then(|arg| condition_flag(arg, FlagOwner::Condition))
+    {
+        if kind == FlagKind::Runtime {
+            ctx.partial = true;
+            push_key(ctx, sources::KEY_WRAPPER_CONDITION_RUNTIME);
+            ctx.notes.push(format!(
+                "the condition prefix `{}` is a runtime expression; the condition renders as if it held",
+                rest[0].trim()
+            ));
+        }
+        flag = Some(kind);
+        flag_source = Some(rest[0].trim().to_string());
+        rest = &rest[1..];
+    }
+    let Some(template) = raw_template(rest, ctx) else {
+        ctx.partial = true;
+        push_key(ctx, "wrapper.unsupported_method");
+        ctx.notes.push(format!("`.{name}` needs a string template"));
+        return Outcome::Failed;
+    };
+    ctx.partial = true;
+    push_key(ctx, "wrapper.raw_fragment");
+    let op = if name == "exists" {
+        Op::Exists
+    } else {
+        Op::NotExists
+    };
+    // `SubQuery` carries the `?` sources as plain strings (the tree walk in
+    // `param_entries` re-emits them in SQL order). Literal bindings were
+    // already inlined into `text` by `bind_braces`, so only runtime halves are
+    // left here.
+    let params: Vec<String> = template
+        .params
+        .into_iter()
+        .filter_map(|value| match value {
+            Value::Param(source) => Some(source),
+            _ => None,
+        })
+        .collect();
+    Outcome::Node(Condition {
+        connector,
+        op,
+        column: String::new(),
+        values: vec![Value::SubQuery(template.text, params)],
+        flag,
+        flag_source,
+    })
+}
+
 /// `applyFunc(template, func -> func.accept(col, …).values(…))` — a fragment
 /// whose `%s` slots are column references and whose `{i}` slots are values.
 ///

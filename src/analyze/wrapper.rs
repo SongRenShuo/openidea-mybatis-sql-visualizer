@@ -1450,32 +1450,16 @@ fn parse_calls(
             {
                 parse_exists_subquery(name, &call.args, pending, chain, ctx, &mut nodes)
             }
-            // `exists("select …")`: the caller wrote the whole sub-select; it
-            // renders verbatim inside the operator.
-            name @ ("exists" | "notExists")
-                if call.args.len() == 1
-                    && call.args.first().and_then(|a| string_literal(a)).is_some() =>
-            {
-                let sql = call
-                    .args
-                    .first()
-                    .and_then(|a| string_literal(a))
-                    .expect("checked");
-                ctx.partial = true;
-                push_key(ctx, "wrapper.raw_fragment");
-                nodes.push(CondNode::Leaf(Condition {
-                    connector: *pending,
-                    op: if name == "exists" {
-                        Op::Exists
-                    } else {
-                        Op::NotExists
-                    },
-                    column: String::new(),
-                    values: vec![Value::SubQuery(sql, Vec::new())],
-                    flag: None,
-                    flag_source: None,
-                }));
-                *pending = Connector::And;
+            // `exists("select …")` and its parameterised / flagged overloads
+            // (`exists("… {0}", v)`, `exists(cond, "… {0}", v)`): the caller
+            // wrote the whole sub-select; `{i}` bindings fill in place and a
+            // runtime binding becomes `?`. MP's `Join` declares
+            // `exists(String, Object...)`, so the raw form is any non-empty
+            // argument list — the old `len() == 1` guard dropped the two-arg
+            // case as `[wrapper.unsupported_method]` (2026-12-10 real machine).
+            name @ ("exists" | "notExists") if !call.args.is_empty() => {
+                let outcome = fragment::exists_op(name, &call.args, *pending, ctx);
+                apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
             }
             // Fragment and map families: the caller's own SQL (`apply` /
             // `applyFunc`), the sub-select of `inSql`/`notInSql`, `allEq`'s Map
@@ -5714,6 +5698,68 @@ mod tests {
             sql.contains("EXISTS (SELECT id FROM area WHERE province = '浙江省')"),
             "{sql}"
         );
+    }
+
+    /// The reference's S94: `{0}` bound to a literal renders the constant, not
+    /// `?`. The 2026-12-10 real machine showed the old `len() == 1` guard turn
+    /// this whole clause into `[wrapper.unsupported_method]`.
+    #[test]
+    fn exists_with_a_binding_inlines_the_literal() {
+        let out = render(
+            r#"Wrappers.<UserDO>lambdaQuery()
+                .exists("select 1 from t_order o where o.user_id = id and o.amount > {0}", 100)"#,
+            &user_cols(),
+            mysql(),
+        );
+        let sql = out.sql.as_deref().expect("the chain renders");
+        assert!(
+            sql.contains(
+                "EXISTS (select 1 from t_order o where o.user_id = id and o.amount > 100)"
+            ),
+            "{sql}"
+        );
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    /// The reference's Q14-①: a runtime binding becomes `?` and its source
+    /// joins the param table in SQL order.
+    #[test]
+    fn exists_with_a_runtime_binding_renders_a_question_mark() {
+        let out = render(
+            r#"Wrappers.<UserDO>lambdaQuery()
+                .exists("select 1 from t_order o where o.user_id = id and o.amount > {0}", minAmount)"#,
+            &user_cols(),
+            mysql(),
+        );
+        let sql = out.sql.as_deref().expect("the chain renders");
+        assert!(
+            sql.contains("EXISTS (select 1 from t_order o where o.user_id = id and o.amount > ?)"),
+            "{sql}"
+        );
+        assert_eq!(out.params, vec!["minAmount"], "{out:?}");
+    }
+
+    /// `exists(cond, "… {0}", v)` — three arguments, the first one is the flag
+    /// and stays on the node (the reference's `ConditionToggle`).
+    #[test]
+    fn exists_with_a_boolean_prefix_keeps_its_toggle() {
+        let out = render(
+            r#"Wrappers.<UserDO>lambdaQuery()
+                .exists(roleId != null, "select 1 from t_role r where r.id = {0}", roleId)"#,
+            &user_cols(),
+            mysql(),
+        );
+        let sql = out.sql.as_deref().expect("the chain renders");
+        assert!(
+            sql.contains("EXISTS (select 1 from t_role r where r.id = ?)"),
+            "{sql}"
+        );
+        let flagged = out
+            .chain
+            .conditions
+            .iter()
+            .any(|node| matches!(node, CondNode::Leaf(c) if c.flag.is_some()));
+        assert!(flagged, "the boolean prefix must stay on the node: {out:?}");
     }
 
     #[test]
