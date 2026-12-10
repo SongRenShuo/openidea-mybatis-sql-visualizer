@@ -626,6 +626,20 @@ struct AutoStart {
     /// in the host's storage (one read per call, and a failed read is not a
     /// decision), while this is session memory.
     desired_running: bool,
+    /// Whether [`AutoStart::desired_running`] came from the **user's own** click
+    /// or keybinding, rather than from an automatic start that got past every
+    /// gate.
+    ///
+    /// [`on_run_exited`] is the only reader, and it needs the distinction: a run
+    /// ending may stop what *this hook* started, but it must never erase a
+    /// capture the user asked for — the reference's `userArmed && !autoStart`
+    /// (`SqlLogManager.kt:538-580`). Without it, one `run-output` chunk from a
+    /// run the user was watching (which marks the run as auto-started even when
+    /// `connect` only walked the switch-off branch) made the run's **exit** clear
+    /// the click's intent: the Run-console gate in
+    /// [`console_capture_on`] closed, and the panel stopped receiving rows with
+    /// nothing on screen saying why (2026-12-10 report, the 「没有数据」 half).
+    user_armed: bool,
     /// A storage failure was already reported: one WARN, not one per call.
     storage_warned: bool,
 }
@@ -879,30 +893,48 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
 ///
 /// `run_id` is the exit event's `id`, `run-<n>`, the same shape `run-output`'s
 /// `runId` has — which is what lets the two be compared at all.
+///
+/// The **user's** intent is not this hook's to clear
+/// ([`AutoStart::user_armed`]): a run's own console chunk marks the run as
+/// auto-started even when the capture behind it was the user's click — the
+/// switch-off branch of `connect` returns `Ok` without starting anything — so
+/// clearing the intent here on that run's exit is how the Run-console gate
+/// ([`console_capture_on`]) used to close under a user who had just clicked
+/// 「捕获」: rows stopped, the panel said nothing, and the next click started
+/// capture again instead of stopping it (2026-12-10).
 pub fn on_run_exited(root: &str, run_id: &str) {
-    let mine = {
+    let (mine, user_armed) = {
         let state = auto_start_slot();
-        state
-            .auto_runs
-            .get(root)
-            .is_some_and(|started| started == run_id)
-            && state.started_by_auto.contains(root)
+        (
+            state
+                .auto_runs
+                .get(root)
+                .is_some_and(|started| started == run_id)
+                && state.started_by_auto.contains(root),
+            state.user_armed,
+        )
     };
     if !mine {
         return;
     }
-    host::log(
-        LogLevel::Warn,
-        &format!("-- capture-start (auto/run): stopping for {root}, the run ended ({run_id})"),
-    );
     // Bookkeeping first: this run is over, and the stopping below must not be
     // undone by a stale entry (the next run of the project has a new id).
     {
         let mut state = auto_start_slot();
         state.started_by_auto.remove(root);
         state.auto_runs.remove(root);
-        state.desired_running = false;
     }
+    if user_armed {
+        // "The user asked for capture, and it is theirs to end": only this
+        // hook's claim on the run goes. `desired_running` stays set, so the
+        // console gate stays open and a waiting session keeps dialling.
+        return;
+    }
+    host::log(
+        LogLevel::Warn,
+        &format!("-- capture-start (auto/run): stopping for {root}, the run ended ({run_id})"),
+    );
+    auto_start_slot().desired_running = false;
     let key = bridge::WaitKey::of_root(root);
     let _ = bridge::disconnect(&key);
     common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
@@ -925,7 +957,27 @@ fn start_chain(
             // recorded: a rebuilt view connection has something to restore (lane
             // capture-rearm). Set here and not at the entry point — a probe that
             // found nobody must not leave an intent behind.
-            auto_start_slot().desired_running = true;
+            //
+            // `was` is the reason for the push below: an automatic start's frames
+            // are pushed from **inside** `connect` (the switch-off branch, the
+            // first-frame wait, `Connected`), i.e. before this line runs, so the
+            // last frame the panel has may still say `run_console.gated: true`
+            // ("subscribed, rows dropped") for a start that has just opened the
+            // gate. One push when the intent is news is what makes the panel's
+            // next frame agree with the host; a click has already set the intent
+            // at [`run`]'s entry, so it costs nothing there.
+            let was = {
+                let mut state = auto_start_slot();
+                let was = state.desired_running;
+                state.desired_running = true;
+                was
+            };
+            if !was {
+                // The slot's guard is released above: `push_state` takes its own
+                // locks and calls into the host, and holding one across the other
+                // is how a deadlock starts.
+                common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+            }
             true
         }
         Err(error) => report_auto(label, &error),
@@ -1042,15 +1094,22 @@ pub fn note_user_stop() {
     // this before it touches the session, so a stop that finds nothing open still
     // counts as the decision.
     state.desired_running = false;
+    state.user_armed = false;
     state.started_by_auto.clear();
     state.auto_runs.clear();
 }
 
 /// The user asked for capture again (click or keybinding): the stop decision is
 /// withdrawn, in memory and on disk.
+///
+/// The only production caller is [`run`] — the click, the keybinding and the
+/// palette all land there — which is what makes [`AutoStart::user_armed`] mean
+/// "the user asked for this" and not "something started capture".
 pub fn note_user_start() {
     clear_suppressed();
-    auto_start_slot().desired_running = true;
+    let mut state = auto_start_slot();
+    state.desired_running = true;
+    state.user_armed = true;
 }
 
 /// Whether the user still wants capture running (lane capture-rearm).

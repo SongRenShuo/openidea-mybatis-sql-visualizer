@@ -222,11 +222,15 @@ impl Plugin for Main {
                 openidea_plugin::Event::WebSocketReady(_) => {
                     let _ = crate::capture::bridge::on_websocket_ready(ctx);
                 }
-                // API 1.21: our own `host::schedule` beat. The ladder owns the
-                // dial and the re-arm (lane L1), so this only routes the event;
-                // a `Timer` id we did not set is left alone.
+                // API 1.21: our own `host::schedule` beats. The ladder owns the
+                // dial and the re-arm (lane L1); the console's deferred refresh
+                // owns the beat that flushes a merged batch (see
+                // `run_output::on_timer`). Each answers whether the id was
+                // its own, so the first unhandled id still reaches the ladder.
                 openidea_plugin::Event::Timer(id) => {
-                    let _ = crate::capture::retry::on_timer(ctx, id);
+                    if !crate::capture::run_output::on_timer(id) {
+                        let _ = crate::capture::retry::on_timer(ctx, id);
+                    }
                 }
                 // Lane waiting-per-project: a closed project's wait entry goes
                 // with it. The event carries the root, so the table does not have
@@ -873,6 +877,113 @@ mod tests {
             "a hand-started capture must keep waiting for its application"
         );
         assert!(crate::commands::capture_start::desired_running());
+        crate::views::log_panel::clear();
+        crate::capture::run_output::reset_for_tests();
+    }
+
+    /// M11 的另一半，也是 2026-12-10 报障的「没有数据」那一半。
+    ///
+    /// M11 只覆盖了「这个 run 没被本钩子认领」的路径。真实时序里同一个 run 的
+    /// 第一块控制台输出一定先到：`on_run_output` 于是把 root 记进
+    /// `started_by_auto`——**哪怕 `connect` 只走了「增强捕获关闭」那条直接返回
+    /// `Ok` 的分支、什么都没启动**。接着这个 run 结束时 `on_run_exited` 判定
+    /// 「我启动的」，把用户点击立下的 `desired_running` 一起清掉：控制台闸门
+    /// （`console_capture_on`）关上，面板从此不再进数据，屏幕上却没有任何一句话
+    /// 说明原因；再点「捕获」也只会重开同一个循环。
+    ///
+    /// 参考实现的条件是 `userArmed && !autoStart`：用户要的捕获由用户来停。
+    #[test]
+    fn a_user_armed_capture_outlives_the_run_it_was_watching() {
+        let _lock = crate::views::test_state_lock();
+        let host = auto_host();
+        host.set_setting("log.autoCaptureOnStart", "true");
+        host.set_setting("log.enhancedCapture", "false");
+        crate::capture::bridge::reset_capture_for_tests();
+        crate::capture::run_output::reset_for_tests();
+        crate::views::log_panel::clear();
+        let mut plugin = Main;
+
+        // The user's own click, with the enhanced switch off.
+        plugin
+            .run_command(commands::capture_start::ID, &host.invocation(), None)
+            .unwrap();
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the click records the intent"
+        );
+        assert!(
+            crate::commands::capture_start::console_capture_on(),
+            "and that intent is what opens the console gate"
+        );
+
+        // The run whose console the user is watching: its first chunk marks it as
+        // this hook's, then the run ends.
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[run_output_event("run-4", CONSOLE_LINES)],
+            &host.invocation(),
+        );
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[run_exited_event("run-4")],
+            &host.invocation(),
+        );
+
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the run ending erased the user's intent: the console gate is now shut \
+             and the panel will show no rows at all"
+        );
+        assert!(
+            crate::commands::capture_start::console_capture_on(),
+            "the console source stopped feeding the panel after the run ended"
+        );
+        crate::views::log_panel::clear();
+        crate::capture::run_output::reset_for_tests();
+    }
+
+    /// The frame an automatic start leaves behind, with the enhanced switch off.
+    ///
+    /// `connect` pushes its frames from *inside* the chain — the switch-off
+    /// branch, the first-frame wait, the refused dial — i.e. **before**
+    /// `start_chain` records the intent, so every one of them still carries
+    /// `run_console.gated: true` ("subscribed, rows dropped"). The panel would
+    /// then show the console as gated for a start that just opened it, and with
+    /// `log.enhancedCapture` off that gate is the only thing deciding whether
+    /// rows arrive. `start_chain`'s one push after the intent is what this pins.
+    #[test]
+    fn an_automatic_start_with_the_switch_off_pushes_the_open_gate() {
+        let _lock = crate::views::test_state_lock();
+        let host = auto_host();
+        host.set_setting("log.autoCaptureOnStart", "true");
+        host.set_setting("log.enhancedCapture", "false");
+        crate::capture::bridge::reset_capture_for_tests();
+        crate::capture::run_output::reset_for_tests();
+        crate::views::log_panel::clear();
+        let mut plugin = Main;
+
+        openidea_plugin::Plugin::handle_events(
+            &mut plugin,
+            &[run_output_event("run-5", CONSOLE_LINES)],
+            &host.invocation(),
+        );
+
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the run is the confirmation: the intent has to be set"
+        );
+        let messages = host.view_messages();
+        let last = messages.last().expect("a state push").1.clone();
+        let state: serde_json::Value = serde_json::from_str(&last).expect("state is JSON");
+        assert_eq!(
+            state["status"]["capture_channel"], "run_console",
+            "the console is the channel this start runs on: {state}"
+        );
+        assert_eq!(
+            state["status"]["run_console"]["gated"], false,
+            "the frame the panel is left holding still says the console is gated: \
+             {state}"
+        );
         crate::views::log_panel::clear();
         crate::capture::run_output::reset_for_tests();
     }

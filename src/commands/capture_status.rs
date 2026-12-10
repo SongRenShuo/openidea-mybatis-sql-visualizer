@@ -85,6 +85,11 @@ fn status_text(stats: &bridge::Stats) -> String {
         "-- run-console: state={:?} chunks={} lines={} skipped={} suppressed={} pending={}",
         run.state, run.chunks, run.lines, run.skipped, run.suppressed, run.pending
     );
+    let (beat_armed, beat_pending) = crate::capture::run_output::refresh_state();
+    let _ = writeln!(
+        out,
+        "-- run-console-refresh: armed={beat_armed} pending={beat_pending}"
+    );
     // J2-1: the retry ladder's own state. `step` is the index into
     // `retry::BACKOFF_MS` the *pending* beat will use; a step that never grows
     // while `armed` stays true means the host never delivered `Event::Timer`

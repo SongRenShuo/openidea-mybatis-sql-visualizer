@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.10-beta.1"
+version = "2026.12.10-beta.2"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。

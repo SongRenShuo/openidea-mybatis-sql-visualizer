@@ -967,6 +967,101 @@ mod tests {
         first_line_with, handle_panel_message, row_of_line, row_tables, state_of, test_host,
     };
 
+    /// One `run-output` chunk carrying a MyBatis statement, as the host sends it.
+    fn console_chunk(text: &str) -> openidea_plugin::Event {
+        openidea_plugin::Event::Other {
+            kind: crate::capture::run_output::EVENT_KIND.to_owned(),
+            data: json!({
+                "runId": "run-1",
+                "configId": "spring-boot",
+                "stream": "stdout",
+                "text": text,
+            })
+            .to_string(),
+        }
+    }
+
+    /// 真机报障（2026-12-10）：关闭「增强捕获」后点「捕获」，面板没有数据、
+    /// 按钮也不翻。
+    ///
+    /// 这条守的是后端那一半：`log.enhancedCapture` 关掉后 agent 永不拨号，
+    /// 面板唯一的来源是 Run 控制台，所以一次点击必须让推出去的 state 说清
+    /// 三件事——
+    ///
+    /// 1. 意图立起来了（`desired_running`），否则 `console_capture_on()` 是
+    ///    false，控制台每一块都被 `run_output::on_event` 数进 `suppressed`；
+    /// 2. 通道是 `run_console`（页面靠它判「捕获已开」）；
+    /// 3. `run_console.gated` 是 false（页面靠它区分「在喂列表」和「订阅着但
+    ///    行被丢弃」，否则「停止」永远落不了地）。
+    ///
+    /// 最后一段用真实事件走 `on_event`：state 对但行不进，是这次报障的另一种
+    /// 样子，只断言 state 会漏掉它。
+    #[test]
+    fn a_click_with_the_enhanced_switch_off_opens_the_console_channel() {
+        let (host, _guard) = test_host();
+        let host = host.with_capabilities(&["project.read", "events", "run.output"]);
+        host.set_setting(crate::capture::bridge::ENHANCED_SETTING, "false");
+        crate::commands::capture_start::reset_auto_start_for_tests();
+        crate::capture::run_output::reset_for_tests();
+        crate::views::log_panel::clear();
+        assert!(
+            !crate::capture::bridge::enhanced_enabled(),
+            "the premise: the enhanced switch is off"
+        );
+        assert!(
+            crate::capture::run_output::ensure_subscription(),
+            "the premise: the console source is live, so it is the only channel left"
+        );
+        assert!(
+            !crate::commands::capture_start::desired_running(),
+            "the premise: a fresh process wants nothing"
+        );
+
+        // The toolbar button's op, verbatim — `captureBtn` posts this, without a
+        // `channel` (the empty state's entry is the one that names the agent).
+        handle_panel_message(&host, "{\"op\":\"capture-start\"}").unwrap();
+
+        assert!(
+            crate::commands::capture_start::desired_running(),
+            "the click did not record the intent, so every console chunk is dropped"
+        );
+        let state = state_of(&host);
+        assert_eq!(
+            state["status"]["capture_channel"], "run_console",
+            "with the switch off the console is the channel the panel is on: {state}"
+        );
+        assert_eq!(
+            state["status"]["run_console"]["gated"], false,
+            "the pushed frame still says the console's rows are dropped: {state}"
+        );
+        assert_eq!(
+            state["status"]["agent_connected"], false,
+            "the switch is off, so no agent may be dialled: {state}"
+        );
+        assert_eq!(
+            state["status"]["capture_waiting"],
+            Value::Null,
+            "and no wait may be painted either: {state}"
+        );
+
+        // The half a state assertion cannot show: the source really feeds.
+        assert!(crate::capture::run_output::on_event(&console_chunk(
+            "Preparing: SELECT 1 FROM capture_button\nParameters: 1(Integer)\n"
+        )));
+        let entries = snapshot().entries;
+        assert_eq!(
+            entries.len(),
+            1,
+            "the console text never reached the panel buffer: {:?}",
+            crate::capture::run_output::stats()
+        );
+        assert_eq!(
+            crate::capture::run_output::stats().suppressed,
+            0,
+            "the chunk was counted as suppressed instead of fed"
+        );
+    }
+
     #[test]
     fn filter_message_narrows_the_pushed_rows() {
         let (host, _guard) = test_host();

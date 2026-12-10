@@ -37,9 +37,10 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use openidea_plugin::host;
-use openidea_plugin::{Context, Error, Event, EventKind};
+use openidea_plugin::{Context, Error, Event, EventKind, LogLevel};
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
+use crate::commands::common;
 use crate::subscription::Retry;
 use crate::views::log_panel;
 
@@ -336,6 +337,38 @@ pub struct Stats {
     pub long_lines: u64,
 }
 
+/// The beat that flushes a deferred refresh (the second half of the panel
+/// refresh throttle, lane T4-4's state machine).
+///
+/// Every fed batch asks [`RefreshState::on_items`] to repaint, and the window's
+/// first change does so at once. Anything that lands **inside** the window is
+/// merged into `pending` and is flushed by [`RefreshState::tick`] at the
+/// window's end — and that half needs a beat of its own: the page's
+/// `capture-poll` does not run on the console channel (it is gated on the agent
+/// connection) and nothing else calls the state machine. Without the beat the
+/// console path repainted once, on the very first line, and never again: the
+/// rows were in the buffer while the webview kept showing the empty state
+/// (`chunks=120 lines=771` with `rows=0` on a real machine).
+const REFRESH_TIMER_ID: &str = "sqlv.console-refresh";
+
+/// How long a deferred refresh waits for its beat.
+///
+/// The throttle window itself, and that is also what `host::schedule` accepts
+/// as its floor: a batch that lands inside the window asks for a beat that fires
+/// at the window's end, so [`RefreshState::tick`] always sees the window elapsed.
+const REFRESH_BEAT_MS: u32 = crate::capture::refresh::DEFAULT_THROTTLE_MS as u32;
+
+/// How far past a beat's own window [`ensure_refresh_beat`] tolerates before it
+/// treats the still-armed beat as lost.
+///
+/// `host::schedule` delivers a beat to the window that armed it, so a beat armed
+/// from a call that served no window is accepted and then never delivered. The
+/// console feed is posted to the window that started the run, so the windowless
+/// arm lane capture-auto-arm-fix describes does not apply here; this is the
+/// same cheap insurance, kept so a beat that died with its window cannot leave a
+/// merged batch stranded for good.
+const REFRESH_STALE_GRACE_MS: u64 = 1_000;
+
 struct Slot {
     state: Option<State>,
     detail: Option<String>,
@@ -350,11 +383,15 @@ struct Slot {
     /// ladder and the dedupe live in [`crate::subscription`], shared with the
     /// `project-tree-expanded` guard.
     retry: Retry,
-    /// The panel refresh throttle (lane T4-4's state machine): every fed batch
-    /// asks it, and only the window's first change repaints. Without this the
-    /// console path repainted once (on the first line) and never again, so the
-    /// rows were in the buffer while the webview kept showing the empty state.
     refresh: RefreshState,
+    /// A deferred refresh beat is outstanding with the host.
+    ///
+    /// Mirrors `retry::Ladder::armed`: one beat for one batch, and a batch that
+    /// arrives while the beat is pending does not ask for a second one — the
+    /// window's end is where the merged batch is already going to be flushed.
+    refresh_armed: bool,
+    /// When the beat was armed, in epoch ms (`0` for "never").
+    refresh_armed_at_ms: u64,
 }
 
 impl Default for Slot {
@@ -370,6 +407,8 @@ impl Default for Slot {
             reassembler: Reassembler::new(),
             retry: Retry::new(),
             refresh: RefreshState::new(RefreshPolicy::default()),
+            refresh_armed: false,
+            refresh_armed_at_ms: 0,
         }
     }
 }
@@ -553,6 +592,15 @@ pub fn stats() -> Stats {
     }
 }
 
+/// The deferred-refresh beat's own state: whether one is armed and how many
+/// rows are waiting for it. Read by `capture-status` so a beat that never fires
+/// (the host accepted the schedule and dropped it) is visible instead of
+/// showing up as "rows never appear".
+pub fn refresh_state() -> (bool, usize) {
+    let current = slot();
+    (current.refresh_armed, current.refresh.pending())
+}
+
 /// Handles one workbench event; `true` when it was a `run-output` event.
 ///
 /// Two gates sit in front of the sink, and both are the same idea — this source
@@ -580,12 +628,114 @@ pub fn on_event(event: &Event) -> bool {
         if added > 0 {
             let now = (real_clock)();
             let action = slot().refresh.on_items(added, now);
-            if matches!(action, RefreshAction::Refresh { .. }) {
-                host::refresh_view(log_panel::VIEW_ID);
+            match action {
+                RefreshAction::Refresh { .. } => {
+                    // The window closed, so the merged batch is being repainted
+                    // now: a beat behind it would fire into an empty `pending`.
+                    disarm_refresh_beat();
+                    // Both: `host::refresh_view` emits a `ViewChanged` the
+                    // desktop's view store only turns into a re-render on some
+                    // paths (measured on the real machine, the console burst left
+                    // `#list` at zero rows until a tab switch forced a render),
+                    // so the frame is also pushed straight through the bridge.
+                    // The throttle above still caps this to one frame per window.
+                    host::refresh_view(log_panel::VIEW_ID);
+                    let _ =
+                        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+                }
+                // Merged into the window that is still open: the batch is
+                // flushed by the beat, and it is the beat — not a later event —
+                // that repaints. A burst that ends inside the window never gets
+                // a later event, so without it the panel would keep its stale
+                // frame until something else asked for a push.
+                RefreshAction::None => ensure_refresh_beat(now),
             }
         }
     }
     fed
+}
+
+/// Arms the deferred refresh beat when a merged batch is waiting for it.
+///
+/// One beat at a time: a batch that lands while a beat is pending does not ask
+/// for a second, because the window's end is where the merged batch is already
+/// going to be flushed — the pending count grows, the beat does not.
+///
+/// Nothing is armed while paused (`RefreshState::tick` refuses while paused and
+/// the resume path pushes the whole frame) or while nothing is waiting, so a
+/// stream that ends does not leave a beat behind.
+fn ensure_refresh_beat(now_ms: u64) {
+    let arm = {
+        let current = slot();
+        if current.refresh.pending() == 0 || current.refresh.is_paused() {
+            false
+        } else if current.refresh_armed {
+            let stale_after = REFRESH_BEAT_MS as u64 + REFRESH_STALE_GRACE_MS;
+            now_ms.saturating_sub(current.refresh_armed_at_ms) > stale_after
+        } else {
+            true
+        }
+    };
+    if !arm {
+        return;
+    }
+    match host::schedule(REFRESH_TIMER_ID, REFRESH_BEAT_MS) {
+        Ok(()) => {
+            let mut current = slot();
+            current.refresh_armed = true;
+            current.refresh_armed_at_ms = now_ms;
+        }
+        Err(error) => {
+            // The panel is already showing what it has; the next batch arms a
+            // fresh beat, so this is a fact to read rather than a failure the
+            // user has to act on.
+            host::log(
+                LogLevel::Debug,
+                &format!(
+                    "-- run-console: schedule({REFRESH_TIMER_ID}, {REFRESH_BEAT_MS} ms) refused: \
+                     {error}; the merged batch stays pending"
+                ),
+            );
+        }
+    }
+}
+
+/// Cancels the deferred refresh beat: a window that closed repaints through
+/// [`RefreshState::on_items`], so the beat that was waiting for the window's end
+/// would only fire into an empty `pending`.
+fn disarm_refresh_beat() {
+    if slot().refresh_armed {
+        host::cancel_schedule(REFRESH_TIMER_ID);
+        let mut current = slot();
+        current.refresh_armed = false;
+        current.refresh_armed_at_ms = 0;
+    }
+}
+
+/// The host fired the deferred refresh beat (API 1.21 `Event::Timer`).
+///
+/// Returns `true` when the event was ours, so the caller can tell a beat from
+/// any other `Timer` id. The state machine decides the repaint — the beat only
+/// asks it to [`tick`](RefreshState::tick), never forces a refresh — so the
+/// host's timer is an extra opportunity, not a bypass of the throttle.
+pub fn on_timer(id: &str) -> bool {
+    if id != REFRESH_TIMER_ID {
+        return false;
+    }
+    let now = (real_clock)();
+    let action = {
+        let mut current = slot();
+        current.refresh_armed = false;
+        current.refresh.tick(now)
+    };
+    if matches!(action, RefreshAction::Refresh { .. }) {
+        host::refresh_view(log_panel::VIEW_ID);
+        let _ = common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+    }
+    // A tick that found the window still open — or the panel paused — leaves the
+    // batch pending, and a beat is what will flush it.
+    ensure_refresh_beat(now);
+    true
 }
 
 /// Where a chunk's finished text goes. An alias, like [`Clock`] and [`Dial`], so
@@ -691,6 +841,32 @@ mod tests {
             "text": text,
         })
         .to_string()
+    }
+
+    /// The demo application's console shape: MyBatis `StdOutImpl` rows, three
+    /// lines per statement, no logger prefix — what the default `log.prefix`
+    /// (`Preparing:`, `log.mixedPrefix` on) is written for.
+    fn demo_burst(statements: usize) -> String {
+        let mut out = String::new();
+        for index in 0..statements {
+            out.push_str(&format!(
+                "==>  Preparing: SELECT id, name, created_at FROM orders WHERE id = ?\n\
+                 ==> Parameters: {index}(Long)\n\
+                 <==      Total: 1\n"
+            ));
+        }
+        out
+    }
+
+    /// `text` cut into `count` arbitrary byte slices — the host's chunks are
+    /// slices of the stream, not lines.
+    fn chunks_of(text: &str, count: usize) -> Vec<String> {
+        let bytes = text.as_bytes();
+        let size = bytes.len().div_ceil(count);
+        bytes
+            .chunks(size)
+            .map(|chunk| String::from_utf8(chunk.to_vec()).expect("ascii"))
+            .collect()
     }
 
     /// Drives one event through the real decision with a local sink, so the
@@ -1005,50 +1181,6 @@ mod tests {
     /// what [`a_refused_grant_is_not_retried_on_every_event`] measures. Every
     /// real attempt writes exactly one line (a `Warn`, or a `Debug` once the
     /// reason is known), so the two readings agree.
-    /// The console source must repaint on **every** throttle window, not only
-    /// on the first line: the rows land in the panel buffer (`append_text`), and
-    /// without a `refresh_view` the webview keeps showing the empty state — the
-    /// bug H8 hit on a real machine (rows in the buffer, `rows=0` in the DOM).
-    #[test]
-    fn console_batches_repaint_the_panel_after_the_first_line() {
-        let _lock = crate::views::test_state_lock();
-        let host = MockHost::install().with_capabilities(&["run.output"]);
-        reset_for_tests();
-        // The switch is what gates the console feed; a real click sets it too.
-        crate::commands::capture_start::note_user_start();
-        let first = other(
-            EVENT_KIND,
-            &body(
-                "run-1",
-                "stdout",
-                "==>  Preparing: SELECT 1
-",
-            ),
-        );
-        assert!(on_event(&first));
-        // Past the 250 ms throttle window, so the second batch is a new window.
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let second = other(
-            EVENT_KIND,
-            &body(
-                "run-1",
-                "stdout",
-                "==>  Preparing: SELECT 2
-",
-            ),
-        );
-        assert!(on_event(&second));
-        let refreshed = host.refreshed_views();
-        let ours = refreshed
-            .iter()
-            .filter(|view| view.as_str() == log_panel::VIEW_ID)
-            .count();
-        assert!(
-            ours >= 2,
-            "the second batch must repaint too, not just the first line: {refreshed:?}"
-        );
-    }
-
     #[test]
     fn handle_events_leaves_one_failure_line_not_one_per_batch() {
         // The plain lock (the slot is process-wide); `bridge::test_guard()` would
@@ -1071,6 +1203,42 @@ mod tests {
         // A `Warn`, and nothing at all after it: no batch re-asked the host.
         assert_eq!(logs[0].0, LogLevel::Warn);
         assert_eq!(stats().state, Some(State::Denied));
+    }
+
+    /// Lane capture-auto-on-run + the throttle: the console source must repaint on
+    /// **every** throttle window, not only on the first line — the rows land in
+    /// the panel buffer (`append_text`), and without a `refresh_view` the webview
+    /// keeps showing the empty state. The bug H8 hit on a real machine (rows in
+    /// the buffer, `rows=0` in the DOM); [`a_console_burst_is_drawn_by_the_deferred_refresh_beat`]
+    /// covers the other half of it, a burst that ends inside one window.
+    #[test]
+    fn console_batches_repaint_the_panel_after_the_first_line() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["run.output"]);
+        reset_for_tests();
+        // The switch is what gates the console feed; a real click sets it too.
+        crate::commands::capture_start::note_user_start();
+        let first = other(
+            EVENT_KIND,
+            &body("run-1", "stdout", "==>  Preparing: SELECT 1\n"),
+        );
+        assert!(on_event(&first));
+        // Past the 250 ms throttle window, so the second batch is a new window.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let second = other(
+            EVENT_KIND,
+            &body("run-1", "stdout", "==>  Preparing: SELECT 2\n"),
+        );
+        assert!(on_event(&second));
+        let refreshed = host.refreshed_views();
+        let ours = refreshed
+            .iter()
+            .filter(|view| view.as_str() == log_panel::VIEW_ID)
+            .count();
+        assert!(
+            ours >= 2,
+            "the second batch must repaint too, not just the first line: {refreshed:?}"
+        );
     }
 
     /// The ladder: the first refusal waits 5 s, the next 30 s, the third and
@@ -1440,6 +1608,216 @@ mod tests {
             None,
             "a live console has nothing missing"
         );
+        reset_for_tests();
+    }
+
+    /// H8, the real-machine reading: 120 chunks / 771 lines in the buffer,
+    /// `suppressed=0`, and the panel drew `rows=0`.
+    ///
+    /// The rows were never missing — the panel was never asked to draw them
+    /// again. The console channel has no page-side tick (`capture-poll` runs
+    /// only while the agent channel is connected), so a batch that lands inside
+    /// the throttle window is merged into `pending` and needs the host's refresh
+    /// beat to flush it. This drives a burst that ends inside one window and
+    /// asserts that the panel is repainted **after** the burst, with no console
+    /// event behind it, and that the frame the repaint builds carries the rows.
+    #[test]
+    fn a_console_burst_is_drawn_by_the_deferred_refresh_beat() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["run.output", "project.read", "events"]);
+        host.set_project_root(Some("/project"));
+        crate::views::log_panel::reset_for_tests();
+        crate::capture::bridge::reset_capture_for_tests();
+        reset_for_tests();
+        crate::commands::capture_start::note_user_start();
+        let mut plugin = crate::Main;
+
+        // 40 statements = 120 lines in 12 chunks: the whole burst lands inside
+        // the throttle window, as the real run's console did.
+        let text = demo_burst(40);
+        for chunk in chunks_of(&text, 12) {
+            let event = other(EVENT_KIND, &body("run-1", "stdout", &chunk));
+            assert!(on_event(&event), "the console chunk feeds: {event:?}");
+        }
+
+        // The buffer holds the whole burst and the parser turns it into rows —
+        // the data path is sound; only the repaint was missing.
+        assert_eq!(stats().lines, 120, "the burst's lines: {:?}", stats());
+        assert!(
+            crate::views::log_panel::snapshot().entries.len() >= 40,
+            "the parser produces the rows from the console text"
+        );
+        // The first chunk repaints at once; the rest of the burst is merged.
+        assert_eq!(
+            host.timers().get(REFRESH_TIMER_ID),
+            Some(&REFRESH_BEAT_MS),
+            "the merged batch must ask the host for a beat: {:?}",
+            host.timers()
+        );
+        let repaints_after_burst = host.refreshed_views().len();
+        assert!(repaints_after_burst > 0, "the first batch repaints");
+
+        // The host fires the beat, with no console event behind it: the repaint
+        // arrives after the burst, not on the first line. The beat is a 250 ms
+        // `host::schedule`, so the wait is the window's own length.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let event = host
+            .fire_timer(REFRESH_TIMER_ID)
+            .expect("the merged batch armed a beat");
+        assert!(
+            matches!(&event, openidea_plugin::Event::Timer(id) if id == REFRESH_TIMER_ID),
+            "fire_timer returned {event:?}"
+        );
+        openidea_plugin::Plugin::handle_events(&mut plugin, &[event], &host.invocation());
+        assert!(
+            host.refreshed_views().len() > repaints_after_burst,
+            "the merged batch must repaint after the burst: {:?}",
+            host.refreshed_views()
+        );
+
+        // And that repaint is the frame the host renders, which carries rows.
+        crate::views::log_panel::render_panel();
+        let frame = crate::views::log_panel::test_support::state_of(&host);
+        let rows = frame["rows"].as_array().map_or(0, Vec::len);
+        assert!(
+            rows > 0,
+            "the repainted frame is empty: rows={rows} counts={}",
+            frame["counts"]
+        );
+        assert_eq!(
+            frame["counts"]["total"], 40,
+            "every statement of the burst is a row"
+        );
+        // The beat does not leave itself behind: it fires into a finished batch.
+        assert!(
+            !host.timers().contains_key(REFRESH_TIMER_ID),
+            "a beat for a finished batch stays armed: {:?}",
+            host.timers()
+        );
+
+        crate::views::log_panel::clear();
+        reset_for_tests();
+    }
+
+    /// The beat flushes a merged window; it does not repaint per chunk.
+    ///
+    /// Two properties the throttle owns, which the beat must not weaken: a burst
+    /// inside one window asks the host for **one** beat — a batch that lands while
+    /// the beat is pending adds to `pending` and does not arm a second — and a
+    /// beat that flushed everything leaves no beat behind, so an idle console
+    /// holds no timer at all.
+    #[test]
+    fn the_deferred_beat_repaints_once_per_window_and_does_not_spin() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["run.output"]);
+        reset_for_tests();
+        crate::commands::capture_start::note_user_start();
+
+        let text = demo_burst(20);
+        for chunk in chunks_of(&text, 8) {
+            on_event(&other(EVENT_KIND, &body("run-1", "stdout", &chunk)));
+        }
+        // One window, eight chunks: one repaint (the first chunk) and one beat.
+        let repaints = host.refreshed_views().len();
+        assert_eq!(
+            host.timers().get(REFRESH_TIMER_ID),
+            Some(&REFRESH_BEAT_MS),
+            "{:?}",
+            host.timers()
+        );
+
+        // More chunks inside the same window: still one beat, still no extra
+        // repaint — the beat behind it is not re-armed and the window is still
+        // open.
+        let more = demo_burst(4);
+        on_event(&other(EVENT_KIND, &body("run-1", "stdout", &more)));
+        assert_eq!(
+            host.refreshed_views().len(),
+            repaints,
+            "a batch inside the window must not repaint on its own"
+        );
+        assert_eq!(
+            host.timers().len(),
+            1,
+            "the pending beat was re-armed for the same window: {:?}",
+            host.timers()
+        );
+
+        // The beat flushes exactly one repaint and then clears itself. The beat
+        // fires a window after it was armed, so the wait is the window's length.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let event = host
+            .fire_timer(REFRESH_TIMER_ID)
+            .expect("the merged batch armed a beat");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        assert!(on_timer(&id), "the beat is ours");
+        assert_eq!(
+            host.refreshed_views().len(),
+            repaints + 1,
+            "one beat, one repaint"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "a finished batch left a beat behind: {:?}",
+            host.timers()
+        );
+        assert!(
+            host.fire_timer(REFRESH_TIMER_ID).is_none(),
+            "the beat was re-armed for a batch that was already flushed"
+        );
+    }
+
+    /// A beat for a foreign id is left alone: the ladder owns its own id, and the
+    /// router in `handle_events` asks each of them in turn.
+    #[test]
+    fn a_foreign_refresh_beat_id_is_not_ours() {
+        reset_for_tests();
+        assert!(!on_timer(crate::capture::retry::TIMER_ID));
+        assert!(!on_timer("something.else"));
+    }
+
+    /// While the panel is paused nothing is armed: [`RefreshState::tick`]
+    /// refuses to refresh while paused and the resume path pushes the whole
+    /// frame, so a beat here would spend a host timer every window for nothing.
+    /// The next batch after the resume arms one again.
+    #[test]
+    fn a_paused_panel_does_not_arm_the_refresh_beat() {
+        let _lock = crate::views::test_state_lock();
+        let host = MockHost::install().with_capabilities(&["run.output"]);
+        reset_for_tests();
+        crate::views::log_panel::reset_for_tests();
+        crate::commands::capture_start::note_user_start();
+        crate::views::log_panel::set_paused(true);
+
+        on_event(&other(
+            EVENT_KIND,
+            &body("run-1", "stdout", "==>  Preparing: SELECT 1 FROM dual\n"),
+        ));
+        assert!(
+            !crate::views::log_panel::snapshot().entries.is_empty(),
+            "capture on: the paused panel still buffers the text"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "a paused panel asked the host for a beat"
+        );
+
+        // Resume, then a new batch: the window's beat is armed again.
+        crate::views::log_panel::set_paused(false);
+        on_event(&other(
+            EVENT_KIND,
+            &body("run-1", "stdout", "==>  Preparing: SELECT 2 FROM dual\n"),
+        ));
+        assert_eq!(
+            host.timers().get(REFRESH_TIMER_ID),
+            Some(&REFRESH_BEAT_MS),
+            "{:?}",
+            host.timers()
+        );
+
+        crate::views::log_panel::clear();
         reset_for_tests();
     }
 

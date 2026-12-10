@@ -1889,14 +1889,15 @@ mod tests {
             assert!(page.contains(&format!("id=\"{id}\"")), "missing {id}");
         }
         // Both icons of the state-dependent capture entry are in the page, and
-        // the glyph follows "capture is on" — connected *or* waiting for the
-        // target application — so a refused start still flips to the stop glyph
-        // instead of looking like the click did nothing.
+        // the glyph follows "capture is on" — connected, waiting for the target
+        // application, or the Run console channel (`captureActive`) — so a
+        // refused start still flips to the stop glyph instead of looking like the
+        // click did nothing.
         for id in ["captureRunIcon", "captureStopIcon"] {
             assert!(page.contains(&format!("id=\"{id}\"")), "missing {id}");
         }
         assert!(
-            page.contains("status.agent_connected || status.capture_waiting"),
+            page.contains("s.agent_connected || s.capture_waiting"),
             "the glyph has to answer to the waiting state too"
         );
         // The sort entry is a popup opener (the reference's `sortModeAction`
@@ -3323,10 +3324,12 @@ mod tests {
         assert!(page.contains("kind: 'group'"));
         assert!(page.contains("content.classList.add('member')"));
         // The capture button is one icon button whose glyph follows the state:
-        // "capture is on" is connected *or* waiting for the target application,
-        // here and in `updateLabels` alike.
+        // "capture is on" is connected, waiting for the target application, *or*
+        // the Run console channel — one predicate (`captureActive`), read by
+        // `updateLabels` and by the click alike. The three-way rule itself is
+        // pinned by `the_capture_button_counts_the_console_channel`.
         assert!(page.contains("post({ op: active ? 'capture-stop' : 'capture-start' })"));
-        assert!(page.contains("var active = !!(s.agent_connected || s.capture_waiting);"));
+        assert!(page.contains("function captureActive(status)"));
         assert!(page.contains("setHidden($('captureRunIcon'), active)"));
         // `SVGElement` has no `hidden` IDL property: `node.hidden = true` sets an
         // expando and leaves the attribute (and the glyph) alone, which is why
@@ -3417,6 +3420,65 @@ mod tests {
         assert!(
             labels_json()["captureStopping"].is_string(),
             "the stopping label is missing from the host's label map"
+        );
+    }
+
+    /// 真机报障（2026-12-10）：关闭「增强捕获」后点「捕获」，按钮图标不变。
+    ///
+    /// `log.enhancedCapture` 关掉后 agent 永不拨号，于是
+    /// `agent_connected === false`、`capture_waiting === null` —— 而 `active`
+    /// 只认这两个字段，唯一还开着的通道 `capture_channel === 'run_console'`
+    /// 不在判定里。后果不止是图标：**点击自己用同一份判定决定投哪个 op**，
+    /// 所以增强关闭时它永远投 `capture-start`，连「停止」都投不出去。
+    ///
+    /// `live_line` 是硬要求：把判定注释掉、`contains` 照样命中（反向验证时
+    /// 就踩过这个假绿）。
+    ///
+    /// `run_console.gated` 是宿主那句 `!console_capture_on()`。少了它，订阅在
+    /// 「停止」之后依然活着，通道本身会一直宣称捕获开着 —— 停止永远落不了地。
+    #[test]
+    fn the_capture_button_counts_the_console_channel() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+
+        assert!(
+            live_line(page, "function captureActive(status) {"),
+            "the page lost the one place that answers \"is capture on\""
+        );
+        assert!(
+            live_line(
+                page,
+                "var active = !!(s.agent_connected || s.capture_waiting"
+            ),
+            "the predicate no longer counts the agent channel"
+        );
+        assert!(
+            live_line(page, "|| (s.capture_channel === 'run_console'"),
+            "the predicate ignores the Run console — the only channel left once \
+             `log.enhancedCapture` is off, and the reason the glyph stayed on play \
+             after a click that had worked"
+        );
+        assert!(
+            live_line(page, "&& !(s.run_console && s.run_console.gated)));"),
+            "the console channel must follow the host's `gated`, or Stop can never \
+             land: the subscription stays live after a stop"
+        );
+        // 两个读者都得走它：画图标的那一个，和决定投哪个 op 的那一个。
+        assert!(
+            live_line(page, "var active = captureActive(status);"),
+            "`updateLabels` answers on its own again"
+        );
+        assert!(
+            live_line(page, "var active = captureActive(s);"),
+            "the click answers on its own again, so with the switch off it can only \
+             ever post capture-start"
+        );
+        assert!(
+            live_line(
+                page,
+                "post({ op: active ? 'capture-stop' : 'capture-start' });"
+            ),
+            "the click stopped posting the op it decided on"
         );
     }
 

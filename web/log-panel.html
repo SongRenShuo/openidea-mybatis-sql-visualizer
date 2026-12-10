@@ -1535,15 +1535,41 @@
         }
       }
 
+      // "Capture is on", answered in exactly one place — the glyph in
+      // `updateLabels` and the op the click posts both read it, because two
+      // copies of this predicate is how the button and the click disagreed.
+      //
+      // Three sources count, and the page must not invent a fourth:
+      //
+      // - `agent_connected`: the agent socket is open;
+      // - `capture_waiting`: a dial was refused and the host is retrying for the
+      //   target application (lane A). Capture is on from the user's point of
+      //   view, so the entry flips to the stop glyph instead of leaving a play
+      //   triangle that reads as "nothing happened";
+      // - `capture_channel === 'run_console'`: the Run console is the source
+      //   (API 1.21 `run.output`). With `log.enhancedCapture` off the agent is
+      //   never dialled, so `agent_connected` is false and `capture_waiting` is
+      //   null — this is the *only* channel left, and leaving it out is why a
+      //   click that had worked still showed the play glyph (2026-12-10 report:
+      //   「关闭增强捕获后 sql日志点击捕获按钮无效了」).
+      //   `run_console.gated` is the host's own `!console_capture_on()`, so it
+      //   is what tells "the console is feeding the list" apart from "the
+      //   console is subscribed but its rows are being dropped". Without it a
+      //   Stop could never land: the subscription stays live after a stop, so
+      //   the channel alone would keep claiming capture is on.
+      function captureActive(status) {
+        var s = status || {};
+        var active = !!(s.agent_connected || s.capture_waiting
+          || (s.capture_channel === 'run_console'
+            && !(s.run_console && s.run_console.gated)));
+        return active;
+      }
+
       function updateLabels() {
         labelIconButton($('clearBtn'), L.clear || 'Clear');
-        // Capture (L26): the icon follows "capture is on", not the socket. A
-        // start whose dial was refused stays waiting for the target application
-        // (lane A) — capture is on from the user's point of view, so the entry
-        // has to flip to the stop glyph right away instead of leaving a play
-        // triangle that reads as "nothing happened".
+        // Capture (L26): the icon follows "capture is on", not the socket.
         var status = (current && current.status) || {};
-        var active = !!(status.agent_connected || status.capture_waiting);
+        var active = captureActive(status);
         var captureBtn = $('captureBtn');
         if (captureStopping) {
           // Lane capture-button: the stop's own frame, painted before the host
@@ -3398,12 +3424,16 @@
       $('regexBtn').addEventListener('click', function () { ui.regex = !ui.regex; this.classList.toggle('on', ui.regex); postFilter(); });
       $('clearBtn').addEventListener('click', function () { post({ op: 'clear' }); });
 
-      // Toolbar actions (lane L26). "Capture is on" is connected *or* waiting
-      // for the target application (lane A), so a second click while waiting
-      // cancels the start instead of dialing again.
+      // Toolbar actions (lane L26). "Capture is on" is `captureActive` — the
+      // same answer the glyph is drawn from, so the click can never disagree
+      // with the picture it was made on: connected, waiting for the target
+      // application, or the Run console channel. A second click while waiting
+      // cancels the start instead of dialing again, and a click on the console
+      // channel posts `capture-stop` (it used to post `capture-start` forever,
+      // which is the second half of the 2026-12-10 report).
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
-        var active = !!(s.agent_connected || s.capture_waiting);
+        var active = captureActive(s);
         // Lane capture-button: the stop answers in one frame too (see
         // `stopOptimistically`) — it used to paint nothing until the host's
         // frame arrived, which is the reported 「点关闭没反应」.
