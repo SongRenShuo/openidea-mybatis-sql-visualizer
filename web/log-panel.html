@@ -2478,9 +2478,25 @@
             right = (L.statusCaptureWindowIdle || 'Nothing listening on ports {first}–{last}')
               .replace('{first}', String(waiting.first || ''))
               .replace('{last}', String(waiting.last || ''));
+          } else if (statusKey === 'capture.start.budget') {
+            // A4: the automatic start skipped its round on purpose. The host
+            // names the key (`capture.start.budget`) and this map holds the
+            // sentence, so the bar states the reason in the user's language
+            // instead of falling through to the generic "waiting" line while the
+            // English machine string sat in `lastError` unread.
+            right = (L.statusCaptureBudget || '');
           } else {
             right = (L.statusCaptureWaiting || 'Waiting for the target application (port {port})')
               .replace('{port}', String(waiting.port || ''));
+          }
+          // B2: the scan also tries the port the agent's manifest pins, which is
+          // outside the setting's window whenever `capture.port` moved off it.
+          // Naming it keeps "nothing listening on 17891–17900" from reading as
+          // "wrong range" while the agent sits on 17890.
+          var fallbackPort = Number(waiting.fallbackPort || 0);
+          if (fallbackPort > 0 && L.statusCaptureFallback) {
+            right += ' · ' + L.statusCaptureFallback
+              .replace('{port}', String(fallbackPort));
           }
           // Lane capture-retry-backoff: name the tier the ladder is on. Without
           // it "still waiting" and "the page quietly stopped retrying" look the

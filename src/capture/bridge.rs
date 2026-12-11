@@ -65,6 +65,11 @@ pub const KEY_DEFERRED: &str = "capture.start.deferred";
 /// The same "the port moved" line for the **other** direction: the scan started
 /// above the manifest's port and fell back down to it (nothing was taken).
 pub const KEY_DEFERRED_BACKWARD: &str = "capture.start.deferred.backward";
+
+/// The "the agent answered on the port its manifest pins, while `capture.port`
+/// says something else" line (B1). Neither other direction fits it: nothing was
+/// taken, and nothing fell back — the pinned port is simply probed first.
+pub const KEY_DEFERRED_PINNED: &str = "capture.start.deferred.pinned";
 /// The whole port window was walked and none of it is this plugin's agent.
 pub const KEY_RANGE_BUSY: &str = "capture.start.range_busy";
 /// Something accepted the WebSocket upgrade on a candidate port but never said
@@ -80,6 +85,10 @@ pub const KEY_STATUS_NOT_OUR_AGENT: &str = "view.logs.status.capture_not_our_age
 pub const KEY_STATUS_RANGE_BUSY: &str = "view.logs.status.capture_exhausted";
 /// The status bar's sentence for a window where nothing listened at all.
 pub const KEY_STATUS_WINDOW_IDLE: &str = "view.logs.status.capture_window_idle";
+/// The status bar's sentence naming the port a scan tries **outside** the
+/// setting's window ([`fallback_port`]), so "nothing listening in 17891–17900"
+/// cannot be read as the whole story while 17890 was tried too.
+pub const KEY_STATUS_FALLBACK: &str = "view.logs.status.capture_fallback";
 pub const KEY_NOT_CONNECTED: &str = "capture.status.not_connected";
 pub const KEY_FILE_HINT: &str = "capture.status.file_hint";
 pub const KEY_OPEN_LOG_LIMITED: &str = "capture.open_log.page_limited";
@@ -175,25 +184,45 @@ pub fn port_window_end(first: u16) -> u16 {
     port_window(first).last().copied().unwrap_or(first)
 }
 
-/// The candidates one scan actually tries: the configured window, then
-/// [`DEFAULT_PORT`] as a last resort.
+/// The candidates one scan actually tries, **in order**: [`DEFAULT_PORT`] first,
+/// then the configured window.
 ///
 /// The agent the host injects into a run configuration binds the port written
 /// in `[[contributes.javaAgents]] args` — a **static** `port=<n>`, which is
 /// [`DEFAULT_PORT`]. `capture.port` is a setting a user may move (17890 is a
-/// busy port on some machines), and the scan starts at the setting. Without the
-/// fallback, moving the setting by one makes the plugin probe 17891-17900 while
-/// the agent sits on 17890 — the panel then says "nothing is listening in
-/// 17891-17900" forever, and nothing points at the mismatch (2026-12-07).
+/// busy port on some machines), and the plugin used to scan the setting's window
+/// first and the pinned port only as a last resort: moving the setting by one
+/// then meant probing 17891-17900 while the agent sat on 17890, and the panel
+/// said "nothing is listening in 17891-17900" forever (2026-12-07). A real
+/// machine paid for the ordering too — the field reading was
+/// `{"first": 17891, "last": 17900, "tried": [17891, …, 17900, 17890]}`, i.e.
+/// nine wasted probes before the port that answered.
 ///
-/// Order is preserved so the user's setting still wins; the fallback only runs
-/// after its window is exhausted.
+/// So the pinned port is probed **first**: it is where the agent answers unless
+/// the user moved both sides, and the setting's window is where the agent
+/// falls back to when that port is taken. The window keeps its own order, and
+/// the pinned port is not repeated inside it.
 pub fn probe_ports(first: u16) -> Vec<u16> {
-    let mut ports = port_window(first);
-    if !ports.contains(&DEFAULT_PORT) {
-        ports.push(DEFAULT_PORT);
-    }
+    let mut ports = Vec::with_capacity(usize::from(PORT_SPAN) + 1);
+    ports.push(DEFAULT_PORT);
+    ports.extend(
+        port_window(first)
+            .into_iter()
+            .filter(|port| *port != DEFAULT_PORT),
+    );
     ports
+}
+
+/// The port a scan tries **outside** the setting's window, when there is one.
+///
+/// [`DEFAULT_PORT`] is outside the window whenever the setting moved off it
+/// (`capture.port = 17891` → `17891–17900`), and the sentences that name "the
+/// window" have to name it too: a reader told "nothing is listening in
+/// 17891–17900" looks at the wrong range, because the port the agent is pinned
+/// to was never in it (2026-12-11 field reading).
+pub fn fallback_port(first: u16) -> Option<u16> {
+    let last = port_window_end(first);
+    (!(first..=last).contains(&DEFAULT_PORT)).then_some(DEFAULT_PORT)
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +402,32 @@ pub fn probe_agent_port(port: u16) -> Probe {
 // The port window (lane capture-port-range)
 // ---------------------------------------------------------------------------
 
+/// What the caller's time budget allows at this moment, as [`dial_scanning`]
+/// asks it.
+///
+/// Two costs, two lines: probing another candidate is up to [`PROBE_TIMEOUT_MS`]
+/// the plugin cannot bound, while dialling a candidate that has **already
+/// answered** is one loopback upgrade, and a real agent says `HELLO` about 17 ms
+/// after the connection opens. A round that has spent its scan budget therefore
+/// stops probing new candidates but still dials the one that answered — skipping
+/// that dial is how an automatic start ended up reporting `budget 512 ms >
+/// 400 ms` with the agent up and listening (2026-12-10 field reading).
+///
+/// A caller with no budget of its own (the click, the panel's retry tick) always
+/// answers [`Gate::Open`], which is what the single `|| false` of the older
+/// signature meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gate {
+    /// Inside the scan budget: probe the next candidate, dial it if it answers,
+    /// and wait for its `HELLO`.
+    Open,
+    /// Past the scan budget, inside the dial's line: no new probe, but a
+    /// candidate that already answered may still be dialled and proven.
+    DialOnly,
+    /// Past both: neither probe nor dial.
+    Shut,
+}
+
 /// What one pass over [`port_window`] did.
 ///
 /// The agent binds the first free port of the same window (see [`PORT_SPAN`]),
@@ -546,7 +601,7 @@ fn pause(ms: u64) {
 /// be ours; what it *does* decode comes back in the [`Handshake`].
 fn await_hello(
     consumer: &mut WsConsumer,
-    out_of_time: &mut impl FnMut() -> bool,
+    gate: &mut impl FnMut() -> Gate,
 ) -> Result<Hello, WsError> {
     let mut handshake = Handshake::default();
     let started = std::time::Instant::now();
@@ -569,8 +624,12 @@ fn await_hello(
         }
         // The caller's budget is read before the gate's own deadline: it is the
         // line the host kills a plugin over, and it is smaller than the wait
-        // whenever the round already spent itself on probes.
-        if out_of_time() {
+        // whenever the round already spent itself on probes. `Gate::DialOnly`
+        // still waits — it means "the dial was allowed past the scan budget", and
+        // the wait is the half that proves identity; a `HELLO` on the first poll
+        // (a real agent's, ~17 ms after the connection) is seen above this check
+        // either way.
+        if matches!(gate(), Gate::Shut) {
             return Ok(Hello::OutOfBudget);
         }
         if started.elapsed().as_millis() as u64 >= HELLO_WAIT_MS {
@@ -622,7 +681,7 @@ fn discard_session(session: &mut Option<Session>) {
 /// A socket that fails the gate is closed and forgotten here, so the caller only
 /// ever sees a verdict: the scan's `Ok` arm cannot hand out a socket that has not
 /// said `HELLO`.
-fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity {
+fn confirm_agent(port: u16, gate: &mut impl FnMut() -> Gate) -> Identity {
     let mut guard = slot();
     let verdict = {
         // No session: the dial that just succeeded was taken down underneath us
@@ -632,7 +691,7 @@ fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity 
             return Identity::Ours;
         };
         let started = std::time::Instant::now();
-        let verdict = await_hello(&mut session.consumer, out_of_time);
+        let verdict = await_hello(&mut session.consumer, gate);
         let elapsed = started.elapsed().as_millis() as u64;
         match verdict {
             Ok(Hello::Seen(handshake)) => {
@@ -664,7 +723,8 @@ fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity 
 /// `url_of` builds the dial URL for a candidate (production passes
 /// [`capture_url`]; the tests pass their `wss://` variant, because the mock host
 /// refuses `ws://` — the same reason every other dial test in this module uses
-/// `test_url`). `out_of_time` is the caller's budget gate.
+/// `test_url`). `gate` is the caller's budget, read at every point a cost
+/// begins.
 ///
 /// Order matters and is the whole point of the lane:
 ///
@@ -683,20 +743,31 @@ fn confirm_agent(port: u16, out_of_time: &mut impl FnMut() -> bool) -> Identity 
 ///    from the probe gate: its probe is what tells "nothing is listening" from
 ///    "the grant is missing", and skipping it would report a budget where the
 ///    user needs the reason.
+///
+/// The walk starts at the head of [`probe_ports`] — the agent's pinned port —
+/// whenever `from` is the window's first port, which is what a fresh round
+/// passes. A round that paused mid-window resumes at its own `next`, so the
+/// pinned port is not re-probed for nothing.
 pub fn dial_scanning(
     project: &Project,
     first: u16,
     from: u16,
     url_of: impl Fn(u16) -> String,
-    mut out_of_time: impl FnMut() -> bool,
+    mut gate: impl FnMut() -> Gate,
 ) -> Scan {
     let window = probe_ports(first);
-    let start = window.iter().position(|port| *port == from).unwrap_or(0);
+    // A fresh round (`from == first`) starts at the head of the window, which is
+    // the agent's pinned port; a paused round resumes where it stopped.
+    let start = if from == first {
+        0
+    } else {
+        window.iter().position(|port| *port == from).unwrap_or(0)
+    };
     let mut tried: Vec<u16> = Vec::new();
     let mut answered: Vec<u16> = Vec::new();
     let mut last: Option<BridgeError> = None;
     for (index, port) in window.into_iter().enumerate().skip(start) {
-        if index > start && out_of_time() {
+        if index > start && !matches!(gate(), Gate::Open) {
             return Scan::Paused {
                 next: port,
                 tried,
@@ -713,8 +784,11 @@ pub fn dial_scanning(
                 // Lane capture-budget's gate, moved to where the dial happens:
                 // the probe is the stage the plugin cannot bound (Windows'
                 // connect timeout returns late under load), so a chain that has
-                // already spent its budget does **not** dial.
-                if out_of_time() {
+                // already spent its scan budget does **not** probe another
+                // candidate. The dial has a line of its own ([`Gate::DialOnly`]):
+                // a candidate that answered is dialled a little past the scan
+                // budget, because the dial is the cheap half.
+                if matches!(gate(), Gate::Shut) {
                     return Scan::Paused {
                         next: port,
                         tried,
@@ -728,7 +802,7 @@ pub fn dial_scanning(
                         // agent-hello-gate). A peer that is not one has already
                         // been closed and forgotten, and joins the same
                         // "answered, not ours" trail a refused dial leaves.
-                        match confirm_agent(port, &mut out_of_time) {
+                        match confirm_agent(port, &mut gate) {
                             Identity::Ours => {
                                 return Scan::Connected {
                                     port,
@@ -1234,6 +1308,14 @@ pub struct Waiting {
     /// ran, so the sentences below read "port N" instead of a range.
     pub first: u16,
     pub last: u16,
+    /// The port a scan tries **outside** that window, when the setting moved off
+    /// it: [`DEFAULT_PORT`], where the agent is pinned (see [`fallback_port`]).
+    ///
+    /// Its own field rather than a wider `first`–`last`: the range is the
+    /// *window*, and the fallback is a single port outside it. The sentences name
+    /// both, because "nothing is listening in 17891–17900" sent a real user
+    /// looking at the wrong range while the agent sat on 17890.
+    pub fallback: Option<u16>,
     /// The ports the last round probed, in order. Empty for the click's first
     /// frame and for a start that never reached a probe.
     pub tried: Vec<u16>,
@@ -1254,11 +1336,28 @@ pub struct Waiting {
 impl Waiting {
     /// The `{from}`–`{to}` text the sentences fill in; a single port when the
     /// window was never walked (`first == last`).
+    ///
+    /// A window the setting moved off [`DEFAULT_PORT`] names the fallback too
+    /// (`17890、17891–17900`): the scan really does try it, so a sentence that
+    /// only lists the window describes a range the reader has no reason to
+    /// recognise. The separator follows the UI language — `、` in Chinese, `, `
+    /// in English — because this string is read by a person, not parsed.
     pub fn range_text(&self) -> String {
-        if self.first == self.last {
+        let window = if self.first == self.last {
             self.first.to_string()
         } else {
             format!("{}–{}", self.first, self.last)
+        };
+        match self.fallback {
+            Some(port) => {
+                let separator = if crate::i18n::is_chinese() {
+                    "、"
+                } else {
+                    ", "
+                };
+                format!("{port}{separator}{window}")
+            }
+            None => window,
         }
     }
 
@@ -1270,6 +1369,13 @@ impl Waiting {
     pub fn status_key(&self) -> &'static str {
         if self.last_key == KEY_NOT_OUR_AGENT {
             KEY_STATUS_NOT_OUR_AGENT
+        } else if self.last_key == KEY_BUDGET {
+            // The round skipped its dial on purpose. The bar has to say *that*,
+            // in the user's language: it used to fall through to the generic
+            // "waiting for the target application", which names no reason, while
+            // the only sentence carrying the reason was the English machine
+            // string in `last_error` (2026-12-10 field reading).
+            KEY_BUDGET
         } else if self.exhausted && self.all_taken {
             KEY_STATUS_RANGE_BUSY
         } else if self.exhausted {
@@ -1539,6 +1645,7 @@ pub fn mark_waiting(
         last_key: error.message_key().to_string(),
         first,
         last: port_window_end(first),
+        fallback: fallback_port(first),
         tried,
         exhausted,
         all_taken,
@@ -1569,6 +1676,7 @@ pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
         last_key: KEY_WAITING.to_string(),
         first,
         last: port_window_end(first),
+        fallback: fallback_port(first),
         tried: Vec::new(),
         exhausted: false,
         all_taken: false,
@@ -1674,7 +1782,7 @@ fn retry_with(
     // A tick runs under the command's own limit, so it has no budget of its own:
     // the window is walked to the end and the panel's next tick (or the stop
     // click) is what ends the wait.
-    match dial_scanning(project, current.first, current.port, url_of, || false) {
+    match dial_scanning(project, current.first, current.port, url_of, || Gate::Open) {
         Scan::Connected { .. } | Scan::AlreadyConnected => {
             clear_waiting(&key);
             Ok(None)
@@ -3256,27 +3364,35 @@ mod tests {
     /// is [`DEFAULT_PORT`]. A user who moves `capture.port` to 17891 (17890 is a
     /// busy port on some machines) must still reach it — 2026-12-07 现场：面板
     /// 一直说「17891-17900 内没有服务」，agent 其实就在 17890 上听着。
+    ///
+    /// Since lane capture-budget-and-port-hints (B1) the pinned port is probed
+    /// **first** and the setting's window after it: the field reading was
+    /// `tried: [17891, …, 17900, 17890]`, i.e. nine probes spent before the port
+    /// that answered. The user's window still wins the *order inside itself*.
     #[test]
     fn the_scan_falls_back_to_the_declared_agent_port() {
         let ports = probe_ports(17891);
         assert_eq!(
             ports.first().copied(),
-            Some(17891),
-            "the setting still goes first"
+            Some(DEFAULT_PORT),
+            "the agent's own port is tried first"
         );
         assert_eq!(
-            ports.last().copied(),
-            Some(DEFAULT_PORT),
-            "then the agent's own port"
+            ports.get(1).copied(),
+            Some(17891),
+            "then the setting's window, in its own order"
         );
+        assert_eq!(ports.last().copied(), Some(17900), "{ports:?}");
         assert_eq!(ports.len(), PORT_SPAN as usize + 1);
 
         // A window that already covers it adds nothing.
         assert_eq!(probe_ports(DEFAULT_PORT), port_window(DEFAULT_PORT));
 
-        // Below the default: the window runs 17880-17889, the fallback is 17890.
+        // Below the default: the pinned port still leads, its window follows.
         let below = probe_ports(17880);
-        assert_eq!(below.last().copied(), Some(17890));
+        assert_eq!(below.first().copied(), Some(DEFAULT_PORT));
+        assert_eq!(below.get(1).copied(), Some(17880));
+        assert_eq!(below.last().copied(), Some(17889));
         assert_eq!(below.len(), PORT_SPAN as usize + 1);
     }
 
@@ -3295,7 +3411,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         );
         match scan {
             Scan::Connected { port, tried, .. } => {
@@ -3337,7 +3453,7 @@ mod tests {
                     test_url(port)
                 }
             },
-            || false,
+            || Gate::Open,
         );
         match scan {
             Scan::Connected { port, tried, .. } => {
@@ -3370,7 +3486,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         ) {
             Scan::Connected { port, tried, .. } => {
                 assert_eq!(port, DEFAULT_PORT, "the agent is on the pinned port");
@@ -3406,7 +3522,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         ) {
             Scan::Connected { port, tried, .. } => {
                 assert_eq!(port, 17891, "the port that said hello");
@@ -3447,7 +3563,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         );
         let taken = match scan {
             Scan::Exhausted {
@@ -3491,7 +3607,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         ) {
             Scan::Exhausted { answered, last, .. } => {
                 assert!(answered.is_empty(), "{answered:?}");
@@ -3525,7 +3641,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         ) {
             Scan::Connected { port, tried, .. } => {
                 assert_eq!(port, 17891);
@@ -3552,7 +3668,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         );
         let (tried, answered, last) = match scan {
             Scan::Exhausted {
@@ -3603,7 +3719,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         );
         let (tried, answered, last) = match scan {
             Scan::Exhausted {
@@ -3658,7 +3774,7 @@ mod tests {
             test_url,
             || {
                 asked += 1;
-                asked > 2
+                if asked > 2 { Gate::Shut } else { Gate::Open }
             },
         );
         assert_eq!(
@@ -3691,7 +3807,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || false,
+            || Gate::Open,
         );
         match scan {
             Scan::Exhausted {
@@ -3724,6 +3840,103 @@ mod tests {
         assert!(!Stats::current().connected);
     }
 
+    /// B1 (lane capture-budget-and-port-hints): the port the agent's manifest
+    /// pins is probed **first**, then the setting's window.
+    ///
+    /// The field reading was `{"first": 17891, "last": 17900, "tried": [17891,
+    /// …, 17900, 17890]}`: nine wasted probes before the port that answered.
+    /// `capture.port` is a hint the plugin follows *after* the pinned port,
+    /// because the agent binds `port=` from `[[contributes.javaAgents]] args`.
+    #[test]
+    fn the_default_port_is_probed_before_the_setting_window() {
+        let host = install_shared();
+        let _guard = guard();
+        // The agent answers on the pinned port only, while the setting says +1.
+        the_mock_agent_says_hello(&host, Some(4242));
+        only_these_ports_answer(&host, &[DEFAULT_PORT]);
+
+        let ports = probe_ports(DEFAULT_PORT + 1);
+        assert_eq!(
+            ports.first(),
+            Some(&DEFAULT_PORT),
+            "the pinned port is probed first: {ports:?}"
+        );
+        assert_eq!(
+            ports.iter().filter(|port| **port == DEFAULT_PORT).count(),
+            1,
+            "and it is not probed twice: {ports:?}"
+        );
+        assert_eq!(
+            ports.get(1),
+            Some(&(DEFAULT_PORT + 1)),
+            "the window follows it in its own order: {ports:?}"
+        );
+        assert_eq!(ports.len(), usize::from(PORT_SPAN) + 1);
+
+        match dial_scanning(
+            &project(&host),
+            DEFAULT_PORT + 1,
+            DEFAULT_PORT + 1,
+            test_url,
+            || Gate::Open,
+        ) {
+            Scan::Connected { port, tried, .. } => {
+                assert_eq!(port, DEFAULT_PORT, "the agent is on its pinned port");
+                assert!(tried.is_empty(), "nothing was tried before it: {tried:?}");
+            }
+            other => panic!("expected the pinned port to answer, got {other:?}"),
+        }
+    }
+
+    /// B2 (lane capture-budget-and-port-hints): the sentence that names the window
+    /// names the fallback port too.
+    ///
+    /// With `capture.port = 17891` the window is 17891–17900 and the scan also
+    /// tries 17890, so "nothing is listening in 17891–17900" describes a range the
+    /// agent was never in.
+    #[test]
+    fn the_window_sentence_names_the_fallback_port() {
+        let _host = install();
+        let _guard = guard();
+
+        let moved = mark_waiting(
+            &WaitKey::of_root("/moved"),
+            DEFAULT_PORT + 1,
+            DEFAULT_PORT + 1,
+            Vec::new(),
+            true,
+            false,
+            &BridgeError::NotConnected,
+        );
+        assert_eq!(moved.fallback, Some(DEFAULT_PORT));
+        let text = moved.range_text();
+        assert!(
+            text.contains(&DEFAULT_PORT.to_string()),
+            "the fallback is named: {text}"
+        );
+        assert!(
+            text.contains(&(DEFAULT_PORT + 1).to_string()),
+            "and so is the window: {text}"
+        );
+
+        // The setting is the pinned port: nothing lies outside the window.
+        let pinned = mark_waiting(
+            &WaitKey::of_root("/pinned"),
+            DEFAULT_PORT,
+            DEFAULT_PORT,
+            Vec::new(),
+            true,
+            false,
+            &BridgeError::NotConnected,
+        );
+        assert_eq!(pinned.fallback, None);
+        assert_eq!(
+            pinned.range_text(),
+            format!("{DEFAULT_PORT}–{}", port_window_end(DEFAULT_PORT)),
+            "no fallback, so no extra number"
+        );
+    }
+
     /// The budget gate in front of the dial (lane capture-budget): a port that
     /// answers is not dialled once the chain has spent its time, and the state
     /// says where to resume — it does not lose the candidate.
@@ -3738,7 +3951,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || true,
+            || Gate::Shut,
         );
         assert_eq!(
             scan,
@@ -3770,7 +3983,7 @@ mod tests {
             DEFAULT_PORT,
             DEFAULT_PORT,
             test_url,
-            || true,
+            || Gate::Shut,
         );
         assert_eq!(
             scan,

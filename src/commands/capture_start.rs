@@ -44,6 +44,11 @@ pub const KEY_SETTING_OFF_HINT: &str = "capture.start.setting_off_hint";
 /// tab (lane capture-auto-arm-fix).
 pub const KEY_RETRY_FAILED: &str = "capture.start.retry_failed";
 
+/// The agent's `port=` is pinned in the manifest, and `capture.port` says
+/// something else: the plugin dials the pinned port first, so the mismatch is
+/// worth one readable line in the Output tab.
+pub const KEY_PORT_PINNED: &str = "capture.port.pinned";
+
 /// Dispatch entry. The optional argument is the capture port; without it the
 /// `capture.port` setting (default 17890) is used.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
@@ -81,6 +86,34 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// limit, and the user is watching it.
 pub const AUTO_START_BUDGET_MS: u64 = 400;
 
+/// The **dial's** own line for an automatic start, in milliseconds: how far past
+/// [`AUTO_START_BUDGET_MS`] a candidate that has *already answered its probe* may
+/// still be dialled.
+///
+/// The two stages are priced differently, and the single gate treated them the
+/// same. Probing one more candidate is up to [`bridge::PROBE_TIMEOUT_MS`] the
+/// plugin cannot bound; dialling a candidate that answered is one loopback
+/// upgrade, and a real agent writes `HELLO` about 17 ms after the connection
+/// opens. A round that spent its scan budget therefore stopped **without
+/// dialling the one port that answered** — the field reading was `attempts: 2`,
+/// `lastKey: capture.start.budget` with the agent up and listening on 17890
+/// (2026-12-10).
+///
+/// 460 = the host's 500 ms line minus the 40 ms one loopback upgrade plus the
+/// first drain cost, so the widened dial stays inside the line it is protecting.
+pub const AUTO_START_DIAL_BUDGET_MS: u64 = 460;
+
+/// Where a budgeted chain starts explaining itself even though it has **not**
+/// overrun, in milliseconds.
+///
+/// Only the rounds that overran used to leave any trace at all, so a chain that
+/// spent 350 ms of its 400 and just barely dialled was invisible: "the automatic
+/// start is slow" had no owner to read. From three quarters of the budget the
+/// chain writes one WARN with every stage in it — one, not one per stage, because
+/// the `host::log` calls are themselves part of what pushes a round over the
+/// line.
+pub const NEAR_BUDGET_MS: u64 = 300;
+
 /// How long a root's one-shot port probe is left alone before it may run again,
 /// in milliseconds (lane capture-probe-budget).
 ///
@@ -117,10 +150,14 @@ struct Clock {
     /// capture-probe-budget). Recorded, not logged, on a budgeted chain: the
     /// five `host::log` calls a per-stage line costs are themselves part of what
     /// pushes the call over the host's 500 ms, so the automatic start writes one
-    /// line **when it needs to explain itself** — on a spent budget — with every
-    /// stage in it. The click keeps its per-stage lines: it is not budgeted, and
-    /// "the click takes 2 s" needs an owner per stage.
+    /// line **when it needs to explain itself** — on a spent budget, or once it
+    /// has spent [`NEAR_BUDGET_MS`] — with every stage in it. The click keeps its
+    /// per-stage lines: it is not budgeted, and "the click takes 2 s" needs an
+    /// owner per stage.
     stages: Vec<(&'static str, u64)>,
+    /// The near-budget WARN was already written for this chain, so a chain that
+    /// crosses the line writes one line and not one per stage.
+    near_budget_said: bool,
 }
 
 impl Clock {
@@ -166,6 +203,7 @@ impl Clock {
             budget_ms,
             frozen_elapsed_ms: None,
             stages: Vec::new(),
+            near_budget_said: false,
         }
     }
 
@@ -191,27 +229,58 @@ impl Clock {
     }
 
     /// The budget this chain is already past, if any: `Some(budget)` means "do
-    /// not dial". `None` for a chain with no budget (the click) and for one that
-    /// is still inside it — exactly at the budget is not over it.
+    /// not probe another candidate". `None` for a chain with no budget (the
+    /// click) and for one that is still inside it — exactly at the budget is not
+    /// over it.
     fn spent_budget(&self) -> Option<u64> {
         let budget = self.budget_ms?;
         (self.elapsed_ms() > budget).then_some(budget)
     }
 
-    /// Records one stage. A budgeted chain keeps it to itself (see [`Self::stages`]);
-    /// the click writes the line right away, which is what it always did.
+    /// What this chain's budget allows right now, which is what
+    /// [`bridge::dial_scanning`] asks at every point a cost begins.
+    ///
+    /// Two lines, not one ([`AUTO_START_DIAL_BUDGET_MS`]): a candidate that has
+    /// already answered is still dialled a little past the scan budget, because
+    /// that dial is one loopback upgrade and skipping it is what left an
+    /// automatic start reporting a budget with the agent listening.
+    fn gate(&self) -> bridge::Gate {
+        match self.spent_budget() {
+            None => bridge::Gate::Open,
+            Some(_) if self.elapsed_ms() <= AUTO_START_DIAL_BUDGET_MS => bridge::Gate::DialOnly,
+            Some(_) => bridge::Gate::Shut,
+        }
+    }
+
+    /// Records one stage. A budgeted chain keeps it to itself (see [`Self::stages`])
+    /// and writes **one** line when it has spent [`NEAR_BUDGET_MS`] — the round
+    /// that just barely made it used to leave no trace at all; the click writes
+    /// the line right away, which is what it always did.
     fn mark(&mut self, stage: &'static str) {
         let now = self.now();
         let step = now.saturating_sub(self.last);
         let total = now.saturating_sub(self.start);
-        if self.budget_ms.is_none() {
-            host::log(
-                LogLevel::Warn,
-                &format!("{}: {stage} took {step} ms (t+{total} ms)", self.label),
-            );
-        }
         self.stages.push((stage, total));
         self.last = now;
+        match self.budget_ms {
+            None => host::log(
+                LogLevel::Warn,
+                &format!("{}: {stage} took {step} ms (t+{total} ms)", self.label),
+            ),
+            Some(budget) => {
+                if total >= NEAR_BUDGET_MS && !self.near_budget_said {
+                    self.near_budget_said = true;
+                    host::log(
+                        LogLevel::Warn,
+                        &format!(
+                            "{}: near the budget at {stage} (t+{total} ms of {budget} ms) [{}]",
+                            self.label,
+                            self.stages_line(),
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     /// Every stage of this chain as one `name total / name total` list, for the
@@ -271,6 +340,23 @@ fn connect_with(
 ) -> Result<String, CliError> {
     let mut out = String::new();
 
+    // The agent's own port is written into the manifest (`[[contributes.javaAgents]]
+    // args` carries a static `port=<DEFAULT_PORT>`), so a `capture.port` that
+    // disagrees is a mismatch the user can only fix by knowing about it: the
+    // plugin dials the pinned port first and the setting's window second, and
+    // without this line the only symptom is "nothing is listening" against a port
+    // nobody pinned. Said here, in the one chain both triggers run.
+    if let Some(default) = port_needs_pinning_notice(port) {
+        let _ = writeln!(
+            out,
+            "-- capture-start: {} [{}]",
+            t(KEY_PORT_PINNED)
+                .replace("{default}", &default.to_string())
+                .replace("{port}", &port.to_string()),
+            KEY_PORT_PINNED,
+        );
+    }
+
     // Lane W17: `log.enhancedCapture` is a real switch now. Off means "do not
     // dial the agent at all", and it is said out loud.
     if !bridge::enhanced_enabled() {
@@ -328,9 +414,13 @@ fn connect_with(
     // overrunning the host's 500 ms kill line is what costs the plugin. (The
     // one-shot walk [`anyone_listening`] carries the same gate, read before every
     // candidate.)
-    let scan = bridge::dial_scanning(project, port, port, url_of, || {
-        clock.spent_budget().is_some()
-    });
+    //
+    // The two gates are not the same number: the scan stops probing at
+    // [`AUTO_START_BUDGET_MS`], while a candidate that **answered** is still
+    // dialled up to [`AUTO_START_DIAL_BUDGET_MS`]. Dialling is the cheap half
+    // (one loopback upgrade), and skipping it is what left an automatic start
+    // reporting a budget with the agent listening.
+    let scan = bridge::dial_scanning(project, port, port, url_of, || clock.gate());
     clock.mark("dial");
     match scan {
         bridge::Scan::Connected {
@@ -347,13 +437,26 @@ fn connect_with(
             );
             // The port moved: say which one answered and which ones did not, so
             // a panel reading "17891" is explained where the user is looking.
-            if !tried.is_empty() {
+            //
+            // "Moved" is `found != port`, not "something was tried first": since
+            // the pinned port is probed before the setting's window, an agent
+            // that answers on the setting's own port still leaves `tried`
+            // non-empty (`[17890]`), and the forward sentence would then claim
+            // "17891 was taken, capture moved to 17891".
+            if found != port {
+                // The tried list is only appended when there is one: the pinned
+                // port answering first is the ordinary case now, and
+                // "(tried: )" would read like a bug.
+                let tried_part = if tried.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (tried: {})", tried_text(&tried))
+                };
                 let _ = writeln!(
                     out,
-                    "-- capture-start: {} [{}] (tried: {})",
+                    "-- capture-start: {} [{}]{tried_part}",
                     deferred_text(port, found),
                     bridge::KEY_DEFERRED,
-                    tried_text(&tried),
                 );
             }
             let _ = writeln!(
@@ -410,19 +513,31 @@ fn connect_with(
             // The automatic start ran out of its budget mid-window: record where
             // the next round starts instead of gambling on the rest.
             let budget_ms = clock.budget().unwrap_or(AUTO_START_BUDGET_MS);
+            let elapsed_ms = clock.elapsed_ms();
             let error = BridgeError::Budget {
-                elapsed_ms: clock.elapsed_ms(),
+                elapsed_ms,
                 budget_ms,
             };
             let waiting = bridge::mark_waiting(&key, port, next, tried, false, false, &error);
             let _ = writeln!(
                 out,
-                "-- capture-start: {} [{}] ({})",
+                "-- capture-start: {} [{}]",
                 waiting_text(&waiting),
                 bridge::KEY_WAITING,
-                waiting.last_error,
             );
-            let _ = writeln!(out, "-- {} [{}]", t(bridge::KEY_BUDGET), bridge::KEY_BUDGET);
+            // The reason is the **localized** sentence, not `last_error`'s
+            // machine string: a real machine put
+            // `auto start skipped: budget 512 ms > 400 ms` in front of a Chinese
+            // UI (2026-12-10). The numbers are still here — as data in
+            // parentheses, which is what they are — so a reader keeps the
+            // measurement without reading English prose.
+            let _ = writeln!(
+                out,
+                "-- capture-start: {} [{}] (t+{} ms, budget {budget_ms} ms)",
+                t(bridge::KEY_BUDGET),
+                bridge::KEY_BUDGET,
+                elapsed_ms,
+            );
             let _ = crate::views::log_panel::push_state();
             Ok(out)
         }
@@ -452,7 +567,7 @@ fn connect_with(
                 let _ = writeln!(
                     out,
                     "-- capture-start: {} [{}]",
-                    range_busy_text(waiting.first, waiting.last),
+                    range_busy_text(&waiting),
                     bridge::KEY_RANGE_BUSY,
                 );
             }
@@ -687,17 +802,32 @@ fn auto_start_slot() -> MutexGuard<'static, AutoStart> {
 ///
 /// Returns `true` when the probe found the application and the chain ran.
 pub fn probe_if_due(ctx: &Invocation) -> bool {
+    // The stop marker's read happens **before** the clock starts (lane
+    // capture-budget-and-port-hints, A1). It is not a stage of the chain the
+    // budget prices — it is one host call whose cost the plugin cannot bound
+    // (`host::storage::get` measured 300–400 ms on Windows) — and leaving it
+    // inside the window is what turned a 512 ms round into "budget 512 ms >
+    // 400 ms" with the agent up and listening.
+    let stopped = suppressed();
     let mut clock = Clock::auto();
-    probe_if_due_with(ctx, &mut clock)
+    probe_if_due_with(ctx, &mut clock, stopped)
 }
 
-/// [`probe_if_due`] with its clock handed in, for the budget tests.
-fn probe_if_due_with(ctx: &Invocation, clock: &mut Clock) -> bool {
-    if !crate::settings::auto_capture_on_start() || suppressed() {
+/// [`probe_if_due`] with its clock and the stop marker handed in, for the budget
+/// tests: `stopped` is read by the caller, so a test can state both the time the
+/// chain has spent and what the storage read answered.
+fn probe_if_due_with(ctx: &Invocation, clock: &mut Clock, stopped: bool) -> bool {
+    if !crate::settings::auto_capture_on_start() || stopped {
         return false;
     }
-    // Capture already running or already waiting: nothing to discover.
-    if bridge::Stats::current().connected || bridge::waiting().is_some() {
+    // Capture already running or already waiting: nothing to discover. "Already
+    // waiting" is asked of the **whole table** ([`bridge::any_waiting`]), not of
+    // this window's project: the session is one process-wide socket, so a round
+    // started here would race the ladder already dialling it. `waiting()` reads
+    // the invoking window's entry and degrades to the `NONE` key when the call
+    // serves no window, which let the gate through and re-ran the whole round
+    // for every event batch.
+    if bridge::Stats::current().connected || bridge::any_waiting() {
         return false;
     }
     let Ok(project) = common::project(ctx) else {
@@ -805,7 +935,11 @@ enum Listening {
 /// budget mid-window is not a failure: passive mode is "wait for the run", and
 /// the next activation or event batch starts the one-shot over.
 fn anyone_listening(first: u16, clock: &Clock) -> Listening {
-    for port in bridge::port_window(first) {
+    // The same candidate list the dial walks ([`bridge::probe_ports`]): the
+    // agent's pinned port first, then the setting's window. The window alone
+    // missed an agent sitting on 17890 whenever `capture.port` had been moved —
+    // the probe then reported "passive" over a running application.
+    for port in bridge::probe_ports(first) {
         if clock.spent_budget().is_some() {
             return Listening::OutOfBudget;
         }
@@ -875,9 +1009,14 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
     if !crate::settings::auto_capture_on_start() || run_id.is_empty() {
         return false;
     }
+    // One key for both sides of the de-duplication ([`bridge::normalize_root`]):
+    // the event's root and `project.root()` are two host calls and do not have to
+    // spell the same directory the same way (`F:\a\b` vs `f:/a/b/`), and a lookup
+    // that misses starts the whole chain again for **every** console chunk.
+    let key = bridge::normalize_root(root);
     if auto_start_slot()
         .auto_runs
-        .get(root)
+        .get(&key)
         .is_some_and(|seen| seen == run_id)
     {
         return false;
@@ -893,7 +1032,7 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
     // the `log.autoCaptureOnStart` half: the next run is the user saying "now".
     if auto_start_slot()
         .stopped_runs
-        .get(root)
+        .get(&key)
         .is_some_and(|stopped| stopped == run_id)
     {
         return false;
@@ -904,15 +1043,21 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
     let Ok(port) = resolve_port(None) else {
         return false;
     };
-    let mut clock = Clock::auto();
-    clock.mark("settings");
     // A run is the confirmation, so the stop marker goes **first**: a start that
     // finds nothing listening yet is then still covered (its retry ladder picks
     // the application up), and the user's "stop" keeps meaning "not until I run
-    // something".
+    // something". It goes before the clock for the same reason the read does
+    // (A1): `host::storage` is one host call costing 300–400 ms on Windows, and
+    // it is not a stage of the chain the budget prices.
     clear_suppressed();
+    let mut clock = Clock::auto();
+    clock.mark("settings");
     let started = start_chain(&project, port, &mut clock, "auto/run");
-    let key = project.root().unwrap_or_else(|_| root.to_owned());
+    // The same normalised key the lookup above used, whichever spelling this
+    // project's root came back with.
+    let key = project
+        .root()
+        .map_or(key, |root| bridge::normalize_root(&root));
     let mut state = auto_start_slot();
     state.auto_runs.insert(key.clone(), run_id.to_owned());
     if started {
@@ -944,14 +1089,18 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
 /// 「捕获」: rows stopped, the panel said nothing, and the next click started
 /// capture again instead of stopping it (2026-12-10).
 pub fn on_run_exited(root: &str, run_id: &str) {
+    // The same normalised key [`on_run_output`] wrote (A5): the exit event's root
+    // and the start event's root are two host calls and may spell the directory
+    // differently.
+    let key = bridge::normalize_root(root);
     let (mine, user_armed) = {
         let state = auto_start_slot();
         (
             state
                 .auto_runs
-                .get(root)
+                .get(&key)
                 .is_some_and(|started| started == run_id)
-                && state.started_by_auto.contains(root),
+                && state.started_by_auto.contains(&key),
             state.user_armed,
         )
     };
@@ -962,8 +1111,8 @@ pub fn on_run_exited(root: &str, run_id: &str) {
     // undone by a stale entry (the next run of the project has a new id).
     {
         let mut state = auto_start_slot();
-        state.started_by_auto.remove(root);
-        state.auto_runs.remove(root);
+        state.started_by_auto.remove(&key);
+        state.auto_runs.remove(&key);
     }
     if user_armed {
         // "The user asked for capture, and it is theirs to end": only this
@@ -1049,13 +1198,59 @@ fn report_auto(label: &str, error: &CliError) -> bool {
 ///
 /// A failed read answers "not suppressed": a storage the host refuses must not
 /// turn into "capture never starts again".
+///
+/// **Where it is read matters as much as how often** (lane
+/// capture-budget-and-port-hints, A1): every caller reads it *before* it starts
+/// its [`Clock`], so the 300–400 ms the host spends on this one call is never
+/// part of the time the budget prices. Left inside the window it was 300–400 ms
+/// of the 512 ms that turned an automatic start into "budget 512 ms > 400 ms"
+/// with the agent up and listening.
 fn suppressed() -> bool {
     if let Some(known) = auto_start_slot().suppressed {
         return known;
     }
-    let read = matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)));
+    let read = read_stop_marker();
     auto_start_slot().suppressed = Some(read);
     read
+}
+
+/// The one `host::storage::get` behind [`suppressed`], with the cost a test can
+/// state (see [`spend_storage_cost_for_tests`]).
+fn read_stop_marker() -> bool {
+    let read = matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)));
+    #[cfg(test)]
+    spend_storage_cost_for_tests();
+    read
+}
+
+// How long one `host::storage` call costs, in milliseconds, when a test says so.
+//
+// The real number is 300–400 ms on Windows and a test cannot measure the host it
+// is not running on, so the cost is *stated* here instead: the case that guards
+// A1 spends it and then asserts the automatic start still dialled.
+#[cfg(test)]
+thread_local! {
+    static STORAGE_COST_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// States the cost of one `host::storage` call for the current test thread
+/// (`0`: the mock's own, free, storage).
+#[cfg(test)]
+fn set_storage_cost_for_tests(ms: u64) {
+    STORAGE_COST_MS.with(|cost| cost.set(ms));
+}
+
+/// Spends the cost a test stated, once per `host::storage` call.
+///
+/// A real sleep, not a fake clock: the point of the case is that the *clock*
+/// this module measures with does not see this time, so the time has to be spent
+/// where the storage call is.
+#[cfg(test)]
+fn spend_storage_cost_for_tests() {
+    let ms = STORAGE_COST_MS.with(std::cell::Cell::get);
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+    }
 }
 
 /// Records the stop marker, one WARN when the store refuses it.
@@ -1067,7 +1262,10 @@ fn set_suppressed() {
     // The copy first: a stop must hold for this session even when the write
     // below is refused (the WARN says exactly that).
     auto_start_slot().suppressed = Some(true);
-    if host::storage::set(SUPPRESSED_KEY, "1").is_ok() {
+    let written = host::storage::set(SUPPRESSED_KEY, "1");
+    #[cfg(test)]
+    spend_storage_cost_for_tests();
+    if written.is_ok() {
         return;
     }
     let first_time = {
@@ -1091,6 +1289,8 @@ fn set_suppressed() {
 fn clear_suppressed() {
     auto_start_slot().suppressed = Some(false);
     let _ = host::storage::delete(SUPPRESSED_KEY);
+    #[cfg(test)]
+    spend_storage_cost_for_tests();
     // A test-visible trace of the withdrawal, and why it is needed: the order
     // "withdraw the stop, then start" is the reference's
     // 项目启动 = 再次确认, and the mock's storage offers no ordering to assert
@@ -1273,10 +1473,21 @@ fn connected_text(port: u16) -> String {
 
 /// The localized "the agent was found further along the window" sentence.
 fn deferred_text(first: u16, port: u16) -> String {
-    // Two directions, two sentences. `port < first` is the fallback: the window
-    // above the setting was walked with nothing answering, and the scan went on
-    // to the port the agent manifest pins — nothing was "taken" there, so the
-    // forward sentence would be a lie (2026-12-07: the bar read
+    // The port below `first` that a scan can land on is the agent's **pinned**
+    // one, because that is the only candidate outside the setting's window
+    // ([`bridge::fallback_port`]) and it is probed first. Neither of the other
+    // two sentences fits it: nothing was "taken" there and nothing "fell back" —
+    // the pinned port wins because it is the one the agent binds, and the
+    // setting's window is what the plugin tries after it.
+    if port == bridge::DEFAULT_PORT && port < first {
+        return t(bridge::KEY_DEFERRED_PINNED)
+            .replace("{first}", &first.to_string())
+            .replace("{port}", &port.to_string());
+    }
+    // Two directions, two sentences. `port < first` is the remaining fallback:
+    // the window above the setting was walked with nothing answering, and the
+    // scan went on to a lower port — nothing was "taken" there, so the forward
+    // sentence would be a lie (2026-12-07: the bar read
     // "已顺延到端口 17890（17891 被占用）" with 17891 empty).
     if port < first {
         return t(bridge::KEY_DEFERRED_BACKWARD)
@@ -1290,10 +1501,31 @@ fn deferred_text(first: u16, port: u16) -> String {
 }
 
 /// The localized "nothing in the window answered, here is what to do" sentence.
-fn range_busy_text(first: u16, last: u16) -> String {
-    t(bridge::KEY_RANGE_BUSY)
-        .replace("{first}", &first.to_string())
-        .replace("{last}", &last.to_string())
+fn range_busy_text(waiting: &bridge::Waiting) -> String {
+    let mut text = t(bridge::KEY_RANGE_BUSY)
+        .replace("{first}", &waiting.first.to_string())
+        .replace("{last}", &waiting.last.to_string());
+    // The scan tried a port outside the window too, so the sentence names it:
+    // "no agent answered on 17891–17900" alone sends the reader looking at a
+    // range the agent was never in (B2).
+    if let Some(fallback) = waiting.fallback {
+        text = format!(
+            "{text}; {}",
+            t(bridge::KEY_STATUS_FALLBACK).replace("{port}", &fallback.to_string())
+        );
+    }
+    text
+}
+
+/// The pinned port a `capture.port` disagrees with, or `None` when they agree.
+///
+/// The agent's port is not a setting: it is the `port=<n>` argument the host
+/// injects from `[[contributes.javaAgents]]`, which is a static
+/// [`bridge::DEFAULT_PORT`]. So a moved `capture.port` is not a port the agent
+/// will bind — it is a hint the plugin follows *after* the pinned one, and the
+/// user is the only one who can decide which side to move.
+fn port_needs_pinning_notice(port: u16) -> Option<u16> {
+    (port != bridge::DEFAULT_PORT).then_some(bridge::DEFAULT_PORT)
 }
 
 /// The ports a round probed, as the Output line lists them.
@@ -1769,7 +2001,7 @@ mod tests {
 
         let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut clock),
+            !probe_if_due_with(&host.invocation(), &mut clock, suppressed()),
             "nothing is listening, so nothing starts"
         );
         assert!(
@@ -1833,11 +2065,21 @@ mod tests {
         let text = connect(&project_of(&host), bridge::DEFAULT_PORT, &mut clock)
             .expect("the chain ran; it just did not dial");
 
+        // The reason is the localized sentence with the numbers as data (A4):
+        // the machine string `auto start skipped: budget 500 ms > 400 ms` was the
+        // only thing this line used to carry, and it is English prose in a
+        // Chinese UI.
         assert!(
-            text.contains(&format!(
-                "auto start skipped: budget 500 ms > {AUTO_START_BUDGET_MS} ms"
-            )),
-            "the reason is readable and states both numbers: {text}"
+            text.contains(&t(bridge::KEY_BUDGET)),
+            "the reason is readable and in the user's language: {text}"
+        );
+        assert!(
+            text.contains(&format!("t+500 ms, budget {AUTO_START_BUDGET_MS} ms")),
+            "and it still states both numbers: {text}"
+        );
+        assert!(
+            !text.contains("auto start skipped"),
+            "the English machine string is gone from the Output tab: {text}"
         );
         assert!(
             text.contains(bridge::KEY_BUDGET),
@@ -1881,7 +2123,7 @@ mod tests {
 
         let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut clock),
+            !probe_if_due_with(&host.invocation(), &mut clock, suppressed()),
             "passive: the application may well be down, and a spent budget proves nothing either way"
         );
         assert!(
@@ -1917,7 +2159,11 @@ mod tests {
         // The immediate next batch is inside the cooldown: it probes nothing, and
         // it does not write the line again — a batch stream is not a log stream.
         let mut again = Clock::fixed(0);
-        assert!(!probe_if_due_with(&host.invocation(), &mut again));
+        assert!(!probe_if_due_with(
+            &host.invocation(),
+            &mut again,
+            suppressed()
+        ));
         assert!(
             host.requests().is_empty(),
             "the cooldown keeps a batch stream from re-probing: {:?}",
@@ -1942,7 +2188,7 @@ mod tests {
         }
         let mut later = Clock::fixed(0);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut later),
+            !probe_if_due_with(&host.invocation(), &mut later, suppressed()),
             "still nothing is listening"
         );
         assert_eq!(
@@ -1964,7 +2210,11 @@ mod tests {
         host.set_setting(AUTO_SETTING, "true");
 
         let mut clock = Clock::fixed(AUTO_START_BUDGET_MS - 1);
-        assert!(probe_if_due_with(&host.invocation(), &mut clock));
+        assert!(probe_if_due_with(
+            &host.invocation(),
+            &mut clock,
+            suppressed()
+        ));
 
         let waiting = bridge::waiting().expect("the refused dial waits");
         assert_eq!(
@@ -2712,9 +2962,10 @@ mod tests {
     }
 
     /// The sentence has to follow the direction the scan moved. `port > first`
-    /// means the window's first port was busy; `port < first` means the window
-    /// was empty and the fallback met the agent — claiming "was taken" there
-    /// names a busy port that is not busy (2026-12-07 field report).
+    /// means the window's first port was busy; a `port` **below** `first` is the
+    /// port the manifest pins, which the scan now probes first — claiming "was
+    /// taken" there names a busy port that is not busy (2026-12-07 field report),
+    /// and claiming "fell back" describes the wrong order (B1, 2026-12-11).
     #[test]
     fn the_deferral_sentence_matches_which_way_the_scan_moved() {
         let _host = MockHost::install();
@@ -2722,9 +2973,308 @@ mod tests {
         assert!(forward.contains("17893"), "{forward}");
         assert!(forward.contains("taken by something else"), "{forward}");
 
-        let back = deferred_text(17891, 17890);
-        assert!(back.contains("17890") && back.contains("17891"), "{back}");
+        // The pinned port won: both numbers are named, and neither "taken" nor
+        // "fell back" is claimed.
+        let pinned = deferred_text(17891, bridge::DEFAULT_PORT);
+        assert!(
+            pinned.contains("17890") && pinned.contains("17891"),
+            "{pinned}"
+        );
+        assert!(!pinned.contains("taken by something else"), "{pinned}");
+        assert!(!pinned.contains("fell back"), "{pinned}");
+
+        // A lower port that is not the pinned one keeps the old backward reading
+        // (the scan walked a window above it and nothing answered).
+        let back = deferred_text(17905, 17900);
+        assert!(back.contains("17900") && back.contains("17905"), "{back}");
         assert!(back.contains("fell back to"), "{back}");
         assert!(!back.contains("taken by something else"), "{back}");
+    }
+
+    // -----------------------------------------------------------------
+    // Lane capture-budget-and-port-hints (2026-12-11)
+    // -----------------------------------------------------------------
+    //
+    // Two field defects, one round of fixes. The first: the automatic start
+    // reported `auto start skipped: budget 512 ms > 400 ms` with the agent up and
+    // listening, because the host's `storage::get` (300–400 ms on Windows) sat
+    // *inside* the budget window and the dial had the same gate as the probe. The
+    // second: with `capture.port = 17891`, the scan probed nine ports before the
+    // one the agent is pinned to, and the sentences never named 17890 at all.
+
+    /// Something answers on exactly one port, so a round has one candidate to
+    /// dial (and the rest of the window refuses, as a free port does).
+    fn only_port_answers(host: &MockHost, port: u16) {
+        let url = format!("http://127.0.0.1:{port}/");
+        host.on_fetch(move |request| {
+            if request.url == url {
+                Ok(openidea_plugin::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                })
+            } else {
+                Err(Error::NotFound(format!("nothing on {}", request.url)))
+            }
+        });
+    }
+
+    /// A1: the stop marker's read is the expensive half of the chain and it is
+    /// not what the budget prices, so it happens before the clock starts.
+    ///
+    /// The mock's storage is free, so the host's 300–400 ms is **stated** here
+    /// (`set_storage_cost_for_tests`) and really spent — the reading under test is
+    /// that the chain's own clock does not see it. 500 ms is chosen so that any
+    /// reading of it is past the 400 ms budget: with the read inside the window
+    /// the round pauses in front of its first probe, and with it outside the round
+    /// dials (the mock refuses `ws://`, so the recorded reason is the dial's).
+    #[test]
+    fn a_slow_storage_read_does_not_spend_the_auto_budget() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        port_answers(&host);
+        // A brand-new process: nothing has read the marker yet, so this is the
+        // call that costs.
+        auto_start_slot().suppressed = None;
+        set_storage_cost_for_tests(500);
+
+        assert!(
+            probe_if_due(&host.invocation()),
+            "the chain ran: the storage read is not part of its budget"
+        );
+        let waiting = bridge::waiting().expect("the refused dial waits");
+        assert_ne!(
+            waiting.last_key,
+            bridge::KEY_BUDGET,
+            "the round was skipped for a budget it had not spent: {}",
+            waiting.last_error
+        );
+        assert!(
+            waiting.last_error.contains("wss"),
+            "the round really dialled: {}",
+            waiting.last_error
+        );
+        set_storage_cost_for_tests(0);
+    }
+
+    /// A2: a round that has spent its **scan** budget still dials the candidate
+    /// that answered — the dial is one loopback upgrade, and skipping it is what
+    /// left the automatic start reporting a budget over a live agent.
+    ///
+    /// The line is [`AUTO_START_DIAL_BUDGET_MS`], not the scan budget: a round
+    /// that is over *both* still pauses (that is
+    /// `an_over_budget_chain_skips_the_dial_and_waits`, unchanged).
+    #[test]
+    fn a_budget_overrun_still_dials_the_answering_port() {
+        let host = std::rc::Rc::new(auto_host());
+        let _guard = bridge::test_guard();
+        only_port_answers(&host, bridge::DEFAULT_PORT);
+        // The agent really is there, so a dial can prove itself.
+        bridge::the_mock_agent_says_hello(&host, Some(4242));
+        let project = project_of(&host);
+
+        let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
+        assert_eq!(
+            clock.gate(),
+            bridge::Gate::DialOnly,
+            "past the scan budget, inside the dial's line"
+        );
+        let text = connect_with(&project, bridge::DEFAULT_PORT, &mut clock, rearm_url)
+            .expect("the chain ran");
+
+        assert!(
+            text.contains(bridge::KEY_CONNECTED),
+            "the answering port was dialled: {text}"
+        );
+        assert!(
+            bridge::Stats::current().connected,
+            "and the session is live, not merely recorded"
+        );
+        assert!(
+            bridge::waiting().is_none(),
+            "a connection leaves no wait behind"
+        );
+        // Past both lines there is nothing to dial: the same round at the host's
+        // kill line still pauses.
+        assert_eq!(Clock::fixed(500).gate(), bridge::Gate::Shut);
+    }
+
+    /// A3: a round that only just fits leaves a line.
+    ///
+    /// Before this, only the rounds that overran said anything at all, so a chain
+    /// that spent 350 ms of its 400 and dialled was invisible.
+    #[test]
+    fn a_chain_that_only_just_fits_still_leaves_a_line() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        let mut clock = Clock::fixed(NEAR_BUDGET_MS + 1);
+        clock.mark("probe");
+        assert!(
+            host.logs()
+                .iter()
+                .any(|(_, line)| line.contains("near the budget") && line.contains("probe")),
+            "the near miss is in the host log: {:?}",
+            host.logs()
+        );
+        // One line per chain, not one per stage: the log calls are themselves
+        // part of what pushes a round over the line.
+        clock.mark("dial");
+        assert_eq!(
+            host.logs()
+                .iter()
+                .filter(|(_, line)| line.contains("near the budget"))
+                .count(),
+            1,
+            "{:?}",
+            host.logs()
+        );
+    }
+
+    /// A4: the panel states the budget reason in the user's language.
+    ///
+    /// The field reading had a Chinese UI holding `auto start skipped: budget
+    /// 512 ms > 400 ms` in `lastError` while the bar fell through to the generic
+    /// "waiting for the target application": the reason was there, in English,
+    /// unread. Now the host names the key and pushes the sentence, and the
+    /// numbers ride the Output tab as data.
+    #[test]
+    fn the_panel_shows_the_budget_reason_in_the_user_locale() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_locale("zh-CN");
+        port_answers(&host);
+
+        let mut clock = Clock::fixed(500);
+        let text = connect(&project_of(&host), bridge::DEFAULT_PORT, &mut clock)
+            .expect("the chain ran; it just did not dial");
+        log_panel::push_state().unwrap();
+
+        let sentence = crate::i18n::t_in("zh-CN", bridge::KEY_BUDGET);
+        assert!(text.contains(&sentence), "the reason is localized: {text}");
+        assert!(
+            !text.contains("auto start skipped"),
+            "no English machine string in the Output tab: {text}"
+        );
+        assert!(
+            text.contains("t+500 ms") && text.contains("budget 400 ms"),
+            "the measurement is still readable as data: {text}"
+        );
+
+        let frame = host
+            .view_messages()
+            .into_iter()
+            .filter(|(view, _)| view == log_panel::VIEW_ID)
+            .map(|(_, message)| message)
+            .next_back()
+            .expect("the push produced a state frame");
+        let state: serde_json::Value = serde_json::from_str(&frame).expect("state is JSON");
+        assert_eq!(
+            state["status"]["capture_waiting"]["statusKey"],
+            bridge::KEY_BUDGET,
+            "the bar is told which sentence to render: {frame}"
+        );
+        assert_eq!(
+            state["labels"]["statusCaptureBudget"], sentence,
+            "and the sentence is the user's locale: {frame}"
+        );
+    }
+
+    /// A5: one run, one start, however the two host calls spell the root.
+    ///
+    /// The de-duplication lookup used the event's root and the insert used
+    /// `project.root()`, so `F:\proj` and `f:/proj/` were two runs: every console
+    /// chunk of the same run walked the chain again.
+    #[test]
+    fn the_same_run_is_not_started_twice_when_root_spelling_differs() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        port_answers(&host);
+        host.set_project_root(Some("f:/proj"));
+
+        assert!(
+            on_run_output("F:\\proj", "run-1"),
+            "the first chunk starts capture"
+        );
+        let probes = host.requests().len();
+        assert!(probes > 0, "the round really probed");
+        assert!(
+            !on_run_output("f:/proj/", "run-1"),
+            "the same run, spelled differently, is not a new start"
+        );
+        assert_eq!(
+            host.requests().len(),
+            probes,
+            "and it does not probe the window again"
+        );
+        assert!(
+            on_run_output("F:/proj", "run-2"),
+            "the next run still starts capture"
+        );
+    }
+
+    /// A6: a pending wait keeps the probe from starting a second round.
+    ///
+    /// `waiting()` reads *this window's* entry and degrades to the `NONE` key when
+    /// the call serves no window, which let the gate through and re-ran the whole
+    /// chain for every event batch. The capture session is one process-wide
+    /// socket, so "anything waiting" is the question the gate has to ask.
+    #[test]
+    fn probe_if_due_does_not_restart_while_a_wait_is_pending() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        port_answers(&host);
+        // The ladder is already dialling — for a project this call does not serve.
+        let other = bridge::WaitKey::of_root("/other");
+        bridge::mark_waiting(
+            &other,
+            bridge::DEFAULT_PORT,
+            bridge::DEFAULT_PORT,
+            Vec::new(),
+            false,
+            false,
+            &bridge::BridgeError::NotConnected,
+        );
+
+        assert!(
+            !probe_if_due(&host.invocation()),
+            "a pending wait means the ladder owns the dial"
+        );
+        assert!(
+            host.requests().is_empty(),
+            "not one port was probed again: {:?}",
+            host.requests()
+        );
+        assert_eq!(
+            bridge::waiting_in(&other).map(|waiting| waiting.attempts),
+            Some(1),
+            "and the pending round is untouched"
+        );
+    }
+
+    /// B3: a `capture.port` that disagrees with the agent's pinned port is said
+    /// out loud, with both numbers, in the chain both triggers run.
+    #[test]
+    fn a_moved_port_says_where_the_agent_is_pinned() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+
+        run(&host.invocation(), Some("17891")).expect("the start runs");
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains(KEY_PORT_PINNED), "{text}");
+        assert!(
+            text.contains("17890") && text.contains("17891"),
+            "both numbers are named: {text}"
+        );
+
+        // The agreeing case says nothing: the warning is not noise on every start.
+        assert_eq!(port_needs_pinning_notice(bridge::DEFAULT_PORT), None);
+        assert_eq!(
+            port_needs_pinning_notice(17891),
+            Some(bridge::DEFAULT_PORT),
+            "the pinned port is the one to name"
+        );
     }
 }

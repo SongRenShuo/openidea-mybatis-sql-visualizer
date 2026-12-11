@@ -458,6 +458,12 @@ fn build_state() -> Value {
                 // that nine more ports were tried.
                 "first": waiting.first,
                 "last": waiting.last,
+                // B2: the port the scan tries **outside** that window — the
+                // agent's pinned one — and the whole phrase already spelled out
+                // (`17890、17891–17900`), so the bar cannot describe a range the
+                // agent was never in.
+                "fallbackPort": waiting.fallback,
+                "rangeText": waiting.range_text(),
                 "tried": waiting.tried,
                 "exhausted": waiting.exhausted,
                 // H7: the page renders the sentence named by this key rather
@@ -767,6 +773,15 @@ fn labels_base() -> Value {
         "statusCaptureFellBack": t("view.logs.status.capture_fell_back"),
         "statusCaptureExhausted": t("view.logs.status.capture_exhausted"),
         "statusCaptureWindowIdle": t("view.logs.status.capture_window_idle"),
+        // B2: appended to both range sentences when the scan also tried the
+        // port the agent's manifest pins, which is outside the setting's window.
+        // `{port}` is filled in by the page.
+        "statusCaptureFallback": t("view.logs.status.capture_fallback"),
+        // A4: the reason an automatic start skipped its round, in the user's
+        // language. The bar used to fall through to the generic "waiting for the
+        // target application" while the only sentence carrying the reason was
+        // the English machine string in `lastError`.
+        "statusCaptureBudget": t("capture.start.budget"),
         // H7: a listener that upgraded but never said HELLO. The bar names the
         // port and says it is not ours; it does not claim the whole window is
         // taken or that nothing is listening.

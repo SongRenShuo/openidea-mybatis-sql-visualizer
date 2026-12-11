@@ -166,6 +166,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Nothing listening on ports {first}–{last}",
         "端口 {first}–{last} 内没有服务在监听",
     ),
+    // B2 (2026-12-11): the scan also tries the port the agent's manifest pins,
+    // which is outside the setting's window whenever `capture.port` moved off it.
+    // A bar that only names the window reads as "wrong range" while the agent
+    // sits on 17890, so this sentence is appended to both range readings above.
+    (
+        "view.logs.status.capture_fallback",
+        "the agent's own port {port} was tried too",
+        "也试过 agent 自己钉的端口 {port}",
+    ),
     // H7: a listener that completed the WebSocket upgrade but never said
     // `HELLO` is neither "all ports taken" nor "nothing listening". The status
     // bar names the one port that answered so the reader can look at the right
@@ -1453,6 +1462,15 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Nothing answered on {first}, so capture fell back to {port} (the port the agent manifest pins)",
         "端口 {first} 上没有服务，已回退到 {port}（agent 清单里钉的端口）",
     ),
+    // B1 (2026-12-11): the scan now probes the port the manifest pins **first**,
+    // so "the setting says one thing and the agent answers on 17890" is the
+    // ordinary reading rather than a fallback. Neither other sentence fits it:
+    // nothing was taken, and nothing "fell back" — the pinned port simply wins.
+    (
+        "capture.start.deferred.pinned",
+        "Capture is on port {port}, the port the agent manifest pins; `capture.port` says {first}, so the plugin tries {port} first and only then the window from {first}",
+        "已连上 agent 清单里钉的端口 {port}；`capture.port` 写的是 {first}，所以插件先试 {port}，再试 {first} 起的窗口",
+    ),
     (
         "capture.start.range_busy",
         "No agent answered on ports {first}–{last} (the whole window was tried): free a port in it, or move both `capture.port` and the agent's `port=` to another 10-port window",
@@ -1624,6 +1642,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "capture.port.guidance",
         "Start the target application with the agent's port set (port=17890); the agent refuses port 0",
         "启动目标应用时带上 agent 端口（形如 port=17890），agent 不接受 0 端口",
+    ),
+    // B3 (2026-12-11): the agent's port is not a setting — the host injects it
+    // from `[[contributes.javaAgents]] args` as a static `port=17890`. A
+    // `capture.port` that disagrees therefore dials a port the agent never binds,
+    // and the only symptom is "nothing is listening" against a port nobody
+    // pinned. Naming both numbers is the whole point.
+    (
+        "capture.port.pinned",
+        "The agent's port is pinned to {default} in the plugin manifest, but `capture.port` is {port}: the plugin tries {default} first and then the window from {port}. If capture never connects, set `capture.port` back to {default} or start the agent with `port={port}`",
+        "agent 的端口在插件清单里钉死为 {default}，但 `capture.port` 写的是 {port}：插件会先试 {default}，再试 {port} 起的窗口。如果一直连不上，请把 `capture.port` 改回 {default}，或让 agent 用 `port={port}` 启动",
     ),
     (
         "capture.start.already_connected",
