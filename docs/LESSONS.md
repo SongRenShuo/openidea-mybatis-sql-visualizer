@@ -115,3 +115,34 @@ gate 失败/恢复后，`badge.yml`（github-actions[bot]）会自动提交一�
 再把旧提交重放后的新 hash 双推；Gitee 侧因 hash 变化需 `--force-with-lease`（只替换自己那条）。
 
 > 2026-12-10 `b4098e3`（rebase 前是 `d5c4174`，GitHub 停在 bot 的 `ebfe8b8`）
+
+## L13 宿主 `grants.json` 的 binary hash 是 **blake3**，不是 sha256；且改它必须在 IDE 完全退出后
+
+`java.agent` 的授权在 `%APPDATA%\ai.l0ng.openidea\plugins\grants.json` 里是
+`binaries["java.agent"] = { path, hash }`，`hash` 是宿主用 **blake3** 算的
+（`crates/ide-extension/src/ledger.rs:506-510`）。用 `sha256sum` 填进去不会报错，但
+`ProgramPin::verify()` 会判定「jar 变了」，agent 被丢弃。
+
+判据（一行证伪，不用猜算法）：拿同文件里宿主自己写的 `binaries["process:java"].hash`
+与 `blake3(<那个 java.exe>)` 比——逐字节相同就是 blake3。
+本次 `70973573395c548a…` 对上了 `D:/HuanJing/Java/jdk1.8.0_181/bin/java.exe` 的 blake3，
+而它的 sha256 是 `2ad33a65ade9…`。
+
+症状链（全部静默，最难查的一段）：
+- 应用命令行没有 `-javaagent`（`Get-CimInstance Win32_Process` 看 CommandLine）
+- 宿主日志**一条 agent 记录都没有**（`add_java_agents` 全程无 `tracing`）
+- 「The Java agent of plugin … was not added: … changed since it was approved」只写进
+  **Run 控制台**，且 `approved_for` 在 `approved_hash` 为 `None` 时是 `continue`（连 note 都没有）
+- 面板只会说「端口 17890–17899 内没有服务在监听」，看起来像应用没带 agent
+
+第二个坑：**IDE 开着的时候改 `grants.json` 会被覆盖**。宿主内存里的 ledger 在退出时写回磁盘，
+我改完（`7947ccb7…`）重启 IDE 后又变回旧值（`76d57c16…`）。正确顺序是
+**先 `taskkill` 并确认 `tasklist` 里 0 个 openidea → 再改文件 → 再启动**；
+或者走 UI「设置 › 插件 › 权限」把 `java.agent` 关掉再打开，让宿主自己重算。
+
+修好后的真机读数（2026-12-11）：应用命令行带
+`-javaagent:…\agent\mps-sql-agent.jar=port=17890,stackFrames=24` +
+`-Dmpsv.capture.transport=ws`；17890 被别的程序占用时 agent 顺延，面板显示
+`agent 通道 · 已收事件 4 · 已顺延到端口 17891（17890 被占用） · pid 86940`。
+
+> 2026-12-11 上午，`2026.12.10-beta.2` 装包验收后的 link 开发版环境
