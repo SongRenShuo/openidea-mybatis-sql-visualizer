@@ -5760,6 +5760,237 @@ mod tests {
             .iter()
             .any(|node| matches!(node, CondNode::Leaf(c) if c.flag.is_some()));
         assert!(flagged, "the boolean prefix must stay on the node: {out:?}");
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::Exists,
+                Some(FlagKind::Runtime),
+                Some("roleId != null".to_string())
+            ),
+            "the three-argument toggle must not regress: {out:?}"
+        );
+        assert!(default_off_ids(&out.chain).is_empty(), "{out:?}");
+    }
+
+    /// The one EXISTS leaf of a single-condition chain, with its toggle.
+    fn only_exists_leaf(out: &WrapperOutput) -> (Op, Option<FlagKind>, Option<String>) {
+        match &out.chain.conditions[..] {
+            [CondNode::Leaf(leaf)] => (leaf.op, leaf.flag, leaf.flag_source.clone()),
+            other => panic!("expected one EXISTS leaf: {other:?}"),
+        }
+    }
+
+    /// Two arguments: `exists(false, "sql")` keeps the `false` prefix. The
+    /// template reader drops the first argument, so `exists_op` has to record
+    /// that same decision as a flag — otherwise the clause renders as if the
+    /// condition held.
+    #[test]
+    fn exists_with_two_argument_false_prefix_stays_default_off() {
+        let out = render(
+            r#"new QueryWrapper<User>().exists(false, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user`",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::Exists,
+                Some(FlagKind::AlwaysFalse),
+                Some("false".to_string())
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            default_off_ids(&out.chain),
+            std::collections::BTreeSet::from(["c0".to_string()])
+        );
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    /// The same two-argument prefix on `notExists`: the negated clause must
+    /// disappear too, not turn into an unconditional `NOT EXISTS`.
+    #[test]
+    fn not_exists_with_two_argument_false_prefix_stays_default_off() {
+        let out = render(
+            r#"new QueryWrapper<User>().notExists(false, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user`",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::NotExists,
+                Some(FlagKind::AlwaysFalse),
+                Some("false".to_string())
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            default_off_ids(&out.chain),
+            std::collections::BTreeSet::from(["c0".to_string()])
+        );
+    }
+
+    /// `true` is a flag too: the clause renders and the row stays on.
+    #[test]
+    fn exists_with_two_argument_true_prefix_still_renders() {
+        let out = render(
+            r#"new QueryWrapper<User>().exists(true, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user` WHERE EXISTS (select 1 from audit a where a.user_id = id)",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::Exists,
+                Some(FlagKind::AlwaysTrue),
+                Some("true".to_string())
+            ),
+            "{out:?}"
+        );
+        assert!(default_off_ids(&out.chain).is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn not_exists_with_two_argument_true_prefix_still_renders() {
+        let out = render(
+            r#"new QueryWrapper<User>().notExists(true, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user` WHERE NOT EXISTS (select 1 from audit a where a.user_id = id)",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::NotExists,
+                Some(FlagKind::AlwaysTrue),
+                Some("true".to_string())
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// A runtime prefix is unknown, so the clause renders as if it held and
+    /// the result degrades to `Partial` with the runtime-flag reason.
+    #[test]
+    fn exists_with_two_argument_runtime_prefix_degrades_to_partial() {
+        let out = render(
+            r#"new QueryWrapper<User>().exists(auditEnabled, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert!(
+            out.message_keys
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
+            "{out:?}"
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user` WHERE EXISTS (select 1 from audit a where a.user_id = id)",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::Exists,
+                Some(FlagKind::Runtime),
+                Some("auditEnabled".to_string())
+            ),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn not_exists_with_two_argument_runtime_prefix_degrades_to_partial() {
+        let out = render(
+            r#"new QueryWrapper<User>().notExists(auditEnabled, "select 1 from audit a where a.user_id = id")"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert!(
+            out.message_keys
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
+            "{out:?}"
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user` WHERE NOT EXISTS (select 1 from audit a where a.user_id = id)",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::NotExists,
+                Some(FlagKind::Runtime),
+                Some("auditEnabled".to_string())
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// With a binding the call has three arguments; the `false` prefix still
+    /// switches the whole clause (and its parameter) off.
+    #[test]
+    fn exists_with_false_prefix_and_binding_stays_default_off() {
+        let out = render(
+            r#"new QueryWrapper<User>().exists(false, "select 1 from audit a where a.id = {0}", 100)"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(
+            one_line(out.sql.as_deref().expect("the chain renders")),
+            "SELECT * FROM `user`",
+            "{out:?}"
+        );
+        assert_eq!(
+            only_exists_leaf(&out),
+            (
+                Op::Exists,
+                Some(FlagKind::AlwaysFalse),
+                Some("false".to_string())
+            ),
+            "{out:?}"
+        );
+        assert!(out.params.is_empty(), "{:?}", out.params);
+    }
+
+    /// Control case: a two-argument call whose first argument is a runtime
+    /// *template* has no flag slot; `{0}` is its binding, not a prefix.
+    #[test]
+    fn exists_with_a_runtime_template_and_binding_has_no_flag() {
+        let out = render(
+            r#"new QueryWrapper<User>().exists("select 1 from audit a where a.id = {0}", auditId)"#,
+            &user_cols(),
+            mysql(),
+        );
+        assert_eq!(only_exists_leaf(&out), (Op::Exists, None, None), "{out:?}");
+        assert!(
+            !out.message_keys
+                .contains(&sources::KEY_WRAPPER_CONDITION_RUNTIME.to_string()),
+            "a binding is not a condition prefix: {out:?}"
+        );
+        assert_eq!(out.params, vec!["auditId".to_string()], "{out:?}");
     }
 
     #[test]
