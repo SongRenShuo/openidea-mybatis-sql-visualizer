@@ -203,22 +203,29 @@ pub(super) fn apply(args: &[String], connector: Connector, ctx: &mut Ctx) -> Out
 /// unsupported shape. The 2026-12-10 real-machine reading
 /// (`WrapperFullCoverageServiceImpl#listByApplyParams`) had the old
 /// `args.len() == 1` guard drop the whole clause as
-/// `[wrapper.unsupported_method]`; a boolean prefix (`exists(cond, "sql", v)`)
-/// is three or more arguments and keeps its toggle.
+/// `[wrapper.unsupported_method]`. A boolean prefix adds one argument to either
+/// shape (`exists(cond, "sql")` / `exists(cond, "sql", v)`) and keeps its toggle.
 pub(super) fn exists_op(
     name: &str,
     args: &[String],
     connector: Connector,
     ctx: &mut Ctx,
 ) -> Outcome {
-    // The flag prefix: `exists(cond, "sql", …)` — three or more arguments with
-    // a boolean/runtime first one. Two arguments keep the first as the
-    // template (the reference's `args.size >= 2 &&` rule minus the fragment
-    // case, exactly as `compare_sql` reads it).
+    // The flag prefix: `exists(cond, "sql" [, bindings…])` — one argument more
+    // than the plain shape. With two arguments the first is a flag only when
+    // `raw_template` reads it as one; agreeing on that rule is what keeps
+    // `exists(false, "sql")` from losing its toggle while the template drops
+    // the first argument. A two-argument template (`exists("… {0}", v)`) has
+    // no flag slot at all.
     let mut rest: &[String] = args;
+    let has_flag_slot = match rest.len() {
+        0 | 1 => false,
+        2 => is_condition_prefix(&rest[0]),
+        _ => true,
+    };
     let mut flag = None;
     let mut flag_source = None;
-    if rest.len() > 2
+    if has_flag_slot
         && let Some(kind) = rest
             .first()
             .and_then(|arg| condition_flag(arg, FlagOwner::Condition))

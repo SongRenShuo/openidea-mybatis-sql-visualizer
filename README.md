@@ -83,7 +83,7 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 | 生成 CRUD、Wrapper 代码与回滚预案 | `sqlv_crud_sql`、`sqlv_reverse_sql`、`sqlv_rollback_plan` |
 | 检索与诊断 | `sqlv_history_search`、`sqlv_index_stats` |
 
-工具不提供任意写 SQL 执行入口；`sqlv_explain` 只格式化调用方提供的计划，从不执行 SQL。注意宿主对 MCP 入参有 1 MiB 上限，大日志请走面板或 `render-log` 命令。
+工具不提供任意写 SQL 执行入口；`sqlv_explain` 有三种模式：不带 `execute` 时只格式化调用方提供的计划结果，不访问数据库；`execute=true` 时把调用方给的 `sql` 包装成只读 `EXPLAIN`（不包 `ANALYZE`、不写库），走宿主已连接的数据源，多源可用 `sourceId` 指定；显式给 `connection` 时改走引擎的 sidecar 路径，用调用方提供的连接串执行同一条只读 `EXPLAIN`。宿主路径受高风险 `database.query` 约束：没有可用数据源时提示指定 `sourceId`，授权被拒时返回 `unresolved` 并写明原因，都不伪造计划；sidecar 路径需要 `process:java`，拒绝它同样降级为 `unresolved`。注意宿主对 MCP 入参有 1 MiB 上限，大日志请走面板或 `render-log` 命令。
 
 ## 界面与入口
 
@@ -128,14 +128,15 @@ openidea-plugin link .         # 之后 Settings › Plugins › Reload
 | `storage` | 低 | 「SQL 历史」页把日志快照存进插件自己的键值存储（按项目隔离，每项目最多 10 个、单文件 512 KB）。不碰项目文件。 |
 | `clipboard`（可选） | 中 | 日志面板和工作台复制/导出渲染出的 SQL。拒绝它只关掉这两个按钮，渲染、导航、校验都照旧。 |
 | `clipboard.read`（可选） | 中 | 「日志转 SQL」页签可从剪贴板读取日志文本。拒绝它仍有粘贴输入框。 |
-| `process:java`（可选） | 高 | 启动钉住版本且校验 sha256 的引擎 jar（`engine/ENGINE_VERSION`），用于 Wrapper 渲染与 EXPLAIN 语句包装，同时承载 Java agent 挂载。拒绝它降级成纯文本模式，其他功能都在。 |
+| `process:java`（可选） | 高 | 启动钉住版本且校验 sha256 的引擎 jar（`engine/ENGINE_VERSION`），用于 Wrapper 渲染、EXPLAIN 语句包装与显式 `connection` 的只读执行，同时承载 Java agent 挂载。拒绝它降级成纯文本模式，EXPLAIN 的 sidecar 路径返回 `unresolved`；宿主已连接数据源路径（需 `database.query`）仍可用。 |
 | `net:127.0.0.1`（可选） | 中 | 以客户端身份连 Java agent 的回环捕获 WebSocket（沙箱没有裸 socket）。拒绝它仍有日志文件路径。 |
 | `editor.read`（可选） | 中 | `preview-sql` 不带参数时读当前编辑器的选区或全文。拒绝它仍可用路径 + 语句 id 与右键入口。 |
 | `project.write`（可选） | 高 | 右键表节点生成实体 / Mapper 接口 / Mapper XML 三个文件；只在你配置的三个目录与包名下**新建**，已存在的路径一律跳过，拒绝时只把内容打到输出页、一个文件都不写。 |
 | `database.schema`（可选） | 中 | 读你在 Database 工具窗右键的表的结构（列/索引/外键/注释），给「Describe Table」用；只读已连接的数据源，不返回行数据与凭据、不执行 SQL、不替你连接。拒绝它只有该命令不可用。 |
+| `database.query`（可选） | 高 | 打开 Database 工具窗右键表的原生数据网格；`sqlv_explain` 带 `execute=true` 且未显式传 `connection` 时，宿主也用它放行包装后的只读 `EXPLAIN`（可用 `sourceId` 指定已连接数据源，不包 `ANALYZE`、不写库）。宿主对插件发出的每条 SQL 都过这道闸门，故为高风险；不返回行数据给插件、不返回凭据。拒绝时数据网格与宿主 EXPLAIN 不可用，后者返回 `unresolved` 并说明原因；传 `result` 的格式化模式与显式 `connection` 的 sidecar 模式（需 `process:java`）仍可用。 |
 | `java.agent`（派生，可选） | 高 | 由 `[[contributes.javaAgents]]` 自动派生，不能在清单里声明。把捕获 agent 挂到 Application / Spring Boot / JAR Application 启动的 JVM 上，录制应用本来就在执行的 SQL；数据不出本机，拒绝仍可用「日志转 SQL」粘贴还原。Permissions 页会显示插件自己的说明：平台按 [openidea#7088](https://github.com/l0ng-ai/openidea/issues/7088) 修复（PR [#7101](https://github.com/l0ng-ai/openidea/pull/7101)，OpenIDEA 0.1.57 起可给派生能力写 reason），本仓已补上这条 reason。 |
 
-插件不写项目文件、不自己连接数据库（「Describe Table」只读**已连接**数据源的表元数据）、不自己发起对外网络连接。引擎 jar 只有 sha256 对上才会启动。
+插件不写项目文件；「Describe Table」只读**已连接**数据源的表元数据，`sqlv_explain` 的 `execute=true` 只在调用方明确要求时执行只读 `EXPLAIN`（宿主已连接数据源，或调用方显式给出的 sidecar 连接），两路都不把表行或凭据返回给插件，写语句与 `ANALYZE` 一律拒绝。除调用方显式给出的 sidecar 连接外，插件不自己发起对外网络连接。引擎 jar 只有 sha256 对上才会启动。
 
 上面每一行也写进了清单的 `[capabilities.reasons]`（API 1.19），安装授权对话框与「设置 › 插件」详情里会直接显示插件自己的说法，不需要另外翻文档。派生的 `java.agent` 自 OpenIDEA 0.1.57（PR #7101）起同样可以写，本版已补。
 
