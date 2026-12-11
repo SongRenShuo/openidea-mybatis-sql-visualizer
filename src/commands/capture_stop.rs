@@ -27,11 +27,14 @@ pub fn run(ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error
     // the next `file-opened` — of the *other* open window too — so capture
     // appeared to keep running and the Stop button (and its shortcut) did
     // nothing.
-    crate::commands::capture_start::note_user_stop();
     // This window's project's wait, and only that one (lane waiting-per-project):
     // with two projects open, stopping here must not forget the other window's
-    // pending start — that is half of what the single slot got wrong.
+    // pending start — that is half of what the single slot got wrong. The stop
+    // intent is keyed the same way (lane multiwindow-isolation): the click is
+    // this project's decision, and it used to close the console gate for every
+    // open window.
     let key = bridge::WaitKey::of_ctx(ctx);
+    crate::commands::capture_start::note_user_stop_in(&key);
     let was_waiting = bridge::waiting_in(&key).is_some();
     let outcome = bridge::disconnect(&key);
     // The button's own frame, before anything else can spend a host round-trip

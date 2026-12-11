@@ -1215,8 +1215,26 @@
       var sortMode = 'time_asc';
       // Drain tick while the enhanced channel is on (see syncCapturePoll).
       var capturePollTimer = null;
+      // Which project this frame belongs to (lane multiwindow-isolation). The
+      // host's `views.post-message` takes no window — every push is a broadcast
+      // to every open panel — so a page cannot assume a state frame is its own.
+      // It asks with a random token on `ready`, the plugin answers with
+      // `{op:'identify', token, projectRoot}`, and only frames whose
+      // `projectRoot` matches are applied. `null` means "not identified yet":
+      // every state frame is dropped until the answer arrives, which is why the
+      // plugin posts the identify first and the state right after it.
+      var panelRoot = null;
+      var readyToken = null;
 
       function $(id) { return document.getElementById(id); }
+
+      // A random string for the identify handshake; never a security token, just
+      // "this load of this page" so other windows' identify answers (they get
+      // ours too, the push is a broadcast) are not adopted.
+      function newReadyToken() {
+        var random = Math.random().toString(36).slice(2);
+        return random + Date.now().toString(36);
+      }
       function post(message) {
         if (window.openidea && window.openidea.postMessage) {
           window.openidea.postMessage(JSON.stringify(message));
@@ -3685,7 +3703,21 @@
         window.openidea.onMessage(function (raw) {
           try {
             var message = JSON.parse(raw);
-            if (message.op === 'state') { applyState(message); }
+            if (message.op === 'identify') {
+              // Only the answer to *our* token identifies *this* panel: the
+              // host broadcasts, so every panel receives every answer.
+              if (message.token && message.token === readyToken) {
+                panelRoot = message.projectRoot == null ? '' : String(message.projectRoot);
+              }
+              return;
+            }
+            if (message.op !== 'state') { return; }
+            // A frame for another project is another window's business. Before
+            // the identify answer, nothing is ours.
+            if (panelRoot === null) { return; }
+            var root = message.projectRoot == null ? '' : String(message.projectRoot);
+            if (root !== panelRoot) { return; }
+            applyState(message);
           } catch (error) { /* ignore malformed */ }
         });
       }
@@ -3695,7 +3727,10 @@
       var preview = mountPreview($('panelPreview'), { post: post });
 
       selectTab('logs', false);
-      post({ op: 'ready' });
+      // The token is how this page claims its identify answer; the plugin echoes
+      // it and names the project this window serves (lane multiwindow-isolation).
+      readyToken = newReadyToken();
+      post({ op: 'ready', token: readyToken });
       // Tool-window badge (API 1.21 `views.set-badge`): the plugin counts SQL
       // captured while this page is off screen. `ready` above already told it we
       // are on screen; this keeps that honest when the tool window or the IDE

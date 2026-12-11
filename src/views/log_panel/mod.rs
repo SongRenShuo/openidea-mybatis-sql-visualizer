@@ -27,6 +27,7 @@ use openidea_plugin::views::{Body, View, ViewEvent, Views};
 use openidea_plugin::{Error, Invocation, LogLevel};
 use serde_json::{Value, json};
 
+use crate::capture::bridge::WaitKey;
 use crate::i18n::t;
 use crate::indexer;
 use crate::notice::prefix_notice;
@@ -50,9 +51,9 @@ pub use self::rows::{
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
-    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, buffer_truncated, buffered_len,
-    clear, display_mode, is_paused, set_filter, set_log_text, set_paused, snapshot,
-    text_limit_bytes, toggle_pause,
+    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in, buffer_truncated,
+    buffered_len, clear, display_mode, is_paused, set_filter, set_log_text, set_log_text_in,
+    set_paused, snapshot, text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -64,7 +65,7 @@ use self::rows::{
 };
 use self::state::{
     CRUD_STYLE_SETTING, DISPLAY_MODE_SETTING, SHOW_DURATION_SETTING, buffer_cap, crud_style,
-    dedupe_active, ensure_parsed, parse_options, slow_threshold, store,
+    dedupe_active, ensure_parsed, parse_options, slow_threshold, store, store_in,
 };
 use self::tabs::{log_to_sql_state, sql_to_java_state};
 
@@ -190,13 +191,17 @@ fn agent_health_json() -> Value {
 /// drifting. A state that cannot know the truth says so by staying `waiting`
 /// with the caveat in the sentence — the host never reports project trust, so
 /// "untrusted" is not a state this plugin can claim.
-fn run_console_json() -> Value {
+fn run_console_json(key: &WaitKey) -> Value {
     let stats = crate::capture::run_output::stats();
     // Lane capture-auto-on-run: the console follows the capture button, so its
     // rows stop when capture is off. A subscribed source that is being dropped
     // has to say so, otherwise "subscribed, waiting for a run" and "subscribed,
     // but nothing reaches the list" read the same on the bar.
-    let gated = !crate::commands::capture_start::console_capture_on();
+    //
+    // The gate is asked of **this state's** project (lane multiwindow-isolation):
+    // a stop in window A used to close the console for B as well, so B's panel
+    // said `gated: true` over rows its own run was still producing.
+    let gated = !crate::commands::capture_start::console_capture_on_for(key);
     json!({
         "state": stats.state.map(|state| state.token()).unwrap_or("off"),
         "reason": stats.state.and_then(|state| state.reason_key()),
@@ -217,15 +222,22 @@ fn run_console_json() -> Value {
     })
 }
 
-/// Builds the full push state (see the lane contract in `docs/registration/L17.md`).
+/// Builds the full push state of `key`'s project (see the lane contract in
+/// `docs/registration/L17.md`).
 ///
 /// Every key here is the page's contract: `web/log-panel.html` reads the shape,
 /// so a key may be **added** (the page ignores what it does not know) but never
 /// renamed, moved or given another type. The tests below assert against this
 /// shape through `state_of(&host)`, which sees what the page sees — the JSON
 /// text, not the `Value`.
-fn build_state() -> Value {
-    let mut state = store();
+///
+/// `key` is which project's store this frame describes, and it is not always the
+/// calling window's: a capture drain pushes the state of the project the socket
+/// belongs to (lane multiwindow-isolation). `projectRoot` is what makes that
+/// safe over a broadcast — the page applies a frame only when the root is its
+/// own (see `identify`).
+fn build_state(key: &WaitKey) -> Value {
+    let mut state = store_in(key);
     ensure_parsed(&mut state);
 
     // Lane L2: the list display mode and the configured dialect decide how a
@@ -440,7 +452,10 @@ fn build_state() -> Value {
     // effective value, so a switch that is on without the grant reads as
     // `denied` here and the status bar never claims the enhanced channel is up.
     let capture_channel = crate::capture::bridge::channel().token();
-    let waiting = crate::capture::bridge::waiting();
+    // `key`'s own entry, not the calling window's: the wait a frame describes is
+    // the one of the project the frame is about (lane multiwindow-isolation —
+    // the table is already keyed, so this is the read that matches the write).
+    let waiting = crate::capture::bridge::waiting_in(key);
     let capture_waiting = waiting
         .as_ref()
         .map(|waiting| {
@@ -489,6 +504,12 @@ fn build_state() -> Value {
 
     json!({
         "op": "state",
+        // Which project this frame describes (lane multiwindow-isolation). The
+        // host's `views.post-message` has no window parameter — it broadcasts —
+        // so this is the only way a page can tell its own state from another
+        // window's. The page compares it with the root the `identify` reply
+        // taught it (see the `ready` arm) and drops what is not its own.
+        "projectRoot": key.as_str(),
         "rows": rows_json,
         "selectTab": select_tab,
         "dialect": dialect_name,
@@ -589,7 +610,7 @@ fn build_state() -> Value {
             // `off` / `denied` / `failed` / `waiting` / `receiving`, and
             // `reason` the message key that explains a state that is not
             // feeding — the panel says why in words instead of erroring.
-            "run_console": run_console_json(),
+            "run_console": run_console_json(key),
             // The agent's own counters from its heartbeat (lane W2-1): the only
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
@@ -622,7 +643,20 @@ fn build_state() -> Value {
 ///
 /// The shape the page reads is unchanged: it receives the same JSON text as
 /// before (the tests below parse that text through `state_of`).
+///
+/// Pushes the state of the project **this call serves**; the capture paths push
+/// the project the socket or run belongs to through [`push_state_for`].
 pub fn push_state() -> Result<(), Error> {
+    push_state_for(&WaitKey::here())
+}
+
+/// Posts `key`'s project state to the packaged page.
+///
+/// The frame is a broadcast (`views.post-message` takes no window), so this can
+/// be — and is — called from a call that serves another window: a drain of the
+/// capture socket pushes the state of the project that dialled it, and the page
+/// of that project is the one that applies the frame.
+pub fn push_state_for(key: &WaitKey) -> Result<(), Error> {
     // Every push consumes the workbench's one-shot `replace_input`/`handoff`
     // flags, so a test that pushes without the lock steals another test's flag
     // and fails it later, somewhere else. This assert turns that into a
@@ -635,8 +669,8 @@ pub fn push_state() -> Result<(), Error> {
     // form was `(&state).to_string()`, which cannot fail). A `Value` built by
     // `json!` cannot fail to serialise either, so the impossible case becomes
     // the host's generic error instead of an `unwrap`.
-    let body =
-        serde_json::to_string(&build_state()).map_err(|error| Error::Invalid(error.to_string()))?;
+    let body = serde_json::to_string(&build_state(key))
+        .map_err(|error| Error::Invalid(error.to_string()))?;
     note_heap_after_push();
     host::post_view_message(VIEW_ID, &body)
 }
@@ -1087,6 +1121,37 @@ pub fn handle_panel_event(event: ViewEvent, ctx: &Invocation) -> Result<(), Erro
     }
     Ok(())
 }
+/// The plugin's half of the window handshake (lane multiwindow-isolation).
+///
+/// The isolation has two halves and this is the second one. Keying the stores
+/// per project stops a row from landing in another project's list, but a state
+/// frame is still a **broadcast**: `views.post-message` (`wit/views.wit:198`)
+/// takes a view id and a message and no window, and the host's
+/// `PluginRuntime::post_view_message` fans it out to every subscriber
+/// (`None => subs.retain(…)`). So every window's page receives every push, and
+/// the plugin cannot address one of them.
+///
+/// The way out is for the page to know **which project it is** and drop what is
+/// not its own. It cannot read that itself — a packaged page has no host API for
+/// "which project is this window" — so it asks: its `ready` carries a random
+/// token, and this answers with the root of the project the call serves, echoing
+/// the token so that only the page which asked accepts the answer (the other
+/// windows receive it too, and must not adopt a stranger's root).
+///
+/// The root travels **normalised** ([`WaitKey::as_str`]) — the same string
+/// `state.projectRoot` carries — so the two are comparable by construction.
+/// A call that serves no window answers the empty root, which is the honest
+/// "no project" and matches the empty root of such a frame.
+fn post_identify(token: &str, key: &WaitKey) -> Result<(), Error> {
+    let body = json!({
+        "op": "identify",
+        "token": token,
+        "projectRoot": key.as_str(),
+    })
+    .to_string();
+    host::post_view_message(VIEW_ID, &body)
+}
+
 fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
     let message: Value =
         serde_json::from_str(text).map_err(|error| Error::Invalid(error.to_string()))?;
@@ -1119,9 +1184,17 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // standing intent whether capture comes back. It runs **before** the push
         // so the frame the page repaints from already carries the new session.
         "ready" | "page" => {
+            // Lane multiwindow-isolation: the page learns **which project it is**
+            // before it sees a state frame, because a push is a broadcast and
+            // every window's page receives it (see `post_identify`). The token
+            // is the page's own random string, echoed so only the page that
+            // asked claims the answer.
+            let key = WaitKey::here();
+            let token = message.get("token").and_then(Value::as_str).unwrap_or("");
+            let _ = post_identify(token, &key);
             crate::capture::retry::ensure_armed();
             crate::commands::capture_start::rearm_after_view_rebuild(ctx);
-            let _ = push_state();
+            let _ = push_state_for(&key);
             // The page only runs when the tool window is on screen, so this is
             // also "the user is looking at the panel": clear the unseen-SQL badge
             // (API 1.21, `views.set-badge`).
@@ -1460,6 +1533,45 @@ java.sql.SQLException: Table 'demo.user' doesn't exist
         let messages = host.view_messages();
         let last = messages.last().expect("a state message").clone();
         serde_json::from_str(&last.1).expect("state is JSON")
+    }
+
+    /// lane multiwindow-isolation: a state names the project it belongs to, and
+    /// carries only that project's rows — the frame-routing half of the fix.
+    #[test]
+    fn build_state_reports_its_own_project_root() {
+        let (_host, _guard) = test_host();
+        let a = crate::capture::bridge::WaitKey::of_root("/project-a");
+        let b = crate::capture::bridge::WaitKey::of_root("/project-b");
+        set_log_text_in(&a, "==>  Preparing: SELECT 1 FROM t_a");
+        let sa = build_state(&a);
+        let sb = build_state(&b);
+        assert_eq!(sa["projectRoot"], "/project-a");
+        assert_eq!(sb["projectRoot"], "/project-b");
+        assert!(
+            !sa["rows"].as_array().expect("rows").is_empty(),
+            "A's state carries A's row"
+        );
+        assert!(
+            sb["rows"].as_array().expect("rows").is_empty(),
+            "B's state carries nothing: {:?}",
+            sb["rows"]
+        );
+    }
+
+    /// The page learns its own root from the identify reply, because
+    /// `views.post-message` has no window parameter: the push is a broadcast and
+    /// the token is the only thing that lets one page claim its own frame.
+    #[test]
+    fn a_panel_identifies_itself_and_ignores_other_roots() {
+        let (host, _guard) = test_host();
+        let key = crate::capture::bridge::WaitKey::of_root("/project-a");
+        post_identify("tok-abc", &key).expect("identify");
+        let messages = host.view_messages();
+        let last = messages.last().expect("a message").1.clone();
+        let v: Value = serde_json::from_str(&last).expect("identify is JSON");
+        assert_eq!(v["op"], "identify");
+        assert_eq!(v["token"], "tok-abc");
+        assert_eq!(v["projectRoot"], "/project-a");
     }
 
     /// The table each pushed row selects from (`FROM <table>`), in display
@@ -3249,7 +3361,7 @@ mod tests {
         let mut state = Value::Null;
         for _ in 0..3 {
             let started = std::time::Instant::now();
-            state = build_state();
+            state = build_state(&WaitKey::here());
             best = best.min(started.elapsed());
         }
         (best, state)

@@ -1045,9 +1045,10 @@ mod tests {
         );
 
         // The half a state assertion cannot show: the source really feeds.
-        assert!(crate::capture::run_output::on_event(&console_chunk(
-            "Preparing: SELECT 1 FROM capture_button\nParameters: 1(Integer)\n"
-        )));
+        assert!(crate::capture::run_output::on_event(
+            &console_chunk("Preparing: SELECT 1 FROM capture_button\nParameters: 1(Integer)\n"),
+            &crate::capture::bridge::WaitKey::here()
+        ));
         let entries = snapshot().entries;
         assert_eq!(
             entries.len(),

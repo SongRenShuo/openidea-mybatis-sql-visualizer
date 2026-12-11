@@ -141,7 +141,9 @@ impl Plugin for Main {
         // capture-auto-on-run it also writes the persistent marker that keeps the
         // next IDE start quiet.
         if id == commands::capture_stop::ID {
-            commands::capture_start::note_user_stop();
+            // Keyed by the window's project (lane multiwindow-isolation): the
+            // click is this project's decision, not the process's.
+            commands::capture_start::note_user_stop_in(&capture::bridge::WaitKey::of_ctx(ctx));
         } else if id != commands::capture_start::ID {
             // `log.autoCaptureOnStart` (lane capture-probe-budget): the one-shot
             // "is the application already running?" probe rides a command,
@@ -217,6 +219,10 @@ impl Plugin for Main {
         // The project this batch serves, resolved once: a batch can carry
         // several console chunks, and the run trigger needs the root for each.
         let root = ctx.project().and_then(|project| project.root().ok());
+        // The same project as a store key (lane multiwindow-isolation): the
+        // console's rows are filed under the project the batch serves, not under
+        // whichever window the host happened to pick for the next push.
+        let key = crate::capture::bridge::WaitKey::of_ctx(ctx);
         for event in events {
             match event {
                 openidea_plugin::Event::WebSocketReady(_) => {
@@ -249,7 +255,7 @@ impl Plugin for Main {
             if let Some(root) = root.as_deref() {
                 run_trigger(event, root);
             }
-            crate::capture::run_output::on_event(event);
+            crate::capture::run_output::on_event(event, &key);
         }
         let folders = crate::indexer::tree::collect(events);
         if !folders.is_empty() {
@@ -671,8 +677,8 @@ mod tests {
             host.storage()
                 .get(crate::commands::capture_start::SUPPRESSED_KEY)
                 .map(String::as_str),
-            Some("1"),
-            "the stop has to survive the process: {:?}",
+            Some("/project"),
+            "the stop has to survive the process, named by the project it was pressed in: {:?}",
             host.storage()
         );
 

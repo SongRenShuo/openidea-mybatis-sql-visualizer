@@ -54,7 +54,9 @@ pub const KEY_PORT_PINNED: &str = "capture.port.pinned";
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     // Asking for capture withdraws an earlier Stop — in memory and on disk, so a
     // later project still gets its automatic start (lane capture-auto-on-run).
-    note_user_start();
+    // This window's project's stop only (lane multiwindow-isolation): the click
+    // is about the window it was made in.
+    note_user_start_in(&bridge::WaitKey::of_ctx(ctx));
     match start(ctx, arg) {
         Ok(text) => {
             common::emit(&text)?;
@@ -705,7 +707,7 @@ struct AutoStart {
     /// chance.
     probed_at: std::collections::HashMap<String, u64>,
     /// The stop marker as this process last read or wrote it (lane
-    /// capture-probe-budget). `None` means "not read yet".
+    /// capture-probe-budget).
     ///
     /// Cached because reading it is *expensive*: `host::storage::get` goes
     /// through the host's `storage()`, which creates the storage directory and
@@ -715,7 +717,10 @@ struct AutoStart {
     /// its budget before it could probe a single port (the crash this lane
     /// fixes). The marker only ever changes through this module, so a
     /// process-local copy cannot go stale.
-    suppressed: Option<bool>,
+    ///
+    /// Since lane multiwindow-isolation the marker names **which** project was
+    /// stopped instead of being one bit for the whole plugin: see [`Marker`].
+    marker: Marker,
     /// Roots the "passive, nothing listening" line was already written for. The
     /// probe now retries every [`PROBE_RETRY_MS`], and a line per retry would
     /// turn a quiet idle IDE into a log flood.
@@ -749,21 +754,26 @@ struct AutoStart {
     /// it to tell the reference's two exit branches apart: the auto-started run
     /// stops capture, a hand-started one keeps waiting.
     started_by_auto: std::collections::HashSet<String>,
-    /// The user **wants** capture running: a click, a keybinding, the empty
-    /// state's 「启用增强捕获」, or an automatic start that actually ran. This is
-    /// the standing intent, not the session state — which is the whole point
-    /// (lane capture-rearm): a session can die without the intent dying with it,
-    /// and the intent is the only thing that can tell "the panel's view
-    /// connection was rebuilt, put capture back" apart from "the user turned
-    /// capture off".
+    /// The roots whose capture the user **wants** running: a click, a
+    /// keybinding, the empty state's 「启用增强捕获」, or an automatic start that
+    /// actually ran. This is the standing intent, not the session state — which
+    /// is the whole point (lane capture-rearm): a session can die without the
+    /// intent dying with it, and the intent is the only thing that can tell "the
+    /// panel's view connection was rebuilt, put capture back" apart from "the
+    /// user turned capture off".
     ///
-    /// Still a flag of its own rather than `!suppressed()`: the stop marker lives
-    /// in the host's storage (one read per call, and a failed read is not a
-    /// decision), while this is session memory.
-    desired_running: bool,
-    /// Whether [`AutoStart::desired_running`] came from the **user's own** click
-    /// or keybinding, rather than from an automatic start that got past every
-    /// gate.
+    /// A set of roots, not one flag (lane multiwindow-isolation): the intent is
+    /// **per project**, because a stop in window A is a decision about A. One
+    /// flag meant A's stop also closed B's console gate
+    /// ([`console_capture_on_for`]) and A's click opened B's.
+    ///
+    /// Still session memory rather than `!suppressed()`: the stop marker lives in
+    /// the host's storage (one read per call, and a failed read is not a
+    /// decision), while this is what the user asked for in this run of the IDE.
+    desired_running: std::collections::HashSet<String>,
+    /// The roots where [`AutoStart::desired_running`] came from the **user's own**
+    /// click or keybinding, rather than from an automatic start that got past
+    /// every gate.
     ///
     /// [`on_run_exited`] is the only reader, and it needs the distinction: a run
     /// ending may stop what *this hook* started, but it must never erase a
@@ -774,9 +784,28 @@ struct AutoStart {
     /// the click's intent: the Run-console gate in
     /// [`console_capture_on`] closed, and the panel stopped receiving rows with
     /// nothing on screen saying why (2026-12-10 report, the 「没有数据」 half).
-    user_armed: bool,
+    user_armed: std::collections::HashSet<String>,
     /// A storage failure was already reported: one WARN, not one per call.
     storage_warned: bool,
+}
+
+/// The persistent stop marker, as this process last read or wrote it.
+///
+/// [`SUPPRESSED_KEY`] used to hold one bit for the whole plugin (`"1"`), so a
+/// stop in window A kept window B's automatic start quiet as well — in this
+/// session through [`AutoStart::desired_running`] and after a restart through
+/// this marker. Since lane multiwindow-isolation the value is **the normalised
+/// root the stop belongs to** ([`ANY_PROJECT`] for a stop from a call that served
+/// no window, and for the `"1"` an older build wrote, which meant every project).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum Marker {
+    /// Not read yet in this process.
+    #[default]
+    Unread,
+    /// Read and absent, or written by a start: no project is stopped.
+    Clear,
+    /// The marker names this root; the empty string is [`ANY_PROJECT`].
+    Stopped(String),
 }
 
 static AUTO_START: OnceLock<Mutex<AutoStart>> = OnceLock::new();
@@ -808,7 +837,10 @@ pub fn probe_if_due(ctx: &Invocation) -> bool {
     // (`host::storage::get` measured 300–400 ms on Windows) — and leaving it
     // inside the window is what turned a 512 ms round into "budget 512 ms >
     // 400 ms" with the agent up and listening.
-    let stopped = suppressed();
+    //
+    // The marker is asked of **this window's** project (lane multiwindow-isolation):
+    // a stop in another window is not a reason for this one's probe to stay quiet.
+    let stopped = suppressed_for(&bridge::WaitKey::of_ctx(ctx));
     let mut clock = Clock::auto();
     probe_if_due_with(ctx, &mut clock, stopped)
 }
@@ -1049,7 +1081,10 @@ pub fn on_run_output(root: &str, run_id: &str) -> bool {
     // something". It goes before the clock for the same reason the read does
     // (A1): `host::storage` is one host call costing 300–400 ms on Windows, and
     // it is not a stage of the chain the budget prices.
-    clear_suppressed();
+    //
+    // This project's marker only (lane multiwindow-isolation): running B's
+    // application is not the user confirming anything about A.
+    clear_suppressed(&bridge::WaitKey::of_root(root));
     let mut clock = Clock::auto();
     clock.mark("settings");
     let started = start_chain(&project, port, &mut clock, "auto/run");
@@ -1101,7 +1136,9 @@ pub fn on_run_exited(root: &str, run_id: &str) {
                 .get(&key)
                 .is_some_and(|started| started == run_id)
                 && state.started_by_auto.contains(&key),
-            state.user_armed,
+            // This project's own click (lane multiwindow-isolation): a run of A
+            // ending must not read B's standing intent as A's.
+            state.user_armed.contains(&key),
         )
     };
     if !mine {
@@ -1124,10 +1161,13 @@ pub fn on_run_exited(root: &str, run_id: &str) {
         LogLevel::Warn,
         &format!("-- capture-start (auto/run): stopping for {root}, the run ended ({run_id})"),
     );
-    auto_start_slot().desired_running = false;
-    let key = bridge::WaitKey::of_root(root);
-    let _ = bridge::disconnect(&key);
-    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+    auto_start_slot().desired_running.remove(&key);
+    let wait_key = bridge::WaitKey::of_root(root);
+    let _ = bridge::disconnect(&wait_key);
+    // This project's frame, not the invoking window's: the exit event's window is
+    // the one that owns the run, but the push is a broadcast and the page that
+    // must repaint is the project's (lane multiwindow-isolation).
+    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state_for(&wait_key));
 }
 
 /// The one chain both triggers run: same stages, same budget, same Output.
@@ -1156,17 +1196,20 @@ fn start_chain(
             // gate. One push when the intent is news is what makes the panel's
             // next frame agree with the host; a click has already set the intent
             // at [`run`]'s entry, so it costs nothing there.
-            let was = {
-                let mut state = auto_start_slot();
-                let was = state.desired_running;
-                state.desired_running = true;
-                was
-            };
-            if !was {
+            // This project's intent (lane multiwindow-isolation): the chain runs
+            // for one project, and its success says nothing about another
+            // window's.
+            let key = bridge::WaitKey::of_project(project);
+            // `insert` answers "was it news", which is what the push below asks:
+            // a click already recorded this project's intent at [`run`]'s entry.
+            let is_new = auto_start_slot()
+                .desired_running
+                .insert(key.as_str().to_owned());
+            if is_new {
                 // The slot's guard is released above: `push_state` takes its own
                 // locks and calls into the host, and holding one across the other
                 // is how a deadlock starts.
-                common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+                common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state_for(&key));
             }
             true
         }
@@ -1187,10 +1230,11 @@ fn report_auto(label: &str, error: &CliError) -> bool {
     false
 }
 
-/// Whether the user has stopped automatic capture.
+/// Whether `key`'s project has been stopped: the in-memory intent or the
+/// persistent marker.
 ///
-/// Read **once** per process and kept in [`AutoStart::suppressed`]: the host's
-/// `storage::get` is not the cheap key-value read its name suggests — it
+/// The marker is read **once** per process and kept in [`AutoStart::marker`]: the
+/// host's `storage::get` is not the cheap key-value read its name suggests — it
 /// resolves the storage directory by creating it and re-applying its private ACL
 /// on every call (300–400 ms measured on Windows), which was most of this
 /// plugin's 500 ms call budget. The marker only changes through this module, so
@@ -1205,22 +1249,65 @@ fn report_auto(label: &str, error: &CliError) -> bool {
 /// part of the time the budget prices. Left inside the window it was 300–400 ms
 /// of the 512 ms that turned an automatic start into "budget 512 ms > 400 ms"
 /// with the agent up and listening.
-fn suppressed() -> bool {
-    if let Some(known) = auto_start_slot().suppressed {
-        return known;
+///
+/// Per project since lane multiwindow-isolation: the marker names the root it
+/// belongs to, so a stop recorded in one window does not keep another window's
+/// project quiet after a restart. One storage read still answers every project —
+/// the marker names one root, and every other root is "not stopped" by the same
+/// answer.
+fn suppressed_for(key: &bridge::WaitKey) -> bool {
+    let marker = marker();
+    // A marker that names no root ([`ANY_PROJECT`]) stops every project, which is
+    // what it meant when it was written: a call with no project, or an older
+    // build's `"1"`.
+    match marker {
+        Marker::Stopped(root) => root.is_empty() || root == key.as_str(),
+        Marker::Unread | Marker::Clear => false,
     }
-    let read = read_stop_marker();
-    auto_start_slot().suppressed = Some(read);
-    read
 }
 
-/// The one `host::storage::get` behind [`suppressed`], with the cost a test can
+/// The marker, read through the host at most once per process.
+fn marker() -> Marker {
+    // Take the slot's current value out in a scope that ends **before** the
+    // storage read below: `if let Marker::Unread = auto_start_slot().marker`
+    // keeps that temporary `MutexGuard` alive for the whole `if let` body in
+    // Rust 2021, so the write back into the same mutex deadlocks (the slot is
+    // one non-reentrant `Mutex`). Clone first, drop the guard, then read/write.
+    let current = auto_start_slot().marker.clone();
+    if let Marker::Unread = current {
+        let read = read_stop_marker();
+        auto_start_slot().marker = read;
+    }
+    auto_start_slot().marker.clone()
+}
+
+/// The one `host::storage::get` behind [`marker`], with the cost a test can
 /// state (see [`spend_storage_cost_for_tests`]).
-fn read_stop_marker() -> bool {
-    let read = matches!(host::storage::get(SUPPRESSED_KEY), Ok(Some(_)));
+fn read_stop_marker() -> Marker {
+    let read = match host::storage::get(SUPPRESSED_KEY) {
+        Ok(Some(value)) => Marker::Stopped(marker_root(&value)),
+        // Absent, or a storage the host refuses: neither is a decision.
+        Ok(None) | Err(_) => Marker::Clear,
+    };
     #[cfg(test)]
     spend_storage_cost_for_tests();
     read
+}
+
+/// The root a stored marker names; the empty string ([`ANY_PROJECT`]) for a
+/// marker that names none.
+///
+/// `"1"` is what this key held before the stop was per project, and it meant
+/// "every project"; [`ANY_PROJECT`] is how the same meaning is written now. Both
+/// read back as "any", so an IDE that upgrades mid-stop does not silently start
+/// dialling again — and a stop from a call that served no window is written the
+/// same way.
+fn marker_root(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed == "1" || trimmed == ANY_PROJECT {
+        return String::new();
+    }
+    bridge::normalize_root(trimmed)
 }
 
 // How long one `host::storage` call costs, in milliseconds, when a test says so.
@@ -1253,16 +1340,25 @@ fn spend_storage_cost_for_tests() {
     }
 }
 
-/// Records the stop marker, one WARN when the store refuses it.
+/// Records the stop marker for `key`, one WARN when the store refuses it.
 ///
 /// Deliberately non-blocking (plan R5): the stop still holds for this session
-/// through [`desired_running`], it just will not outlive it, and a stop click must
-/// never fail because a key-value write did.
-fn set_suppressed() {
+/// through [`desired_running_for`], it just will not outlive it, and a stop click
+/// must never fail because a key-value write did.
+///
+/// The stored value is the **root** the stop belongs to ([`ANY_PROJECT`] when the
+/// call served no window), so the next IDE start knows which project was stopped
+/// instead of stopping all of them (lane multiwindow-isolation).
+fn set_suppressed(key: &bridge::WaitKey) {
     // The copy first: a stop must hold for this session even when the write
     // below is refused (the WARN says exactly that).
-    auto_start_slot().suppressed = Some(true);
-    let written = host::storage::set(SUPPRESSED_KEY, "1");
+    auto_start_slot().marker = Marker::Stopped(key.as_str().to_owned());
+    let stored = if key.is_none() {
+        ANY_PROJECT
+    } else {
+        key.as_str()
+    };
+    let written = host::storage::set(SUPPRESSED_KEY, stored);
     #[cfg(test)]
     spend_storage_cost_for_tests();
     if written.is_ok() {
@@ -1284,10 +1380,35 @@ fn set_suppressed() {
     }
 }
 
-/// Withdraws the stop marker. A run and an explicit start both do this, and both
-/// ignore a failure: the marker left in place is already the safe direction.
-fn clear_suppressed() {
-    auto_start_slot().suppressed = Some(false);
+/// Withdraws `key`'s stop marker. A run and an explicit start both do this, and
+/// both ignore a failure: the marker left in place is already the safe direction.
+///
+/// Only a marker this project owns is withdrawn (lane multiwindow-isolation): a
+/// start in window B must not resurrect the stop window A recorded, which is what
+/// one process-wide marker did. A marker that names every project
+/// ([`ANY_PROJECT`]) *is* this project's to withdraw — it was the old global
+/// marker, and the user asking for capture is the withdrawal it was waiting for.
+fn clear_suppressed(key: &bridge::WaitKey) {
+    // Read the *slot*, never the storage: this runs on the run path, inside a
+    // 500 ms event batch, and `host::storage::get` is one 300–400 ms call (lane
+    // capture-budget-and-port-hints, A1 — that read is what turned an automatic
+    // start into "budget spent"). An unread marker is therefore withdrawn
+    // without being read: a run and a click are the user's own confirmation, and
+    // withdrawing is the safe direction. The cost of that shortcut is the one
+    // case a per-project marker could otherwise tell apart — a run in A clearing
+    // a marker that named B while this process has not read it yet — and B's own
+    // next run clears it anyway.
+    match auto_start_slot().marker.clone() {
+        Marker::Unread => {}
+        // Nothing recorded: there is nothing to withdraw, and the memory already
+        // says "no project stopped" — skipping the delete saves the same
+        // 300–400 ms the read would cost.
+        Marker::Clear => return,
+        Marker::Stopped(root) if root.is_empty() || root == key.as_str() => {}
+        // Another project's stop is not this call's to forget.
+        Marker::Stopped(_) => return,
+    }
+    auto_start_slot().marker = Marker::Clear;
     let _ = host::storage::delete(SUPPRESSED_KEY);
     #[cfg(test)]
     spend_storage_cost_for_tests();
@@ -1299,6 +1420,15 @@ fn clear_suppressed() {
     // before the first port probe" from the inside.
     #[cfg(test)]
     CLEAR_COUNT.with(|count| count.set(count.get() + 1));
+}
+
+/// Forgets the marker unconditionally: the test resets, which start from no
+/// state at all rather than from one project's decision.
+#[cfg(test)]
+fn clear_marker_for_tests() {
+    auto_start_slot().marker = Marker::Clear;
+    let _ = host::storage::delete(SUPPRESSED_KEY);
+    spend_storage_cost_for_tests();
 }
 
 // How many times `clear_suppressed` ran (tests read it to pin the order, see
@@ -1320,33 +1450,51 @@ pub(crate) fn reset_clear_suppressed_count() {
     CLEAR_COUNT.with(|count| count.set(0));
 }
 
-/// A stop click turns the automatic start off until the user runs the project
-/// again or asks for capture themselves.
+/// A stop click turns the automatic start off **for that project** until the
+/// user runs it again or asks for capture themselves.
 ///
 /// Session memory **and** the persistent marker: the marker is what makes a stop
 /// outlive the IDE (plan D3 — before this, stopping and restarting the IDE
 /// dialled again, so "stop" looked broken).
+///
+/// The `here()` spelling of [`note_user_stop_in`], for the tests that drive the
+/// hook without an invocation. Every production stop has an `Invocation` and
+/// passes the key it resolved, so this exists only where "the current window" is
+/// the mock's one project.
+#[cfg(test)]
 pub fn note_user_stop() {
-    set_suppressed();
+    note_user_stop_in(&bridge::WaitKey::here());
+}
+
+/// [`note_user_stop`] for `key`'s project.
+///
+/// Per project since lane multiwindow-isolation: the click is a decision about
+/// the window it was made in. It used to clear `desired_running`,
+/// `user_armed` and `started_by_auto` wholesale, so stopping in window A also
+/// closed window B's console gate and dropped B's "this hook started it" record —
+/// B's panel then stopped receiving rows with nothing on screen saying why.
+pub fn note_user_stop_in(key: &bridge::WaitKey) {
+    set_suppressed(key);
     let mut state = auto_start_slot();
     // The explicit stop is the one thing that clears the standing intent, and it
     // is why a rebuilt view connection must not put capture back: "I turned it
     // off" outlives a webview reload (lane capture-rearm). `capture-stop` calls
     // this before it touches the session, so a stop that finds nothing open still
     // counts as the decision.
-    state.desired_running = false;
-    state.user_armed = false;
-    state.started_by_auto.clear();
-    // Which run the stop is about: the one each root is running right now, i.e.
+    state.desired_running.remove(key.as_str());
+    state.user_armed.remove(key.as_str());
+    state.started_by_auto.remove(key.as_str());
+    // Which run the stop is about: the one this root is running right now, i.e.
     // the record [`on_run_output`] keeps for de-duplication. It moves to
     // [`AutoStart::stopped_runs`] rather than being dropped, because the console
     // keeps streaming after the click and every further chunk of the *same* run
     // used to re-enter the chain, withdraw the stop marker and reopen the
     // channel (2026-12-10, H3-b — the button stayed on 停止捕捉 for the whole
-    // run). `extend`, not a wholesale replace: another window's stop record is
-    // not this click's to forget.
-    let current = std::mem::take(&mut state.auto_runs);
-    state.stopped_runs.extend(current);
+    // run). Only this root's record moves: another window's run is not this
+    // click's to forget.
+    if let Some(run) = state.auto_runs.remove(key.as_str()) {
+        state.stopped_runs.insert(key.as_str().to_owned(), run);
+    }
 }
 
 /// The user asked for capture again (click or keybinding): the stop decision is
@@ -1355,18 +1503,30 @@ pub fn note_user_stop() {
 /// The only production caller is [`run`] — the click, the keybinding and the
 /// palette all land there — which is what makes [`AutoStart::user_armed`] mean
 /// "the user asked for this" and not "something started capture".
+///
+/// The `here()` spelling of [`note_user_start_in`] (see [`note_user_stop`] for
+/// why it is test-only).
+#[cfg(test)]
 pub fn note_user_start() {
-    clear_suppressed();
-    let mut state = auto_start_slot();
-    state.desired_running = true;
-    state.user_armed = true;
-    // A click is the user asking for capture **again**, so no run is "the run I
-    // stopped" any more: the record only exists to keep a stopped run's own
-    // chunks from reopening the channel, and the user has just reopened it.
-    state.stopped_runs.clear();
+    note_user_start_in(&bridge::WaitKey::here());
 }
 
-/// Whether the user still wants capture running (lane capture-rearm).
+/// [`note_user_start`] for `key`'s project (lane multiwindow-isolation: a click
+/// in window A must not withdraw the stop window B recorded).
+pub fn note_user_start_in(key: &bridge::WaitKey) {
+    clear_suppressed(key);
+    let mut state = auto_start_slot();
+    state.desired_running.insert(key.as_str().to_owned());
+    state.user_armed.insert(key.as_str().to_owned());
+    // A click is the user asking for capture **again**, so no run of this project
+    // is "the run I stopped" any more: the record only exists to keep a stopped
+    // run's own chunks from reopening the channel, and the user has just reopened
+    // it.
+    state.stopped_runs.remove(key.as_str());
+}
+
+/// Whether the user still wants capture running for the project this call serves
+/// (lane capture-rearm).
 ///
 /// `true` after a click / keybinding / the empty state's entry, and after an
 /// automatic start that got past every gate; `false` from a fresh process and
@@ -1374,10 +1534,24 @@ pub fn note_user_start() {
 /// answer — that is the point: a socket can die while the intent survives, and
 /// the rebuilt view connection is what turns the intent back into a session.
 pub fn desired_running() -> bool {
-    auto_start_slot().desired_running
+    desired_running_for(&bridge::WaitKey::here())
 }
 
-/// Whether console text may be fed to the panel right now.
+/// [`desired_running`] for `key`'s project (lane multiwindow-isolation).
+///
+/// A call that serves no window ([`WaitKey::NONE`]) asks about the plugin as a
+/// whole: "is capture on?" has no project to be about there, and answering "no"
+/// would make a windowless drain treat a live capture as stopped.
+pub fn desired_running_for(key: &bridge::WaitKey) -> bool {
+    let state = auto_start_slot();
+    if key.is_none() {
+        return !state.desired_running.is_empty();
+    }
+    state.desired_running.contains(key.as_str())
+}
+
+/// Whether console text may be fed to the panel right now (the project this call
+/// serves).
 ///
 /// Lane capture-auto-on-run, the console gate (plan §4.7, choice A): the Run
 /// console is a capture *source*, so it follows the same state as the button.
@@ -1386,9 +1560,27 @@ pub fn desired_running() -> bool {
 /// SQL kept appearing. The state is "the user wants capture" or "an automatic
 /// start is live for a run"; a stop clears both, and the next run sets the second
 /// one again.
+///
+/// The `here()` spelling of [`console_capture_on_for`] (see [`note_user_stop`]
+/// for why it is test-only).
+#[cfg(test)]
 pub fn console_capture_on() -> bool {
+    console_capture_on_for(&bridge::WaitKey::here())
+}
+
+/// [`console_capture_on`] for `key`'s project (lane multiwindow-isolation).
+///
+/// A stop in window A used to close this gate for every project, so B's console
+/// went quiet while B's run was still producing. The whole-plugin answer for a
+/// call that serves no window is the same degradation as
+/// [`desired_running_for`]'s: one subscription, one stream, no project to
+/// attribute it to.
+pub fn console_capture_on_for(key: &bridge::WaitKey) -> bool {
     let state = auto_start_slot();
-    state.desired_running || !state.started_by_auto.is_empty()
+    if key.is_none() {
+        return !state.desired_running.is_empty() || !state.started_by_auto.is_empty();
+    }
+    state.desired_running.contains(key.as_str()) || state.started_by_auto.contains(key.as_str())
 }
 
 /// Clears the process-wide hook state, and the stop marker with it. Tests share
@@ -1397,17 +1589,19 @@ pub fn console_capture_on() -> bool {
 /// read as "the switch is on but nothing started".
 ///
 /// The marker is storage, not memory, so this reset has to clear it too — it is
-/// process-wide state exactly like the slot.
+/// process-wide state exactly like the slot. It is cleared **unconditionally**
+/// ([`clear_marker_for_tests`]): a reset starts from no state at all, not from
+/// one project's decision.
 #[cfg(test)]
 pub fn reset_auto_start_state() {
     *auto_start_slot() = AutoStart::default();
-    clear_suppressed();
+    clear_marker_for_tests();
 }
 
 #[cfg(test)]
 pub(crate) fn reset_auto_start_for_tests() {
     *auto_start_slot() = AutoStart::default();
-    clear_suppressed();
+    clear_marker_for_tests();
 }
 
 /// The project an automatic start belongs to.
@@ -2001,7 +2195,11 @@ mod tests {
 
         let mut clock = Clock::fixed(u64::from(bridge::PROBE_TIMEOUT_MS) + 10);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut clock, suppressed()),
+            !probe_if_due_with(
+                &host.invocation(),
+                &mut clock,
+                suppressed_for(&bridge::WaitKey::here())
+            ),
             "nothing is listening, so nothing starts"
         );
         assert!(
@@ -2123,7 +2321,11 @@ mod tests {
 
         let mut clock = Clock::fixed(AUTO_START_BUDGET_MS + 1);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut clock, suppressed()),
+            !probe_if_due_with(
+                &host.invocation(),
+                &mut clock,
+                suppressed_for(&bridge::WaitKey::here())
+            ),
             "passive: the application may well be down, and a spent budget proves nothing either way"
         );
         assert!(
@@ -2162,7 +2364,7 @@ mod tests {
         assert!(!probe_if_due_with(
             &host.invocation(),
             &mut again,
-            suppressed()
+            suppressed_for(&bridge::WaitKey::here())
         ));
         assert!(
             host.requests().is_empty(),
@@ -2188,7 +2390,11 @@ mod tests {
         }
         let mut later = Clock::fixed(0);
         assert!(
-            !probe_if_due_with(&host.invocation(), &mut later, suppressed()),
+            !probe_if_due_with(
+                &host.invocation(),
+                &mut later,
+                suppressed_for(&bridge::WaitKey::here())
+            ),
             "still nothing is listening"
         );
         assert_eq!(
@@ -2213,7 +2419,7 @@ mod tests {
         assert!(probe_if_due_with(
             &host.invocation(),
             &mut clock,
-            suppressed()
+            suppressed_for(&bridge::WaitKey::here())
         ));
 
         let waiting = bridge::waiting().expect("the refused dial waits");
@@ -2549,7 +2755,11 @@ mod tests {
         assert_eq!(marker(&host), None, "a clean baseline");
 
         note_user_stop();
-        assert_eq!(marker(&host).as_deref(), Some("1"), "the stop is recorded");
+        assert_eq!(
+            marker(&host).as_deref(),
+            Some("/project"),
+            "the stop is recorded for this project's root (lane multiwindow-isolation)"
+        );
         // A restart: the slot is empty, the storage is not — that is the whole
         // point of putting the marker in `host::storage`. `reset_for_tests`
         // clears both (it stands for "a brand new process"), so the marker is
@@ -2558,7 +2768,7 @@ mod tests {
         note_user_stop();
         assert_eq!(
             marker(&host).as_deref(),
-            Some("1"),
+            Some("/project"),
             "storage keeps the stop across a restart"
         );
         host.set_setting(AUTO_SETTING, "true");
@@ -2592,22 +2802,25 @@ mod tests {
         // reads and writes it.
         let _host = auto_host();
         let _guard = bridge::test_guard();
-        assert!(!suppressed(), "a clean baseline answers \"not stopped\"");
+        assert!(
+            !suppressed_for(&bridge::WaitKey::here()),
+            "a clean baseline answers \"not stopped\""
+        );
 
         // Written behind the module's back: a cached read must not see it, or
         // the read was not cached and the cost is back.
         host::storage::set(SUPPRESSED_KEY, "1").expect("the mock grants storage");
         assert!(
-            !suppressed(),
+            !suppressed_for(&bridge::WaitKey::here()),
             "the second answer is the first one, not a fresh read"
         );
 
         // A stop through the module updates the copy…
         note_user_stop();
-        assert!(suppressed());
+        assert!(suppressed_for(&bridge::WaitKey::here()));
         // …and a start clears it again.
         note_user_start();
-        assert!(!suppressed());
+        assert!(!suppressed_for(&bridge::WaitKey::here()));
     }
 
     /// Lane capture-probe-budget: one probe per root per [`PROBE_RETRY_MS`] —
@@ -2671,6 +2884,23 @@ mod tests {
     /// time the start began**. Swapping the two statements makes that reading 0
     /// and this case red.
     #[test]
+    fn stopping_capture_in_one_project_does_not_stop_another() {
+        let host = auto_host();
+        let _guard = bridge::test_guard();
+        host.set_setting(AUTO_SETTING, "true");
+        // A fresh process: the slot has not read the marker yet.
+        auto_start_slot().marker = Marker::Unread;
+        let a = bridge::WaitKey::of_root("/project-a");
+        let b = bridge::WaitKey::of_root("/project-b");
+        note_user_stop_in(&a);
+        assert!(suppressed_for(&a), "A's own stop is recorded");
+        assert!(
+            !suppressed_for(&b),
+            "A's stop must not stop another project (lane multiwindow-isolation)"
+        );
+    }
+
+    #[test]
     fn a_run_withdraws_the_stop_before_it_starts() {
         use std::cell::Cell;
         use std::rc::Rc;
@@ -2695,7 +2925,7 @@ mod tests {
         });
 
         note_user_stop();
-        assert_eq!(marker(&host).as_deref(), Some("1"));
+        assert_eq!(marker(&host).as_deref(), Some("/project"));
 
         let before = host.requests().len();
         assert!(on_run_output("/project", "run-1"), "the run starts capture");
@@ -2718,7 +2948,7 @@ mod tests {
         // The marker is gone *because of* the run, not because of the start: a
         // stop after it stays recorded until something clears it again.
         note_user_stop();
-        assert_eq!(marker(&host).as_deref(), Some("1"));
+        assert_eq!(marker(&host).as_deref(), Some("/project"));
     }
 
     /// M8's edge: the run clears the marker even when the chain cannot dial yet,
@@ -2732,7 +2962,7 @@ mod tests {
         // No `port_answers`: the dial has nothing to reach.
 
         note_user_stop();
-        assert_eq!(marker(&host).as_deref(), Some("1"));
+        assert_eq!(marker(&host).as_deref(), Some("/project"));
 
         assert!(
             on_run_output("/project", "run-1"),
@@ -2827,7 +3057,7 @@ mod tests {
             "a chunk of the run the user just stopped is not a new start"
         );
         assert!(
-            suppressed(),
+            suppressed_for(&bridge::WaitKey::here()),
             "and the stop marker must survive those chunks too"
         );
     }
@@ -2859,7 +3089,10 @@ mod tests {
             console_capture_on(),
             "so the console gate is open for the new run"
         );
-        assert!(!suppressed(), "and the run withdrew the stop marker");
+        assert!(
+            !suppressed_for(&bridge::WaitKey::here()),
+            "and the run withdrew the stop marker"
+        );
     }
 
     /// The button: the page paints 「停止捕捉」 from `run_console.gated`, so the
@@ -3036,7 +3269,7 @@ mod tests {
         port_answers(&host);
         // A brand-new process: nothing has read the marker yet, so this is the
         // call that costs.
-        auto_start_slot().suppressed = None;
+        auto_start_slot().marker = Marker::Unread;
         set_storage_cost_for_tests(500);
 
         assert!(

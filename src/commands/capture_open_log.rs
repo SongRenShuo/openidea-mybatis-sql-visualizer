@@ -93,7 +93,10 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let analysis = parse(&text, &options);
     task.report(1, Some(3), None);
 
-    log_panel::set_log_text(&text);
+    // The imported log belongs to the window's project (lane
+    // multiwindow-isolation): a file opened in window B must land in B's panel,
+    // and a push that happens to be built for another window must not move it.
+    log_panel::set_log_text_in(&bridge::WaitKey::of_ctx(ctx), &text);
     task.report(2, Some(3), None);
     // A loaded log becomes a history file (the reference's auto-saver); the
     // file stem names it so the history list is readable.
@@ -163,8 +166,13 @@ Parameters: 2(Long)
     /// this case went red in CI while passing locally.
     fn host_with_store_lock() -> (MockHost, crate::views::StateLockGuard) {
         let guard = crate::views::test_state_lock();
+        // Install **before** the reset: the panel store is keyed by the window's
+        // project (`WaitKey::here`), which is a host call, so a reset that runs
+        // first panics with "no mock host". `log_panel::test_host` has the same
+        // order for the same reason (lane multiwindow-isolation).
+        let host = MockHost::install();
         crate::views::log_panel::reset_for_tests();
-        (MockHost::install(), guard)
+        (host, guard)
     }
 
     #[test]
@@ -321,9 +329,11 @@ Parameters: 2(Long)
     #[test]
     fn commands_capture_open_log_begins_its_task_before_reading_and_ends_it_on_early_exit() {
         let guard = crate::views::test_state_lock();
-        crate::views::log_panel::reset_for_tests();
         // No `project.read`: `read_file` returns Err after `begin_task` already ran.
+        // Install before the reset: the reset reads the panel store, which is
+        // keyed by the window's project — a host call.
         let host = openidea_plugin::mock::MockHost::install().with_capabilities(&[]);
+        crate::views::log_panel::reset_for_tests();
         let err = run(&host.invocation(), Some("/project/app.log")).unwrap_err();
         assert!(
             matches!(err, Error::Failed(ref text) if text.contains(common::KEY_FILE_UNREADABLE)

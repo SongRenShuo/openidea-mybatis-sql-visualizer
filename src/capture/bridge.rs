@@ -658,7 +658,10 @@ fn absorb_handshake(session: &mut Session, handshake: Handshake) {
         for event in &handshake.events {
             text.push_str(&event_text(event));
         }
-        log_panel::append_text(&text);
+        // The session's own project, not the calling window's: the socket
+        // belongs to whoever dialled it, and the call that got here is the one
+        // the host picked (lane multiwindow-isolation).
+        log_panel::append_text_in(&session.key, &text);
     }
 }
 
@@ -2098,7 +2101,15 @@ fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, Bri
 
 /// The command/event entry point: append to the panel and refresh it.
 pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
-    let report = poll_inner(now_ms, &mut |text| log_panel::append_text(text))?;
+    // The project the rows belong to is the **session's**, read before the drain
+    // (lane multiwindow-isolation): the socket is one per process, but the call
+    // that drains it is made on behalf of whichever window the host picked, and
+    // appending through the calling window's store is how A's statements showed
+    // up in B's panel. The guard is released before `poll_inner` takes it again.
+    let key = slot()
+        .as_ref()
+        .map_or(WaitKey::NONE, |session| session.key.clone());
+    let report = poll_inner(now_ms, &mut |text| log_panel::append_text_in(&key, text))?;
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
     }
@@ -2195,11 +2206,14 @@ pub fn poll_and_rewait(now_ms: u64) -> Result<PollReport, BridgeError> {
 ///
 /// Two gates, in this order:
 ///
-/// 1. **The user's intent** ([`crate::commands::capture_start::desired_running`]).
-///    `false` from a fresh process and after an explicit stop — and a stop must
-///    stay a stop, so "capture was on and the socket died" is the only case that
-///    re-waits. `capture-stop` clears the intent **before** it touches the
-///    session, so a stop and a death can never be read as one another.
+/// 1. **The user's intent** ([`crate::commands::capture_start::desired_running_for`],
+///    asked of the **session's** project). `false` from a fresh process and after
+///    an explicit stop — and a stop must stay a stop, so "capture was on and the
+///    socket died" is the only case that re-waits. `capture-stop` clears the
+///    intent **before** it touches the session, so a stop and a death can never be
+///    read as one another. The key is the session's, not the draining window's:
+///    the intent is per project (lane multiwindow-isolation), and a stop in
+///    window B must not stop window A's re-wait.
 /// 2. **One record per death** ([`Session::rewait_recorded`]). The dead session
 ///    stays in the slot — its frame counters are what `capture-stop` reports —
 ///    so every following drain of it reports the death again; without the latch
@@ -2212,17 +2226,27 @@ pub fn poll_and_rewait(now_ms: u64) -> Result<PollReport, BridgeError> {
 /// value and the next dial is 2 s away — the plan's "arm the first beat, then
 /// climb 2 → 4 → 8 → 10 s as before".
 fn rewait_after_disconnect() -> Option<Waiting> {
-    if !crate::commands::capture_start::desired_running() {
-        return None;
-    }
     // Read what the wait needs out of the session, then drop the guard: the
     // waiting table takes its own lock and `retry::note_wait_began` calls into
     // the host (`schedule`), and holding the session lock across either is how a
     // test deadlocks against `push_state`.
+    //
+    // The intent gate runs **inside** this scope, on the session's key, and the
+    // latch is set in the same scope as the read. Reading the intent outside
+    // would mean re-taking the lock to latch, and a dial that replaced the
+    // session in between would latch a live socket as dead. The only lock taken
+    // under this one is the auto-start slot, which is memory and is never held
+    // across a session lock anywhere (no caller nests them the other way).
     let (key, first, port) = {
         let mut guard = slot();
         let session = guard.as_mut()?;
         if session.rewait_recorded || !session.consumer.is_closed() {
+            return None;
+        }
+        // The session's project's intent, not the draining window's (lane
+        // multiwindow-isolation): a stop in window B must not veto the re-wait
+        // of the project that asked for capture.
+        if !crate::commands::capture_start::desired_running_for(&session.key) {
             return None;
         }
         session.rewait_recorded = true;

@@ -1,14 +1,21 @@
-//! Panel state: the filter/sort model and the process-wide store (lane W2-0).
+//! Panel state: the filter/sort model and the per-project store (lane W2-0).
 //!
 //! Split out of `views::log_panel` with no behaviour change. Everything here is
 //! what the panel's rows, tabs and ops share: the filter/sort model, the
 //! per-tab payloads the store carries, and the lazily parsed buffer. Items the
 //! sibling modules need are `pub(super)`; the panel's own API is re-exported
 //! from `mod.rs`, so `log_panel::Filter` and friends resolve exactly as before.
+//!
+//! **One store per project** (lane multiwindow-isolation): the host runs one
+//! wasm instance for every IDE window, so a single `Store` was shared by all of
+//! them — A's capture wrote rows into the buffer B's panel rendered. The table
+//! below files each store under its [`WaitKey`] (the normalised project root),
+//! so a row cannot land in another project's list at all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use crate::capture::bridge::WaitKey;
 use crate::core::log::{LogAnalysis, LogSources, ParseOptions, parse_with_sources};
 use crate::settings;
 
@@ -359,16 +366,97 @@ fn empty_analysis() -> LogAnalysis {
     }
 }
 
-static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+/// Every project's panel store, keyed by [`WaitKey`] — the normalised root.
+///
+/// The key is the whole isolation at the data layer: `append_text_in` writes
+/// into the store of the project the capture belongs to, and `build_state` reads
+/// only that project's, so two windows can never show one buffer. Telling the
+/// *frames* apart is the other half and the page's (see `build_state`'s
+/// `projectRoot`: `views.post-message` has no window parameter, so a push is a
+/// broadcast and the page ignores what is not its own).
+///
+/// The table is unbounded on purpose-but-bounded-in-practice: one entry per
+/// project root the IDE has served in this instance, which is one per open
+/// window. It is dropped whole when the wedit is dropped (instance memory) and
+/// cleared between tests.
+#[derive(Default)]
+struct Stores {
+    by_key: HashMap<WaitKey, Store>,
+}
 
-pub(super) fn store() -> MutexGuard<'static, Store> {
-    let mutex = STORE.get_or_init(|| Mutex::new(Store::default()));
+static STORES: OnceLock<Mutex<Stores>> = OnceLock::new();
+
+fn stores() -> MutexGuard<'static, Stores> {
+    let mutex = STORES.get_or_init(|| Mutex::new(Stores::default()));
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Replaces the whole log text (capture lane / commands).
+/// One project's store, borrowed out of the table.
+///
+/// A guard rather than a `&mut Store`: the table is the process's one lock, and
+/// the panel reads its store in dozens of places (`store().filter`,
+/// `store().paused`, …). `Deref`/`DerefMut` keep every one of those call sites in
+/// the shape it already had, so the keying is a change of *which* store they
+/// reach, not of how they reach it.
+pub(super) struct StoreGuard {
+    guard: MutexGuard<'static, Stores>,
+    key: WaitKey,
+}
+
+impl std::ops::Deref for StoreGuard {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        // `store_in` inserts the entry before the guard exists and nothing
+        // removes entries while a guard is alive.
+        self.guard
+            .by_key
+            .get(&self.key)
+            .expect("the store's entry is inserted before its guard exists")
+    }
+}
+
+impl std::ops::DerefMut for StoreGuard {
+    fn deref_mut(&mut self) -> &mut Store {
+        self.guard
+            .by_key
+            .get_mut(&self.key)
+            .expect("the store's entry is inserted before its guard exists")
+    }
+}
+
+/// The store of `key`'s project, created empty on first touch.
+pub(super) fn store_in(key: &WaitKey) -> StoreGuard {
+    let mut guard = stores();
+    guard.by_key.entry(key.clone()).or_default();
+    StoreGuard {
+        guard,
+        key: key.clone(),
+    }
+}
+
+/// The store of the project **this call serves** ([`WaitKey::here`]).
+///
+/// Every panel op and command is a call the host makes on behalf of one window,
+/// so this is the window's own project. A path that serves no window (activation,
+/// a bare timer) lands on [`WaitKey::NONE`] — the honest "no project" store,
+/// never another window's — and the paths that know their project pass the key
+/// explicitly (`store_in`, `append_text_in`).
+pub(super) fn store() -> StoreGuard {
+    store_in(&WaitKey::here())
+}
+
+/// Replaces the whole log text of the project **this call serves**.
+///
+/// The windowless-safe wrapper of [`set_log_text_in`]: a command that loads a
+/// file serves one window, so its project is the one the text belongs to.
+pub fn set_log_text(text: &str) {
+    set_log_text_in(&WaitKey::here(), text);
+}
+
+/// Replaces `key`'s project whole log text (capture lane / commands).
 ///
 /// Line numbers refer to the new text, so the lines the user deleted from the
 /// old one no longer mean anything and are dropped. A text over
@@ -376,8 +464,8 @@ pub(super) fn store() -> MutexGuard<'static, Store> {
 /// over-long capture (opening an exported log goes through here): the panel is
 /// the one store the user can point at a 40 MiB file, so it is also the one
 /// that has to survive it.
-pub fn set_log_text(text: &str) {
-    let mut state = store();
+pub fn set_log_text_in(key: &WaitKey, text: &str) {
+    let mut state = store_in(key);
     state.text.clear();
     state.text.push_str(text);
     state.truncated = trim_head_to_limit(&mut state.text);
@@ -388,12 +476,25 @@ pub fn set_log_text(text: &str) {
     suppress::reset_cursor();
 }
 
-/// Appends a chunk of log text (capture lane).
+/// Appends a chunk of log text to the project **this call serves**.
+///
+/// The windowless-safe wrapper of [`append_text_in`].
 pub fn append_text(text: &str) {
+    append_text_in(&WaitKey::here(), text);
+}
+
+/// Appends a chunk of log text to `key`'s project (capture lane).
+///
+/// The capture paths are the reason this takes a key: a socket or a Run console
+/// belongs to **one** project, while the call that drains it (the panel's 500 ms
+/// tick, a `websocket-ready` event) is made on behalf of whichever window the
+/// host picked. Writing through [`store`] would file the rows under the draining
+/// window's project, which is exactly the A-shows-B's-rows defect.
+pub fn append_text_in(key: &WaitKey, text: &str) {
     if text.is_empty() {
         return;
     }
-    let mut state = store();
+    let mut state = store_in(key);
     if !state.text.is_empty() && !state.text.ends_with('\n') {
         state.text.push('\n');
     }
@@ -479,12 +580,16 @@ pub fn clear() {
     suppress::reset_cursor();
 }
 
-/// Puts the process-wide panel store back to a fresh baseline. Tests in several
-/// modules share it (they take `views::test_state_lock`), so every one of them
+/// Puts the process-wide panel stores back to a fresh baseline. Tests in several
+/// modules share them (they take `views::test_state_lock`), so every one of them
 /// must start from the same state — otherwise a `rows.len()` assertion depends
 /// on which test happened to hold the lock last.
 #[cfg(test)]
 pub(crate) fn reset_for_tests() {
+    // Every project's store, not one: a test that wrote rows under a second
+    // root (`a_run_in_one_project_does_not_fill_another_projects_store`) must
+    // not hand them to the next test through the table.
+    stores().by_key.clear();
     clear();
     // The two input tabs survive `clear()` by design, so a test resets them
     // explicitly rather than relying on the previous test having done so.
@@ -594,6 +699,36 @@ pub(super) fn dedupe_active(state: &Store) -> bool {
 mod tests {
     use super::*;
     use crate::views::log_panel::test_support::test_host;
+
+    /// lane multiwindow-isolation: rows of one project must never land in
+    /// another project's store. This is the data-layer half of the fix — the
+    /// frame-routing half is `build_state`'s `projectRoot`.
+    #[test]
+    fn a_run_in_one_project_does_not_fill_another_projects_store() {
+        let (_host, _guard) = test_host();
+        let a = crate::capture::bridge::WaitKey::of_root("/project-a");
+        let b = crate::capture::bridge::WaitKey::of_root("/project-b");
+        set_log_text_in(&a, "==>  Preparing: SELECT 1 FROM t_a");
+        append_text_in(&b, "==>  Preparing: SELECT 2 FROM t_b");
+        assert!(
+            store_in(&a).text.contains("SELECT 1 FROM t_a"),
+            "A keeps its own row"
+        );
+        assert!(
+            !store_in(&a).text.contains("t_b"),
+            "A must not see B's rows: {:?}",
+            store_in(&a).text
+        );
+        assert!(
+            store_in(&b).text.contains("SELECT 2 FROM t_b"),
+            "B keeps its own row"
+        );
+        assert!(
+            !store_in(&b).text.contains("t_a"),
+            "B must not see A's rows: {:?}",
+            store_in(&b).text
+        );
+    }
 
     #[test]
     fn display_mode_normalises_the_setting() {

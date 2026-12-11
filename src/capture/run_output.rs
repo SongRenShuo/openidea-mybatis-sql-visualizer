@@ -39,6 +39,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use openidea_plugin::host;
 use openidea_plugin::{Context, Error, Event, EventKind, LogLevel};
 
+use crate::capture::bridge::WaitKey;
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
 use crate::commands::common;
 use crate::subscription::Retry;
@@ -392,6 +393,10 @@ struct Slot {
     refresh_armed: bool,
     /// When the beat was armed, in epoch ms (`0` for "never").
     refresh_armed_at_ms: u64,
+    /// The project the last fed chunk belonged to (lane multiwindow-isolation):
+    /// the deferred beat has no invocation, so this is what its frame is filed
+    /// under. [`WaitKey::NONE`] until a chunk arrives.
+    key: WaitKey,
 }
 
 impl Default for Slot {
@@ -409,6 +414,7 @@ impl Default for Slot {
             refresh: RefreshState::new(RefreshPolicy::default()),
             refresh_armed: false,
             refresh_armed_at_ms: 0,
+            key: WaitKey::NONE,
         }
     }
 }
@@ -618,12 +624,25 @@ pub fn refresh_state() -> (bool, usize) {
 ///   the first place.
 ///
 /// Events are counted, not fed, so the panel can say why.
-pub fn on_event(event: &Event) -> bool {
+///
+/// `key` is the project the event belongs to — the project of the window the
+/// batch serves (`lib::run_trigger` reads it from the invocation). Both the rows
+/// and the frame that shows them are filed under it (lane
+/// multiwindow-isolation): the console is one stream per process, but the call
+/// that delivers it is made on behalf of whichever window the host picked, and
+/// feeding through the calling window's store put A's statements in B's panel.
+pub fn on_event(event: &Event, key: &WaitKey) -> bool {
     let suppressed = crate::capture::bridge::channel() == crate::capture::bridge::Channel::Agent
-        || !crate::commands::capture_start::console_capture_on();
+        || !crate::commands::capture_start::console_capture_on_for(key);
     let before = slot().lines;
-    let fed = on_event_with(event, suppressed, &mut log_panel::append_text);
+    let fed = on_event_with(event, suppressed, &mut |text: &str| {
+        log_panel::append_text_in(key, text)
+    });
     if fed && !suppressed {
+        // Remember whose rows these are: the deferred beat (`on_timer`) has no
+        // invocation of its own, and its frame has to name the same project as
+        // the rows it flushes (lane multiwindow-isolation).
+        slot().key = key.clone();
         let added = (slot().lines.saturating_sub(before)) as usize;
         if added > 0 {
             let now = (real_clock)();
@@ -640,7 +659,10 @@ pub fn on_event(event: &Event) -> bool {
                     // so the frame is also pushed straight through the bridge.
                     // The throttle above still caps this to one frame per window.
                     host::refresh_view(log_panel::VIEW_ID);
-                    common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+                    common::push_view_best_effort(
+                        log_panel::VIEW_ID,
+                        log_panel::push_state_for(key),
+                    );
                 }
                 // Merged into the window that is still open: the batch is
                 // flushed by the beat, and it is the beat — not a later event —
@@ -728,8 +750,11 @@ pub fn on_timer(id: &str) -> bool {
         current.refresh.tick(now)
     };
     if matches!(action, RefreshAction::Refresh { .. }) {
+        // The beat serves no invocation, so the frame is filed under the project
+        // of the chunks it is flushing (`Slot::key`, lane multiwindow-isolation).
+        let key = slot().key.clone();
         host::refresh_view(log_panel::VIEW_ID);
-        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
+        common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state_for(&key));
     }
     // A tick that found the window still open — or the panel paused — leaves the
     // batch pending, and a beat is what will flush it.
@@ -840,6 +865,12 @@ mod tests {
             "text": text,
         })
         .to_string()
+    }
+
+    /// The key of the mock host's one project — what production resolves from the
+    /// invocation (`lib::run_trigger`) before it calls [`on_event`].
+    fn here() -> WaitKey {
+        WaitKey::here()
     }
 
     /// The demo application's console shape: MyBatis `StdOutImpl` rows, three
@@ -1221,14 +1252,14 @@ mod tests {
             EVENT_KIND,
             &body("run-1", "stdout", "==>  Preparing: SELECT 1\n"),
         );
-        assert!(on_event(&first));
+        assert!(on_event(&first, &here()));
         // Past the 250 ms throttle window, so the second batch is a new window.
         std::thread::sleep(std::time::Duration::from_millis(300));
         let second = other(
             EVENT_KIND,
             &body("run-1", "stdout", "==>  Preparing: SELECT 2\n"),
         );
-        assert!(on_event(&second));
+        assert!(on_event(&second, &here()));
         let refreshed = host.refreshed_views();
         let ours = refreshed
             .iter()
@@ -1543,14 +1574,17 @@ mod tests {
             !crate::commands::capture_start::console_capture_on(),
             "a fresh process has no capture running"
         );
-        assert!(on_event(&other(
-            EVENT_KIND,
-            &body(
-                "run-1",
-                "stdout",
-                "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+        assert!(on_event(
+            &other(
+                EVENT_KIND,
+                &body(
+                    "run-1",
+                    "stdout",
+                    "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+                ),
             ),
-        )));
+            &here()
+        ));
         assert!(
             crate::views::log_panel::snapshot().entries.is_empty(),
             "capture is off, so nothing may reach the list"
@@ -1561,14 +1595,17 @@ mod tests {
 
         // Capture on: the same chunk becomes a row.
         crate::commands::capture_start::note_user_start();
-        assert!(on_event(&other(
-            EVENT_KIND,
-            &body(
-                "run-1",
-                "stdout",
-                "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+        assert!(on_event(
+            &other(
+                EVENT_KIND,
+                &body(
+                    "run-1",
+                    "stdout",
+                    "Preparing: SELECT 1\nParameters: 1(Integer)\n"
+                ),
             ),
-        )));
+            &here()
+        ));
         assert_eq!(
             crate::views::log_panel::snapshot().entries.len(),
             1,
@@ -1636,7 +1673,10 @@ mod tests {
         let text = demo_burst(40);
         for chunk in chunks_of(&text, 12) {
             let event = other(EVENT_KIND, &body("run-1", "stdout", &chunk));
-            assert!(on_event(&event), "the console chunk feeds: {event:?}");
+            assert!(
+                on_event(&event, &here()),
+                "the console chunk feeds: {event:?}"
+            );
         }
 
         // The buffer holds the whole burst and the parser turns it into rows —
@@ -1714,7 +1754,10 @@ mod tests {
 
         let text = demo_burst(20);
         for chunk in chunks_of(&text, 8) {
-            on_event(&other(EVENT_KIND, &body("run-1", "stdout", &chunk)));
+            on_event(
+                &other(EVENT_KIND, &body("run-1", "stdout", &chunk)),
+                &here(),
+            );
         }
         // One window, eight chunks: one repaint (the first chunk) and one beat.
         let repaints = host.refreshed_views().len();
@@ -1729,7 +1772,7 @@ mod tests {
         // repaint — the beat behind it is not re-armed and the window is still
         // open.
         let more = demo_burst(4);
-        on_event(&other(EVENT_KIND, &body("run-1", "stdout", &more)));
+        on_event(&other(EVENT_KIND, &body("run-1", "stdout", &more)), &here());
         assert_eq!(
             host.refreshed_views().len(),
             repaints,
@@ -1797,10 +1840,13 @@ mod tests {
         crate::commands::capture_start::note_user_start();
         crate::views::log_panel::set_paused(true);
 
-        on_event(&other(
-            EVENT_KIND,
-            &body("run-1", "stdout", "==>  Preparing: SELECT 1 FROM dual\n"),
-        ));
+        on_event(
+            &other(
+                EVENT_KIND,
+                &body("run-1", "stdout", "==>  Preparing: SELECT 1 FROM dual\n"),
+            ),
+            &here(),
+        );
         assert!(
             !crate::views::log_panel::snapshot().entries.is_empty(),
             "capture on: the paused panel still buffers the text"
@@ -1812,10 +1858,13 @@ mod tests {
 
         // Resume, then a new batch: the window's beat is armed again.
         crate::views::log_panel::set_paused(false);
-        on_event(&other(
-            EVENT_KIND,
-            &body("run-1", "stdout", "==>  Preparing: SELECT 2 FROM dual\n"),
-        ));
+        on_event(
+            &other(
+                EVENT_KIND,
+                &body("run-1", "stdout", "==>  Preparing: SELECT 2 FROM dual\n"),
+            ),
+            &here(),
+        );
         assert_eq!(
             host.timers().get(REFRESH_TIMER_ID),
             Some(&REFRESH_BEAT_MS),
