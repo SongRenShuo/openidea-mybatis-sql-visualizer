@@ -146,3 +146,66 @@ gate 失败/恢复后，`badge.yml`（github-actions[bot]）会自动提交一�
 `agent 通道 · 已收事件 4 · 已顺延到端口 17891（17890 被占用） · pid 86940`。
 
 > 2026-12-11 上午，`2026.12.10-beta.2` 装包验收后的 link 开发版环境
+
+## L14 `if let X = mutex().field { … mutex() … }` 会自死锁，且是挂死不是报错
+
+Rust 2021 下，`if let` 的 **scrutinee 临时值活到整个 `if let` 块结束**。所以
+
+```rust
+if let Marker::Unread = auto_start_slot().marker {   // guard 在这里拿到…
+    let read = read_stop_marker();
+    auto_start_slot().marker = read;                 // …到这里还没放，同一把锁再取 ⇒ 死锁
+}
+```
+
+`auto_start_slot()` 返回 `MutexGuard`，非重入；第二次 `auto_start_slot()` 永远等不到。
+症状是**测试挂死**（`cargo test` 超时被杀，`--nocapture` 也只打出 `running 1 test`），
+不是 panic，所以按「卡死」去查会比按「断言失败」查慢很多。
+
+判据：**单跑这一条也挂**（不是并发污染）⇒ 直接找同一函数里第二次取锁的地方。
+修法：先把值 clone 出作用域再操作。
+
+```rust
+let current = auto_start_slot().marker.clone();   // guard 在这一行结束
+if let Marker::Unread = current { … }
+```
+
+同类写法都要查：`if let` / `while let` / `match` 的 scrutinee 里带 `Mutex::lock`、
+`RefCell::borrow_mut`、`RwLock::read`。
+
+## L15 测试辅助里 `install()` 与 `reset()` 的顺序：reset 也会调宿主
+
+面板 store 按窗口项目键化后（`WaitKey::here()` → `host::invoking_project()`），
+`reset_for_tests()` 内部会走一次**宿主调用**。于是这种顺序在 mock 环境里必炸：
+
+```rust
+let guard = test_state_lock();
+log_panel::reset_for_tests();          // ← store() → WaitKey::here() → 没装 host ⇒ panic
+let host = MockHost::install();        //    "no mock host: call MockHost::install() first"
+```
+
+一个模块 13 条用例会**同时全红**，报错点在 SDK 的 `mock.rs`，看起来完全不像是顺序问题。
+判据：**单跑任意一条也红**（排除并发污染）且 panic 在 `mock.rs` 的 `with()` ⇒ 查 install/reset 先后。
+修法固定为 **先 `MockHost::install()`，再 `reset_for_tests()`**（`log_panel::test_host` 一直是这个顺序）。
+
+推论：凡是「测试辅助里 reset/clear 面板状态」的，都不能排在 install 之前。
+
+## L16 CDP 验收探针的三个自伤动作（读错字段 / 伪造 ready / reload 丢 hook）
+
+多窗口隔离验收时，三次假信号全是探针自己的问题，不是产品缺陷：
+
+1. **读错字段路径**：`state` 帧里 `projectRoot` / `rows` 是**顶层字段**，
+   `status` 是并列的另一个对象。写成 `o.status.rows` 得到 `undefined`，
+   `(o.status.rows || []).length` 就恒为 0 —— 看着像「面板有行但 state 恒 0」。
+   先打 `Object.keys(o)` 再取值，别凭印象拼路径。
+2. **手工伪造 `{op:'ready'}`**：真机上这会触发 `rearm_after_view_rebuild` 重置 store，
+   于是你刚看到有行、发完 ready 再看就 0 行，自己把读数打乱了。
+   要首帧就读「页面加载时序」，别在中途补发 ready。
+3. **`Page.reload` 换掉 JS 上下文**：`Runtime.evaluate` 装的 `openidea.onMessage` hook
+   随旧 document 一起没了，重载后 `window.__st` 必然 `undefined`。
+   跨重载观测要用 `Page.addScriptToEvaluateOnNewDocument`（脚本在文档创建前注入）。
+
+附带判据：**隔离是否成立看 DOM/行数与 `projectRoot` 归属**，不要用「谁收到了帧」来判——
+`views.post-message` 是广播，未匹配的帧在页面侧被丢弃，收不到也可能是投递路径不同。
+本次真机读数：`visualizer-demo` 面板 root 是自己的、0 行；`mybatis-plus-demo` root 是自己的、
+1 行 / `已扫描 18 行`；只在后者触发运行，前者全程不动。
