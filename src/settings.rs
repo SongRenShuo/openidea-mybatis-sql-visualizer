@@ -1315,7 +1315,7 @@ pub static DEFINITIONS: [SettingDef; 143] = [
         group: "未实现（本版）",
         kind: Kind::String,
         default: DefaultValue::Str(
-            "2026.12.11 · engine 0.1.0 · sha256 b9af1046713a62971e868c2a554d135db602201e0fbc01d51a24dd16446c1b2e",
+            "2026.12.12 · engine 0.1.0 · sha256 b9af1046713a62971e868c2a554d135db602201e0fbc01d51a24dd16446c1b2e",
         ),
         needs_restart: false,
     },
