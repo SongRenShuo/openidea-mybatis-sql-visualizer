@@ -15408,7 +15408,7 @@
       ],
       "publisher": "songrenshuo",
       "download": "https://gitee.com/{SongRenShuo}/openidea-mybatis-sql-visualizer/releases/download/2026.12.11/songrenshuo.mybatis-sql-visualizer-2026.12.11.oiplugin",
-      "digest": "dd22ce303d2a9837f70f7c0e46ee617757a8809a3a65274e9ee6d310c20cc699",
+      "digest": "a2ccab7215c703ac4a2c983984e70c8bdea325c24c8efdf6fec513be70d6372f",
       "capabilities": [
         "project.read",
         "project.write",
