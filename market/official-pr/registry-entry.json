@@ -1,15 +1,15 @@
 {
-  "_status": "ready: 2026.12.11 实包值（两端下载实算 = CI 自报 = GitHub/Gitee 资产，三方一致 sha256 a2ccab7215…）；官方市场 PR 待用户指示，暂不提交",
+  "_status": "ready: 2026.12.12 实包值（两端下载实算 = CI 自报 = GitHub/Gitee 资产，三方一致 sha256 17c3c4a5…）；官方市场 PR #645 由主会话单独更新，本仓不提交",
   "id": "songrenshuo.mybatis-sql-visualizer",
   "name": "MyBatis SQL Visualizer",
-  "version": "2026.12.11",
+  "version": "2026.12.12",
   "description": "Renders MyBatis mapper XML, annotation SQL, iBatis 2.x, MyBatis-Plus wrappers and SQL logs into executable SQL, and checks a statement before it reaches a database. Every result carries exact/partial/unresolved confidence; unresolved never produces SQL.",
   "authors": [
     "songrenshuo"
   ],
   "publisher": "songrenshuo",
-  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.11/songrenshuo.mybatis-sql-visualizer-2026.12.11.oiplugin",
-  "digest": "a2ccab7215c703ac4a2c983984e70c8bdea325c24c8efdf6fec513be70d6372f",
+  "download": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.12/songrenshuo.mybatis-sql-visualizer-2026.12.12.oiplugin",
+  "digest": "17c3c4a58471c12d87511eabb7b85238f5e2dc387eca183b5e544bdf6ba585db",
   "capabilities": [
     "project.read",
     "events",
@@ -30,5 +30,5 @@
   ],
   "icon": null,
   "homepage": "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer",
-  "notes": "2026.12.11 — exists supports parameterized SQL subqueries: variadic calls with a template plus bindings were previously dropped; template semantics now inline literal bindings and render runtime expressions as placeholders with parameter provenance. 2026.12.11 — multi-window log panel isolation: state is keyed per project, frames carry projectRoot with an identify handshake, and stop applies only to the current project. 2026.12.11 — automatic-start budget grouped by phase; port hints name the fallback port. 2026.12.11 — stop capture applies only to the current run; later chunks of the same run no longer reopen the channel. No capability changes: upgrading from 2026.12.10 does not re-prompt for permissions."
+  "notes": "2026.12.12 — Fix: two-argument exists / notExists (bool condition + SQL template, no bound value) dropped the boolean prefix, rendering a condition that should default to off as an unconditional EXISTS; boolean-prefix detection and template reading now use one path, preserving the toggle for true/false/runtime conditions with or without bound values. 2026.12.12 — Docs: README now describes the three sqlv_explain modes (formatting, execute=true against a host-connected source, explicit connection sidecar) and documents the high-risk database.query capability and refusal behaviour. No capability changes: upgrading does not re-prompt for permissions."
 }
