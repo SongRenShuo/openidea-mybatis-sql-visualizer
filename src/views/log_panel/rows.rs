@@ -796,6 +796,12 @@ fn badge_of(row_db: Option<&RowDb>, line_no: usize) -> RowBadge {
 /// (its badges stay, now collapsing), the rest are members carrying the same
 /// keys so the page renders them indented. When both of a row's groups are
 /// expanded, the occurrences are emitted once, as the union of both groups.
+///
+/// Eight arguments because the panel's row model genuinely combines these
+/// independent inputs (parsed log, provenance, connection facts, user
+/// removals/blocks, dedupe, threshold, expansion); grouping them into a
+/// struct would only move the list to the call sites.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn display_rows(
     analysis: &LogAnalysis,
     sources: &LogSources,
