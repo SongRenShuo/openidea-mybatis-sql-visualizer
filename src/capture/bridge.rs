@@ -654,14 +654,13 @@ fn absorb_handshake(session: &mut Session, handshake: Handshake) {
     // process straight away instead of on its next tick.
     session.agent_pid = session.consumer.agent_pid();
     if !handshake.events.is_empty() {
-        let mut text = String::new();
-        for event in &handshake.events {
-            text.push_str(&event_text(event));
+        let chunk = events_chunk(&handshake.events);
+        if !chunk.text.is_empty() {
+            // The session's own project, not the calling window's: the socket
+            // belongs to whoever dialled it, and the call that got here is the
+            // one the host picked (lane multiwindow-isolation).
+            log_panel::append_text_meta_in(&session.key, &chunk.text, &chunk.metas);
         }
-        // The session's own project, not the calling window's: the socket
-        // belongs to whoever dialled it, and the call that got here is the one
-        // the host picked (lane multiwindow-isolation).
-        log_panel::append_text_in(&session.key, &text);
     }
 }
 
@@ -2027,12 +2026,29 @@ pub(crate) fn test_guard() -> crate::views::StateLockGuard {
 // Polling
 // ---------------------------------------------------------------------------
 
+/// One drained batch: the panel text of every event plus the connection facts
+/// that belong to their first lines (T-SqlLogDbTypeBadge).
+///
+/// The URL is not part of the log text — embedding it would pollute the raw
+/// text, the exports and the unparsed-line count — so the badge rides beside the
+/// text and the panel attaches it to the row by line number.
+pub struct CapturedChunk {
+    pub text: String,
+    /// `(0-based line offset in text, badge)` per captured event that stated a
+    /// usable URL. Events without one contribute nothing, and their rows show
+    /// no badge.
+    pub metas: Vec<(usize, log_panel::RowBadge)>,
+}
+
 /// Drains up to [`MAX_QUEUED_FRAMES`] queued frames, appends their log text to
 /// the panel cache and refreshes the panel when the throttle allows.
 ///
-/// `sink` receives the text instead of the panel; tests use it to keep the
+/// `sink` receives the chunk instead of the panel; tests use it to keep the
 /// process-wide panel store untouched.
-fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, BridgeError> {
+fn poll_inner(
+    now_ms: u64,
+    sink: &mut dyn FnMut(&CapturedChunk),
+) -> Result<PollReport, BridgeError> {
     let mut guard = slot();
     let Some(session) = guard.as_mut() else {
         return Err(BridgeError::NotConnected);
@@ -2064,16 +2080,15 @@ fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, Bri
     }
 
     let options = parse_options();
-    let mut text = String::new();
     let mut entries = 0usize;
     for event in &outcome.events {
-        let chunk = event_text(event);
-        entries += parse(&chunk, &options).entries.len();
-        text.push_str(&chunk);
+        entries += parse(&event_text(event), &options).entries.len();
     }
-    if !text.is_empty() {
-        sink(&text);
+    let chunk = events_chunk(&outcome.events);
+    if !chunk.text.is_empty() {
+        sink(&chunk);
     }
+    let text_len = chunk.text.len();
 
     let refresh = matches!(
         session.refresh.on_items(outcome.events.len(), now_ms),
@@ -2092,7 +2107,7 @@ fn poll_inner(now_ms: u64, sink: &mut dyn FnMut(&str)) -> Result<PollReport, Bri
         dropped: outcome.rejected,
         queued: outcome.queued,
         closed: outcome.closed,
-        appended: text.len(),
+        appended: text_len,
         refresh,
         health,
         agent_pid: session.agent_pid,
@@ -2109,7 +2124,9 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
     let key = slot()
         .as_ref()
         .map_or(WaitKey::NONE, |session| session.key.clone());
-    let report = poll_inner(now_ms, &mut |text| log_panel::append_text_in(&key, text))?;
+    let report = poll_inner(now_ms, &mut |chunk| {
+        log_panel::append_text_meta_in(&key, &chunk.text, &chunk.metas)
+    })?;
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
     }
@@ -2379,6 +2396,49 @@ pub fn event_text(event: &CaptureEvent) -> String {
     out
 }
 
+/// The connection facts one event contributes to its row, or `None` when the
+/// frame carried no usable URL (T-SqlLogDbTypeBadge).
+///
+/// This is where the raw `url` stops: only the sanitised badge string and the
+/// inferred dialect name leave, so the URL (which may carry credentials) never
+/// reaches the panel state, the log text, the history or an export.
+pub fn event_badge(event: &CaptureEvent) -> Option<log_panel::RowBadge> {
+    let url = event.url.as_deref();
+    let badge = crate::core::dialect::jdbc_url::badge_name(url)?;
+    Some(log_panel::RowBadge {
+        badge,
+        dialect: crate::core::dialect::jdbc_url::dialect_name(url)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+/// Every event of one drain turned into one panel chunk: the concatenated text
+/// plus, for each event that stated a URL, the 0-based line offset of that
+/// event's first line and its badge.
+///
+/// The offset is accumulated over the **non-empty** chunks only: an event that
+/// produces no text (a statement with no SQL, no parameters and no error) would
+/// otherwise shift every badge after it by one line.
+pub fn events_chunk(events: &[CaptureEvent]) -> CapturedChunk {
+    let mut text = String::new();
+    let mut metas: Vec<(usize, log_panel::RowBadge)> = Vec::new();
+    for event in events {
+        let chunk = event_text(event);
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some(badge) = event_badge(event) {
+            // The statement's row is the first line of its own chunk: the
+            // `Preparing:` / `Executing:` / p6spy line the parser anchors on.
+            let offset = text.matches('\n').count();
+            metas.push((offset, badge));
+        }
+        text.push_str(&chunk);
+    }
+    CapturedChunk { text, metas }
+}
+
 /// Appends the `elapsed N ms` line the panel reads as the statement's duration.
 ///
 /// Written whenever the frame carried a measurement — **including a genuine
@@ -2616,6 +2676,15 @@ mod tests {
             duration_ms,
             source: "T.java:1".to_string(),
             error: error.map(str::to_string),
+            url: None,
+        }
+    }
+
+    /// The same event with the `connect` URL the agent writes on every frame.
+    fn event_on(event: CaptureEvent, url: &str) -> CaptureEvent {
+        CaptureEvent {
+            url: Some(url.to_string()),
+            ..event
         }
     }
 
@@ -2850,6 +2919,111 @@ mod tests {
         assert_eq!(entry.duration_ms, Some(2.0));
     }
 
+    // -- target-database badge (T-SqlLogDbTypeBadge) -----------------------
+
+    /// The event's `url` becomes the row's badge, and the raw URL never enters
+    /// the text that reaches the panel.
+    #[test]
+    fn an_event_url_becomes_a_badge_and_never_enters_the_log_text() {
+        let _host = MockHost::install();
+        let event = event_on(
+            event(
+                "select * from orders where id = ?",
+                json!([]),
+                1,
+                Some(1.0),
+                None,
+            ),
+            "jdbc:postgresql://user:secret@10.0.0.5:5432/orders?password=secret",
+        );
+        let chunk = events_chunk(std::slice::from_ref(&event));
+        assert_eq!(chunk.metas.len(), 1);
+        let (offset, badge) = &chunk.metas[0];
+        assert_eq!(*offset, 0, "the statement starts on the chunk's first line");
+        assert_eq!(badge.badge, "PostgreSQL \u{00B7} orders@10.0.0.5:5432");
+        assert_eq!(badge.dialect, "PostgreSQL");
+        for leak in ["user", "secret", "password", "jdbc:postgresql"] {
+            assert!(
+                !chunk.text.contains(leak),
+                "{leak} leaked into the panel text: {}",
+                chunk.text
+            );
+        }
+    }
+
+    /// No URL means no badge — the reference's "unknown is not a placeholder",
+    /// and never the dialect the settings happen to carry.
+    #[test]
+    fn an_event_without_a_url_contributes_no_badge() {
+        let _host = MockHost::install();
+        let event = event("select 1", json!([]), 1, Some(1.0), None);
+        assert_eq!(event_badge(&event), None);
+        assert!(events_chunk(std::slice::from_ref(&event)).metas.is_empty());
+    }
+
+    /// The offsets count the lines actually written: an event that produces no
+    /// text at all (no SQL, no parameters, no error) must not shift every badge
+    /// after it by one line.
+    #[test]
+    fn the_badge_offsets_follow_the_lines_each_event_wrote() {
+        let _host = MockHost::install();
+        let first = event_on(
+            event(
+                "select * from a where id = ?",
+                json!([[1, "1", "Long"]]),
+                1,
+                Some(1.0),
+                None,
+            ),
+            "jdbc:mysql://h:3306/app",
+        );
+        // Produces nothing: no SQL, no parameters, no error.
+        let silent = event_on(event("", json!([]), 2, None, None), "jdbc:dm://h:5236/dm");
+        let third = event_on(
+            event("select * from c", json!([]), 3, Some(1.0), None),
+            "jdbc:oracle:thin:@//h:1521/orcl",
+        );
+        let chunk = events_chunk(&[first, silent, third]);
+        assert_eq!(chunk.metas.len(), 2, "the silent event states nothing");
+        let lines: Vec<usize> = chunk.metas.iter().map(|(offset, _)| *offset).collect();
+        // `Preparing:` + `Parameters:` + `elapsed` = 3 lines, so the third
+        // event starts on the fourth.
+        assert_eq!(lines, [0, 3], "offsets: {lines:?}");
+        assert_eq!(chunk.metas[0].1.badge, "MySQL \u{00B7} app@h:3306");
+        assert_eq!(chunk.metas[1].1.badge, "Oracle \u{00B7} orcl@h:1521");
+        assert_eq!(chunk.metas[1].1.dialect, "Oracle");
+    }
+
+    /// `poll_inner` is what puts a frame's badge on the sink; this pins that
+    /// the drain hands the badge over instead of dropping it on the way.
+    #[test]
+    fn a_polled_frame_hands_its_badge_to_the_sink() {
+        let host = install();
+        let _guard = guard();
+        let socket = connect(&project(&host), &test_url(17893)).expect("connect");
+        let frame = json!({
+            "cmd": 1,
+            "body": "{\"sql\":\"select 1\",\"ts\":1700000000000,\
+                     \"url\":\"jdbc:postgresql://10.0.0.5:5432/orders\"}",
+        })
+        .to_string();
+        host.push_websocket_message(socket, frame.as_bytes())
+            .unwrap();
+
+        let mut metas: Vec<(usize, log_panel::RowBadge)> = Vec::new();
+        let mut text = String::new();
+        let report = poll_inner(1_000, &mut |chunk| {
+            text.push_str(&chunk.text);
+            metas.extend(chunk.metas.iter().cloned());
+        })
+        .expect("poll");
+        assert_eq!(report.events, 1);
+        assert!(text.contains("Executing: select 1"), "{text}");
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].0, 0);
+        assert_eq!(metas[0].1.badge, "PostgreSQL \u{00B7} orders@10.0.0.5:5432");
+    }
+
     // -- duration reachability ---------------------------------------------
 
     /// The user-visible defect: a sub-millisecond statement used to reach the
@@ -3026,7 +3200,7 @@ mod tests {
         host.push_websocket_message(socket, b"{not json").unwrap();
 
         let mut sink = String::new();
-        let report = poll_inner(1_000, &mut |text| sink.push_str(text)).expect("poll");
+        let report = poll_inner(1_000, &mut |chunk| sink.push_str(&chunk.text)).expect("poll");
         assert_eq!(report.events, 1);
         assert_eq!(report.entries, 1);
         assert_eq!(report.bad_frames, 1);

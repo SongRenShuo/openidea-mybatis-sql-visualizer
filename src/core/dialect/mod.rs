@@ -15,6 +15,7 @@
 //! - Reserved-word tables live in [`keywords`] (lowercase), transcribed from
 //!   the reference keyword data.
 
+pub mod jdbc_url;
 pub mod keywords;
 
 /// How a dialect folds an unquoted identifier (O-51 family).

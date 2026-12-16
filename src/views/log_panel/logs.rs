@@ -152,6 +152,7 @@ fn toggle_group(line_no: usize, kind: &str) {
     let rows = display_rows(
         &state.analysis,
         &state.sources,
+        &state.row_db,
         &state.removed,
         &state.blocked,
         dedupe_active(&state),
@@ -300,6 +301,7 @@ fn export_rows() -> Vec<PanelRow> {
     let rows = build_rows_with(
         &state.analysis,
         Some(&state.sources),
+        Some(&state.row_db),
         &state.removed,
         &state.blocked,
         dedupe,
@@ -373,7 +375,12 @@ fn export_csv(rows: &[PanelRow]) -> String {
                 .map(|ms| format!("{ms}"))
                 .unwrap_or_default(),
             row.sql_type.token().to_string(),
-            String::new(),
+            // T-SqlLogDbTypeBadge: the row's own target-database badge, the
+            // full string (`方言` or `方言 · 库名@host:port`); empty when the
+            // statement's event carried no URL. The export is a record, so it
+            // always carries the full string — `log.dataSourceBadgeDetail` is a
+            // display gate on the page only.
+            row.db.clone(),
             row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
             row.class_name().to_string(),
             row.method().to_string(),
@@ -966,6 +973,7 @@ mod tests {
         FULL_SOURCED_LOG, MIXED_LOG, SOURCED_LOG, USER_MAPPER_JAVA, USER_MAPPER_XML,
         first_line_with, handle_panel_message, row_of_line, row_tables, state_of, test_host,
     };
+    use crate::views::log_panel::{append_text_meta_in, set_log_text_in};
 
     /// One `run-output` chunk carrying a MyBatis statement, as the host sends it.
     fn console_chunk(text: &str) -> openidea_plugin::Event {
@@ -1138,6 +1146,51 @@ mod tests {
         handle_panel_message(&host, "{\"op\":\"export-output\"}").unwrap();
         let out = &host.output()[common::CHANNEL];
         assert!(out.contains("SELECT") || out.contains("DELETE"), "{out}");
+    }
+
+    /// T-SqlLogDbTypeBadge: the export is a record, so the `db` column carries
+    /// the row's own badge — the full string, never cut by the display switch
+    /// and never the configured dialect.
+    #[test]
+    fn the_csv_export_states_the_rows_own_database() {
+        let (host, _guard) = test_host();
+        let key = crate::capture::bridge::WaitKey::here();
+        set_log_text_in(
+            &key,
+            "==>  Preparing: SELECT id FROM orders WHERE id = ?\n==> Parameters: 42(Long)\n",
+        );
+        append_text_meta_in(
+            &key,
+            "==>  Preparing: SELECT id FROM invoices WHERE id = ?\n==> Parameters: 7(Long)\n",
+            &[(
+                0,
+                crate::views::log_panel::RowBadge {
+                    badge: "Oracle \u{00B7} orcl@h:1521".to_string(),
+                    dialect: "Oracle".to_string(),
+                },
+            )],
+        );
+        let rows = export_rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let csv = export_body("csv", &rows);
+        let header = csv.lines().next().expect("a header");
+        assert!(header.starts_with("time,duration_ms,type,db,"), "{header}");
+        let second = csv.lines().nth(2).expect("the second row");
+        assert!(
+            second.contains("Oracle \u{00B7} orcl@h:1521"),
+            "the db column states the badge: {second}"
+        );
+        // The first row's event carried no URL: an empty cell, not a guess.
+        let first = csv.lines().nth(1).expect("the first row");
+        assert!(
+            !first.contains("Oracle") && !first.contains("MySQL"),
+            "a row without a URL states no database: {first}"
+        );
+        assert!(
+            !csv.contains("jdbc:"),
+            "the raw URL never reaches an export: {csv}"
+        );
+        let _ = host;
     }
 
     #[test]
@@ -2002,19 +2055,46 @@ mod tests {
     }
 
     #[test]
-    fn sort_database_group_keeps_capture_order_without_connection_names() {
-        // This build captures no connection name, so every row is in the
-        // reference's "unknown database" group, which sinks to the bottom and
-        // keeps capture order — the mode is not a no-op error, it just has one
-        // group to order.
+    fn sort_database_group_orders_by_the_badge_and_sinks_the_unknown() {
+        // T-SqlLogDbTypeBadge: the mode keys on the row's own badge, like the
+        // reference's `databaseName ?: DATABASE_UNKNOWN_SORT_KEY`. A row whose
+        // event carried no URL sorts last, and rows of one database keep
+        // capture order inside their group.
         let (host, _guard) = test_host();
         set_log_text(
             "1723456789012|300|statement|SELECT * FROM a\n1723456789013|1000|statement|SELECT * FROM b\n",
         );
+        // Two of the three rows state a database: `b` on PostgreSQL, `a` unknown.
+        let key = crate::capture::bridge::WaitKey::here();
+        append_text_meta_in(
+            &key,
+            "1723456789014|300|statement|SELECT * FROM c\n",
+            &[(
+                0,
+                crate::views::log_panel::RowBadge {
+                    badge: "MySQL · app@h:3306".to_string(),
+                    dialect: "MySQL".to_string(),
+                },
+            )],
+        );
         handle_panel_message(&host, "{\"op\":\"sort\",\"sort\":\"database\"}").unwrap();
         let state = state_of(&host);
         assert_eq!(state["sort"], "database");
-        assert_eq!(row_tables(&state), ["a", "b"]);
+        let rows = state["rows"].as_array().expect("rows");
+        let dbs: Vec<&str> = rows
+            .iter()
+            .map(|row| row["db"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            dbs,
+            ["MySQL · app@h:3306", "", ""],
+            "the known badge first, the two unknown rows after it: {rows:?}"
+        );
+        assert_eq!(
+            row_tables(&state),
+            ["c", "a", "b"],
+            "unknown rows keep capture order"
+        );
     }
 
     #[test]

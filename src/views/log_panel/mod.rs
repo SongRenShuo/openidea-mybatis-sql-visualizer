@@ -45,15 +45,16 @@ pub use self::logs::visible_sql;
 // resolving it from a row: the store and the `SendToTab` payload live in
 // [`tabs`], and the command is the only caller outside this module.
 pub use self::rows::{
-    PanelRow, RowCategory, SqlType, build_rows, build_rows_with, filter_row_refs, filter_rows,
-    regex_is_invalid, row_matches,
+    PanelRow, RowBadge, RowCategory, RowDb, SqlType, build_rows, build_rows_with, filter_row_refs,
+    filter_rows, regex_is_invalid, row_matches,
 };
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
-    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in, buffer_truncated,
-    buffered_len, clear, display_mode, is_paused, set_filter, set_log_text, set_log_text_in,
-    set_paused, snapshot, text_limit_bytes, toggle_pause,
+    Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in,
+    append_text_meta_in, buffer_truncated, buffered_len, clear, display_mode, is_paused,
+    set_filter, set_log_text, set_log_text_in, set_paused, snapshot, text_limit_bytes,
+    toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -246,12 +247,17 @@ fn build_state(key: &WaitKey) -> Value {
     // and the formatter's casing never disagree between push and render).
     let display = display_mode(&settings::get_string(DISPLAY_MODE_SETTING, "keyword_wrap"));
     let (list_dialect, _) = crate::views::workbench::configured_dialect();
+    // T-SqlLogDbTypeBadge: the row badge's display gate. Off (the reference
+    // default) shows only the database type, on the whole connection fact. It
+    // is a display gate only: the row carries the full string either way.
+    let badge_detail = settings::badge_detail();
 
     let slow_threshold_ms = slow_threshold();
     let dedupe = dedupe_active(&state);
     let rows = display_rows(
         &state.analysis,
         &state.sources,
+        &state.row_db,
         &state.removed,
         &state.blocked,
         dedupe,
@@ -342,14 +348,28 @@ fn build_state(key: &WaitKey) -> Value {
             // `(+N)` tail (empty outside the folded keyword-wrap mode). The full
             // statement stays in the store — copy, export and the row actions
             // never read this field.
-            let (sql_text, sql_tail) = cached_list_display_sql(&row.sql, display, &list_dialect);
+            //
+            // The dialect is the row's own when its captured URL named one, and
+            // the configured dialect otherwise: a PostgreSQL statement is
+            // formatted as PostgreSQL even when the settings still say MySQL.
+            let row_dialect = if row.dialect.is_empty() {
+                list_dialect.as_str()
+            } else {
+                row.dialect.as_str()
+            };
+            let (sql_text, sql_tail) = cached_list_display_sql(&row.sql, display, row_dialect);
             let sql_text = truncate_chars(&sql_text, display_budget);
             json!({
                 "line": row.line_no,
                 "seq": start + index + 1,
                 "time": row.time_text(),
                 "duration_ms": row.duration_ms,
-                "db": "",
+                // T-SqlLogDbTypeBadge: the row's own target-database badge, the
+                // full string from the agent's `url`. Empty means "no URL" —
+                // the page then draws no badge at all (never the configured
+                // dialect, which is `state.dialect` and only feeds the
+                // formatter and the preview tab).
+                "db": row.db,
                 "rows_affected": row.affected_rows,
                 "dedupe_count": row.dedupe_count,
                 "group_count": row.group_count,
@@ -418,11 +438,13 @@ fn build_state(key: &WaitKey) -> Value {
     // reports the tab it shows.
     let preview = crate::views::workbench::preview_tab();
     let select_tab = crate::views::workbench::select_tab();
-    // The engine half of the row's database badge (lane L32). It is the same
-    // configured dialect the preview tab states (`list_dialect`, resolved
-    // before the rows), so the two never disagree; a row that states no
-    // database still gets the engine only — this build captures no connection
-    // name and never invents one.
+    // The configured dialect, the same one the preview tab states
+    // (`list_dialect`, resolved before the rows), so the two never disagree.
+    //
+    // It is **not** the row badge any more (T-SqlLogDbTypeBadge): the badge is
+    // the row's own connection fact (`row.db`, from the agent's `url`) and a row
+    // without a URL shows no badge at all, exactly like the reference. This
+    // value stays for the formatter, the preview tab and the SQL → Java hand-off.
     let dialect_name = list_dialect.clone();
     let send_to_tab_json = match &send_to_tab {
         Some(send) => json!({
@@ -513,6 +535,11 @@ fn build_state(key: &WaitKey) -> Value {
         "rows": rows_json,
         "selectTab": select_tab,
         "dialect": dialect_name,
+        // T-SqlLogDbTypeBadge: `log.dataSourceBadgeDetail`. Off (the reference
+        // default) the page cuts each row's badge at the ` · ` separator, on it
+        // shows the whole connection fact. Pushed on every state, so a change
+        // lands with the next push and needs no restart.
+        "badgeDetail": badge_detail,
         "sendToTab": send_to_tab_json,
         // B-13: a one-shot "save this file" payload (see `logs::export`).
         "exportFile": export_file_json,
@@ -2806,7 +2833,7 @@ mod tests {
         );
 
         let build_start = page
-            .find("function buildRow(row, slowThreshold, isMember, dialect)")
+            .find("function buildRow(row, slowThreshold, isMember, badgeDetail)")
             .unwrap();
         let build_end = page.find("function formatMs(ms)").unwrap();
         let build = &page[build_start..build_end];
@@ -2847,12 +2874,26 @@ mod tests {
             "the duration carries its unit"
         );
         assert!(page.contains("? '—'"), "unknown duration is an em dash");
-        // The database badge states the configured engine and appends the
-        // database only when the row carries one — never a guessed connection.
-        assert!(page.contains("var dbText = dbBadge(row.db, dialect);"));
+        // The database badge (T-SqlLogDbTypeBadge) states the row's own
+        // connection fact and nothing else: `row.db` is what the host derived
+        // from the agent's `url`, `badgeDetail` is the display gate, and a row
+        // without a URL draws no badge at all — never the configured dialect.
+        assert!(page.contains("var dbText = dbBadge(row.db, badgeDetail);"));
         assert!(
-            page.contains("var name = db || '';"),
+            page.contains("var full = db || '';"),
             "no invented database"
+        );
+        assert!(
+            page.contains("if (!full) { return ''; }"),
+            "a row without a URL shows no badge"
+        );
+        assert!(
+            page.contains("var text = badgeDetail ? full : full.split(' · ')[0];"),
+            "the detail switch cuts at the separator, like formatDatabaseFragment"
+        );
+        assert!(
+            !page.contains("var engine = dialect || '';"),
+            "the configured dialect is no longer the badge"
         );
         // Folding: three clause lines with a muted `… (+N)` tail, prepared by the
         // host (`rows::fold_keyword_wrap`); the page renders the pair as-is.
@@ -4337,5 +4378,167 @@ mod tests {
             state["counts"]["truncated"].is_boolean(),
             "the buffer cap did not take over the row cap's key"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // T-SqlLogDbTypeBadge: the row badge is the connection fact, not the
+    // settings' dialect
+    // -----------------------------------------------------------------------
+
+    /// One agent frame decoded the way the capture chain decodes it, so these
+    /// tests cover the whole chain but the socket: frame → `CaptureEvent` →
+    /// panel text + badge → row.
+    fn captured_frame(sql: &str, url: Option<&str>) -> crate::capture::ws::CaptureEvent {
+        let mut body = json!({
+            "sql": sql,
+            "ts": 1_700_000_000_123u64,
+            "dn": 12_000_000,
+            "p": [[1, "42", "Long"]],
+        });
+        if let Some(url) = url {
+            body["url"] = json!(url);
+        }
+        let frame =
+            json!({"cmd": crate::capture::ws::CMD_EVENT, "body": body.to_string()}).to_string();
+        match crate::capture::ws::decode_frame(&frame) {
+            crate::capture::ws::FrameDecode::Event(event) => event,
+            other => panic!("expected an event, got {other:?}"),
+        }
+    }
+
+    /// Appends one captured event the way the capture bridge does.
+    fn append_captured(event: &crate::capture::ws::CaptureEvent) {
+        let chunk = crate::capture::bridge::events_chunk(std::slice::from_ref(event));
+        append_text_meta_in(
+            &crate::capture::bridge::WaitKey::here(),
+            &chunk.text,
+            &chunk.metas,
+        );
+    }
+
+    /// The defect this lane fixes: an application connected to PostgreSQL used
+    /// to read `[MySQL]`, because the frame's `url` was dropped and the badge
+    /// fell back to `dialect.default`.
+    #[test]
+    fn a_captured_statement_states_its_own_database() {
+        let (host, _guard) = test_host();
+        host.set_setting("dialect.default", "\"MySQL\"");
+        append_captured(&captured_frame(
+            "select * from orders where id = ?",
+            Some("jdbc:postgresql://10.0.0.5:5432/orders"),
+        ));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let row = &state["rows"][0];
+        assert_eq!(
+            row["db"], "PostgreSQL \u{00B7} orders@10.0.0.5:5432",
+            "the row states the connection fact: {row:?}"
+        );
+        // The configured dialect is still pushed — for the formatter and the
+        // preview tab — but it is no longer the badge.
+        assert_eq!(state["dialect"], "MySQL");
+        // `log.dataSourceBadgeDetail` defaults off, like the reference.
+        assert_eq!(state["badgeDetail"], false);
+    }
+
+    /// The badge is a display gate: the row always carries the full string, the
+    /// page cuts it when the switch is off, and the switch rides every push.
+    #[test]
+    fn the_badge_detail_switch_only_gates_the_display() {
+        let (host, _guard) = test_host();
+        append_captured(&captured_frame(
+            "select * from orders where id = ?",
+            Some("jdbc:postgresql://10.0.0.5:5432/orders"),
+        ));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["badgeDetail"], false, "the reference default is off");
+        assert_eq!(
+            state["rows"][0]["db"], "PostgreSQL \u{00B7} orders@10.0.0.5:5432",
+            "the full string is in the row either way"
+        );
+
+        host.set_setting("log.dataSourceBadgeDetail", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["badgeDetail"], true);
+        assert_eq!(
+            state["rows"][0]["db"], "PostgreSQL \u{00B7} orders@10.0.0.5:5432",
+            "turning the switch on changes the display, not the row"
+        );
+    }
+
+    /// No URL, no badge. A console log or a pasted statement is not a captured
+    /// connection, and the reference never falls back to the configured dialect.
+    #[test]
+    fn a_row_without_a_url_shows_no_badge_at_all() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        // And an event from an older agent (no `url` key) is the same case.
+        append_captured(&captured_frame("select 1 from dual", None));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let rows = state["rows"].as_array().expect("rows");
+        assert!(rows.len() >= 4, "{rows:?}");
+        for row in rows {
+            assert_eq!(row["db"], "", "no URL means no badge: {row:?}");
+        }
+        // The configured dialect is still stated — it is just not the badge.
+        assert_eq!(state["dialect"], "MySQL");
+        // What the page does with an empty value, and with the separator.
+        assert!(
+            PAGE.contains("if (!full) { return ''; }"),
+            "an empty db draws no badge"
+        );
+        let separator = crate::core::dialect::jdbc_url::BADGE_DETAIL_SEPARATOR;
+        assert!(
+            PAGE.contains(&format!("full.split('{separator}')[0]")),
+            "the page cuts on the separator the host builds the badge with"
+        );
+    }
+
+    /// The Vastbase case, aligned with the reference: the badge is what the URL
+    /// says. `jdbc:vastbase:` / `jdbc:dws:iam:` state Vastbase; a pgjdbc URL
+    /// states PostgreSQL even when the project is an Oracle-compatible Vastbase
+    /// and the configured dialect says Vastbase. The reference does not read the
+    /// MyBatis-Plus `databaseId` or the compatibility mode for this, and neither
+    /// does this port (registered as a known boundary).
+    #[test]
+    fn the_vastbase_urls_state_what_the_url_says() {
+        let (host, _guard) = test_host();
+        host.set_setting("dialect.default", "\"Vastbase\"");
+        append_captured(&captured_frame(
+            "select * from t_vastbase where id = ?",
+            Some("jdbc:vastbase://10.0.0.9:5432/app"),
+        ));
+        append_captured(&captured_frame(
+            "select * from t_pg where id = ?",
+            Some("jdbc:postgresql://10.0.0.9:5432/app"),
+        ));
+        append_captured(&captured_frame(
+            "select * from t_dws where id = ?",
+            Some("jdbc:dws:iam://10.0.0.9:5432/app"),
+        ));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let rows = state["rows"].as_array().expect("rows");
+        let dbs: Vec<&str> = rows
+            .iter()
+            .map(|row| row["db"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            dbs,
+            [
+                "Vastbase \u{00B7} app@10.0.0.9:5432",
+                "PostgreSQL \u{00B7} app@10.0.0.9:5432",
+                // `jdbc:dws:iam:` has no `//authority` after the subprotocol, so
+                // the badge is the dialect alone — the reference's rule too.
+                "Vastbase",
+            ],
+            "rows: {rows:?}"
+        );
+        // The configured dialect is Vastbase and stays Vastbase: it is the
+        // formatter's fallback, not the badge.
+        assert_eq!(state["dialect"], "Vastbase");
     }
 }

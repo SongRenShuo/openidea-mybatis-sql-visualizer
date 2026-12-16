@@ -14,8 +14,10 @@
 //!   and keeps its sub-millisecond part here, because a statement that took
 //!   0.4 ms is timed, not untimed;
 //! - a canonical flat frame `{"id":…,"timestamp_ms":…,"sql":…,"params":…,
-//!   "duration_ms":…,"source":…,"error":…}` is accepted too, for producers that
-//!   emit the projection directly;
+//!   "duration_ms":…,"source":…,"error":…,"url":…}` is accepted too, for
+//!   producers that emit the projection directly. `url` is the `connect` URL the
+//!   agent writes on every event; it is the only source of the row's
+//!   target-database badge ([`crate::core::dialect::jdbc_url`]);
 //! - control frames (`cmd` 2 heartbeat, 4 hello, 5 config ack) carry no SQL and
 //!   are reported as controls, never as events. Two of them say something about
 //!   the agent itself, so their bodies are read: the heartbeat's counters
@@ -199,6 +201,20 @@ pub struct CaptureEvent {
     pub source: String,
     #[serde(default)]
     pub error: Option<String>,
+    /// The JDBC URL the agent connected with (`url` on the wire, written by
+    /// `StatementHandler` on every event).
+    ///
+    /// This is the **only** source of the row's target-database badge: the
+    /// reference plugin states the connection fact and never falls back to the
+    /// configured dialect. It lives in the decoded event and nowhere else — the
+    /// badge is derived once (`core::dialect::jdbc_url`) and only the sanitised
+    /// string travels on, so the raw URL (which may carry credentials) never
+    /// reaches the panel state, the log text, the history or an export.
+    ///
+    /// `None` for an older agent, a console log or a hand-pasted statement: the
+    /// row then shows no badge at all.
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 /// What a single frame turned into.
@@ -452,6 +468,14 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         Some(Value::String(error)) => Some(error.clone()),
         _ => None,
     };
+    // `url` is the connect URL the agent writes on every event (`Jsons.writeEvent`
+    // emits the key verbatim). A missing key, a `null` or any non-string is "no
+    // URL" rather than a guess: the row then carries no badge, exactly like the
+    // reference for an older agent.
+    let url = match object.get("url") {
+        Some(Value::String(url)) if !url.trim().is_empty() => Some(url.clone()),
+        _ => None,
+    };
 
     FrameDecode::Event(CaptureEvent {
         id,
@@ -461,6 +485,7 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         duration_ms,
         source,
         error,
+        url,
     })
 }
 
@@ -1234,6 +1259,67 @@ mod tests {
         match decode_frame(&json!({"sql": "select 1", "duration_ms": 12, "dn": 999}).to_string()) {
             FrameDecode::Event(event) => assert_eq!(event.duration_ms, Some(12.0)),
             other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    /// T-SqlLogDbTypeBadge: the frame's `url` is the only source of the row's
+    /// target-database badge. Before this lane the key was silently dropped by
+    /// serde, so the panel fell back to the configured dialect and a PostgreSQL
+    /// application read `[MySQL]`.
+    #[test]
+    fn the_agent_url_is_decoded_and_derives_the_badge() {
+        // The real agent shape: the legacy TCP body carries `url`.
+        let frame = json!({
+            "cmd": CMD_EVENT,
+            "body": "{\"sql\":\"select * from orders where id = ?\",\"ts\":1700000000123,\
+                     \"dn\":12000000,\"p\":[[1,\"42\",\"Long\"]],\
+                     \"url\":\"jdbc:postgresql://10.0.0.5:5432/orders\"}",
+        })
+        .to_string();
+        let FrameDecode::Event(event) = decode_frame(&frame) else {
+            panic!("expected an event");
+        };
+        assert_eq!(
+            event.url.as_deref(),
+            Some("jdbc:postgresql://10.0.0.5:5432/orders")
+        );
+        assert_eq!(
+            crate::core::dialect::jdbc_url::badge_name(event.url.as_deref()).as_deref(),
+            Some("PostgreSQL \u{00B7} orders@10.0.0.5:5432")
+        );
+        // The canonical flat projection carries the same key.
+        let FrameDecode::Event(event) =
+            decode_frame(&json!({"sql": "select 1", "url": "jdbc:dm://h:5236/app"}).to_string())
+        else {
+            panic!("expected an event");
+        };
+        assert_eq!(event.url.as_deref(), Some("jdbc:dm://h:5236/app"));
+    }
+
+    /// An older agent (or a console log) sends no `url`, and a foreign producer
+    /// may send something that is not a string: both mean "no badge", never a
+    /// guess and never the configured dialect.
+    #[test]
+    fn a_frame_without_a_usable_url_has_none() {
+        for frame in [
+            json!({"cmd": CMD_EVENT, "body": "{\"sql\":\"select 1\",\"ts\":1700000000000}"}),
+            json!({"sql": "select 1"}),
+            json!({"sql": "select 1", "url": null}),
+            json!({"sql": "select 1", "url": 7}),
+            json!({"sql": "select 1", "url": ["jdbc:mysql://h/db"]}),
+            json!({"sql": "select 1", "url": "   "}),
+        ] {
+            match decode_frame(&frame.to_string()) {
+                FrameDecode::Event(event) => {
+                    assert_eq!(event.url, None, "{frame}");
+                    assert_eq!(
+                        crate::core::dialect::jdbc_url::badge_name(event.url.as_deref()),
+                        None,
+                        "{frame}"
+                    );
+                }
+                other => panic!("expected an event for {frame}, got {other:?}"),
+            }
         }
     }
 
