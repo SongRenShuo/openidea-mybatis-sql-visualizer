@@ -20,7 +20,7 @@ use crate::core::log::{LogAnalysis, LogSources, ParseOptions, parse_with_sources
 use crate::settings;
 
 use super::history::HistoryTab;
-use super::rows::{PanelRow, SqlType};
+use super::rows::{PanelRow, RowBadge, RowDb, SqlType};
 use super::suppress;
 use super::tabs::{LogToSqlTab, SendToTab, SqlToJavaTab};
 
@@ -270,6 +270,11 @@ pub(super) struct Store {
     pub(super) analysis: LogAnalysis,
     /// Per-entry provenance, joined by `line_no` (lane L25's pass).
     pub(super) sources: LogSources,
+    /// Per-statement connection facts (T-SqlLogDbTypeBadge), joined by the
+    /// statement's first `line_no`. The capture path carries the URL outside the
+    /// log text, so this is the side channel that keeps a row's badge attached
+    /// to its row across appends and head trims.
+    pub(super) row_db: RowDb,
     /// Lines the user removed from the buffer (`删除`).
     pub(super) removed: BTreeSet<usize>,
     /// `class_name#method` keys the user blocked for this session (`屏蔽此方法`).
@@ -335,6 +340,7 @@ impl Default for Store {
             truncated: false,
             analysis: empty_analysis(),
             sources: LogSources::default(),
+            row_db: RowDb::default(),
             removed: BTreeSet::new(),
             blocked: BTreeSet::new(),
             expanded: BTreeSet::new(),
@@ -468,7 +474,11 @@ pub fn set_log_text_in(key: &WaitKey, text: &str) {
     let mut state = store_in(key);
     state.text.clear();
     state.text.push_str(text);
-    state.truncated = trim_head_to_limit(&mut state.text);
+    state.truncated = trim_head_to_limit(&mut state.text) > 0;
+    // A replaced buffer restarts its line numbers, so the connection facts of
+    // the old text (which came from a capture session, not from this file) mean
+    // nothing here.
+    state.row_db.clear();
     state.removed.clear();
     state.dirty = true;
     // A replaced buffer restarts its line numbers: the suppression cursor that
@@ -491,6 +501,21 @@ pub fn append_text(text: &str) {
 /// host picked. Writing through [`store`] would file the rows under the draining
 /// window's project, which is exactly the A-shows-B's-rows defect.
 pub fn append_text_in(key: &WaitKey, text: &str) {
+    append_text_meta_in(key, text, &[]);
+}
+
+/// [`append_text_in`] plus the connection facts of the captured statements in
+/// `text` (T-SqlLogDbTypeBadge).
+///
+/// `metas` holds one entry per captured event: the 0-based line offset of the
+/// event inside `text` and the badge its `url` derived. The offsets are turned
+/// into absolute 1-based line numbers here, because only this function knows
+/// where the chunk lands in the buffer (a separator newline may be inserted
+/// first, and the head may be trimmed afterwards).
+///
+/// A console log or a pasted text appends with no metas and keeps whatever
+/// badges the earlier capture rows already had.
+pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)]) {
     if text.is_empty() {
         return;
     }
@@ -498,13 +523,24 @@ pub fn append_text_in(key: &WaitKey, text: &str) {
     if !state.text.is_empty() && !state.text.ends_with('\n') {
         state.text.push('\n');
     }
+    // The first line of `text` lands on the line after the last one buffered.
+    // `.lines()` does not count a trailing newline as a line, so this is right
+    // whether or not the buffer ended with one.
+    let first_line = state.text.lines().count() + 1;
     state.text.push_str(text);
-    if trim_head_to_limit(&mut state.text) {
+    for (offset, badge) in metas {
+        state.row_db.insert(first_line + offset, badge.clone());
+    }
+    let dropped = trim_head_to_limit(&mut state.text);
+    if dropped > 0 {
         state.truncated = true;
-        // The dropped head takes its line numbers with it, so the suppression
-        // rules' cursor now points past the end of the buffer; restarting it
-        // keeps `note_new_entries` from swallowing the rows that are still
-        // here (lane E).
+        // The dropped head takes its line numbers with it, so both the
+        // connection facts and the suppression rules' cursor have to move with
+        // the text; without the shift a long session's badges would end up on
+        // the wrong rows.
+        state.row_db.shift(dropped);
+        // Restarting the cursor keeps `note_new_entries` from swallowing the
+        // rows that are still here (lane E).
         suppress::reset_cursor();
     }
     state.dirty = true;
@@ -519,7 +555,7 @@ pub fn buffer_truncated() -> bool {
 }
 
 /// Drops whole lines from the head of `text` until it fits, keeping the newest
-/// ones. Answers whether anything was dropped.
+/// ones. Answers how many lines were dropped (`0` = nothing was).
 ///
 /// Line-aligned on purpose: half a MyBatis statement left at the head would be
 /// a row that parses into the wrong SQL (or into a "no leading `==>`" plain
@@ -529,9 +565,13 @@ pub fn buffer_truncated() -> bool {
 /// an empty buffer is honest, a sliced statement is not. `String::drain`
 /// shifts the remainder, so this is a memmove of at most `limit` bytes, paid
 /// once per truncating append and never on the per-push path.
-fn trim_head_to_limit(text: &mut String) -> bool {
+///
+/// The count is what lets the caller shift the line-keyed maps that hang off
+/// the buffer (`row_db`, the suppression cursor): every dropped line moves
+/// every remaining line number down by one.
+fn trim_head_to_limit(text: &mut String) -> usize {
     if text.len() <= TEXT_LIMIT_BYTES {
-        return false;
+        return 0;
     }
     let excess = text.len() - TEXT_LIMIT_BYTES;
     // `excess` is a byte offset, not a character one: with a multi-byte value in
@@ -546,11 +586,19 @@ fn trim_head_to_limit(text: &mut String) -> bool {
     match text[start..].find('\n') {
         Some(offset) => {
             // Everything up to and including that newline goes.
-            text.drain(..start + offset + 1);
+            let cut = start + offset + 1;
+            let dropped = text[..cut].matches('\n').count();
+            text.drain(..cut);
+            dropped
         }
-        None => text.clear(),
+        None => {
+            // The whole buffer goes; every line in it counts as dropped, which
+            // empties the line-keyed maps along with it.
+            let dropped = text.lines().count();
+            text.clear();
+            dropped
+        }
     }
-    true
 }
 
 /// Drops the buffered text and the derived groups (panel Clear button). The
@@ -564,6 +612,7 @@ pub fn clear() {
     state.truncated = false;
     state.analysis = empty_analysis();
     state.sources = LogSources::default();
+    state.row_db.clear();
     state.removed.clear();
     state.blocked.clear();
     state.filter.focus = None;
@@ -992,5 +1041,134 @@ mod tests {
         clear();
         assert!(!buffer_truncated());
         assert_eq!(buffered_len(), 0);
+    }
+
+    /// T-SqlLogDbTypeBadge: the badges hang off line numbers, so a head trim has
+    /// to move them with the text. Without the shift every badge in a long
+    /// session would point at a statement it does not belong to — and the badge
+    /// is the one field a reader trusts without checking.
+    #[test]
+    fn the_badges_stay_on_their_own_rows_after_the_head_is_trimmed() {
+        let (_host, _guard) = test_host();
+        let pair = statement_pair(0).len();
+        let count = TEXT_LIMIT_BYTES / pair + 50;
+        let mut text = String::new();
+        let mut metas: Vec<(usize, RowBadge)> = Vec::new();
+        // Count the lines incrementally: rescanning the growing buffer inside the
+        // loop is O(n²) and turns this fixture into a multi-minute hang while it
+        // holds the process-wide state lock.
+        let mut offset = 0usize;
+        for index in 0..count {
+            let pair = statement_pair(index);
+            text.push_str(&pair);
+            metas.push((
+                offset,
+                RowBadge {
+                    badge: format!("MySQL \u{00B7} db{index}@h:3306"),
+                    dialect: "MySQL".to_string(),
+                },
+            ));
+            offset += pair.matches('\n').count();
+        }
+        assert!(text.len() > TEXT_LIMIT_BYTES, "the fixture has to overflow");
+        let key = WaitKey::here();
+        append_text_meta_in(&key, &text, &metas);
+        assert!(buffer_truncated(), "the head really was cut");
+
+        let mut state = store_in(&key);
+        ensure_parsed(&mut state);
+        let rows = super::super::rows::display_rows(
+            &state.analysis,
+            &state.sources,
+            &state.row_db,
+            &state.removed,
+            &state.blocked,
+            false,
+            1000.0,
+            &state.expanded,
+        );
+        assert!(rows.len() > 1, "the retained buffer still has rows");
+        // Every surviving row states the badge of its own statement: the serial
+        // is in the statement's first parameter and in its badge's database name.
+        let mut checked = 0usize;
+        for row in &rows {
+            if row.sql.is_empty() {
+                // A `Parameters:` line whose `Preparing:` line was cut away is
+                // not a statement, so it has no badge to check.
+                continue;
+            }
+            let serial: String = row
+                .params
+                .first()
+                .map(|param| param.chars().take_while(char::is_ascii_digit).collect())
+                .unwrap_or_default();
+            assert!(!serial.is_empty(), "no serial on line {}", row.line_no);
+            assert_eq!(
+                row.db,
+                format!("MySQL \u{00B7} db{serial}@h:3306"),
+                "line {} carries another statement's badge",
+                row.line_no
+            );
+            checked += 1;
+        }
+        assert!(checked > 1, "the test checked only {checked} row(s)");
+        // And no badge is left dangling past the end of the buffer.
+        let lines = state.text.lines().count();
+        assert!(
+            state.row_db.len() <= rows.len(),
+            "a badge survived for a row that is gone"
+        );
+        for (line, _) in state.row_db.iter() {
+            assert!(line <= lines, "badge at line {line} is past the buffer");
+        }
+    }
+
+    /// A replaced buffer restarts its line numbers, so the connection facts of
+    /// the old capture mean nothing for the new text — opening a file must not
+    /// inherit the previous session's badges.
+    #[test]
+    fn replacing_the_text_drops_the_old_badges() {
+        let (_host, _guard) = test_host();
+        let key = WaitKey::here();
+        append_text_meta_in(
+            &key,
+            "Preparing: SELECT 1 FROM a\n",
+            &[(
+                0,
+                RowBadge {
+                    badge: "PostgreSQL \u{00B7} a@h:5432".to_string(),
+                    dialect: "PostgreSQL".to_string(),
+                },
+            )],
+        );
+        assert_eq!(store_in(&key).row_db.len(), 1);
+        set_log_text_in(&key, "Preparing: SELECT 1 FROM a\n");
+        assert!(
+            store_in(&key).row_db.is_empty(),
+            "a replaced buffer keeps no old badges"
+        );
+    }
+
+    /// The pure shift: keys below the cut go, the rest move down by exactly the
+    /// number of dropped lines.
+    #[test]
+    fn shifting_a_row_db_moves_the_keys_down_and_forgets_the_cut_ones() {
+        let badge = |name: &str| RowBadge {
+            badge: name.to_string(),
+            dialect: String::new(),
+        };
+        let mut db = RowDb::default();
+        db.insert(1, badge("one"));
+        db.insert(3, badge("three"));
+        db.insert(9, badge("nine"));
+        db.shift(2);
+        assert_eq!(db.len(), 2, "the row at line 1 was cut away");
+        assert_eq!(db.get(1).map(|row| row.badge.as_str()), Some("three"));
+        assert_eq!(db.get(7).map(|row| row.badge.as_str()), Some("nine"));
+        // Shifting by nothing is a no-op, and clearing empties the map.
+        db.shift(0);
+        assert_eq!(db.len(), 2);
+        db.clear();
+        assert!(db.is_empty());
     }
 }

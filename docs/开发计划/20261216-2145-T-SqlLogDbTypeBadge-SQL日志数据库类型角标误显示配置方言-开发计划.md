@@ -239,3 +239,44 @@ openidea-plugin check .
 - OpenIDEA：`src/capture/ws.rs`、`src/capture/bridge.rs`、`src/views/log_panel/{mod,state,rows,logs}.rs`、`web/log-panel.html`、`src/views/workbench.rs`、`settings/sql-log.json`、`src/settings.rs`、`docs/registration/L34.md`
 - 原版：`mybatis-plus-sql-visualizer/src/main/kotlin/cn/song/mybatisplus/visualizer/log/agent/{AgentEvent,AgentEventAdapter,JdbcUrlDialects}.kt`、`log/LogEntryRendering.kt:318-331`
 - 历史计划：`docs/开发计划/20261202-0840-T-设置键接线清账-开发计划.md`（D-1 当时未确认 agent 是否发连接事实，本次已用入包 jar 实测确认发 `url`）
+
+## 七、实施与真机 CDP 验收读数（2026-12-16 22:00–22:35）
+
+### 7.1 实施
+
+- 车道：`lane/sqllog-dbtype`，工作树 `.worktrees/lane-sqllog-dbtype`（基点 `d070049`）。
+- 改动：15 文件（14 改 + 新增 `src/core/dialect/jdbc_url.rs` 513 行），`+1017/-109`；覆盖 T1-T4/P1：`CaptureEvent.url`、`JdbcUrlDialects`/`UrlSubprotocolDialects` 移植、`RowDb` 行号旁路（含 trim 平移）、`PanelRow.db/dialect`、`dataSourceBadgeDetail` 接线、页面 `dbBadge(row.db, badgeDetail)`、CSV `db` 列、`SortMode::Database` 按全角标串排序（未知 `\uFFFF` 沉底）、L34/LIMITS/设置文案订正。
+- 子智能体在收尾报告阶段遇上游接口 400，改动已完整落盘；主智能体复核后修掉一个新增测试夹具的 O(n²) 构造（`state.rs` 的 trim 用例循环内重复扫描整段文本导致持锁挂起），改为增量计数。
+
+### 7.2 门禁
+
+| 项 | 读数 |
+| --- | --- |
+| `cargo fmt --all --check` | exit 0 |
+| `cargo test --lib` | **2128 passed / 0 failed / 5 ignored**（62.55s） |
+| `node scripts/check-web-syntax.mjs` | ok: 6 web script(s) parse |
+| `node scripts/check-web-contract.mjs` | ok（100 op / 438 id / 6 条高亮接线） |
+| `openidea-plugin build .` | ok |
+| `openidea-plugin check .` | ok |
+
+### 7.3 真机 CDP 验收（OpenIDEA 0.1.60-nightly，worktree 链接加载）
+
+- 启动：`node scripts/cdp-e2e.mjs --launch --keep`，7/7 checks PASS（首次 `--prepare` 8/8；宿主日志显示已安装的 2026.12.12 优先加载、worktree 链接被 ignored——临时移走已安装插件目录后 worktree 版以 dev hash 加载，验完已还原）。
+- 夹具：`.local/acceptance/` 临时假 agent（127.0.0.1:17890，WS `/mpsv`，二进制信封 `HELLO` + 4 条 `EVENT`，与真实 agent 同协议；验完已删）。面板点「开始捕捉」→ 状态 `增强捕获：agent 通道 · 已收事件 4 · pid 43210`。
+- **`log.dataSourceBadgeDetail=false`（默认）读数**：
+
+| 行 | 事件 URL | 页面角标 |
+| --- | --- | --- |
+| #1 | `jdbc:vastbase://10.0.0.9:5432/app` | `[Vastbase]` |
+| #2 | `jdbc:postgresql://10.0.0.9:5432/app` | `[PostgreSQL]` |
+| #3 | 无 URL | 无角标 |
+| #4 | `jdbc:mysql://user:secret@10.0.0.9:3306/app?password=secret` | `[MySQL]` |
+
+- **`log.dataSourceBadgeDetail=true` 读数**：`[Vastbase · app@10.0.0.9:5432]`、`[PostgreSQL · app@10.0.0.9:5432]`、无角标、`[MySQL · app@10.0.0.9:3306]`；页面 DOM 不含 `jdbc:` / `secret`（凭据未泄漏）。
+- 与计划判据对照：T1-T4/P1 全部符合；Vastbase + Oracle 兼容 + pg URL 显示 `PostgreSQL`（原版行为，已知边界）。
+
+### 7.4 证据分级
+
+- 真机实测：URL 解码 → 面板行角标 → 页面渲染（默认/完整上下文两态）、无 URL 不显示、凭据剔除、无原始 URL 泄漏。
+- 单测收口：`JdbcUrlDialects` 全表、Oracle/SQL Server 形态、行号 trim 平移、`SortMode::Database`、CSV `db` 列。
+- 未验：真实 JDBC 应用 + 入包 agent jar 端到端（本次用同协议假 agent 代替）；历史/MCP 检索不在范围。

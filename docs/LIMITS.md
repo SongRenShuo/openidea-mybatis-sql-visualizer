@@ -359,3 +359,16 @@
 40. **两个索引有内存预算**：Java 方法索引 64 MiB、mapper XML 语句索引 24 MiB（都是按堆估算）。
    预算满时新文件不进索引（`index-stats` 会报 `skipped` 计数），表现是那部分文件的「跳转 Java /
    跳转 Mapper XML」不可用，而不是插件崩溃。
+41. **SQL 日志行的数据库角标只来自 agent 的连接 URL**（2026-12-16，T-SqlLogDbTypeBadge，对齐原版
+   IntelliJ 版）：角标唯一来源是增强捕获（agent）事件里的 `url`（connect 的 JDBC URL），按
+   `core::dialect::jdbc_url` 的子协议表得到 `方言` 或 `方言 · 库名@host:port`；`user:password@`、
+   Oracle thin 登录前缀与整个 query 串在解析期剔除，原始 URL 不进面板 state、日志文本、历史或导出。
+   - **无 URL 的行不显示角标**（控制台日志、粘贴的语句、旧 agent）：不回落成设置里配置的方言
+     （`dialect.default` 只用于格式化/预览），也不从 SQL 文本猜。
+   - **不读 MyBatis(-Plus) 的 `databaseId`、不读实例的 SQL 兼容模式**：原版也如此（磐维
+     `db_compatibility`、GoldenDB `oracleMode` 两次成文撤回同理）。
+   - 因此海量 Vastbase（Oracle 兼容模式、`databaseId=oracle`）若用 pgjdbc 的 `jdbc:postgresql://`
+     连接，角标如实显示 `[PostgreSQL]`；只有 `jdbc:vastbase://` / `jdbc:dws:iam://` 才显示
+     `[Vastbase]`。想纠正请显式改设置里的方言（角标不变），或另行立项（见
+     `docs/开发计划/20261216-2145-T-SqlLogDbTypeBadge-…-开发计划.md` §1.7/T6）。
+   - 不展示连接名（agent 协议里没有）；Oracle TNS 长描述形态不猜。

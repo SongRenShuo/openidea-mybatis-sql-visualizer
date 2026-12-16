@@ -1938,7 +1938,7 @@
         return parts[parts.length - 1] || path;
       }
 
-      function buildRow(row, slowThreshold, isMember, dialect) {
+      function buildRow(row, slowThreshold, isMember, badgeDetail) {
         var el = document.createElement('div');
         el.className = 'row';
         el.setAttribute('data-line', String(row.line));
@@ -1984,7 +1984,7 @@
           dur.classList.add(durationTier(row.duration_ms, slowThreshold));
           meta.appendChild(dur);
         }
-        var dbText = dbBadge(row.db, dialect);
+        var dbText = dbBadge(row.db, badgeDetail);
         if (dbText) { meta.appendChild(makePart('part db', dbText)); }
         if (row.rows_affected != null) {
           meta.appendChild(makePart('part rows', '(' + row.rows_affected + ' ' + (L.rowsSuffix || 'rows') + ')'));
@@ -2132,16 +2132,25 @@
         return 'ok';
       }
 
-      // The database badge (L32). The reference draws `[MySQL · conn-3]`; this
-      // build captures no connection name, so it states the engine configured
-      // in the settings and appends the database only when the row carries one
-      // — it never guesses a connection.
-      function dbBadge(db, dialect) {
-        var engine = dialect || '';
-        var name = db || '';
-        if (!engine && !name) { return ''; }
-        if (!name) { return '[' + engine + ']'; }
-        return '[' + (engine ? engine + ' · ' : '') + name + ']';
+      // The target-database badge (T-SqlLogDbTypeBadge).
+      //
+      // `row.db` is the whole connection fact the host derived from the agent's
+      // `url`: `方言` or `方言 · 库名@host:port`. The page never parses a URL and
+      // never invents a connection — an empty value means the statement's event
+      // carried no URL (a console log, a pasted statement, an older agent), and
+      // then there is no badge at all. That is the reference's rule
+      // (`LogEntryRendering.kt:325-330`: `databaseName ?: return null`) and it is
+      // why the configured dialect is *not* used as a fallback here.
+      //
+      // `log.dataSourceBadgeDetail` is a display gate only: off (the default)
+      // shows the database type, i.e. the segment before ` · `; on shows the
+      // whole string. A value with no ` · ` (connection facts only, when the
+      // subprotocol named no dialect) is kept as it is either way.
+      function dbBadge(db, badgeDetail) {
+        var full = db || '';
+        if (!full) { return ''; }
+        var text = badgeDetail ? full : full.split(' · ')[0];
+        return '[' + text + ']';
       }
 
       // `sql-lines-3`: the host caps the keyword-wrap text at three clause lines and
@@ -2284,9 +2293,10 @@
         // a filtered-out row keeps its SQL but has no element to read.
         lastRows = rows;
         var threshold = state.slow_threshold_ms;
-        // The engine half of the row's database badge (L32): what the settings
-        // page configured, so a row never claims a connection it does not know.
-        var dialect = state.dialect || '';
+        // `log.dataSourceBadgeDetail` (T-SqlLogDbTypeBadge): whether the row
+        // badge shows the whole connection fact or only the database type. The
+        // badge itself is `row.db`, which the host resolved per row.
+        var badgeDetail = !!state.badgeDetail;
         // Lane L34: `log.showDuration`; the hand-written folding that used to live
         // here moved to the host (`rows::list_display_sql`), so the page renders
         // the prepared text and the row's own tail.
@@ -2321,7 +2331,7 @@
           var isMember = !!(row.expanded &&
             ((row.dedupe_key && row.dedupe_key === prevDedupe) ||
               (row.n_plus_one_key && row.n_plus_one_key === prevNPlusOne)));
-          frag.appendChild(buildRow(row, threshold, isMember, dialect));
+          frag.appendChild(buildRow(row, threshold, isMember, badgeDetail));
           prevDedupe = row.dedupe_key || '';
           prevNPlusOne = row.n_plus_one_key || '';
         }
@@ -2744,18 +2754,21 @@
             (r.class_simple || '') + '#' + (r.method || '') + '/' +
             (r.jump_file || '') + ':' + (r.jump_line == null ? '' : r.jump_line) + '/' +
             (r.xml_file || '') + ':' + (r.xml_line == null ? '' : r.xml_line) + '/' +
-            (r.request_id || '') + '/' + (r.thread || ''));
+            (r.request_id || '') + '/' + (r.thread || '') + '/' + (r.db || ''));
         }
         return parts.join('|');
       }
 
       // Lane L34: `logs.displayMode` / `log.showDuration` take part in the list
       // identity below, so changing either re-renders the rows even when the
-      // captured rows themselves did not move.
+      // captured rows themselves did not move. `log.dataSourceBadgeDetail`
+      // (T-SqlLogDbTypeBadge) is in the same key: it changes what every badge
+      // prints, so a flip has to redraw the rows.
       function displayKey(state) {
         return (state.displayMode || 'keyword_wrap') + '/' +
           (state.showDuration === false ? '0' : '1') + '/' +
-          (state.crudStyle || 'bar');
+          (state.crudStyle || 'bar') + '/' +
+          (state.badgeDetail ? '1' : '0');
       }
 
       // "Log → SQL" (L33) ---------------------------------------------------

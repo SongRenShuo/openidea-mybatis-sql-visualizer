@@ -699,14 +699,6 @@ pub static DEFINITIONS: [SettingDef; 143] = [
         needs_restart: false,
     },
     SettingDef {
-        key: "log.dataSourceBadgeDetail",
-        title: "数据源角标显示完整上下文（库名@主机:端口）（本版不可用）",
-        group: "未实现（本版）",
-        kind: Kind::Bool,
-        default: DefaultValue::Bool(false),
-        needs_restart: false,
-    },
-    SettingDef {
         key: "log.dedupe",
         title: "移除重复的 SQL",
         group: "MyBatis core",
@@ -768,6 +760,14 @@ pub static DEFINITIONS: [SettingDef; 143] = [
         group: "List display",
         kind: Kind::Enum(&["single", "keyword_wrap", "formatted"]),
         default: DefaultValue::Str("keyword_wrap"),
+        needs_restart: false,
+    },
+    SettingDef {
+        key: "log.dataSourceBadgeDetail",
+        title: "数据源角标显示完整上下文（库名@主机:端口）",
+        group: "List display",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(false),
         needs_restart: false,
     },
     SettingDef {
@@ -2007,6 +2007,15 @@ pub fn show_raw_line() -> bool {
     bool_setting("log.showRawLine")
 }
 
+/// `log.dataSourceBadgeDetail` (T-SqlLogDbTypeBadge): whether a row's target
+/// database badge shows the whole connection fact (`方言 · 库名@host:port`) or
+/// only the database type. Off by default, like the reference
+/// (`PluginSettings.kt:478`); a display gate only — the row, the exports and the
+/// history always keep the full string.
+pub fn badge_detail() -> bool {
+    bool_setting("log.dataSourceBadgeDetail")
+}
+
 /// `table.prefix` as the render's table prefix (`None` when unset or blank).
 pub fn table_prefix() -> Option<String> {
     Some(string_setting("table.prefix"))
@@ -2403,19 +2412,31 @@ mod tests {
 
     #[test]
     fn the_l34_parity_keys_keep_the_reference_defaults() {
-        // Lane L34: the three keys the reference exposes and this build can
-        // actually consume. Their defaults come from the reference panel, and
-        // every one is read on the next push, so no restart is needed.
+        // Lane L34: the keys the reference exposes and this build can actually
+        // consume. Their defaults come from the reference panel, and every one is
+        // read on the next push, so no restart is needed.
+        //
+        // `log.dataSourceBadgeDetail` joined on 2026-12-16 (T-SqlLogDbTypeBadge):
+        // the capture decoder now reads the agent's `url`, so the badge it gates
+        // carries a real value. The reference default is off
+        // (`PluginSettings.kt:478`), which is what keeps a narrow panel's header
+        // readable.
         let expected = [
             ("logs.displayMode", DefaultValue::Str("keyword_wrap")),
             ("log.showDuration", DefaultValue::Bool(true)),
             ("render.formatOnPreview", DefaultValue::Bool(true)),
+            ("log.dataSourceBadgeDetail", DefaultValue::Bool(false)),
         ];
         for (key, default) in expected {
             let def = definition(key).unwrap_or_else(|| panic!("{key} is missing"));
             assert_eq!(def.default, default, "default of {key}");
             assert!(!def.needs_restart, "{key} is read on the next push");
         }
+        // And it is wired: the accessor the panel reads follows the stored value.
+        let host = MockHost::install();
+        assert!(!badge_detail(), "the reference default is off");
+        host.set_setting("log.dataSourceBadgeDetail", "true");
+        assert!(badge_detail(), "the switch reaches the panel's reader");
         assert_eq!(
             definition("logs.displayMode")
                 .expect("logs.displayMode")
@@ -2666,8 +2687,11 @@ mod tests {
     /// one more it found afterwards = 61. The five `shortcuts.*` rows left this
     /// set on 2026-12-04: they are still not read by the plugin, but they are
     /// now titled as a read-only reference that points at IDE Keymap instead of
-    /// pretending to be an unavailable feature.
-    const UNAVAILABLE_COUNT: usize = 56;
+    /// pretending to be an unavailable feature. `log.dataSourceBadgeDetail` left
+    /// on 2026-12-16 (T-SqlLogDbTypeBadge): the capture decoder now reads the
+    /// agent's `url`, so the row badge has a real target-database value for the
+    /// switch to gate.
+    const UNAVAILABLE_COUNT: usize = 55;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {

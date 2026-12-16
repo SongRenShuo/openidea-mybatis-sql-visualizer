@@ -105,6 +105,87 @@ impl SqlType {
     }
 }
 
+/// The connection facts one captured statement carries (T-SqlLogDbTypeBadge).
+///
+/// Both fields derive from the agent event's `url` and from nothing else: the
+/// reference plugin's row badge is a fact about the connection, so it never
+/// falls back to the dialect configured in the settings, never reads the
+/// project's `databaseId` and never guesses from the SQL text. The raw URL does
+/// not travel — only these two sanitised strings do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowBadge {
+    /// The full badge string: `方言` or `方言 · 库名@host:port`
+    /// ([`crate::core::dialect::jdbc_url::badge_name`]). Empty when the event
+    /// carried no usable URL.
+    ///
+    /// The full string is what is stored and exported; `log.dataSourceBadgeDetail`
+    /// is a **display** gate on the page (off by default → the segment before
+    /// ` · `), exactly like the reference's `formatDatabaseFragment`.
+    pub badge: String,
+    /// The URL's rendering dialect name (the `core::dialect` namespace), empty
+    /// when the subprotocol does not identify one. The list formatter prefers it
+    /// over the configured dialect; the badge above is unaffected.
+    pub dialect: String,
+}
+
+/// Per-statement connection facts, addressable by the entry's `line_no`.
+///
+/// The capture path is `event → panel text → parser → LogEntry`, and the URL is
+/// not part of that text, so the badge rides a side channel instead of being
+/// embedded in the log (which would pollute the raw text, the exports and the
+/// unparsed-line count). Rows without a URL are simply absent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowDb {
+    by_line: HashMap<usize, RowBadge>,
+}
+
+impl RowDb {
+    /// The connection facts of the statement starting at `line_no`.
+    pub fn get(&self, line_no: usize) -> Option<&RowBadge> {
+        self.by_line.get(&line_no)
+    }
+
+    /// Records the facts for `line_no` (1-based, the statement's first line).
+    pub fn insert(&mut self, line_no: usize, badge: RowBadge) {
+        self.by_line.insert(line_no, badge);
+    }
+
+    /// Shifts every line number down by `dropped` and forgets the rows that
+    /// went with the trimmed head of the buffer.
+    ///
+    /// The buffer drops whole lines from its head when it exceeds
+    /// [`super::state::TEXT_LIMIT_BYTES`]; without this the badges of a long
+    /// session would point at the wrong rows (or at nothing) after the first cut.
+    pub fn shift(&mut self, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
+        self.by_line = self
+            .by_line
+            .iter()
+            .filter(|(line, _)| **line > dropped)
+            .map(|(line, badge)| (line - dropped, badge.clone()))
+            .collect();
+    }
+
+    pub fn clear(&mut self) {
+        self.by_line.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_line.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_line.len()
+    }
+
+    /// `(line_no, facts)` pairs, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, &RowBadge)> {
+        self.by_line.iter().map(|(line, badge)| (*line, badge))
+    }
+}
+
 /// One rendered row: a single entry, or the representative of a folded
 /// duplicate group.
 #[derive(Debug, Clone, PartialEq)]
@@ -140,6 +221,15 @@ pub struct PanelRow {
     pub source: LineSource,
     /// Original text for error rows (kept when no SQL was recovered).
     pub raw_line: Option<String>,
+    /// The target-database badge, full string (`方言` or `方言 · 库名@host:port`),
+    /// derived from the agent's `url`; empty when the row's event carried none.
+    ///
+    /// Empty is "unknown", not "blank": the page draws no badge at all, the way
+    /// the reference's `formatDatabaseFragment` returns `null` (`LogEntryRendering.kt:325`).
+    pub db: String,
+    /// The URL-inferred rendering dialect name; empty when the URL named none,
+    /// in which case the formatter falls back to the configured dialect.
+    pub dialect: String,
 }
 
 impl PanelRow {
@@ -294,14 +384,33 @@ pub(super) fn apply_sort(rows: &mut Vec<&PanelRow>, mode: SortMode) {
             rows.extend(keyed.into_iter().map(|(_, _, row)| row));
         }
         // Group by target database. The reference keys on `databaseName ?:
-        // DATABASE_UNKNOWN_SORT_KEY`, so rows that state no database sink to the
-        // bottom and keep capture order. This build captures no connection name
-        // (see LIMITS: the row badge states the engine only), so every row is in
-        // that unknown group and the mode resolves to capture order — the
-        // reference behaves the same way for a log without connection names.
-        SortMode::Database => rows.sort_by_key(|row| sort_time(row)),
+        // DATABASE_UNKNOWN_SORT_KEY` (`SqlLogPanel.kt:2525-2528`), so rows that
+        // state no database sink to the bottom and keep capture order inside a
+        // group. `row.db` is the full badge string (`方言 · 库名@host:port`), which
+        // is what the reference stores and sorts on.
+        SortMode::Database => {
+            let mut keyed: Vec<(String, i64, &PanelRow)> = rows
+                .iter()
+                .map(|row| {
+                    let key = if row.db.is_empty() {
+                        DATABASE_UNKNOWN_SORT_KEY.to_string()
+                    } else {
+                        row.db.clone()
+                    };
+                    (key, sort_time(row), *row)
+                })
+                .collect();
+            keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            rows.clear();
+            rows.extend(keyed.into_iter().map(|(_, _, row)| row));
+        }
     }
 }
+
+/// The key a row with no database sorts under: the reference's
+/// `DATABASE_UNKNOWN_SORT_KEY` (`LogEntryFiltering.kt:249`), which sinks below
+/// every real badge.
+const DATABASE_UNKNOWN_SORT_KEY: &str = "\u{FFFF}";
 
 fn duration_asc_key(row: &PanelRow) -> f64 {
     row.duration_ms.unwrap_or(f64::MAX)
@@ -567,6 +676,7 @@ pub fn build_rows(analysis: &LogAnalysis, dedupe: bool, slow_threshold_ms: f64) 
     build_rows_with(
         analysis,
         None,
+        None,
         &BTreeSet::new(),
         &BTreeSet::new(),
         dedupe,
@@ -575,13 +685,15 @@ pub fn build_rows(analysis: &LogAnalysis, dedupe: bool, slow_threshold_ms: f64) 
 }
 
 /// [`build_rows`] with the panel's row-level state: the parsed provenance, the
-/// lines the user deleted and the methods the user blocked.
+/// per-line connection facts the capture path recorded, the lines the user
+/// deleted and the methods the user blocked.
 ///
 /// A removed line and a blocked method drop the entry before anything else, so
 /// neither reaches the dedupe fold, the filters or the push.
 pub fn build_rows_with(
     analysis: &LogAnalysis,
     sources: Option<&LogSources>,
+    row_db: Option<&RowDb>,
     removed: &BTreeSet<usize>,
     blocked: &BTreeSet<String>,
     dedupe: bool,
@@ -621,6 +733,7 @@ pub fn build_rows_with(
         let n_plus_one = n_plus_one_by_line.get(&entry.line_no).copied();
         let category = categorize(entry, n_plus_one, slow_threshold_ms);
         let sql_type = sql_type_of(entry);
+        let badge = badge_of(row_db, entry.line_no);
 
         if dedupe && let Some(group) = duplicate {
             if !folded_groups.insert(group.key.clone()) {
@@ -638,6 +751,7 @@ pub fn build_rows_with(
                 n_plus_one
                     .map(|group| group.template.clone())
                     .unwrap_or_default(),
+                badge,
             ));
             continue;
         }
@@ -654,9 +768,23 @@ pub fn build_rows_with(
             n_plus_one
                 .map(|group| group.template.clone())
                 .unwrap_or_default(),
+            badge,
         ));
     }
     rows
+}
+
+/// The connection facts of the row at `line_no`, or the empty badge.
+///
+/// A folded duplicate group keeps the **representative** row's facts: the row
+/// on screen is that statement, and a group whose occurrences came from two
+/// connections (a migration, a dual-write) states the one it shows rather than
+/// inventing a merge.
+fn badge_of(row_db: Option<&RowDb>, line_no: usize) -> RowBadge {
+    row_db
+        .and_then(|row_db| row_db.get(line_no))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The rows the panel shows: the folded rows, with the groups the user
@@ -668,9 +796,16 @@ pub fn build_rows_with(
 /// (its badges stay, now collapsing), the rest are members carrying the same
 /// keys so the page renders them indented. When both of a row's groups are
 /// expanded, the occurrences are emitted once, as the union of both groups.
+///
+/// Eight arguments because the panel's row model genuinely combines these
+/// independent inputs (parsed log, provenance, connection facts, user
+/// removals/blocks, dedupe, threshold, expansion); grouping them into a
+/// struct would only move the list to the call sites.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn display_rows(
     analysis: &LogAnalysis,
     sources: &LogSources,
+    row_db: &RowDb,
     removed: &BTreeSet<usize>,
     blocked: &BTreeSet<String>,
     dedupe: bool,
@@ -680,6 +815,7 @@ pub(super) fn display_rows(
     let rows = build_rows_with(
         analysis,
         Some(sources),
+        Some(row_db),
         removed,
         blocked,
         dedupe,
@@ -750,6 +886,7 @@ pub(super) fn display_rows(
                 source,
                 row.dedupe_key.clone(),
                 row.n_plus_one_key.clone(),
+                badge_of(Some(row_db), *line),
             );
             out.push(member);
         }
@@ -829,6 +966,7 @@ fn row_of(
     source: LineSource,
     dedupe_key: String,
     n_plus_one_key: String,
+    badge: RowBadge,
 ) -> PanelRow {
     PanelRow {
         line_no: entry.line_no,
@@ -847,6 +985,8 @@ fn row_of(
         affected_rows: entry.affected_rows,
         source,
         raw_line: entry.raw_line.clone(),
+        db: badge.badge,
+        dialect: badge.dialect,
     }
 }
 
@@ -1353,6 +1493,7 @@ mod tests {
         let (_host, _guard) = test_host();
         let rows = build_rows_with(
             &analysis_of("Preparing: SELECT 1 FROM t\nParameters: 1(Long)\n"),
+            None,
             None,
             &BTreeSet::new(),
             &BTreeSet::new(),
