@@ -74,3 +74,4 @@
   - `node scripts/drift-probe.mjs` → **8 pass, 3 warn, 1 red, 1 skip**（red = `api.release-gap`：钉 1.21 落后已发布 1.23 两个 minor）；`bash scripts/drift-probe.test.sh` → 41 passed
 - **parity 分歧 6 条**（记于 `contracts/fixtures/parity.divergences.json`，测试逐条 WARN 并计数，夹具未改、断言未放宽）：ShardingSphere `Logic SQL:` 日志族原版能解、本仓 `core::log` 只有四族（3 条）；空文本拒绝文案不同（1 条）；未知方言原版回落 MySQL、本仓返回 None（1 条）；`checkSql` finding kind 原版 UpperSnake vs 本仓小写 rule_id（1 条）。裁决留待主控/下一阶段。
 - **未做**：全量 `cargo test` / 既有 `scripts/check-*.sh`（由 CI gate 跑）；真机验证（本轮只改文档/契约/脚本，无 UI 行为变更）
+- **CI**：首跑 run `50046561198` 红在 `fmt + clippy`（`tests/parity_contract.rs` 6 条、`tests/contract_lock.rs` 2 条 lint：unused var / needless lifetimes / `contains` / `as_chunks`）；本地复现并修掉（提交 `290a0ab`），复跑 run **`50048071793` success**（3/3 job 全绿：test、fmt+clippy、build+check+artifact；headSha `290a0ab`）
