@@ -1,0 +1,44 @@
+{
+  "contractVersion": 1,
+  "name": "mpsv-plugin-contract",
+  "generatedAt": "2026-12-17",
+  "source": "mybatis-plus-sql-visualizer/contracts（原版仓，唯一真相）",
+  "describedImplementations": [
+    {
+      "id": "intellij",
+      "repo": "mybatis-plus-sql-visualizer",
+      "entry": "sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt",
+      "role": "reference implementation / parity oracle"
+    },
+    {
+      "id": "openidea",
+      "repo": "openidea-mybatis-plus-sql-visualizer",
+      "entry": "src/core/* + src/mcp/*（Rust）",
+      "role": "production implementation (vendors this directory as a snapshot)"
+    }
+  ],
+  "files": [
+    "README.md",
+    "contract.json",
+    "render.schema.json",
+    "mcp/tools.json",
+    "mcp/schemas/sqlv_check_sql.schema.json",
+    "mcp/schemas/sqlv_crud_sql.schema.json",
+    "mcp/schemas/sqlv_explain.schema.json",
+    "mcp/schemas/sqlv_history_search.schema.json",
+    "mcp/schemas/sqlv_index_stats.schema.json",
+    "mcp/schemas/sqlv_mapper_check.schema.json",
+    "mcp/schemas/sqlv_perf_advice.schema.json",
+    "mcp/schemas/sqlv_render_logs.schema.json",
+    "mcp/schemas/sqlv_render_sql.schema.json",
+    "mcp/schemas/sqlv_reverse_sql.schema.json",
+    "mcp/schemas/sqlv_rollback_plan.schema.json",
+    "mcp/schemas/sqlv_schema_context.schema.json",
+    "fixtures/parity.jsonl"
+  ],
+  "notes": [
+    "contractVersion 是单个整数，破坏性变更 +1（规则见 README §3）。",
+    "本目录描述现状，零行为变化；任何「想要的样子」都不许写进来（README §6）。",
+    "移植仓只 vendor 快照，不在此目录之外维护第二份真相；对账用 contract.lock 的 bundleSha256（README §4）。"
+  ]
+}
