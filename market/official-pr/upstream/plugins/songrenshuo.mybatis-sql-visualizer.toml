@@ -88,3 +88,13 @@ sha256 = "a2ccab7215c703ac4a2c983984e70c8bdea325c24c8efdf6fec513be70d6372f"
 version = "2026.12.12"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.12/songrenshuo.mybatis-sql-visualizer-2026.12.12.oiplugin"
 sha256 = "17c3c4a58471c12d87511eabb7b85238f5e2dc387eca183b5e544bdf6ba585db"
+
+# 2026.12.17（2026-12-17）：SQL 日志面板行角标改为来自 agent 捕获事件的 JDBC URL，对齐原版
+# （jdbc:postgresql: → [PostgreSQL]、jdbc:vastbase: → [Vastbase] 等；无 URL 的行不显示角标、不回落配置方言）；
+# log.dataSourceBadgeDetail 从「未实现」移出并接线（默认 false 只显示方言，打开后显示「方言 · 库名@host:port」，凭据剔除）；
+# 列表按库排序、CSV 导出 db 列填角标；修复双击日志行打开的预览窗口方言跟随该行 URL 推断方言。
+# 不抬能力基线（engines.openidea 仍是 ^1.21）。资产 sha256 578917c0d62aac89779e6c4087723403aa1f589c92163f62b52ece80ddb06e6a（CI 自报 == GitHub 资产 == Gitee 资产，两端下载实算）。
+[[versions]]
+version = "2026.12.17"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.17/songrenshuo.mybatis-sql-visualizer-2026.12.17.oiplugin"
+sha256 = "578917c0d62aac89779e6c4087723403aa1f589c92163f62b52ece80ddb06e6a"
