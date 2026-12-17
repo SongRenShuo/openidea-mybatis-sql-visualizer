@@ -926,6 +926,10 @@ fn from_wrapper(out: WrapperOutput, derived: bool, derived_fields: &[String]) ->
             confidence: Confidence::Unresolved,
             notes,
             message_keys,
+            // Wrapper chains spell parameters as `?` placeholders only; there
+            // is no `${}` raw-substitution segment to gate.
+            has_dollar_raw_segments: false,
+            dollar_raw_count: 0,
         };
     }
     RenderOutput {
@@ -934,6 +938,10 @@ fn from_wrapper(out: WrapperOutput, derived: bool, derived_fields: &[String]) ->
         confidence,
         notes,
         message_keys,
+        // Wrapper chains spell parameters as `?` placeholders only; there is
+        // no `${}` raw-substitution segment to gate.
+        has_dollar_raw_segments: false,
+        dollar_raw_count: 0,
     }
 }
 
