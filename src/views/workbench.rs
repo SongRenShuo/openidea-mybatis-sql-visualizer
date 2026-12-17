@@ -1399,7 +1399,28 @@ pub fn log_model(
     entry: &crate::core::log::LogEntry,
     source: Option<&crate::core::log::SourceRef>,
 ) -> (WorkbenchModel, String) {
-    let (dialect_name, _) = configured_dialect();
+    log_model_with_dialect(entry, source, None)
+}
+
+/// [`log_model`] with the row's own URL-inferred dialect, when the captured
+/// event named one (T-SqlLogDbTypeBadge).
+///
+/// The list header and the preview must agree: a row whose agent URL said
+/// `jdbc:postgresql:` shows `[PostgreSQL]` in the list and opens the dialog as
+/// `PostgreSQL`, not as whatever `dialect.default` happens to be. An empty or
+/// unknown override falls back to the configured dialect, the same rule the
+/// list formatter applies.
+pub fn log_model_with_dialect(
+    entry: &crate::core::log::LogEntry,
+    source: Option<&crate::core::log::SourceRef>,
+    dialect_override: Option<&str>,
+) -> (WorkbenchModel, String) {
+    let (configured, _) = configured_dialect();
+    let dialect_name = dialect_override
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && dialect::by_name(name).is_some())
+        .map(str::to_string)
+        .unwrap_or(configured);
     let raw = if entry.raw_sql.trim().is_empty() {
         entry.sql.clone()
     } else {
@@ -1437,6 +1458,23 @@ pub fn log_model(
         })
         .collect();
     (model, raw)
+}
+
+/// The dialect a model is displayed and formatted with.
+///
+/// A SQL-log row carries the dialect inferred from its captured JDBC URL
+/// (`log_model_with_dialect`, T-SqlLogDbTypeBadge); that is the same fact the
+/// row header badge states, so it wins over the settings page. Every other
+/// model follows the configured dialect (the settings page stays the single
+/// source for renders, and a settings change lands on the next push).
+fn effective_dialect(model: &WorkbenchModel, configured: &str) -> String {
+    if model.origin == ORIGIN_LOG {
+        let dialect = model.dialect.trim();
+        if !dialect.is_empty() && dialect::by_name(dialect).is_some() {
+            return dialect.to_string();
+        }
+    }
+    configured.to_string()
 }
 
 /// `类名#方法` — the log row's provenance as the meta row shows it.
@@ -1601,11 +1639,14 @@ pub fn format_handoff_sql() -> bool {
     if !pending || !settings::get_bool(FORMAT_ON_PREVIEW_SETTING, true) {
         return false;
     }
-    let (dialect_name, _) = configured_dialect();
+    let mut store = preview_store();
+    // A log row's URL-inferred dialect is part of the row's identity, so it
+    // survives the hand-off; other models keep following the settings page.
+    let (configured, _) = configured_dialect();
+    let dialect_name = effective_dialect(&store.model, &configured);
     let Some(found) = dialect::by_name(&dialect_name) else {
         return false;
     };
-    let mut store = preview_store();
     if store.model.sql.trim().is_empty() {
         return false;
     }
@@ -1658,7 +1699,12 @@ pub fn preview_tab() -> Value {
     let display = store.display;
     drop(store);
 
-    let (dialect_name, is_default) = configured_dialect();
+    let (configured_name, configured_is_default) = configured_dialect();
+    // A log row's URL-inferred dialect (its header badge) is part of the row's
+    // identity and must not be replaced by the settings page's dialect; other
+    // models keep following the configured dialect.
+    let dialect_name = effective_dialect(&current, &configured_name);
+    let is_default = configured_is_default && dialect_name == configured_name;
     // Callers that only have the statement (`commands::open_workbench`) leave
     // `raw` empty; the input pane then starts from the statement itself
     // instead of an empty box.
@@ -1822,7 +1868,8 @@ pub fn send_to_preview(line: usize, select_tab: bool) {
         // provenance is read for this line; a row that stated none shows no
         // cell rather than a guessed one.
         let source = crate::views::log_panel::source_ref(line);
-        let (model, base) = log_model(&entry, source.as_ref());
+        let dialect = crate::views::log_panel::row_dialect(line);
+        let (model, base) = log_model_with_dialect(&entry, source.as_ref(), dialect.as_deref());
         set_model_with_base(model, &base);
         // A hand-off rewrites the input box, and it is what
         // `render.formatOnPreview` applies to (lane L34) — the same rule a

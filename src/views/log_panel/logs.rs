@@ -635,7 +635,16 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
         // shows. The entry itself carries no file and no line number, so
         // neither is invented — a row without a logger simply gets no cell.
         let source = crate::views::log_panel::source_ref(line);
-        let (model, base) = crate::views::workbench::log_model(&entry, source.as_ref());
+        // T-SqlLogDbTypeBadge: the row's URL-inferred dialect (when the agent
+        // event carried one) is what the dialog must show and format with, so
+        // its `方言` matches the row header's `[PostgreSQL]` instead of falling
+        // back to the configured dialect.
+        let dialect = crate::views::log_panel::row_dialect(line);
+        let (model, base) = crate::views::workbench::log_model_with_dialect(
+            &entry,
+            source.as_ref(),
+            dialect.as_deref(),
+        );
         crate::commands::open_workbench::open_dialog_model(model, &base)?;
     }
     Ok(())
@@ -1344,6 +1353,54 @@ mod tests {
                 .as_str()
                 .is_some_and(|sql| !sql.is_empty()),
             "the statement reaches the dialog"
+        );
+    }
+
+    #[test]
+    fn open_line_uses_the_rows_url_dialect_not_the_configured_one() {
+        // T-SqlLogDbTypeBadge: the list row's badge states the URL-inferred
+        // dialect (`[PostgreSQL]`), so the dialog opened by double-click must
+        // show and format with that same dialect — not the configured
+        // `dialect.default` (default MySQL). Without the row dialect carried
+        // into `log_model_with_dialect`, the header says MySQL while the row
+        // says PostgreSQL.
+        let (host, _guard) = test_host();
+        let key = crate::capture::bridge::WaitKey::here();
+        set_log_text_in(&key, "");
+        append_text_meta_in(
+            &key,
+            "==>  Preparing: SELECT id, order_no, amount FROM t_order WHERE user_id = ?\n==> Parameters: 42(Long)\n",
+            &[(
+                0,
+                crate::views::log_panel::RowBadge {
+                    badge: "PostgreSQL \u{00B7} app@h:5432".to_string(),
+                    dialect: "PostgreSQL".to_string(),
+                },
+            )],
+        );
+        let line = snapshot()
+            .entries
+            .iter()
+            .find(|entry| entry.has_sql())
+            .expect("one statement")
+            .line_no;
+        assert_eq!(
+            crate::views::log_panel::row_dialect(line).as_deref(),
+            Some("PostgreSQL"),
+            "the row facts are attached to line {line}"
+        );
+        handle_panel_message(&host, &format!("{{\"op\":\"open-line\",\"line\":{line}}}")).unwrap();
+        let posted = host
+            .view_messages()
+            .iter()
+            .find(|(view, _)| view == crate::views::workbench::DIALOG_VIEW_ID)
+            .map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .expect("the dialog receives its payload");
+        let model = &posted["tab"]["model"];
+        assert_eq!(model["dialect"].as_str(), Some("PostgreSQL"), "{model}");
+        assert_eq!(
+            crate::views::log_panel::row_dialect(line).as_deref(),
+            Some("PostgreSQL")
         );
     }
 

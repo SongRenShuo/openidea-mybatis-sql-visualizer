@@ -1392,6 +1392,19 @@ pub(crate) fn source_ref(line_no: usize) -> Option<crate::core::log::SourceRef> 
     state.sources.source(line_no).cloned()
 }
 
+/// The URL-inferred rendering dialect of the statement at `line_no`, when its
+/// captured event named one (T-SqlLogDbTypeBadge). `None` keeps the configured
+/// dialect — the same fallback the list formatter uses, so a row's header badge
+/// and its double-click preview can never disagree.
+pub(crate) fn row_dialect(line_no: usize) -> Option<String> {
+    let state = state::store();
+    state
+        .row_db
+        .get(line_no)
+        .map(|badge| badge.dialect.clone())
+        .filter(|dialect| !dialect.is_empty())
+}
+
 /// `now` in milliseconds since the Unix epoch (WASI clocks on wasm).
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
