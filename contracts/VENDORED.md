@@ -17,7 +17,7 @@
 | --- | --- |
 | 源仓 | `mybatis-plus-sql-visualizer`（原版仓，契约唯一真相） |
 | 源分支 | `integration/T-PluginMiddleware` |
-| 源提交 | `a666a220744ccc7e09b89b46c551c74f22318e1e`（`Merge branch 'lane/mw-contracts' into integration/T-PluginMiddleware`） |
+| 源提交 | `511331846657abf2fde9a0ef08016840ea210a37`（`Merge branch 'lane/mw-u1-contract' into integration/T-PluginMiddleware`） |
 | 源路径 | `contracts/` |
 | 契约版本 | `contractVersion = 1`（见 `contracts/contract.json`） |
 | 落地时间 | 2026-12-18 |
@@ -25,8 +25,13 @@
 
 快照内容取自原版仓工作树逐字节复制，**不做本地修改**；唯一改动是行尾：原版仓
 `.gitattributes` 是 `* text=auto eol=crlf`（检出为 CRLF），本仓是 `* text=auto eol=lf`
-（检出为 LF），故本仓工作树里这 17 个文件统一为 LF。指纹算法对行尾稳健（见 §3），
+（检出为 LF），故本仓工作树里这 21 个文件统一为 LF。指纹算法对行尾稳健（见 §3），
 所以「CRLF 源 → LF 快照」不会让 `bundleSha256` 变成一个新值。
+
+本次快照相对上一次（源提交 `a666a220`）的变化：新增 U1/U2 契约 4 份
+（`render-result.schema.json`、`vocabulary.json`、`log-event.schema.json`、
+`log-entry.schema.json`），更新 `README.md`、`contract.json`；
+`fixtures/parity.jsonl` 与 12 份 `mcp/schemas/*` 未变。`contractVersion` 仍为 `1`。
 
 ## 2 禁止在本仓直接改契约
 
@@ -49,7 +54,7 @@
 
 定义（`tests/contract_lock.rs` 逐字实现）：
 
-1. 取 `contract.lock` 的 `files[]` 列出的全部文件（= 上游快照的全体，17 个；与
+1. 取 `contract.lock` 的 `files[]` 列出的全部文件（= 上游快照的全体，21 个；与
    `contracts/contract.json` 的 `files` 一一对应，测试已互校）；
 2. 按**相对仓库根的 POSIX 路径**（`contracts/…`，`/` 分隔）**字节序升序**排序；
 3. 每个文件先做行尾规范化：**CRLF → LF**（`\r\n` → `\n`；孤立的 `\r` 不处理，
@@ -62,7 +67,7 @@
 当前值：
 
 ```
-bundleSha256 = 9586017c09a7e23f04f533a194d7cf875196372f719884dcf06793ca722f4494
+bundleSha256 = 5ce4e8fb2040e239377b2b041595ba5d85383dd6343f2b519e30030984dea164
 ```
 
 复算（在仓库根，Git Bash / POSIX shell）：

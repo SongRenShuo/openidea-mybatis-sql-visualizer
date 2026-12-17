@@ -21,6 +21,10 @@
     "README.md",
     "contract.json",
     "render.schema.json",
+    "log-event.schema.json",
+    "log-entry.schema.json",
+    "render-result.schema.json",
+    "vocabulary.json",
     "mcp/tools.json",
     "mcp/schemas/sqlv_check_sql.schema.json",
     "mcp/schemas/sqlv_crud_sql.schema.json",
@@ -39,6 +43,7 @@
   "notes": [
     "contractVersion 是单个整数，破坏性变更 +1（规则见 README §3）。",
     "本目录描述现状，零行为变化；任何「想要的样子」都不许写进来（README §6）。",
-    "移植仓只 vendor 快照，不在此目录之外维护第二份真相；对账用 contract.lock 的 bundleSha256（README §4）。"
+    "移植仓只 vendor 快照，不在此目录之外维护第二份真相；对账用 contract.lock 的 bundleSha256（README §4）。",
+    "log-event.schema.json / log-entry.schema.json 是 U2 的**归一化形状**（不是现状快照）：原版侧投影入口 = src/main/kotlin/cn/song/mybatisplus/visualizer/contract/LogContract.kt，枚举/键名映射见 README §5.1。"
   ]
 }

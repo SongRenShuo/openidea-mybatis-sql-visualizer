@@ -1,0 +1,222 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/contracts/log-entry.schema.json",
+  "title": "U2 LogEntry —— 中间层日志条目（core 解析产物）",
+  "description": "C-unified-interface.md §U2 的三层分级第二层：LogEvent（线上最小事件，见 log-event.schema.json）→ **LogEntry（本文件）** → LogRow（面板行 JSON，属宿主壳，不进契约）。字段名统一 camelCase；数组缺省一律 [] 而非 null；可选字段的缺省语义写在各自的 description 里。**本 schema 是中间层归一化形状，不是任何一侧的现状快照**——原版 `LogSqlEntry` 与移植仓 `LogEntry` 的字段名都与本契约不同名，两侧各有一张映射表（contracts/README.md §5），原版侧投影入口 = `cn.song.mybatisplus.visualizer.contract.LogContract.toContract(LogSqlEntry)`（纯函数、零依赖、手写 JSON）。不变量 I1/I2/I3 由 allOf + if/then 机检。",
+  "x-contractVersion": 1,
+  "x-layer": "LogEntry",
+  "x-source": [
+    "原版 src/main/kotlin/cn/song/mybatisplus/visualizer/log/LogSqlModels.kt（LogSqlEntry / LogSqlParam / SqlSource / CaptureProvenance）",
+    "移植仓 src/core/log/model.rs（LogEntry / Family / EntryClass / Confidence）"
+  ],
+  "x-not-in-contract": [
+    "LogRow（面板行 JSON：line / seq / time / db / rows_affected / dedupe_count / group_count / n_plus_one / expanded / jump_file …）属宿主壳",
+    "summary（原版 LogSqlEntry.summary 是列表展示的截断文本，属宿主壳投影）",
+    "平台回调与 PSI/索引依赖字段（rerender / statementTypeSwitch / retryWhenIndexReady / 渲染缓存）",
+    "诊断通道（归因诊断单独一条通道，禁止写入 SQL 原文 / 参数值 / 凭据）"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["family", "lineNo", "sql", "rawSql", "params", "confidence", "messageKeys"],
+  "properties": {
+    "family": {
+      "description": "来源族（C §U2 收敛枚举，**契约键名 = family**；原版 `LogSqlEntry.source: SqlSource` 与移植仓 `LogEntry.family: Family` 都投影到这一个键，映射表见 contracts/README.md §5）。原版 `SqlSource.AGENT` / `SqlSource.MCP` 是**通道**不是日志族（原版枚举把两件事放进了同一个 enum）→ 一律投影为 `unknown`，通道信息走 `captureProvenance`。缺省语义：缺省 = `unknown`（拿不到就说拿不到，不猜）。",
+      "type": "string",
+      "enum": ["mybatis", "ibatis", "hibernate", "jdbc_template", "p6spy", "sharding", "unknown"]
+    },
+    "lineNo": {
+      "description": "条目在列表/来源文本中的位置序号（**不是**源码行号——源码行号是 `sourceLine`）。原版投影 = `LogSqlEntry.sequenceNumber`（会话内捕获序号，单调递增；0 = 无行号：历史读回 / 日志转 SQL round-trip）；移植仓投影 = `LogEntry.line_no`（被分析文本内的 1-based 行号）。`0` 只表示「无行号」，宿主不得显示成「第 0 行」。",
+      "type": "integer",
+      "minimum": 0
+    },
+    "timestampMs": {
+      "description": "条目时间戳（毫秒 epoch）。原版投影 = `logTimestamp ?: timestamp`（优先日志行里解析出的原始时间戳，缺失回落捕获时刻）；移植仓 = `LogEntry.timestamp_ms`。null = 未知。",
+      "type": ["integer", "null"]
+    },
+    "durationMs": {
+      "description": "执行耗时（毫秒，允许小数）。原版投影 = `executionTimeMs`（Long）；移植仓 = `LogEntry.duration_ms`（f64）。null = 未解析到耗时信息（不得当 0 处理）。",
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "durationKind": {
+      "description": "耗时测量来源分档（原版 `DurationKind`）。`execution` = agent 通道纳秒级直测（已做调试器挂起补偿）；`approximate` = 日志文本推算（展示带 `~` 前缀）。原版投影 = `LogSqlEntry.durationKind`；移植仓无对应字段 → null。null = 未知（历史读回 / 旧条目），与改前行为一致。",
+      "type": ["string", "null"],
+      "enum": ["execution", "approximate", null]
+    },
+    "sql": {
+      "description": "可执行形态的 SQL（占位符已尽量填回；填不回的 `?` 保留）。原版投影 = `restoredSql`；移植仓 = `LogEntry.sql`。**必填**（可以是空串）。硬不变量 I1：`confidence == \"unresolved\"` 时恒为空串；I2：`confidence != \"unresolved\"` 时非空。",
+      "type": "string"
+    },
+    "rawSql": {
+      "description": "占位符形态的 SQL（`?` 原样保留），供再渲染与跨通道配对。原版投影 = `rawSql`；移植仓 = `LogEntry.raw_sql`（按 `ParseOptions.max_sql_len` 截断）。**必填**（可以是空串）。",
+      "type": "string"
+    },
+    "params": {
+      "description": "参数列表（与 SQL 中 `?` 按序对应）。原版 `LogSqlParam(value, type)` **原样保留 type**；移植仓 `Vec<String>` 只有值 → 兼容旧形态时 `type = null`（不猜）。缺省 = `[]`（不是 null）。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/param" }
+    },
+    "class": {
+      "description": "语句类型（分类，不是 Java class）。原版投影 = `statementType`（`StatementType`；`CREATE`/`DROP` 合为 `ddl`），且 `confidence == \"unresolved\"` 时改按 `errorText` 给 `error`/`other`；移植仓 = `EntryClass`（同名值域）。缺省语义：不传时消费方按 `sql` 首 token 自判（两端口径一致：忽略前导空白 + 大小写不敏感）。",
+      "type": "string",
+      "enum": ["select", "insert", "update", "delete", "ddl", "other", "error"]
+    },
+    "confidence": {
+      "description": "渲染置信度（`exact | partial | unresolved`）。移植仓 = `Confidence` 原值；原版 `LogSqlEntry` **没有**这个字段 → 由适配器派生（`LogContract.confidenceOf`）：`restoredSql` 为空串 → `unresolved`；非空但只有空白、或含未被引号包裹的裸 `?` → `partial`；其余 → `exact`。硬不变量见 I1/I2。",
+      "type": "string",
+      "enum": ["exact", "partial", "unresolved"]
+    },
+    "affectedRows": {
+      "description": "受影响行数（DML 语义）。原版投影 = `updateCount`（agent 通道 `getUpdateCount` 直取）；移植仓 = `LogEntry.affected_rows`（`<== Updates:`）。null = 未知（查询 / 旧条目）。",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "resultRows": {
+      "description": "返回给调用方的行数。移植仓 = `LogEntry.result_rows`（`<== Total:`）——与 `affectedRows` **刻意分成两个字段**（两条 mybatis 收尾日志报的不是一件事）。原版只有 `updateCount`、没有这个概念 → 原版投影恒为 null。",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "errorText": {
+      "description": "执行报错（异常类名 + 消息，堆栈截断）；null = 执行成功。原版投影 = `errorText`（agent 通道直捕）；移植仓 `LogEntry` 无此字段（只在面板行 `error_text`）→ 需由 core 侧补齐。",
+      "type": ["string", "null"]
+    },
+    "messageKeys": {
+      "description": "诊断消息键（**只放 key，不放文案**；i18n 由宿主渲染，未登记键回落为键本身）。移植仓 = `LogEntry.message_keys`；原版 `LogSqlEntry` 无诊断键 → 适配器恒出 `[]`（派生键必须先登记进 i18n 契约，见 C §U1，不许在适配器里现编 key）。缺省 = `[]`。",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "dedupeKey": {
+      "description": "去重键指纹（**由 core 产出，不许面板另算**——原版 `crossChannelUnfoldedDiagText` 的注释记录了「还原器分叉 → 两行」的现场）。原版投影 = `LogSqlEntry.dedupeKey`（`normalizeSqlWhitespace` + FNV-1a 64 位指纹）；移植仓 = 面板行 `dedupe_key`（core 产出）。缺省语义：不传 = 本端未参与去重。",
+      "type": "string",
+      "minLength": 1
+    },
+    "nPlusOneKey": {
+      "description": "N+1 / 重复模板的聚合键（字面量参数化后的结构指纹，同样由 core 产出）。原版投影 = `LogSqlEntry.structureKey`（`structureFingerprint`）；移植仓 = 面板行 `n_plus_one_key`。null = 本端未做结构聚合。",
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "sourceFile": {
+      "description": "产生该 SQL 的源文件路径（相对项目根，如 `src/main/java/com/example/mapper/UserMapper.java`）。原版投影 = `sourceFile`（null = 未知）；移植仓 `LogEntry` 无此字段（只在面板行 `jump_file`）。",
+      "type": ["string", "null"]
+    },
+    "sourceLine": {
+      "description": "源文件行号（**源码**行号，不是日志行号；日志行号是 `lineNo`）。原版投影 = `sourceLine`，`0` = 未知；移植仓 `LogEntry` 无此字段（只在面板行 `jump_line`）。",
+      "type": "integer",
+      "minimum": 0
+    },
+    "sourceCandidates": {
+      "description": "源码位置候选帧（栈序，仅 agent 通道产出；控制台通道 / 历史读回为空数组）。原版 `sourceCandidates` + `candidateClasses` + `candidateMethods` **三列同栈序** → 本契约合成一个数组（对应 agent 协议 `cands` 的四列）；旧 agent 事件缺类名/方法列时逐帧为 null（不猜、不补齐）。缺省 = `[]`。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/candidate" }
+    },
+    "stackDigest": {
+      "description": "调用栈快照（`类#方法:行 ← …`，栈顶在左；仅 agent 通道）。原版投影 = `stackDigest`；移植仓无。null = 无。",
+      "type": ["string", "null"]
+    },
+    "threadName": {
+      "description": "执行线程名（调度线程 / 异步池 / 请求线程，同类误报的第一判别量）。原版投影 = `threadName`；移植仓 = 行来源 `LineSource.thread`。null = 未知。",
+      "type": ["string", "null"]
+    },
+    "sourceFrameFallback": {
+      "description": "原版独有（F3）：`sourceFile`/`sourceLine` 是否来自「前缀剔空后的回退位置」（整条栈被用户登记的过滤前缀剔空 → 回退到剔除前的主位置并置位）。移植仓无 → false。缺省 = false。",
+      "type": "boolean"
+    },
+    "sourceFrameJarOnly": {
+      "description": "原版独有（F3 c2）：`sourceFile` 这个位置**在工程内没有源码**，跳不过去（显式标「不可跳转」，不留静默矛盾）。移植仓无 → false。缺省 = false。",
+      "type": "boolean"
+    },
+    "mapperStatement": {
+      "description": "mapper 语句 id（如 `com.example.mapper.UserMapper.selectById`）。原版投影 = `mapperStatement`；移植仓 = 行来源 `SourceRef`（`class#method` 形态）。null = 未知 / 非 MyBatis 来源。",
+      "type": ["string", "null"]
+    },
+    "requestTag": {
+      "description": "请求级聚合标签（同一次请求的多条 SQL 共享同值）。原版投影 = `requestTag`；移植仓 = 行来源 `LineSource.request_id`（行 JSON `request_id`）。null = 无标签。",
+      "type": ["string", "null"]
+    },
+    "databaseName": {
+      "description": "目标库展示串（`方言 · 库名@host:port`）。原版投影 = `databaseName`（`JdbcUrlDialects.badgeName` 产出）；移植仓 = 面板行 `RowBadge.badge` / `db`。**凭据红线**：user/password 等凭据在解析期剔除，本字段永不含凭据；畸形 URL → null。",
+      "type": ["string", "null"]
+    },
+    "dialectName": {
+      "description": "方言命名空间名（如 `PostgreSQL`；不是 `databaseName` 那种展示串）。原版投影 = `dialectName`；移植仓 = 面板行 `RowBadge.dialect`。null = 未知。",
+      "type": ["string", "null"]
+    },
+    "actualSql": {
+      "description": "ShardingSphere `Actual SQL:` 段原文（多分片逐行、换行连接）；仅 `family == \"sharding\"` 的条目可能有值，其余恒 null。原版投影 = `actualSql`；移植仓无。",
+      "type": ["string", "null"]
+    },
+    "captureProvenance": {
+      "description": "捕获通道（进入插件的**传输路径**，与 `family`（日志形态族）正交）。原版投影 = `CaptureProvenance`（`AGENT` / `CONSOLE_EP` / `CONSOLE_BRIDGE` / `MERGED` / `UNKNOWN`，枚举名小写）；移植仓无对应枚举（行 JSON 有 `source`）→ 需 core 侧补齐。缺省 = `unknown`。",
+      "type": "string",
+      "enum": ["agent", "console_ep", "console_bridge", "merged", "unknown"]
+    },
+    "networkEndpoint": {
+      "description": "本条 SQL 执行时所连数据库的端点键 `host:port`（如 `localhost:3306`、`[::1]:3306`），网络基线归因的查询键；**凭据在解析期已剔除**。原版投影 = `networkEndpoint`（仅 agent 通道有，且不入历史载荷）；移植仓无。null = 未知（不做网络归因）。",
+      "type": ["string", "null"]
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "不变量 I1（unresolved ⇒ 不出 SQL）：`confidence == \"unresolved\"` 的条目 `sql` 必须是空串 —— 产品纪律「拿不到就说拿不到，绝不伪造 SQL」。",
+      "if": {
+        "required": ["confidence"],
+        "properties": { "confidence": { "const": "unresolved" } }
+      },
+      "then": {
+        "properties": { "sql": { "maxLength": 0 } }
+      }
+    },
+    {
+      "$comment": "不变量 I2（有 SQL 就别说 unresolved）：`confidence != \"unresolved\"` 时 `sql` 必须非空（空串意味着没有 SQL，那就该是 unresolved）。",
+      "if": {
+        "required": ["confidence"],
+        "properties": { "confidence": { "enum": ["exact", "partial"] } }
+      },
+      "then": {
+        "properties": { "sql": { "minLength": 1 } }
+      }
+    },
+    {
+      "$comment": "不变量 I3（unresolved ⇒ 不编造语句类型）：没有 SQL 的条目 `class` 只能是 `error`（有 errorText）或 `other`，不许是 select/insert/update/delete/ddl。",
+      "if": {
+        "required": ["confidence"],
+        "properties": { "confidence": { "const": "unresolved" } }
+      },
+      "then": {
+        "properties": { "class": { "enum": ["error", "other"] } }
+      }
+    }
+  ],
+  "$defs": {
+    "param": {
+      "title": "一个参数（value + type）",
+      "description": "C §U2：`params: [{value, type}]`。原版 `LogSqlParam(value, type)` 原样投影（**保留 type**）；移植仓 `Vec<String>` 读到裸字符串时 `type = null`（兼容旧形态）。两个键**恒存在**（值可为 null）——`null` 是「不知道」，不是「没这个键」。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "type"],
+      "properties": {
+        "value": {
+          "description": "参数值文本（MyBatis 打印形态，如 `abc` / `1` / `2025-01-01 12:00:00.0`）。null = SQL `null` 字面量。",
+          "type": ["string", "null"]
+        },
+        "type": {
+          "description": "类型标注（`1(Long)` 中的 `Long`；agent 侧 `ParamCapture.simpleTypeName` 的 `[B` 等 JVM 名；旧日志可能是全限定名）。null = 无类型标注，**不猜**。",
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "candidate": {
+      "title": "一个源码位置候选帧",
+      "description": "原版 `sourceCandidates: List<Pair<String,Int>>` + `candidateClasses` + `candidateMethods`（三列同栈序）合成一个数组，对应 agent 协议 `cands` 的四列 `[file, line, className, method]`。候选全部来自本次执行的真实调用栈（非表名等启发式）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "line"],
+      "properties": {
+        "file": { "description": "相对项目根的源文件路径。", "type": "string" },
+        "line": { "description": "行号；`0` = 未知。", "type": "integer", "minimum": 0 },
+        "class": { "description": "帧类名（原版 `candidateClasses` 同栈序项）；旧 agent 事件缺该列 → null。", "type": ["string", "null"] },
+        "method": { "description": "帧方法名（原版 `candidateMethods` 同栈序项）；旧 agent 事件缺该列 → null。", "type": ["string", "null"] }
+      }
+    }
+  }
+}

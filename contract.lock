@@ -1,7 +1,7 @@
 {
   "sourceRepo": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer",
   "sourceBranch": "integration/T-PluginMiddleware",
-  "sourceCommit": "a666a220744ccc7e09b89b46c551c74f22318e1e",
+  "sourceCommit": "511331846657abf2fde9a0ef08016840ea210a37",
   "contractVersion": 1,
   "supportedContractVersions": [1],
   "vendoredAt": "2026-12-18",
@@ -12,19 +12,27 @@
     "excludes": ["contracts/VENDORED.md", "contracts/fixtures/parity.divergences.json"],
     "comment": "The excluded two are port-side files, not part of the upstream snapshot; including them would make bundleSha256 impossible to reproduce from the source repo. See contracts/VENDORED.md §3 for the exact command and for why this differs from the literal sha256sum form in contracts/README.md §4."
   },
-  "bundleSha256": "9586017c09a7e23f04f533a194d7cf875196372f719884dcf06793ca722f4494",
+  "bundleSha256": "5ce4e8fb2040e239377b2b041595ba5d85383dd6343f2b519e30030984dea164",
   "files": [
     {
       "path": "contracts/README.md",
-      "sha256": "fdb5e421757c7e5b3d57f773700c742d95af96bf79844f1a69fab930c9b3af05"
+      "sha256": "bfdd41908d4c87c6bc5280d4317bbef54996d9151db34cc2600b3184369d09ef"
     },
     {
       "path": "contracts/contract.json",
-      "sha256": "bcb706a73b2690e5c6a521a59a3a2fbd3e0469e79484316e55076753b55ef709"
+      "sha256": "5cd8ff250abaa3cb4f21ecb2882e48f75f69403a282ac860ef88dbd55d1ed9ec"
     },
     {
       "path": "contracts/fixtures/parity.jsonl",
       "sha256": "f0af05c305a7bead433749fb74bce70488b30aaa02dc6774a05ca8b13cdafb19"
+    },
+    {
+      "path": "contracts/log-entry.schema.json",
+      "sha256": "407e58640cd948c3bd2bc753bfe729f5fe394a2b5da0217bca7c5b961cffe2cf"
+    },
+    {
+      "path": "contracts/log-event.schema.json",
+      "sha256": "90fcca2cc6bbeb1e48ba06705bd5729ed9c6e95d3ce1dbe1ed60904cd20d5b4f"
     },
     {
       "path": "contracts/mcp/schemas/sqlv_check_sql.schema.json",
@@ -79,8 +87,16 @@
       "sha256": "1d2b3bb85913870c6a5d6510e42c66e4c080653e8fbe456452f8bcb978f6c794"
     },
     {
+      "path": "contracts/render-result.schema.json",
+      "sha256": "5c6bde0669f8afd0ee55333bb7ad8436f09d4cf8390edce8cc2c67407b32ad15"
+    },
+    {
       "path": "contracts/render.schema.json",
       "sha256": "869fa4cc9dd3844d976933fd2dd5f259a512b610d92abf9699c2b4c39ce7e425"
+    },
+    {
+      "path": "contracts/vocabulary.json",
+      "sha256": "f6f8706b7e92b6b687fa16964085fb7d82ba005f7532e0d01d46bdce97c03a5c"
     }
   ]
 }
