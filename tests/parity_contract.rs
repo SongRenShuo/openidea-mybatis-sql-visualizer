@@ -197,7 +197,7 @@ fn load_divergences() -> BTreeMap<(String, String), Value> {
 // Port output, per kind
 // ---------------------------------------------------------------------------
 
-fn require_text<'a>(case: &'a Case) -> &'a str {
+fn require_text(case: &Case) -> &str {
     case.input
         .get("text")
         .and_then(Value::as_str)
@@ -336,7 +336,7 @@ fn string_field<'a>(value: &'a Value, key: &str) -> &'a str {
 
 /// Every `expect` key of one fixture → its diffs. An unknown key is a diff,
 /// not a silent pass.
-fn diff_field(case: &Case, output: &Value, field: &str, expected: &Value) -> Vec<String> {
+fn diff_field(_case: &Case, output: &Value, field: &str, expected: &Value) -> Vec<String> {
     let mut diffs = Vec::new();
     match field {
         "ok" => {
@@ -410,7 +410,7 @@ fn diff_field(case: &Case, output: &Value, field: &str, expected: &Value) -> Vec
                 .collect();
             for rule in expected.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let rule = rule.as_str().unwrap_or("");
-                if !actual.iter().any(|r| *r == rule) {
+                if !actual.contains(&rule) {
                     diffs.push(format!(
                         "ruleIds: expected to contain {rule:?}, actual {actual:?}"
                     ));
@@ -424,7 +424,7 @@ fn diff_field(case: &Case, output: &Value, field: &str, expected: &Value) -> Vec
                 .collect();
             for rule in expected.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let rule = rule.as_str().unwrap_or("");
-                if actual.iter().any(|r| *r == rule) {
+                if actual.contains(&rule) {
                     diffs.push(format!(
                         "ruleIdsAbsent: expected NOT to contain {rule:?}, actual {actual:?}"
                     ));
@@ -456,7 +456,7 @@ fn diff_field(case: &Case, output: &Value, field: &str, expected: &Value) -> Vec
                 .collect();
             for key in expected.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let key = key.as_str().unwrap_or("");
-                if !actual.iter().any(|k| *k == key) {
+                if !actual.contains(&key) {
                     diffs.push(format!(
                         "messageKeys: expected to contain {key:?}, actual {actual:?}"
                     ));
@@ -520,7 +520,7 @@ fn diff_field(case: &Case, output: &Value, field: &str, expected: &Value) -> Vec
                 .collect();
             for kind in expected.as_array().map(Vec::as_slice).unwrap_or(&[]) {
                 let kind = kind.as_str().unwrap_or("");
-                if !actual.iter().any(|k| *k == kind) {
+                if !actual.contains(&kind) {
                     diffs.push(format!(
                         "findingKinds: expected to contain {kind:?}, actual {actual:?}"
                     ));
