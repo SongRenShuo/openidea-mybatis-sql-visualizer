@@ -32,6 +32,7 @@
 //! No platform types, no `host::` calls; every shape is `serde`-serialisable so
 //! the panel and the MCP tools consume the same contract.
 
+pub mod contract;
 mod duration;
 mod hibernate;
 mod jdbc;
