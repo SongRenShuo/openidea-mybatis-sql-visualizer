@@ -20,6 +20,11 @@ pub enum Family {
     /// Spring JdbcTemplate `Executing prepared SQL statement [...]` rows.
     #[serde(rename = "jdbc_template")]
     JdbcTemplate,
+    /// ShardingSphere 5.x `sql-show` rows: a `Logic SQL:` statement plus the
+    /// `Actual SQL:` routing copy printed under it (reference
+    /// `ShardingSphereLogParser`, `R10 T-ShardingSphereCompat`).
+    #[serde(rename = "shardingsphere")]
+    ShardingSphere,
     /// Error rows and anything that could not be attributed to a parser.
     #[serde(rename = "unknown")]
     Unknown,
@@ -33,6 +38,7 @@ impl Family {
             Self::P6Spy => "p6spy",
             Self::Hibernate => "hibernate",
             Self::JdbcTemplate => "jdbc_template",
+            Self::ShardingSphere => "shardingsphere",
             Self::Unknown => "unknown",
         }
     }
@@ -228,6 +234,9 @@ pub struct ParseOptions {
     pub hibernate_param_prefix: String,
     /// Parse Spring JdbcTemplate rows.
     pub jdbc_enabled: bool,
+    /// Parse ShardingSphere 5.x `sql-show` rows (`Logic SQL:` / `Actual SQL:`).
+    /// Default on, matching the reference `logShardingSphereEnabled` (D3=A).
+    pub shardingsphere_enabled: bool,
 }
 
 impl Default for ParseOptions {
@@ -249,6 +258,7 @@ impl Default for ParseOptions {
             hibernate_sql_prefix: "Hibernate:".to_string(),
             hibernate_param_prefix: "binding parameter".to_string(),
             jdbc_enabled: true,
+            shardingsphere_enabled: true,
         }
     }
 }

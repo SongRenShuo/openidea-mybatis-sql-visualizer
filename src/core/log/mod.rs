@@ -1,6 +1,6 @@
 //! SQL log parsing (T1-11).
 //!
-//! Four console families are recognised in one pass:
+//! Five console families are recognised in one pass:
 //!
 //! | Family | Reference source | Shapes |
 //! | --- | --- | --- |
@@ -8,11 +8,14 @@
 //! | p6spy | `LogDurationParser` + `ExecutionTimeParser` | `ts\|ms\|statement\|sql`, `elapsed N ms \| exec` |
 //! | Hibernate | `HibernateLogParser` | `Hibernate:`, `/* ... */`, `binding parameter [...]` |
 //! | JdbcTemplate | `JdbcTemplateLogParser` | `Executing prepared SQL statement [...]`, `... column index N ...` |
+//! | ShardingSphere | `ShardingSphereLogParser` | `Logic SQL:` (+ `Actual SQL:` routing copy) |
 //!
-//! The reference repository has no standalone p6spy SQL parser — its p6spy
-//! knowledge lives in the two duration modules above; the fourth standalone
-//! parser there is ShardingSphere (`Logic SQL:` / `Actual SQL:`), which is not
-//! one of the four families required by T1-11.
+//! The first four are the families T1-11 required; the fifth is the reference's
+//! fourth standalone parser (`Logic SQL:` / `Actual SQL:`, R10
+//! `T-ShardingSphereCompat`), added so the vendored contract fixture
+//! `logs-shardingsphere-logic` parses here exactly as it does upstream. The
+//! reference has no standalone p6spy SQL parser — its p6spy knowledge lives in
+//! the two duration modules above.
 //!
 //! Entry points:
 //! - [`parse`] — single pass over a whole text, returns [`LogAnalysis`].
@@ -39,6 +42,7 @@ mod params;
 mod parser;
 pub mod prefix;
 mod restore;
+mod shardingsphere;
 mod source;
 pub mod source_file;
 pub(crate) mod text;

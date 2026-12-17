@@ -300,6 +300,11 @@ fn looks_like_foreign(line: &str) -> bool {
         || find_ci(line, "parameters:").is_some()
         || find_ci(line, "setting sql statement parameter value").is_some()
         || find_ci(line, "executing prepared sql").is_some()
+        // A ShardingSphere pair while a Hibernate block is open is another
+        // family's statement: close here so the row reaches that parser instead
+        // of being swallowed into this block.
+        || find_ci(line, "logic sql:").is_some()
+        || find_ci(line, "actual sql:").is_some()
         || super::p6spy::looks_like_row(line)
 }
 

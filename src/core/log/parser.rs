@@ -258,6 +258,7 @@ pub struct Parser<'a> {
     mybatis: super::mybatis::MyBatisState,
     hibernate: super::hibernate::HibernateState,
     jdbc: super::jdbc::JdbcState,
+    shardingsphere: super::shardingsphere::ShardingSphereState,
 }
 
 impl<'a> Parser<'a> {
@@ -268,6 +269,7 @@ impl<'a> Parser<'a> {
             mybatis: super::mybatis::MyBatisState::with_options(opts),
             hibernate: super::hibernate::HibernateState::with_options(opts),
             jdbc: super::jdbc::JdbcState::default(),
+            shardingsphere: super::shardingsphere::ShardingSphereState::default(),
         }
     }
 
@@ -299,6 +301,10 @@ impl<'a> Parser<'a> {
         if self.feed_mybatis(line_no, line)
             || (self.opts.hibernate_enabled && self.feed_hibernate(line_no, line))
             || (self.opts.jdbc_enabled && self.feed_jdbc(line_no, line))
+            // The reference feeds every parser every row and lists ShardingSphere
+            // after JdbcTemplate, so the same order is kept here (p6spy, which the
+            // reference has no parser for, only claims `a|b|c` rows).
+            || (self.opts.shardingsphere_enabled && self.feed_shardingsphere(line_no, line))
             || self.feed_p6spy(line_no, line)
         {
             return;
@@ -352,6 +358,13 @@ impl<'a> Parser<'a> {
         consumed
     }
 
+    fn feed_shardingsphere(&mut self, line_no: usize, line: &str) -> bool {
+        let mut state = std::mem::take(&mut self.shardingsphere);
+        let consumed = state.feed(line_no, line, &mut self.emitter);
+        self.shardingsphere = state;
+        consumed
+    }
+
     fn feed_p6spy(&mut self, line_no: usize, line: &str) -> bool {
         super::p6spy::feed(line_no, line, &mut self.emitter)
     }
@@ -383,6 +396,12 @@ impl<'a> Parser<'a> {
         let mut state = std::mem::take(&mut self.jdbc);
         state.close(&mut self.emitter);
         self.jdbc = state;
+
+        // A `Logic SQL:` row is closed by its successor, so the last statement of
+        // a text depends on this flush (the reference's `closePending()`).
+        let mut state = std::mem::take(&mut self.shardingsphere);
+        state.close(&mut self.emitter);
+        self.shardingsphere = state;
     }
 
     /// Finish the pass and build the analysis indexes.

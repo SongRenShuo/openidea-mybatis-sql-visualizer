@@ -19,11 +19,23 @@ pub use advice::{IndexAdvice, IndexDef, index_advice};
 pub use rules::{CANONICAL_RULE_IDS, EXTENSION_RULE_IDS, Finding, Severity, WRITE_SAFETY_RULE_IDS};
 pub use scoring::{Complexity, ComplexityLevel, ScorePart, score};
 
+/// The dialect name a caller's argument resolves to, for the payload echo.
+///
+/// The reference `EngineApi.perfAdvice` echoes `DialectRegistry.byName(dialect).name`
+/// — the **resolved** name, with MySQL as the fallback for a name the registry
+/// does not carry (fixture `perf-unknown-dialect-fallback`). So this never
+/// answers `None`: an unknown or empty name reports `"MySQL"`, the same profile
+/// [`analyze`] then judges the rules against.
+pub fn resolved_dialect(name: &str) -> &'static str {
+    dialect::profile_or_mysql(name).name
+}
+
 /// Analyze `sql` against `dialect`, returning findings in rule order.
 ///
 /// The dialect is a plain name (`mysql`, `postgresql`, `sqlserver`, …). An
-/// unknown dialect only disables the quote-mismatch rule; an empty statement
-/// yields no findings.
+/// unknown or empty name is read as MySQL (`DialectRegistry.byName`'s fallback in
+/// the reference, see [`resolved_dialect`]); an empty statement yields no
+/// findings.
 ///
 /// A **single** statement is expected. For a text holding several `;`-separated
 /// statements use [`check`], which analyses each one separately (this function
@@ -970,6 +982,21 @@ mod tests {
     fn unknown_dialect_still_runs_text_rules() {
         let findings = analyze("SELECT * FROM user", "no-such-dialect");
         assert!(has(&findings, "select_star").is_some());
+    }
+
+    #[test]
+    fn an_unknown_or_empty_dialect_falls_back_to_mysql() {
+        // Contracts fixture `perf-unknown-dialect-fallback`: `NoSuchDialect` is
+        // MySQL, both in the echo and in what the rules judge against.
+        assert_eq!(resolved_dialect("NoSuchDialect"), "MySQL");
+        assert_eq!(resolved_dialect(""), "MySQL");
+        assert_eq!(resolved_dialect("NoSuchDialect"), resolved_dialect("mysql"));
+        // A canonical name still comes back in its own spelling.
+        assert_eq!(resolved_dialect("postgresql"), "PostgreSQL");
+        // Judged against MySQL, a double-quoted identifier is the warning the
+        // reference produces — not the silence an unknown dialect used to give.
+        let findings = analyze("SELECT \"name\" FROM user", "NoSuchDialect");
+        assert!(has(&findings, "dialect_quote_mismatch").is_some());
     }
 
     #[test]
