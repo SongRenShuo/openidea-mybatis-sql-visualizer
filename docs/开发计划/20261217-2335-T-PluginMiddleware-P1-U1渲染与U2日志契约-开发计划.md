@@ -48,3 +48,17 @@
 - 移植仓：`cargo fmt --all --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test`（新增测试）、既有 `scripts/check-*.sh` 全绿；`parity.divergences.json` 清空（0 条）
 - 两仓集成分支双端推送 + CI gate 绿（原版 `build-plugin.yml` mode=gate --ref 集成分支；移植 `build.yml` workflow_dispatch --ref 集成分支）
 - **不合 master**
+
+---
+
+## 四、实施记录（2026-12-17 23:35 – 12-18 00:4x）
+
+- **集成分支**：`integration/T-PluginMiddleware`（P1 计划 `a41c359`，实现合并至 `e36593c`，未合 master）
+- **车道合入**：`lane/mw-divergences` `dc22a25`（merge `0c5819a`）；`lane/mw-vendor-v2` `efe9fc1f5`（merge `caae05a`）；`lane/mw-u1-port` `959d468`（merge `5c77efc`）；`lane/mw-u2-port` `6c0107f`（merge `6b7f1e2`）；跟进 `373ca2f`（设置页 ShardingSphere 开关移出「未实现（本版）」→ `ORM capture` + 双语 locale + `UNAVAILABLE_COUNT 55→54` + `docs/LIMITS.md` §29 转已支持）、`e36593c`（`cases/whitelist.md` 删除过期 `log-parity-sharding-001` 行 + 漂移基线备注更新）
+- **P8 分歧修复**：D-a `src/core/log/shardingsphere.rs`（`Logic SQL:` 起条目、`Actual SQL:` 只消费不回填、下一条 Logic 或 flush 闭合、开关 `log.shardingSphereEnabled` 默认开已生效）；D-b 空文本 `"text is empty."`（`render_logs.rs:113`）；D-c perf 未知方言回落 MySQL 并回显（`core::perf::profile_or_mysql` / `resolved_dialect`）
+- **P9 契约 vendor v2**：21 文件快照（新增 `render-result.schema.json`、`vocabulary.json`、`log-event.schema.json`、`log-entry.schema.json`），`contract.lock` sourceCommit **`511331846657abf2fde9a0ef08016840ea210a37`**、bundleSha256 **`5ce4e8fb2040e239377b2b041595ba5d85383dd6343f2b519e30030984dea164`**；原版侧同算法复算一致
+- **P6 U1 适配器**：`src/core/contract/render.rs`（`render_result_from_xml` / `render_result_to_json`）；`RenderOutput` 增 2 个 `${}` 直替事实字段（`hasDollarRawSegments` 取解析期 `SqlNode::Text` 树事实、`dollarRawCount` iBatis `site_count` / 裸 SQL `count_dollar_raw_sites`，XML 链恒 0 不同源）；`dialectConfidence` 恒 `null`（本仓无四档方言判定轴），不替代 `renderConfidence`；`warnings.args` 恒 `[]`（本仓 `perf.*`/note 键无占位符，不编造）；4 条 `if/then` 不变量；18 单测 + python jsonschema draft 2020-12 3/3 VALID + 负例被拒
+- **P7 U2 适配器**：`src/core/log/contract.rs`（`log_entry_to_contract` / `log_entry_to_contract_with_source` / `log_event_to_contract`）；`family` 映射 `ShardingSphere→sharding` 等（穷举无 `_ =>`）；`params:[{value,type:null}]`；`EntryClass` 7 值一一对应；`confidence` 三档；15 单测；jsonschema 校验 `log-entry` 4/4、`log-event` 2/2
+- **合并态测试读数**：`cargo fmt --all --check` 干净；`cargo clippy --all-targets -- -D warnings` 0；`cargo test` → lib **2181 passed / 0 failed / 5 ignored**；`cases_parity` 3、`contract_lock` 7、`parity_contract` 1（12 fixtures / passed 12 / **divergences 1** / failed 0）、`l11_commands` 1021、`l16_arg_entry` 700、`l6_rename` 24、`ctx_menu_when` 7、其余集成测试全绿。本地 `demo_e2e` 16 项失败系环境差异：本机 `mybatis-plus-sql-visualizer-demo` 工作区已在新结构 master（`f98a51f7`，`mybatis-plus-demo/` 路径已搬迁），CI 克隆钉在 `a5435af9`（旧路径仍在），与本次改动无关
+- **保留的 1 条 parity 分歧**：`check-mixed/findingKinds`（原版 `EngineApi.checkSql` 原始输出 UpperSnake vs 本仓小写 rule_id）——已裁决：**契约词汇表统一小写 rule_id**（`contracts/vocabulary.json` 的 `findingKinds` 7 条映射，原版适配器 `RenderContract.normalizeFindingKind` 负责 UpperSnake→小写）；夹具层比较的是 `EngineApi` 原始输出，故 `parity.divergences.json` 留档此条
+- **CI**：见下（推送后回填）
