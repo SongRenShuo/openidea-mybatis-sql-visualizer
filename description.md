@@ -1,10 +1,10 @@
-Write code without starting the app and still see the exact SQL the database will receive.
+写代码时不启动应用，就能看到数据库真正会收到的那条 SQL。
 
-- Mapper XML, annotation SQL, iBatis `<sqlMap>`, MyBatis-Plus and MPJ Wrapper chains: rendered to SQL with the parameters filled in
-- Jump between a Mapper interface and its XML statements; hover a statement line to preview it
-- Right-click a table or view in the Database tool window to describe its structure: columns, indexes, foreign keys and comments exactly as the host reports them; a value the host omits is shown as not provided, never invented
-- Capture after a run from the SQL Log tab: Java agent weaving, or paste MyBatis / iBatis / Hibernate / JdbcTemplate logs to recover real parameters and timings, with clustering, slow-query and N+1 detection
-- Every result is checked for dialect, unbounded writes, performance and rollback first; what cannot be decided is marked `unresolved` with its reason, never guessed
-- Five tabs and 12 read-only MCP tools
+- mapper XML、注解 SQL、iBatis `<sqlMap>`、MyBatis-Plus 与 MPJ 的 Wrapper 链，直接还原成 SQL 并回填参数
+- Mapper 接口与 XML 语句双向跳转，语句行悬停即预览
+- 数据库工具窗的表/视图节点右键「Describe Table」读表结构：列、索引、外键、注释按宿主返回值原样列出，宿主没给的值标「未提供」，绝不编造
+- 运行后在 SQL 日志页签捕获：Java agent 增强捕获，或粘贴 MyBatis / iBatis / Hibernate / JdbcTemplate 日志还原真实参数与耗时，带聚类去重、慢查询与 N+1 检测
+- 每条结果先过方言、无界写、性能与回滚检查；判不出来标 `unresolved` 并给原因，绝不猜
+- 五个页签、12 个只读 MCP 工具
 
-When a permission is missing, the affected feature degrades and says so in the UI: enhanced capture needs `java.agent` and `127.0.0.1`, and refusing it leaves the "log to SQL" paste path working.
+某项权限缺失时，相应功能降级并在界面说明：增强捕获需要 `java.agent` 与 `127.0.0.1`，拒绝时仍可用「日志转 SQL」粘贴还原。
