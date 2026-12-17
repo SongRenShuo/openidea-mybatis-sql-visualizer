@@ -287,12 +287,10 @@
    `args = "port=17890,stackFrames=24"`）直接决定——改设置页的值暂时不改变捕获与展示结果。
    要改栈帧数就改 agent 参数并重启目标 JVM；要脱敏请先用 MCP 之外的通道处理，或等这 6 项接线
    （计划 §五 S-25 与 W3 波次）。设置页这些项的描述已按「仅存储」口径改过，不再承诺行为。
-29. **ShardingSphere 日志族未实现**（2026-12-01 登记，计划 D-09）：本仓的日志解析只认四族
-   MyBatis / p6spy / Hibernate / JdbcTemplate（`src/core/log/mod.rs` 的模块注释就是这么写的），
-   ShardingSphere 的 `Logic SQL:` / `Actual SQL:` 双段形态没有解析器；而 SQL 日志设置页里
-   `log.shardingSphereEnabled` 这个开关仍然在。开了它不会有任何变化——那段日志会被当成未识别行，
-   面板显示为 `unparsed`。替代做法：先把 `Logic SQL:` / `Actual SQL:` 任一段单独粘进
-   「日志转 SQL」页签（单段形态能当普通 SQL 还原），或直接 `sqlv_render_sql` 渲染语句文本。
+29. ~~**ShardingSphere 日志族未实现**~~ → **已支持（2026-12-17，T-PluginMiddleware P1 D-a）**：`core/log/shardingsphere.rs`
+   解析 ShardingSphere 双段日志——`Logic SQL:` 起条目、`Actual SQL:` 只消费不作回填（参数/物理 SQL 不回填），
+   下一条 `Logic SQL:` 或刷新结束条；开关 `log.shardingSphereEnabled`（默认开）已真实生效（关闭后这两类行按未识别行处理）。
+   `Actual SQL:` 文本不单独保留（`LogEntry` 无原版 `actualSql` 附注字段，缺口已记在模块头）。
 30. **`<selectKey>` 不出现在预览 SQL 里——这是有意偏离原版**（2026-12-01，计划 §七 决策 6）。
    MyBatis 3.5.19 在构建语句时就把 `<selectKey>` 摘掉：它是一次**独立**的往返（insert 前取序列，
    或 insert 后取自增主键），数据库收到的这条语句里没有它。本版按 MyBatis 行为剔除，insert 照常

@@ -844,8 +844,8 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.shardingSphereEnabled",
-        title: "启用 ShardingSphere 日志捕获（本版不可用）",
-        group: "未实现（本版）",
+        title: "启用 ShardingSphere 日志捕获",
+        group: "ORM capture",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -1505,9 +1505,9 @@ pub fn log_parse_options() -> crate::core::log::ParseOptions {
         hibernate_param_prefix: string_setting("log.hibernateParamPrefix"),
         jdbc_enabled: bool_setting("log.jdbcEnabled"),
         // Lane mw-divergences wired this key: the ShardingSphere family exists
-        // now (`core::log::shardingsphere`), so the switch gates something.
-        // `settings/sql-log.json` still carries the "本版不可用" wording; that row
-        // is outside this lane's write set and is a doc fix for the settings page.
+        // now (`core::log::shardingsphere`), so the switch gates something — the
+        // settings row and its locales were moved out of "未实现（本版）" in the
+        // same P1 change set.
         shardingsphere_enabled: bool_setting("log.shardingSphereEnabled"),
         ..crate::core::log::ParseOptions::default()
     }
@@ -2696,7 +2696,7 @@ mod tests {
     /// on 2026-12-16 (T-SqlLogDbTypeBadge): the capture decoder now reads the
     /// agent's `url`, so the row badge has a real target-database value for the
     /// switch to gate.
-    const UNAVAILABLE_COUNT: usize = 55;
+    const UNAVAILABLE_COUNT: usize = 54;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
