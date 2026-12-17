@@ -203,7 +203,7 @@ fn the_switch_refuses_a_call_and_still_lists_the_tool() {
     let response = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
     assert_eq!(response["ok"], false, "{response}");
     assert_eq!(response["error"]["code"], "mcp_disabled");
-    assert_eq!(response["error"]["message_key"], "mcp.error.disabled");
+    assert_eq!(response["error"]["messageKey"], "mcp.error.disabled");
     assert_eq!(response["confidence"], "unresolved");
     // This build cannot hide the tool (docs/upstream/T8-4): the host still
     // lists the declared twelve, and the refusal is the enforcement. So the
@@ -218,7 +218,7 @@ fn a_named_tool_is_refused_and_the_others_still_answer() {
     host.set_setting("mcp.disabledTools", "\"sqlv_check_sql, sqlv_explain\"");
     let refused = call("sqlv_check_sql", json!({ "sql": "SELECT 1" }));
     assert_eq!(refused["error"]["code"], "tool_disabled", "{refused}");
-    assert_eq!(refused["error"]["message_key"], "mcp.error.tool_disabled");
+    assert_eq!(refused["error"]["messageKey"], "mcp.error.tool_disabled");
     assert!(
         refused["error"]["detail"]["tool"] == "sqlv_check_sql",
         "{refused}"
@@ -251,7 +251,12 @@ fn unknown_tool_is_a_structured_error() {
     let response = call("sqlv_nope", json!({}));
     assert_eq!(response["ok"], false);
     assert_eq!(response["error"]["code"], "unknown_tool");
-    assert_eq!(response["error"]["message_key"], "mcp.error.unknown_tool");
+    assert_eq!(response["error"]["messageKey"], "mcp.error.unknown_tool");
+    // Compat one version: the snake_case key is still written, same value.
+    assert_eq!(
+        response["error"]["message_key"],
+        response["error"]["messageKey"]
+    );
     assert_eq!(response["confidence"], "unresolved");
     assert_eq!(
         response["error"]["detail"]["available"]
@@ -461,7 +466,7 @@ fn rollback_without_primary_key_is_unresolved_and_has_no_sql() {
     assert_eq!(response["ok"], false);
     assert_eq!(response["confidence"], "unresolved");
     assert_eq!(response["error"]["code"], "generation_failed");
-    assert_eq!(response["error"]["message_key"], "gen.error.no_primary_key");
+    assert_eq!(response["error"]["messageKey"], "gen.error.no_primary_key");
     assert!(
         !text.contains("INSERT INTO"),
         "no reverse SQL on refusal: {text}"

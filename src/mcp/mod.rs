@@ -57,6 +57,8 @@
 
 mod audit;
 mod contract;
+#[cfg(test)]
+mod envelope_tests;
 pub mod handlers;
 mod history_store;
 mod project_read;
