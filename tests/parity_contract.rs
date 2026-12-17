@@ -18,7 +18,8 @@
 //! - **log source names.** The contract's `sources` vocabulary is the upstream
 //!   `SqlSource.name.lowercase()` set (`mybatis` / `hibernate` / `jdbc` /
 //!   `shardingsphere`); this repo's `log::Family` is (`mybatis` / `p6spy` /
-//!   `hibernate` / `jdbc_template` / `unknown`). `contracts/README.md` §8 row 2
+//!   `hibernate` / `jdbc_template` / `shardingsphere` / `unknown`).
+//!   `contracts/README.md` §8 row 2
 //!   says both sides keep a mapping table, so `SOURCE_ALIAS` below is that
 //!   table. Only `jdbc_template → jdbc` is a rename; the rest pass through
 //!   unchanged, so a family the contract does not know about still fails loudly
@@ -41,7 +42,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use openidea_plugin_mybatis_plus_sql_visualizer::core::dialect;
 use openidea_plugin_mybatis_plus_sql_visualizer::core::log::{
     self, EntryClass, Family, ParseOptions,
 };
@@ -60,6 +60,7 @@ fn contract_source(family: Family) -> &'static str {
         Family::Hibernate => "hibernate",
         Family::JdbcTemplate => "jdbc",
         Family::P6Spy => "p6spy",
+        Family::ShardingSphere => "shardingsphere",
         Family::Unknown => "unknown",
     }
 }
@@ -213,9 +214,10 @@ fn input_dialect(case: &Case) -> &str {
 
 fn logs_output(case: &Case) -> Value {
     let text = require_text(case);
-    // `src/mcp/handlers/render_logs.rs:113`: `text must not be empty`.
+    // `src/mcp/handlers/render_logs.rs:113`: `text is empty.` (the reference
+    // `EngineApi.render` wording).
     if text.trim().is_empty() {
-        return json!({ "ok": false, "kind": "logs", "error": "text must not be empty" });
+        return json!({ "ok": false, "kind": "logs", "error": "text is empty." });
     }
     let parsed = log::parse_with_sources(text, &ParseOptions::default());
     let statements: Vec<Value> = parsed
@@ -256,13 +258,12 @@ fn perf_output(case: &Case) -> Value {
         })
         .collect();
     // The upstream echoes the *resolved* dialect name and falls back to MySQL
-    // for an unknown one (`DialectRegistry.byName`). This repo's registry is
-    // exact-match with no fallback (`core::dialect::resolve` → `None`), so an
-    // unknown name produces no dialect echo at all.
+    // for an unknown one (`DialectRegistry.byName`); `core::perf::resolved_dialect`
+    // is that same resolution on this side, so the echo is never null.
     json!({
         "ok": true,
         "kind": "perf",
-        "dialect": dialect::resolve(dialect).map(|d| d.name),
+        "dialect": perf::resolved_dialect(dialect),
         "count": findings.len(),
         "warnings": warnings,
     })

@@ -14,9 +14,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::core::log::EntryClass;
-use crate::core::perf::dialect::profile;
 use crate::core::perf::{
     Finding, IndexAdvice, IndexDef, PerfAdvice, StatementAdvice, advise, index_advice,
+    resolved_dialect,
 };
 use crate::mcp::contract::{invalid, parse_args, success};
 
@@ -63,9 +63,12 @@ pub fn run(arguments: &str) -> String {
     if args.sql.trim().is_empty() {
         return invalid("sql must not be empty");
     }
-    if profile(&args.dialect).is_none() {
-        return invalid(format!("unsupported dialect: {}", args.dialect));
-    }
+    // An unregistered dialect is **not** an error on the perf path: the reference
+    // falls back to MySQL (`DialectRegistry.byName`) and echoes the resolved name,
+    // so `NoSuchDialect` answers MySQL advice instead of a refusal. Capability
+    // questions (`render_sql`, the generators) still refuse — they keep using
+    // `dialect::profile`.
+    let dialect = resolved_dialect(&args.dialect);
     for index in &args.indexes {
         if index.table.trim().is_empty() || index.name.trim().is_empty() {
             return invalid("index table and name must not be empty");
@@ -75,7 +78,7 @@ pub fn run(arguments: &str) -> String {
         }
     }
     let indexes: Vec<IndexDef> = args.indexes.iter().map(IndexArg::to_def).collect();
-    let report = advise(&args.sql, &args.dialect);
+    let report = advise(&args.sql, dialect);
     let findings = findings_payload(&report);
     let advice = statement_advice(&report.statements, &indexes);
     let confidence = if report.complexity.recognized {
@@ -84,7 +87,9 @@ pub fn run(arguments: &str) -> String {
         "unresolved"
     };
     let mut data = json!({
-        "dialect": args.dialect,
+        // The resolved spelling, as the reference echoes it (`mysql` → `MySQL`,
+        // an unregistered name → `MySQL`).
+        "dialect": dialect,
         "findings": findings,
         "score": report.complexity,
         "advice": advice,

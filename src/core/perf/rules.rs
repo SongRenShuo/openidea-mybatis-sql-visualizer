@@ -102,11 +102,12 @@ pub struct Finding {
 /// Run every rule against `sql` for `dialect`.
 ///
 /// `dialect` is a plain name (see `super::dialect` for accepted aliases). An
-/// unknown dialect disables only the quote-mismatch rule; all text rules still
-/// run.
+/// unknown or empty name is read as MySQL, the way the reference's
+/// `DialectRegistry.byName` resolves it, so the quote-mismatch rule is judged
+/// against MySQL's quoting too instead of staying silent.
 pub(crate) fn evaluate(sa: &Analysis, dialect: &str) -> Vec<Finding> {
     let f = Features::extract(sa);
-    let profile = dialect::profile(dialect);
+    let profile = dialect::profile_or_mysql(dialect);
     let mut out = Vec::new();
 
     macro_rules! push {
@@ -1031,11 +1032,7 @@ fn is_literal_position(sa: &Analysis, i: usize) -> bool {
         || prev.is_punct(',')
 }
 
-fn dialect_quote_mismatch(
-    sa: &Analysis,
-    profile: Option<dialect::DialectProfile>,
-) -> Option<Finding> {
-    let profile = profile?;
+fn dialect_quote_mismatch(sa: &Analysis, profile: dialect::DialectProfile) -> Option<Finding> {
     let mut offending: Vec<(char, String, usize)> = Vec::new();
     for i in 0..sa.len() {
         if let TokenKind::QuotedIdent(q) = sa.tokens[i].kind
