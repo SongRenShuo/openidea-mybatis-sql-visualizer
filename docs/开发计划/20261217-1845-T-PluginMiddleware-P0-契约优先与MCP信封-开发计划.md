@@ -58,3 +58,19 @@
 - 移植仓：`cargo fmt --all --check`、`cargo test`（新增测试）、`scripts/check-*.sh` 既有门禁全绿
 - 两仓集成分支推送 GitHub + Gitee；CI gate 绿（原版仓 `build-plugin.yml` mode=gate；移植仓 `ci/**` 或 workflow_dispatch）
 - **不合并 master**
+
+---
+
+## 四、实施记录（2026-12-17）
+
+- **集成分支**：`integration/T-PluginMiddleware`（计划提交 `31c411c`）
+- **车道合入**（`--no-ff`）：`lane/mw-drift-probe` `a8fc624` + `lane/mw-upstream-draft` `2b00231`（merge `4325882`）；`lane/mw-docs` `22a3353`（merge `99a7983`）；`lane/mw-vendor-contracts` `b4ffbda` + `lane/mw-mcp-align` `f46342f`（merge `3e9f337`）
+- **P0-1 / P0-3（契约 vendor）**：`contracts/` 17 文件，`contract.lock` sourceCommit = 原版仓 `a666a220744ccc7e09b89b46c551c74f22318e1e`（分支 `integration/T-PluginMiddleware`），bundleSha256 `9586017c…f4494`（LF 归一算法见 `contracts/VENDORED.md`）
+- **合并态测试读数**：
+  - `cargo fmt --all --check` → 0
+  - `cargo test --test contract_lock` → **7 passed / 0 failed**（bundle/逐文件 sha、lock↔contract.json、`src/mcp/schemas` 12 份与 vendored 逐字节一致、plugin.toml 12 条 mcpTools 的 name/readOnly/destructive 与 tools.json 一致）
+  - `cargo test --test parity_contract` → **1 passed / 0 failed**，`parity: 12 fixtures, passed: 12, divergences: 6, failed: 0`
+  - `cargo test --lib mcp` → **110 passed / 0 failed**
+  - `node scripts/drift-probe.mjs` → **8 pass, 3 warn, 1 red, 1 skip**（red = `api.release-gap`：钉 1.21 落后已发布 1.23 两个 minor）；`bash scripts/drift-probe.test.sh` → 41 passed
+- **parity 分歧 6 条**（记于 `contracts/fixtures/parity.divergences.json`，测试逐条 WARN 并计数，夹具未改、断言未放宽）：ShardingSphere `Logic SQL:` 日志族原版能解、本仓 `core::log` 只有四族（3 条）；空文本拒绝文案不同（1 条）；未知方言原版回落 MySQL、本仓返回 None（1 条）；`checkSql` finding kind 原版 UpperSnake vs 本仓小写 rule_id（1 条）。裁决留待主控/下一阶段。
+- **未做**：全量 `cargo test` / 既有 `scripts/check-*.sh`（由 CI gate 跑）；真机验证（本轮只改文档/契约/脚本，无 UI 行为变更）
