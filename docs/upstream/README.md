@@ -25,6 +25,12 @@
 
 已按上表顺序于 2026-12-03 全部提交，对应 issue：T8-4 [#7574](https://github.com/l0ng-ai/openidea/issues/7574)、T8-2 [#7575](https://github.com/l0ng-ai/openidea/issues/7575)、T8-3 [#7576](https://github.com/l0ng-ai/openidea/issues/7576)、T8-1 [#7577](https://github.com/l0ng-ai/openidea/issues/7577)。维护者已全部标记 `planned`：T8-2 归入 API 2.0，其余排后续 minor；回复要点与待确认项见各文档「上游处置」与 `submissions/20261203-replies.md`。
 
+## 评论稿（草案，**未发送**）
+
+| 日期 | 文件 | 目标 | 内容 | 状态 |
+| --- | --- | --- | --- | --- |
+| 2026-12-17 | [`submissions/20261217-1850-intellij-parity-9517-comment.md`](submissions/20261217-1850-intellij-parity-9517-comment.md) | [#9517](https://github.com/l0ng-ai/openidea/issues/9517)「IntelliJ IDEA parity list」（`open` / `needs-decision` / 零评论） | 移植侧读数，精简三条被卡缺口（无 PSI/类型解析 → 13,492 行文本解析；`textDocument/*` 黑名单 #7576；provider 50 ms/500 ms 预算 + 列级来源未接线）+ 已到货能力正面反馈，不贴 18 行矩阵 | **草案·未发送**，等用户确认文字后再发（调研报告 §8.2 D4） |
+
 ## 缺陷报告（非 API 提案）
 
 | 文件 | 问题 | 上游落点 | 状态 |
