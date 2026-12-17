@@ -3,6 +3,20 @@
 发行说明的唯一来源，`.oiplugin` 的 change notes 由它生成。
 每条一行：用户在升级弹窗里能一眼看完。条数不设硬上限（2026-12-06 定），但一条只说一件事。
 
+## [2026.12.17] - 2026-12-17
+
+本版不抬能力基线（`engines.openidea` 仍是 `^1.21`，能力清单未变），升级不需要重新授权。
+
+### 新增
+
+- SQL 日志面板的行角标改为来自 agent 捕获事件的 JDBC URL（`jdbc:postgresql:` → `[PostgreSQL]`、`jdbc:vastbase:` → `[Vastbase]` 等），与 IntelliJ 原版对齐；没有 URL 的行不显示角标，也不回落到设置里的方言。
+- 设置 `log.dataSourceBadgeDetail` 从「未实现」移出并接线：默认关闭只显示方言，打开后显示 `方言 · 库名@host:port`，URL 里的凭据会被剔除。
+- 日志列表按数据库类型排序；CSV 导出的 `db` 列填该行的角标。
+
+### 修复
+
+- 双击 SQL 日志行打开的 SQL 预览窗口，方言现在跟随该行 URL 推断出的方言（例如 PostgreSQL 行显示「方言 PostgreSQL」，而不是设置里的默认 MySQL）。
+
 ## [2026.12.12] - 2026-12-11
 
 本版不抬能力基线（`engines.openidea` 仍是 `^1.21`，能力清单未变），升级不需要重新授权。
