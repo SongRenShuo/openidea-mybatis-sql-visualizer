@@ -1,0 +1,340 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/contracts/render-result.schema.json",
+  "title": "U1 统一渲染结果（RenderResult）",
+  "description": "U1 SQL 渲染契约的结果形状：把一段源码确定性地渲染成「可执行 SQL + 参数 + 置信度 + 告警键」。\n\n形状取自调研报告 §5.1（字段级对照）与 C 报告 §U1（归一化规则）；两端各写一个纯函数投影器（原版 `RenderContract.toContract(PreviewResult)`，移植仓 `core::*`），产物必须逐字段满足本文件。\n\n## 两条纪律（机检或写明，不许靠人记）\n\n1. **两个置信度是两个轴，禁止合并**：`renderConfidence ∈ {exact,partial,unresolved}` 说的是「这条 SQL 还原得准不准」；`dialectConfidence ∈ {EXACT,STRONG,CONSENSUS,FALLBACK}` 说的是「方言选得有多硬」（原版 `DialectDecisionEngine.Confidence`）。**`FALLBACK` 不得映射成 `partial`**——它们是两个不同问题的答案；只有 `dialectConfidence` 而没有 `renderConfidence` 的载荷非法（见 `allOf` 末条）。\n2. **i18n 只传 key + args，绝不传文案**：`warnings[].messageKey` 是键、`args` 是键的实参。键命名空间登记在 `contracts/vocabulary.json`；未登记键两端各自回落为键本身。\n\n## 缺省语义\n\n- 可选字段一律可选，**不写 null**（除 `sql` / `dialect` / `dialectDecision.dialect` 这类「空就是事实」的字段显式允许 `null`）。\n- 数组缺省 = `[]`，**不写 `null`**（消除原版 `perfWarnings: List?` 的 null 二义）。\n- 不在本契约里的东西（照实列出，避免有人再往里塞）：`paramTable`（`-- 参数对照` 文本，页面自拼）、平台回调 `rerender` / `statementTypeSwitch` / `retryWhenIndexReady` / `m2AwaitKey`（PSI/索引就绪回调，不是数据）、`historyEntryId` / `originScopeKey`（宿主壳状态）、`previewModel` / `batchModel` / `xmlModel`（面板重渲染模型，属宿主壳）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "ok",
+    "renderConfidence",
+    "sql",
+    "params",
+    "warnings",
+    "notes",
+    "messageKeys",
+    "hasDollarRawSegments",
+    "dollarRawCount"
+  ],
+  "properties": {
+    "ok": {
+      "description": "本次渲染是否产出了可用 SQL。`true` ⇔ `sql` 非空字符串且 `renderConfidence != unresolved`；`false` 时必须带 `error` 且 `sql == null`（见 `allOf`）。",
+      "type": "boolean"
+    },
+    "renderConfidence": {
+      "description": "**渲染置信度**（三档，只描述 SQL 还原的完整度）：`exact` = 全部占位/条件已解析；`partial` = 产出了 SQL 但有未解析参数或告警（可用但不完整）；`unresolved` = 拿不到 SQL（硬不变量：`sql == null`）。\n\n原版投影规则（`RenderContract`）：`sql` 空白 ⇒ `unresolved`；有 `unresolvedParams` 或 `warning` 非空 ⇒ `partial`；其余 `exact`。**只降不升**：`partial` / `unresolved` 不得被下游改写成 `exact`。",
+      "type": "string",
+      "enum": ["exact", "partial", "unresolved"]
+    },
+    "sql": {
+      "description": "主展示 SQL（多行格式化）。**必填且可为 null**：`renderConfidence == unresolved` 时必须是 `null`（不是空串、不是省略），`ok == true` 时必须是非空字符串——这两条由 `allOf` 机检。",
+      "type": ["string", "null"]
+    },
+    "compactSql": {
+      "description": "压缩形态 SQL（原版 `PreviewResult.compactSql`，视图切换备用）。纯派生字段；`ok == false` 时不出现。",
+      "type": "string"
+    },
+    "params": {
+      "description": "参数清单。原版 `unresolvedParams`（与 SQL 中 `?` 顺序对应的**未解析**参数来源）+ `paramHints`（并行回填提示）投影成 `{source, hint?, unresolved:true}`；移植仓 `Response.params`（已填好的值）投影成 `{value, type?}`。**两种形态共存于同一个数组**，靠 `unresolved` 区分：`unresolved:true` = 待填的占位来源，`false`/缺省 = 已确定的值。缺省 `[]`。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/renderParam" }
+    },
+    "warnings": {
+      "description": "结构化告警（**唯一的告警载体**）。元素形状固定，见 `$defs/warning`。缺省 `[]`。\n\n三种 `kind`：`perf` = 性能规则命中（必带 `ruleId`）；`render` = 渲染过程的结构化告警（原版 `warning` 横幅 / 移植仓 keyed render 告警）；`risk` = 写风险（无界写、`${}` 直替等）。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/warning" }
+    },
+    "notes": {
+      "description": "**自由文本**附注（不参与 i18n、不进 `messageKeys`）。用来承载「没有 key 的说明」：例如渲染降级说明、`.env` 类提示。缺省 `[]`。注意：任何**可 i18n 的**告警都必须走 `warnings[]`（key + args），不许塞进这里。",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "messageKeys": {
+      "description": "**派生字段**：= `warnings[].messageKey` 按出现顺序去重（`uniqueItems: true` 机检唯一性；「等于去重结果」这条集合等式由两端投影器与单测保证，JSON Schema 表达不了）。两端**不得**单独维护本字段。缺省 `[]`。",
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "uniqueItems": true
+    },
+    "dialect": {
+      "description": "本次渲染所用方言的规范名（原版 `renderedDialect.name`，如 `MySQL` / `DM（达梦）`）。`null` 或缺失 = 未定方言（渲染与方言无关，如日志还原）。",
+      "type": ["string", "null"]
+    },
+    "dialectConfidence": {
+      "description": "**方言判定置信度**（四档，原版 `DialectDecisionEngine.Confidence` 原样透传）：`EXACT` / `STRONG` / `CONSENSUS` / `FALLBACK`。\n\n**这不是渲染置信度**：`FALLBACK` 只说明「方言是兜底猜的」，与 SQL 还原得准不准无关，**禁止**把它映射成 `renderConfidence: \"partial\"`，反之亦然。`null` / 缺失 = 本次没有方言判定证据（原版 `dialectDecision == null`）。",
+      "type": ["string", "null"],
+      "enum": ["EXACT", "STRONG", "CONSENSUS", "FALLBACK", null]
+    },
+    "dialectDecision": {
+      "description": "方言判定证据链（U3 的 `DialectDecision`；原版 `DialectDecisionEngine.Decision` 逐字段投影，只带方言名/来源/候选 id，**不含 JDBC URL 与凭据**）。缺失 = 无证据。",
+      "$ref": "#/$defs/dialectDecision"
+    },
+    "hasDollarRawSegments": {
+      "description": "本次预览语句是否含 `${}` 原文直替段（原版 `PreviewResult.hasDollarRawSegments`）。**执行前确认闸门依赖本字段**——移植仓侧当前缺失，本契约强制它存在。\n\n与 `dollarRawCount` **不同源**（原版注释写死）：XML/注解链只填本布尔（字符串字面量里的 `${}` 同样计数）；裸 SQL 链只填计数。**不得**由一方推导另一方。",
+      "type": "boolean"
+    },
+    "dollarRawCount": {
+      "description": "`${}` raw 段的**站点计数**（原版 `PreviewResult.dollarRawCount`，string-aware：字符串字面量内不计、`\\${` 转义不计）。无直替为 `0`。",
+      "type": "integer",
+      "minimum": 0
+    },
+    "pagination": {
+      "description": "分页后处理三元组（原版 `countSql` / `paginationLimitLine` / `paginationLimitClause` + `paginationParamSources`）。缺失 = 未分页。",
+      "$ref": "#/$defs/pagination"
+    },
+    "tableName": {
+      "description": "目标表名（原版 `PreviewResult.tableName`）。缺失 / `null` = 未知。",
+      "type": ["string", "null"]
+    },
+    "wrapperType": {
+      "description": "Wrapper 类型标签（原版 `WrapperType` 枚举名，如 `LAMBDA_QUERY` / `MPJ_QUERY`）。缺失 / `null` = 非 Wrapper 链。",
+      "type": ["string", "null"]
+    },
+    "stackDigest": {
+      "description": "调用栈快照「类#方法:行 ← …」（原版 `stackDigest`，agent 通道产出）。缺失 / `null` = 无。",
+      "type": ["string", "null"]
+    },
+    "threadName": {
+      "description": "产生该 SQL 的线程名（原版 `threadName`）。缺失 / `null` = 未知。",
+      "type": ["string", "null"]
+    },
+    "historyFingerprintSeed": {
+      "description": "参数历史缓存键的稳定指纹种子（注入拦截器子句**之前**的 SQL 文本，原版 `historyFingerprintSeed`）。缺失 / `null` = 回落 `sql`。",
+      "type": ["string", "null"]
+    },
+    "error": {
+      "description": "失败模型（U7 信封同形 `{code, messageKey, detail}`）。`ok == false` 时**必填**；`ok == true` 时**不得出现**（`allOf` 机检）。",
+      "$ref": "#/$defs/error"
+    }
+  },
+  "allOf": [
+    {
+      "description": "不变量 1：`renderConfidence == unresolved` ⇒ `sql == null`（C 报告 §U1 硬不变量；`ARCH:53-68` 与 `src/mcp/contract.rs:11-14` 各写过一遍）。",
+      "if": {
+        "required": ["renderConfidence"],
+        "properties": { "renderConfidence": { "const": "unresolved" } }
+      },
+      "then": {
+        "required": ["sql"],
+        "properties": { "sql": { "type": "null" } }
+      }
+    },
+    {
+      "description": "不变量 2：`ok == false` ⇒ `renderConfidence == unresolved` + `sql == null` + 必带 `error`。",
+      "if": {
+        "required": ["ok"],
+        "properties": { "ok": { "const": false } }
+      },
+      "then": {
+        "required": ["renderConfidence", "sql", "error"],
+        "properties": {
+          "renderConfidence": { "const": "unresolved" },
+          "sql": { "type": "null" }
+        }
+      }
+    },
+    {
+      "description": "不变量 3：`ok == true` ⇒ 有非空 `sql`、`renderConfidence != unresolved`、且**没有** `error` 字段。",
+      "if": {
+        "required": ["ok"],
+        "properties": { "ok": { "const": true } }
+      },
+      "then": {
+        "required": ["sql", "renderConfidence"],
+        "properties": {
+          "sql": { "type": "string", "minLength": 1 },
+          "renderConfidence": { "enum": ["exact", "partial"] }
+        },
+        "not": { "required": ["error"] }
+      }
+    },
+    {
+      "description": "不变量 4：`dialectConfidence` **不得替代** `renderConfidence`——只带 `dialectConfidence` 而不带 `renderConfidence` 的载荷非法（反向不成立：`renderConfidence` 是必填）。",
+      "not": {
+        "allOf": [
+          { "required": ["dialectConfidence"] },
+          { "not": { "required": ["renderConfidence"] } }
+        ]
+      }
+    }
+  ],
+  "$defs": {
+    "renderParam": {
+      "title": "一条参数",
+      "description": "两种来源共用一种元素形状：原版未解析来源（`source` + 可选 `hint`）与已确定值（`value` + 可选 `type`）。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source": {
+          "description": "参数来源描述（变量名或表达式文本，如 `status` / `ew.paramNameValuePairs.MPGENVAL1`），与 SQL 中 `?` 顺序对应。原版 `unresolvedParams[i]` 逐字投影。",
+          "type": "string"
+        },
+        "hint": {
+          "description": "回填提示的**词元**（原版 `ParamHint` 的 4 个字段在本契约里是宿主壳细节，这里只投影一个词元，优先级：`quote` > `like` > `in_list` > `temporal`；无提示则不出现）。移植仓无此概念。",
+          "type": "string",
+          "enum": ["quote", "like", "in_list", "temporal"]
+        },
+        "value": {
+          "description": "已确定的参数值文本（移植仓 `Response.params` 形态）。原版未解析来源不带本字段。",
+          "type": ["string", "null"]
+        },
+        "type": {
+          "description": "值的类型标注（如 `Long` / `String`；移植仓若已丢失则缺省）。**不猜**：未知就不写。",
+          "type": ["string", "null"]
+        },
+        "unresolved": {
+          "description": "`true` = 本条是**待填**的占位来源（原版 `unresolvedParams` 链恒为 `true`）；缺省/`false` = 已确定的值。",
+          "type": "boolean"
+        }
+      },
+      "anyOf": [
+        { "required": ["source"] },
+        { "required": ["value"] }
+      ]
+    },
+    "warning": {
+      "title": "一条告警（固定形状）",
+      "description": "元素形状固定：`{ruleId?, severity, messageKey, args[], line?, kind}`。`args` 必填（缺省 `[]`，**不写 null**）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["severity", "messageKey", "args", "kind"],
+      "properties": {
+        "ruleId": {
+          "description": "规则 / 发现的程序标识（小写下划线）。`kind == perf` 时**必填**；值域登记在 `contracts/vocabulary.json` 的 `ruleIds`。刻意不做成 enum：加规则不应算破坏性变更。",
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "description": "严重度，**小写**（移植仓 `Severity` 的线上形态；原版 `PerfSeverity.ERROR/WARN/INFO` 投影时逐值小写化）。",
+          "type": "string",
+          "enum": ["error", "warn", "info"]
+        },
+        "messageKey": {
+          "description": "i18n 消息键（如 `perf.missing_where` / `panel.banner.renderFailed`）。**注意 `messageKey` 与 `ruleId` 不是一一对应**（原版 `dialect_quote_mismatch` 的键有 `perf.dialect_quote_mismatch` 与 `perf.dialect_quote_mismatch_ansi_quotes` 两个；`select_star` 的键有 `perf.select_star` 与 `perf.select_star_with_join`），故两者都要传。",
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[A-Za-z][A-Za-z0-9_.]*$"
+        },
+        "args": {
+          "description": "i18n 实参（字符串数组，顺序即 `{0}`/`{1}` 位置）。缺省 `[]` 而非 `null`——移植仓 `Response.warnings` 目前**丢了 args**，本契约把它补回来。",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "line": {
+          "description": "告警所在行号（1-based）。**原版未知为 `-1`**（照实保留，不得改写成 `0`——`0` 会被读成「第 0 行」）。缺失 = 与行无关。",
+          "type": "integer",
+          "minimum": -1
+        },
+        "kind": {
+          "description": "告警族：`perf` = 性能规则；`render` = 渲染过程告警（原版 `warning` 横幅按面板既有口径投影成 `messageKey = panel.banner.renderFailed | panel.banner.renderNote`、`args = [散文]`）；`risk` = 写风险 / 直替风险。",
+          "type": "string",
+          "enum": ["perf", "render", "risk"]
+        }
+      },
+      "if": {
+        "required": ["kind"],
+        "properties": { "kind": { "const": "perf" } }
+      },
+      "then": { "required": ["ruleId"] }
+    },
+    "pagination": {
+      "title": "分页后处理",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "countSql": {
+          "description": "分页 COUNT 包裹 SQL（原版 `countSql`；`SELECT COUNT(*) FROM (原SQL) TOTAL` 形态）。`null` = 无。",
+          "type": ["string", "null"]
+        },
+        "limitLine": {
+          "description": "分页 LIMIT 尾段行（原版 `paginationLimitLine`，如 `LIMIT ?, ?`）。Oracle 的 ROWNUM 包装形态没有尾段行，只有 `limitClause`——故两者**可以**只出现一个。",
+          "type": ["string", "null"]
+        },
+        "limitClause": {
+          "description": "分页模型（原版 `paginationLimitClause`，`LimitClause(offset?, count)`）的投影：字面量取 `SqlValue.Literal.raw`，运行期占位渲染为 `?`。",
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["count"],
+          "properties": {
+            "offset": {
+              "description": "OFFSET 的渲染文本；`null` = 无 OFFSET。",
+              "type": ["string", "null"]
+            },
+            "count": {
+              "description": "行数限制的渲染文本（字面量或 `?`）。",
+              "type": "string"
+            }
+          }
+        },
+        "paramSources": {
+          "description": "分页后处理新增占位的来源序列（原版 `paginationParamSources`），与原 SQL 的位置映射**分开保存**，重渲染不得按名称去重。缺省 `[]`。",
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "dialectDecision": {
+      "title": "方言判定证据（U3）",
+      "description": "原版 `DialectDecisionEngine.Decision` 的逐字段投影。**不含** JDBC URL / 凭据 / PSI 引用（原版 KDoc 已写死：只带方言名、来源、候选 id）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "confidence"],
+      "properties": {
+        "status": {
+          "description": "判定状态（原版 `DialectDecisionEngine.Status`）。`UNAVAILABLE` = 无证据可用；`CONFLICT` = 证据互斥（此时 `dialect` 通常为 null）。",
+          "type": "string",
+          "enum": ["MANUAL", "RESOLVED", "AMBIGUOUS", "CONFLICT", "UNAVAILABLE"]
+        },
+        "dialect": {
+          "description": "判定出的方言规范名；`null` = 未定。",
+          "type": ["string", "null"]
+        },
+        "confidence": {
+          "description": "与本文件顶层 `dialectConfidence` 同源同值（重复出现是为了让证据对象自洽，可机检两者一致）。",
+          "type": "string",
+          "enum": ["EXACT", "STRONG", "CONSENSUS", "FALLBACK"]
+        },
+        "source": {
+          "description": "主证据来源（原版 `DialectDecisionEngine.Source` 枚举名，如 `CAPTURED_URL` / `IDEA_SCOPE` / `LEARNED_MODULE` / `PROJECT_CONSENSUS` / `BOUND_DATASOURCE` / `SQL_SYNTAX`）。刻意不做成 enum：加证据源不应算破坏性变更；当前值域见原版枚举。",
+          "type": ["string", "null"]
+        },
+        "dataSourceIds": {
+          "description": "候选数据源 id（UUID；**不是** URL、不是凭据）。缺省 `[]`。",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "evidence": {
+          "description": "证据来源链（`Source` 枚举名数组）。缺省 `[]`。",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "compatibilityFallbackName": {
+          "description": "兼容性兜底方言名（如目标方言不支持某特性时的降级选择）；`null` = 无。",
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "error": {
+      "title": "失败模型（与 U7 信封同形）",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "messageKey"],
+      "properties": {
+        "code": {
+          "description": "契约小写下划线错误码；登记在 `contracts/vocabulary.json` 的 `errorCodes`（U1 目前只有 `render_unresolved`）。",
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "messageKey": {
+          "description": "i18n 消息键。原版侧取**既有横幅键**（`panel.banner.renderFailed`），不新增键。",
+          "type": "string",
+          "minLength": 1
+        },
+        "detail": {
+          "description": "给人看的原因（agent/用户可读）。**不得**含 SQL 原文以外的凭据类内容。",
+          "type": "string"
+        }
+      }
+    }
+  }
+}
