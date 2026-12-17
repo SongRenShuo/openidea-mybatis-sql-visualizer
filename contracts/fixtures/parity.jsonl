@@ -1,0 +1,18 @@
+// 契约对拍夹具（语言中立）。一行一个 JSON 对象；`//` 开头为注释，两端都必须跳过。
+// 只收录 EngineApi 纯逻辑真能产出的三种 kind：logs(renderLogs) / perf(perfAdvice) / check(checkSql)。
+// wrapper/xml/annotation/jpa/jdbcTemplate 需要 PSI，引擎只回 unresolved，写进来只会把「本端没有 PSI」断言成契约。
+// 素材来自移植仓 cases/cases.jsonl 的 log/perf 用例与自造最小 check 样例；expect 里的每个值都是实跑 EngineApi 得到的真实读数。
+// expect 词汇表见 contracts/README.md §7（未知键 = 失败）。
+// perf-unknown-dialect-fallback 钉的是 DialectRegistry.byName 的兜底语义：未登记方言回落 MySQL，不报错。
+{"id":"logs-mybatis-two-params","kind":"logs","input":{"text":"==>  Preparing: SELECT id, name FROM user WHERE id = ? AND status = ?\n==> Parameters: 1(Long), active(String)","dialect":"mysql"},"expect":{"ok":true,"count":1,"sources":["mybatis"],"allSqlContains":["SELECT id, name FROM user WHERE id = 1 AND status = 'active'"]}}
+{"id":"logs-hibernate","kind":"logs","input":{"text":"Hibernate: select id, name from user where id = ?\nbinding parameter [1] as [BIGINT] - [7]","dialect":"MySQL"},"expect":{"ok":true,"count":1,"sources":["hibernate"],"allSqlContains":["select id, name from user where id = 7"]}}
+{"id":"logs-jdbc-template","kind":"logs","input":{"text":"Executing prepared SQL statement [SELECT id FROM user WHERE id = ?]\nSetting SQL statement parameter value: column index 1, parameter value [7], value class [java.lang.Integer], SQL type unknown","dialect":"MySQL"},"expect":{"ok":true,"count":1,"sources":["jdbc"],"allSqlContains":["SELECT id FROM user WHERE id = 7"]}}
+{"id":"logs-shardingsphere-logic","kind":"logs","input":{"text":"Logic SQL: SELECT id FROM user WHERE id = 1","dialect":"MySQL"},"expect":{"ok":true,"count":1,"sources":["shardingsphere"],"allSqlContains":["SELECT id FROM user WHERE id = 1"]}}
+{"id":"logs-multi-statement","kind":"logs","input":{"text":"==>  Preparing: SELECT id FROM user WHERE id = ?\n==> Parameters: 1(Long)\n==>  Preparing: SELECT id FROM user WHERE id = ?\n==> Parameters: 2(Long)\n==>  Preparing: SELECT id FROM user WHERE id = ?\n==> Parameters: 3(Long)","dialect":"MySQL"},"expect":{"ok":true,"count":3,"sources":["mybatis","mybatis","mybatis"],"allSqlContains":["SELECT id FROM user WHERE id = 1","SELECT id FROM user WHERE id = 2","SELECT id FROM user WHERE id = 3"]}}
+{"id":"logs-empty-text","kind":"logs","input":{"text":"","dialect":"MySQL"},"expect":{"ok":false,"errorContains":"text is empty"}}
+{"id":"perf-select-star","kind":"perf","input":{"text":"SELECT * FROM user","dialect":"mysql"},"expect":{"ok":true,"dialect":"MySQL","count":1,"ruleIds":["select_star"],"severities":{"select_star":"INFO"},"messageKeys":["perf.select_star"],"ruleIdsAbsent":["missing_where"]}}
+{"id":"perf-missing-where","kind":"perf","input":{"text":"DELETE FROM user","dialect":"mysql"},"expect":{"ok":true,"dialect":"MySQL","count":1,"ruleIds":["missing_where"],"severities":{"missing_where":"ERROR"},"messageKeys":["perf.missing_where"]}}
+{"id":"perf-order-rand","kind":"perf","input":{"text":"SELECT id FROM user ORDER BY RAND()","dialect":"mysql"},"expect":{"ok":true,"dialect":"MySQL","ruleIds":["order_by_without_limit","order_by_rand"],"severities":{"order_by_rand":"WARN"},"messageKeys":["perf.order_by_rand"]}}
+{"id":"perf-unknown-dialect-fallback","kind":"perf","input":{"text":"SELECT * FROM user","dialect":"NoSuchDialect"},"expect":{"ok":true,"dialect":"MySQL","ruleIds":["select_star"]}}
+{"id":"check-mixed","kind":"check","input":{"text":"SELECT id FROM user WHERE id = 1;\nDELETE FROM user"},"expect":{"ok":true,"statementCount":2,"statementTypes":["QUERY","DML"],"dangerous":true,"findingCount":1,"findingKinds":["MISSING_WHERE"]}}
+{"id":"check-clean","kind":"check","input":{"text":"SELECT id, name FROM user WHERE id = 1"},"expect":{"ok":true,"statementCount":1,"statementTypes":["QUERY"],"dangerous":false,"findingCount":0}}

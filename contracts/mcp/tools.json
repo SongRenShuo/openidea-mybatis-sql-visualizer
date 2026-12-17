@@ -1,0 +1,152 @@
+{
+  "contractVersion": 1,
+  "name": "mpsv-mcp-tools",
+  "description": "本插件 MCP 工具规格的唯一定义处（U7）。名字 / readOnly / destructive / inputSchema 逐条对照移植仓 plugin.toml 的 [[contributes.mcpTools]] 段（12 条，全部 readOnly=true、destructive=false）；入参 schema 内容逐字节复制自移植仓 src/mcp/schemas/，其中 inputSchema 路径相对本文件所在目录（contracts/mcp/）。工具描述是给 agent 看的一行英文摘要（两份仓的 MCP 文案都是英文），契约说明本身用中文。",
+  "envelope": {
+    "$comment": "结果信封（U7 归一化规则）。移植仓 src/mcp/contract.rs:69-96 已是此形状；原版现状返回纯文本 + 大写错误码，收敛是行为变更，另立单。",
+    "success": { "ok": true, "confidence": "exact | partial | unresolved", "data": {} },
+    "failure": { "ok": false, "confidence": "unresolved", "error": { "code": "<errorCodes 之一>", "message_key": "mcp.error.* / <工具自有键>", "detail": {} } },
+    "invariants": [
+      "ok:false ⇒ confidence == \"unresolved\" 且**没有** data",
+      "ok:true ⇒ **没有** error；confidence 必填",
+      "partial 不得升格为 exact（拿不全就说 partial）",
+      "未知 / 未登记的 code 落 invalid_arguments 或 unknown_tool 兜底，不许自由发挥字符串"
+    ]
+  },
+  "errorCodes": {
+    "$comment": "取自移植仓 src/mcp/contract.rs:30-58（小写下划线）。原版现状是大写码（MCP_READ_ONLY / SQL_BLOCKED / INVALID_ARGUMENT / …），作 alias 登记在移植仓侧，本目录不重复登记。",
+    "values": [
+      "invalid_arguments",
+      "unknown_tool",
+      "generation_failed",
+      "mcp_disabled",
+      "tool_disabled",
+      "no_project",
+      "file_unreadable",
+      "path_rejected"
+    ],
+    "limits": {
+      "maxArgumentBytes": 1048576,
+      "$comment": "移植仓 contract.rs:29 的 MAX_ARGUMENT_BYTES = 1 << 20。超出即 invalid_arguments。"
+    }
+  },
+  "tools": [
+    {
+      "name": "sqlv_render_sql",
+      "title": "sqlv_render_sql",
+      "description": "Render one statement to SQL with ? placeholders and bound parameters; kind selects mapper XML (default), a statement annotation, an iBatis 2 sqlMap or a wrapper chain. file_path+line reads the statement from a project file instead.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_render_sql.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_render_logs",
+      "title": "sqlv_render_logs",
+      "description": "Parse MyBatis, p6spy, Hibernate or JdbcTemplate log text into statements, duplicates and N+1 groups.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_render_logs.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_check_sql",
+      "title": "sqlv_check_sql",
+      "description": "Classify each statement, flag unbounded UPDATE/DELETE and destructive DDL across all of them, and list performance findings.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_check_sql.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_perf_advice",
+      "title": "sqlv_perf_advice",
+      "description": "Run performance rules, a 0-100 complexity score and index advice on each statement of the text.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_perf_advice.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_crud_sql",
+      "title": "sqlv_crud_sql",
+      "description": "Generate select/insert/update/delete/batch-insert SQL for a table description.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_crud_sql.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_rollback_plan",
+      "title": "sqlv_rollback_plan",
+      "description": "Build a rollback plan (snapshot plus reverse statements) for an UPDATE or DELETE; refused without a primary key.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_rollback_plan.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_reverse_sql",
+      "title": "sqlv_reverse_sql",
+      "description": "Translate a single-table SELECT into a MyBatis-Plus LambdaQueryWrapper chain; unsupported shapes are reported as unresolved, never guessed.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_reverse_sql.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_mapper_check",
+      "title": "sqlv_mapper_check",
+      "description": "Load mapper XML documents and report duplicate ids, dangling includes, missing resultMaps and unparseable files.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_mapper_check.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_history_search",
+      "title": "sqlv_history_search",
+      "description": "Search SQL history: source=text (default) searches the log text supplied in this call, source=storage searches this plugin's saved history snapshots for the invoking project.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_history_search.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_schema_context",
+      "title": "sqlv_schema_context",
+      "description": "Format a caller-supplied schema (tables, columns, indexes) as compact DDL-like text for an agent prompt.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_schema_context.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_explain",
+      "title": "sqlv_explain",
+      "description": "Format an EXPLAIN result supplied by the caller as a tree or table, or produce one: execute=true runs a read-only EXPLAIN through a host-connected data source (or, on the legacy path, the bundled engine). Without result and without execute it returns unresolved.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_explain.schema.json",
+      "availability": "both"
+    },
+    {
+      "name": "sqlv_index_stats",
+      "title": "sqlv_index_stats",
+      "description": "Report what the plugin's own Java/XML indexes hold (documents, methods, statements, bytes, slowest document) and what indexing them cost.",
+      "readOnly": true,
+      "destructive": false,
+      "inputSchema": "schemas/sqlv_index_stats.schema.json",
+      "availability": "port-only",
+      "availabilityNote": "原版仓无对应物：它自己不建索引（PSI + 平台索引就绪即可），因此这条读数只在移植仓存在。原版要补的话是新增功能，不是契约对齐。"
+    }
+  ],
+  "counts": {
+    "total": 12,
+    "both": 11,
+    "portOnly": 1,
+    "readOnly": 12,
+    "destructive": 0,
+    "$comment": "原版 MCP 工具现状是 11 个（mcp/McpToolGate.kt:32-42）+ 无索引读数工具；移植仓 12 个。差集恰为 sqlv_index_stats。"
+  }
+}

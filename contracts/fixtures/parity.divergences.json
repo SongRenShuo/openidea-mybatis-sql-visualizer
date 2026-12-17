@@ -1,0 +1,50 @@
+[
+  {
+    "id": "logs-shardingsphere-logic",
+    "field": "count",
+    "expected": 1,
+    "actual": 0,
+    "reason": "原版引擎能识别 ShardingSphere `Logic SQL:` 行并产出一条语句；移植仓的日志族只实现 MyBatis / p6spy / Hibernate / JdbcTemplate 四族，`Logic SQL:` 行一条也不产出。属能力缺口（不是命名差异），夹具钉的是原版现状。",
+    "evidence": "src/core/log/mod.rs:12-16 明确写 “the fourth standalone parser there is ShardingSphere (Logic SQL: / Actual SQL:), which is not one of the four families required by T1-11”"
+  },
+  {
+    "id": "logs-shardingsphere-logic",
+    "field": "sources",
+    "expected": ["shardingsphere"],
+    "actual": [],
+    "reason": "同一能力缺口：移植仓没有 shardingsphere 族，entry 数为 0 故 source 列表为空。契约 contracts/README.md §8 row 2 登记的日志族差异只覆盖 mybatis/p6spy/hibernate/jdbc_template/unknown，未登记 shardingsphere。",
+    "evidence": "src/core/log/model.rs:10-26 Family 枚举只有 MyBatis/P6Spy/Hibernate/JdbcTemplate/Unknown，无 ShardingSphere 变体"
+  },
+  {
+    "id": "logs-shardingsphere-logic",
+    "field": "allSqlContains",
+    "expected": ["SELECT id FROM user WHERE id = 1"],
+    "actual": [],
+    "reason": "同前：解析不出 entry，故没有任何 statements[].sql 命中该子串。",
+    "evidence": "src/core/log/mod.rs:14（同上）；tests/parity_contract.rs 实测 entries=0"
+  },
+  {
+    "id": "logs-empty-text",
+    "field": "errorContains",
+    "expected": "text is empty",
+    "actual": "text must not be empty",
+    "reason": "空文本拒绝语义一致（都是 ok:false + 拒绝解析），但文案不同：原版 EngineApi 报 “text is empty”，移植仓 MCP 门岗报 “text must not be empty”。文案属宿主措辞，contracts/README.md §8 未登记此条。",
+    "evidence": "src/mcp/handlers/render_logs.rs:113 invalid(\"text must not be empty\")；tests/parity_contract.rs 的 logs 分支复现该守卫（core::log 本身对空文本只回空 analysis）"
+  },
+  {
+    "id": "perf-unknown-dialect-fallback",
+    "field": "dialect",
+    "expected": "MySQL",
+    "actual": null,
+    "reason": "原版 DialectRegistry.byName 对未登记方言回落 MySQL 并回显规范名；移植仓 core::dialect::resolve 精确/别名匹配，未登记即 None，core::perf 只把方言名当作“引号规则要不要判”的开关（未知方言 = 不判，不回落）。属设计选择差异，不是 bug。",
+    "evidence": "src/core/dialect/mod.rs:686-720（resolve 返回 Option，注释 “Unknown names return None so a capability question never silently answers yes”）；src/core/perf/dialect.rs:5-8（“Unknown names … make the quote rule stay silent”）"
+  },
+  {
+    "id": "check-mixed",
+    "field": "findingKinds",
+    "expected": ["MISSING_WHERE"],
+    "actual": ["missing_where"],
+    "reason": "同一条命中，两端词表不同：原版 checkSql 的 findings[].kind 用 UpperSnake 枚举名（MISSING_WHERE）；移植仓 check 复用 perf 的小写 rule_id 词表（missing_where），与面板/其它 MCP 工具共享。findingCount / dangerous / statementCount / statementTypes 四项均已对齐。",
+    "evidence": "src/core/perf/rules.rs:21 与 :72（rule_id = \"missing_where\"）；tests/parity_contract.rs 实测 findings=[{\"kind\":\"missing_where\"}]"
+  }
+]

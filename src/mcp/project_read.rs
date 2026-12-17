@@ -212,7 +212,7 @@ mod tests {
                 .expect("envelope");
         assert_eq!(outside["ok"], false);
         assert_eq!(outside["error"]["code"], contract::CODE_PATH_REJECTED);
-        assert_eq!(outside["error"]["message_key"], contract::KEY_PATH_REJECTED);
+        assert_eq!(outside["error"]["messageKey"], contract::KEY_PATH_REJECTED);
 
         let missing: Value =
             serde_json::from_str(&read_file(Some(&ctx), "nope.sql").expect_err("missing"))
