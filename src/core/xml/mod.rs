@@ -78,6 +78,42 @@ pub struct RenderOutput {
     pub confidence: Confidence,
     pub notes: Vec<Note>,
     pub message_keys: Vec<String>,
+    /// Whether the statement source carries a `${…}` raw-substitution segment
+    /// — the fact the pre-execution gate needs (U1 `hasDollarRawSegments`).
+    ///
+    /// Scope, per chain: the XML / annotation chains fill it from the
+    /// **parse-phase** node tree ([`render::has_dollar_token`] — true when the
+    /// built `SqlNode` tree has a text node with a live `${}` token, whatever
+    /// branch truth or substitution success later is, and including `${}`
+    /// inside SQL string literals); iBatis fills it from rendered `$x$` values
+    /// (a `$x$` whose value is null renders nothing, so it does not set this);
+    /// the wrapper chain and renders refused before the tree exists leave it
+    /// `false`.
+    ///
+    /// Deliberately **not** derived from [`Self::dollar_raw_count`] (the two
+    /// are different facts, see that field's note). Omitted from JSON when
+    /// false so the existing wire shape is unchanged for renders without raw
+    /// segments.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_dollar_raw_segments: bool,
+    /// `${}` raw-segment **site count**, from a different source than
+    /// [`Self::has_dollar_raw_segments`] (the contract forbids deriving one
+    /// from the other): iBatis fills `$x$` sites (`ibatis::token::DollarOutcome
+    /// ::site_count`, including sites whose value is null); a bare-SQL caller
+    /// fills it with [`crate::core::contract::count_dollar_raw_sites`] (the
+    /// string-aware scan: single-quoted literals, `--` / `/* */` comments and
+    /// `\${` escapes are not sites); the XML / annotation chains leave it `0`
+    /// (they only fill the boolean above).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dollar_raw_count: usize,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl RenderOutput {
@@ -110,6 +146,8 @@ impl RenderOutput {
                 detail: detail.into(),
             }],
             message_keys: vec![key.to_string()],
+            has_dollar_raw_segments: false,
+            dollar_raw_count: 0,
         }
     }
 
@@ -143,6 +181,8 @@ impl RenderOutput {
                     confidence: Confidence::Unresolved,
                     notes: finalize_notes(notes),
                     message_keys,
+                    has_dollar_raw_segments: false,
+                    dollar_raw_count: 0,
                 },
                 Vec::new(),
             );
@@ -163,6 +203,8 @@ impl RenderOutput {
                 confidence,
                 notes: finalize_notes(notes),
                 message_keys,
+                has_dollar_raw_segments: false,
+                dollar_raw_count: 0,
             },
             metas,
         )
@@ -329,6 +371,8 @@ fn render_element(
             confidence: Confidence::Unresolved,
             notes: finalize_notes(notes),
             message_keys: keys,
+            has_dollar_raw_segments: false,
+            dollar_raw_count: 0,
         });
     }
     let node = match script::build(&statement) {
@@ -369,6 +413,9 @@ pub fn render_nodes_detailed(
     // recurses over the same tree first — and a native stack overflow cannot
     // be caught (E-03). Measuring is iterative, so the check itself is safe.
     let depth = render::nest_depth(node);
+    // Parse-phase `${}` fact: the tree exists before any branch is evaluated,
+    // so this is independent of branch truth and of substitution success.
+    let has_dollar_raw_segments = render::has_dollar_token(node);
     if depth > MAX_NEST_DEPTH {
         let mut found = notes;
         found.push(Note {
@@ -381,6 +428,8 @@ pub fn render_nodes_detailed(
             confidence: Confidence::Unresolved,
             notes: finalize_notes(found),
             message_keys: vec![render::KEY_TOO_DEEP.to_string()],
+            has_dollar_raw_segments,
+            dollar_raw_count: 0,
         });
     }
     // Collected before the render: the collection pass walks the whole tree,
@@ -408,7 +457,12 @@ pub fn render_nodes_detailed(
     ctx.notes = notes;
     ctx.conditions = effective;
     let raw = render::render_tree(node, &mut ctx);
-    let (output, params) = RenderOutput::assemble_detailed(ctx, &raw);
+    let (mut output, params) = RenderOutput::assemble_detailed(ctx, &raw);
+    // The XML / annotation chains fill only the boolean fact (parse-phase
+    // token presence); `dollar_raw_count` stays 0 — the contract states the
+    // count comes from a different chain and must not be derived from this
+    // boolean.
+    output.has_dollar_raw_segments = has_dollar_raw_segments;
     DetailedRender {
         output,
         params,
