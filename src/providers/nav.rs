@@ -64,6 +64,41 @@ pub fn local_markers() -> bool {
     super::setting_on(LOCAL_MARKERS_SETTING)
 }
 
+/// Ask the host to ask again for line markers: one project-relative file, or
+/// every declared language when `path` is `None` (API 1.24,
+/// `editor.refresh-line-markers`, `Project::refresh_line_markers`).
+///
+/// Left **uncalled on purpose** — the marker chain in this module's doc is why,
+/// not a missing hook:
+///
+/// * The host takes the request only from a plugin that declares a
+///   `line-markers` provider: `crates/ide-host/src/plugins/api/mod.rs` answers
+///   `Invalid("the plugin declares no line-markers provider")` when
+///   `languages_for(ProviderKind::LineMarkers, Some(plugin))` is empty, and
+///   `plugin.toml` declares `gutter-actions` (the preview and jump buttons) plus
+///   `definition`, never `line-markers`. e4a8bf3 dropped that provider on
+///   purpose: a marker computed inside the plugin on every editor render is what
+///   ran past the 500 ms editor budget while a project was still indexing.
+/// * Nothing the gutter shows can go stale because another file finished
+///   indexing. With `nav.localMarkers` on (the default) every icon is a function
+///   of this document's own text (`providers::gutter`), memoised per
+///   `(path, version, len)`. With it off the host draws the document indexer's
+///   `Edges.markers` from its own graph, which the host resolves itself — a
+///   marker request never calls the plugin.
+///
+/// So a call from here would be a guaranteed `Invalid` in the host today. This
+/// stays as the one place a future lane that declares a `line-markers` provider
+/// again wires to the moment its cache changes; the guard test below fails as
+/// soon as such a provider is declared. A caller's background path is never
+/// failed by it: no invoking project, or a host that refuses the request,
+/// answers `false`.
+pub fn refresh_line_markers(path: Option<&str>) -> bool {
+    let Some(project) = openidea_plugin::host::invoking_project() else {
+        return false;
+    };
+    project.refresh_line_markers(path).is_ok()
+}
+
 /// True when mapper↔XML navigation is on at all (`nav.enabled`, default on).
 ///
 /// The document indexer reads it while indexing: with navigation off there is
@@ -1009,5 +1044,46 @@ public interface UserMapper {
             crate::indexer::index_xml(&document.path, &document.text),
         ));
         assert!(edges.markers.is_empty(), "非 mapper 文档不出标记");
+    }
+
+    #[test]
+    fn the_line_marker_refresh_forwards_the_path_and_never_fails_a_caller() {
+        let _guard = crate::views::test_state_lock();
+        const XML_PATH: &str = "src/main/resources/mapper/UserMapper.xml";
+        // No invoking project (a windowless call, a timer before a window):
+        // answers false and asks the host nothing, instead of panicking.
+        let host = MockHost::install();
+        host.set_project_root(None);
+        assert!(!refresh_line_markers(Some(XML_PATH)));
+        assert!(host.line_marker_refreshes().is_empty());
+
+        // With a project in hand the path is forwarded once, verbatim, and
+        // `None` asks for every declared language (API 1.24).
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        assert!(refresh_line_markers(Some(XML_PATH)));
+        assert!(refresh_line_markers(None));
+        assert_eq!(
+            host.line_marker_refreshes(),
+            [
+                ("/project".to_string(), Some(XML_PATH.to_string())),
+                ("/project".to_string(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn no_line_markers_provider_is_declared_so_the_refresh_has_no_trigger() {
+        // The reason `refresh_line_markers` is left uncalled: the host refuses
+        // the request from a plugin that declares no `line-markers` provider,
+        // and this manifest declares `gutter-actions` instead. A lane that adds
+        // the provider has to wire the refresh up and update `refresh_line_markers`'s
+        // doc comment; this guard is what tells it so.
+        let manifest = include_str!("../../plugin.toml");
+        assert!(
+            !manifest.contains("\"line-markers\""),
+            "plugin.toml 现在声明了 line-markers provider：把 nav::refresh_line_markers \
+             接到该 provider 缓存变化的时机（并更新它的注释），或者删掉这个薄封装"
+        );
     }
 }
