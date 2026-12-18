@@ -13,8 +13,8 @@
 
 | 项 | 值 |
 | --- | --- |
-| 插件 API | `engines.openidea = "^1.21"`（OpenIDEA 0.1.58-nightly 起；1.21 **只在 nightly**，`v0.1.58` 正式版出来后才是正式档，所以本版装在 0.1.57 上加载不了）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.21 的特性 |
-| SDK | `openidea-plugin = { git = "...", tag = "v0.1.58-nightly.20261205" }`（插件 API 1.21）；CLI 同步 `CLI_TAG: v0.1.58-nightly.20261205`。**已知阻塞**：nightly release 不附 `openidea-plugin-*` CLI 资产——`build.yml` 已改成「先下载，404 就按同 tag 源码构建并按 tag 缓存」（实测首次约 17 分钟），`release.yml` / `market-refresh.yml` 仍是裸下载，在 nightly tag 上会 404；本机 0.1.57 CLI 对 `^1.21` 会直接报 `does not match this IDE's plugin API 1.20.0`。草稿见 `docs/upstream/submissions/20261206-*-nightly-no-plugin-cli-issue.md`（未发） |
+| 插件 API | `engines.openidea = "^1.24"`（OpenIDEA 0.1.61 起，`v0.1.61` 正式版随附 API 1.24.0）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.24 的特性。1.22–1.24 的新能力（`commands.hidden`、`ui.pick-at`、`webTabs`、`ui.message`、`documentIndexers.filenames`、`editor.refresh-line-markers` 等）**已到货但本仓尚未接入**，要用先看 `docs/能力档.md` 与 `scripts/check-manifest-api.sh` |
+| SDK | `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }`（插件 API 1.24，`Cargo.lock` rev `2ecabf4a`）；CLI 同步 `CLI_TAG: v0.1.61`（`build.yml`/`release.yml`，release 附 linux CLI 资产，`release.yml` 断言 `grep -F "0.1.61"`）；本机 CLI 同版本（cargo install 自 tag `v0.1.61`） |
 | Rust | 1.98.1（`rust-toolchain.toml`），target `wasm32-wasip2` |
 | Node | 22.22.3（`.nvmdrc`，NVM Desktop 目录级切换） |
 | 版本号 | `YYYY.M.D` 日期制（与原版仓一致），tag 不带 `v`；规则见 `docs/规范/版本号规范-说明文档.md` |

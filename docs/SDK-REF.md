@@ -1,21 +1,21 @@
 # SDK API 速查（子代理必读）
 
 > 权威只有两处：**SDK 源码** 与 **清单参考**。本文只是索引，签名不符时以源码为准。
-> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.58"`，`Cargo.lock:109` 钉 rev
-> `df1af844087375e459b6cfb366c10e3e76ee990c`；该快照对应**插件 API 1.21**，2026-12-07 发布。
+> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.61"`，`Cargo.lock:109` 钉 rev
+> `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e`；该快照对应**插件 API 1.24**，2026-12-17 发布。
 > cargo 已 fetch 到本地 checkout）：
 
 ```
-SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\sdk\rust\openidea-plugin\src
-MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\plugins\README.md
-OFFICIAL_PLUGINS = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\plugins\official
+SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\2ecabf4\sdk\rust\openidea-plugin\src
+MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\2ecabf4\plugins\README.md
+OFFICIAL_PLUGINS = （v0.1.61 起已移除，与上游 main 一致；旧快照见 df1af84）
 ```
 
-> ⚠️ **别再引用 `...\30e72ff\`**：那是 `v0.1.51`（WIT 1.15.0），**不含** API 1.18–1.21 的
-> `schedule` / `cancel_schedule` / `set_view_badge` / `set_console_links` / `set_actionable_decorations` /
-> `open_settings` / `open_permissions` / `invoking_project` 等函数（全仓 grep 零命中）。
-> 记路径前先确认 checkout 是 `df1af84`。`df1af84` 下 `plugins/official/` 仍在（18 个官方插件目录）；
-> 上游 `main` 已移除该目录（404），做「官方插件怎么写」的取证时只能引本快照，按弱证据处理。
+> ⚠️ **别再引用 `...\30e72ff\`（v0.1.51，WIT 1.15.0）或 `...\df1af84\`（v0.1.58，API 1.21）**：
+> 那是旧基线，不含 API 1.22–1.24 的 `ui.pick-at` / `webTabs` / `ui.message` /
+> `documentIndexers.filenames` / `editor.refresh-line-markers` 等。
+> 记路径前先确认 checkout 是 `2ecabf4`。`v0.1.61` 的 checkout 里 `plugins/official/` 已不在
+> （上游 main 之前已移除该目录）；做「官方插件怎么写」的取证只能引旧的 `df1af84` 快照，按弱证据处理。
 
 `MANIFEST_REF` 里逐节写了 `plugin.toml` 的每个 `[[contributes.*]]`、能力风险分级、provider kinds、
 视图字段、MCP 工具 schema、javaAgent、事件与预算。**写清单前先读对应小节**。
@@ -45,9 +45,9 @@ pub trait Plugin: 'static {
 
 ## 2 常用 host 函数（`openidea_plugin::host`）
 
-> **全量口径（`df1af84`，2026-12-17 逐条核对）**：`host.rs`（2,937 行）共 **105 个顶层 `pub fn`**
-> （`host.rs:1898-2935`）+ 嵌套模块 `host::fs`（7 个）与 `host::storage`（4 个），另有 `Project` 上
-> **45 个方法**（`host.rs:1626-1930`）、`Invocation` 上 4 个方法。**下面的清单只是高频子集**，
+> **全量口径（`2ecabf4`，2026-12-18 逐条核对）**：`host.rs`（3,372 行）共 **120 个顶层 `pub fn`**
+> （`host.rs:2201-3370`）+ 嵌套模块 `host::fs`（8 个）与 `host::storage`（4 个），另有 `Project` 上
+> **49 个方法**（`host.rs:1898-2187`）、`Invocation` 上 5 个方法。**下面的清单只是高频子集**，
 > 缺什么请直接 grep `SDK_SRC/host.rs` 的 `^pub fn ` 与 `    pub fn `。
 
 工程 / 窗口 / 上下文（`host.rs:2229-2243`、`:2636`）：

@@ -157,10 +157,9 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-# 1.21 只在 nightly（`v0.1.58-nightly.20261205`）里，所以本版装在 0.1.58-nightly
-# 宿主上，0.1.57 正式版加载不了——已接受（母计划 §零 方案 A），`2026.12.6` 暂不发行，
-# 等 `v0.1.58` 正式版一起发。已发布的 `2026.12.5` 不受影响。
-engines.openidea = "^1.21"
+# 插件 API 1.24 随 OpenIDEA `v0.1.61`（2026-12-17 正式版）到货；`^1.24` 的包装在
+# 0.1.61 及以上的宿主上（0.1.58–0.1.60 加载不了）。历史：1.21 起于 `v0.1.58`（2026-12-07）。
+engines.openidea = "^1.24"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"

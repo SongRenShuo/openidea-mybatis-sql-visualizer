@@ -12,8 +12,7 @@
 【仓库与环境】
 - 主仓（实施地）：F:\code\Java\Gitee\SongRenShuo\openidea-mybatis-sql-visualizer
 - IntelliJ 仓（只读参考 + 引擎侧改动）：F:\code\Java\Gitee\SongRenShuo\mybatis-plus-sql-visualizer
-- 基线：plugin API ^1.21；SDK tag v0.1.58-nightly.20261205（CLI_TAG 同值；1.21 只在 nightly，`v0.1.58` 正式版未发，
-  nightly release 不附 CLI 资产，CI 取不到就按同 tag 源码构建并缓存）；Rust 1.98.1 + wasm32-wasip2；Node 22.22.3（.nvmdrc）
+- 基线：plugin API ^1.24；SDK tag v0.1.61（CLI_TAG 同值，正式版附 linux CLI 资产）；Rust 1.98.1 + wasm32-wasip2；Node 22.22.3（.nvmdrc）
 - Git Bash 的 PATH 里没有 cargo/openidea-plugin：
   export PATH="/c/Users/USER/.cargo/bin:$PATH"（每条涉及它们的命令都要带）
 - 长命令（cargo build/clippy、openidea-plugin build、gradle）一律后台跑，靠通知继续；禁止 sleep 轮询。
@@ -75,15 +74,14 @@ README，提交一次（chore: 注册汇总）。此提交后全量门禁 + 一�
 - 不复制 IntelliJ 仓源码进本仓；引擎只经 engine/ENGINE_VERSION + sha256。
 - 新增依赖必须许可白名单（Apache/MIT/BSD；禁 GPL），并在 docs/registration 里写理由。
 - 不猜：结果必须带 exact/partial/unresolved；unresolved 不出 SQL。
-- 1.21 基线：不得使用晚于 1.21 的新键（`frames` / `markdown_hover` / `customEditors.binary` 已在 1.16 到货、
+- 1.24 基线：不得使用晚于 1.24 的新键（`frames` / `markdown_hover` / `customEditors.binary` 已在 1.16 到货、
   `dialogs` / `description-file` 已在 1.18/0.1.56 到货、`database.table.context` + `database.schema` 随
   1.20/0.1.57 到货、`code.semantics` / `run.output` / `database.query` / `projectViewPanes` / 数据库三级菜单
-  随 1.21/`v0.1.58-nightly.20261205` 到货，均可正常使用；1.21 的 `statusBar`、设置控件族 `presentation` 等
-  本仓**尚未接入**——要用时先核对 `plugins/README.md` 的 1.21 一节与 `scripts/check-manifest-api.sh`）；
+  随 1.21/`v0.1.58` 到货；1.22 `commands.hidden` / `ui.pick-at`、1.23 `webTabs` / `ui.message` / Maven build API、
+  1.24 `documentIndexers.filenames` / `editor.refresh-line-markers` / `change-review` 等随 `v0.1.61` 到货，
+  本仓**尚未接入**——要用时先核对 `plugins/README.md` 对应一节与 `scripts/check-manifest-api.sh`）；
   新键进门禁要同步加进 `scripts/check-manifest-api.sh` 的映射表，否则宿主装包时整包不激活。
-  **代价**：1.21 目前只在 nightly，`^1.21` 的包在 0.1.57 正式版宿主上加载不了，所以 `2026.12.6` 暂不发行，
-  等 `v0.1.58` 正式版 tag 出来再发；`release.yml` / `market-refresh.yml` 仍是裸 `curl` 取 CLI，
-  在 nightly tag 上会 404，发版前必须先等正式版（或把 `build.yml` 的回退搬过去）。
+  **代价**：`^1.24` 的包只能装在 OpenIDEA ≥ 0.1.61 的宿主上（0.1.58–0.1.60 加载不了）。
 ```
 
 ## 2 子代理提示词模板（每条车道填一次）

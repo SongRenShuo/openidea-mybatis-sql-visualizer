@@ -28,6 +28,13 @@
 #   1.21  contributes.projectViewPanes (plugin panes in the Project tool window)
 #   1.21  contributes.menus menu=database.source.context / schema.context / column.context
 #   1.21  contributes.statusBar, settings `presentation` / `enumOptions` / `when`
+#   1.23  contributes.webTabs, contributes.progressBar (keyed web editor tabs, progress bar)
+#   1.23  capabilities: build.run (Maven reload/run under build.read)
+#   1.24  contributes.projectGenerators, contributes.languageServers
+#   1.24  capabilities: project.structure (project-structure.set), agents.limits
+#   1.22–1.24 field-only additions (commands.hidden, ui.pick-at, documentIndexers.filenames,
+#         editor.refresh-line-markers, dialogs.modeless, views.set-web-tab-badge) do not
+#         change the section key and are not judged here.
 # Anything else present today (commands, keymaps, menus, views, settings,
 # providers, markerIcons, fileIcons, documentIndexers, mcpTools, javaAgents,
 # skills, …) is available at 1.15 and is not judged.
@@ -125,6 +132,10 @@ needed="$(
       if (sec == "capabilities.reasons")        emit(19, "capabilities.reasons")
       if (sec == "contributes.runConfigTypes")  emit(20, "contributes.runConfigTypes")
       if (sec == "contributes.projectViewPanes") emit(21, "contributes.projectViewPanes")
+      if (sec == "contributes.webTabs")         emit(23, "contributes.webTabs")
+      if (sec == "contributes.progressBar")     emit(23, "contributes.progressBar")
+      if (sec == "contributes.projectGenerators") emit(24, "contributes.projectGenerators")
+      if (sec == "contributes.languageServers") emit(24, "contributes.languageServers")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -163,6 +174,10 @@ needed="$(
     sec == "capabilities" && /code\.semantics/ { emit(21, "capabilities: code.semantics") }
     sec == "capabilities" && /run\.output/     { emit(21, "capabilities: run.output") }
     sec == "capabilities" && /database\.query/ { emit(21, "capabilities: database.query") }
+    # API 1.23/1.24 capability names.
+    sec == "capabilities" && /build\.run/      { emit(23, "capabilities: build.run") }
+    sec == "capabilities" && /project\.structure/ { emit(24, "capabilities: project.structure") }
+    sec == "capabilities" && /agents\.limits/  { emit(24, "capabilities: agents.limits") }
     sec == "contributes" && /projectViewPanes/ { emit(21, "contributes.projectViewPanes") }
     sec == "menus" && /database\.(source|schema|column)\.context/ { emit(21, "contributes.menus: database granular context menus") }
     # Dotted form at the top level of the manifest.
@@ -171,6 +186,10 @@ needed="$(
     /^[ \t]*contributes\.markdown_hover[ \t]*=/       { emit(16, "contributes.markdown_hover") }
     /^[ \t]*contributes\.dialogs[ \t]*=/              { emit(18, "contributes.dialogs") }
     /^[ \t]*contributes\.overlays[ \t]*=/             { emit(18, "contributes.overlays") }
+    /^[ \t]*contributes\.webTabs[ \t]*=/              { emit(23, "contributes.webTabs") }
+    /^[ \t]*contributes\.progressBar[ \t]*=/          { emit(23, "contributes.progressBar") }
+    /^[ \t]*contributes\.projectGenerators[ \t]*=/    { emit(24, "contributes.projectGenerators") }
+    /^[ \t]*contributes\.languageServers[ \t]*=/      { emit(24, "contributes.languageServers") }
     /^[ \t]*contributes\.customEditors\..*\.binary[ \t]*=/ { emit(16, "contributes.customEditors.binary") }
     /^[ \t]*description-file[ \t]*=/                  { emit(18, "description-file") }
     /^[ \t]*change-notes-file[ \t]*=/                 { emit(18, "change-notes-file") }

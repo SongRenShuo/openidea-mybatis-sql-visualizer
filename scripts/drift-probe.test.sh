@@ -92,14 +92,16 @@ assert_lacks() {
 
 # ---------------------------------------------------------------------------
 # a. 真实钉值的原样读数：四类读数都在、等级对、缺省退出 0
+#    （钉值已追平上游最新正式版：1.24 / v0.1.61，基线同刷，所以 API 三项都是 PASS）
 # ---------------------------------------------------------------------------
 a="$(fixture clean)"
 run "$a"
 assert_rc "clean: exits 0 by default" 0
 assert_has "clean: api pin read from plugin.toml" '[PASS] api.pinned: engines.openidea'
 assert_has "clean: cargo tag matches lock" '[PASS] api.pin-tag-agreement:'
-assert_has "clean: 2 released minors behind is RED" '[RED] api.release-gap:'
-assert_has "clean: upstream main behind is WARN only" '[WARN] api.main-gap:'
+assert_has "clean: pinned API matches the latest release" '[PASS] api.release-gap:'
+assert_has "clean: pinned API matches upstream main" '[PASS] api.main-gap:'
+assert_has "clean: baseline pinned matches the repo" '[PASS] api.baseline-fresh:'
 assert_has "clean: agent jar matches the pin" '[PASS] agent.jar-sha:'
 assert_has "clean: agent source commits behind is WARN" '[WARN] agent.source-behind:'
 assert_has "clean: engine pin is self-consistent" '[PASS] engine.pin-self-consistent:'
@@ -107,25 +109,38 @@ assert_has "clean: engine jar absent is SKIP" '[SKIP] engine.jar-sha:'
 assert_has "clean: engine frozen > 14 days is WARN" '[WARN] engine.frozen-days:'
 assert_has "clean: rust side parity harness is PASS" '[PASS] cases.rust-side-runner:'
 assert_has "clean: missing contracts parity land is WARN" '[WARN] cases.original-side-runner:'
-assert_has "clean: summary line present" 'drift-probe: 7 pass, 4 warn, 1 red, 1 skip'
+assert_has "clean: summary line present" 'drift-probe: 9 pass, 3 warn, 0 red, 1 skip'
 
 # ---------------------------------------------------------------------------
-# b. --strict 有 RED 就红
+# b. --strict 没有 RED 时仍然 0
 # ---------------------------------------------------------------------------
 run "$a" --strict
-assert_rc "strict: exits 1 when a RED exists" 1
+assert_rc "strict: exits 0 when no RED exists" 0
 
 # ---------------------------------------------------------------------------
-# c. 把 API 钉值抬到 ^1.23：release 落后消失、基线变陈旧（WARN）且不再有 RED
+# c. API 落后：夹具把基线的 latestRelease.api 抬到 1.25（落后 1 个 minor）→
+#    release-gap 是 WARN、main-gap 是 WARN、仍无 RED；抬到 1.26（落后 2 个）→ RED
 # ---------------------------------------------------------------------------
-c="$(fixture api-pinned-1.23)"
-sed -i 's/^engines\.openidea = "\^1\.21"/engines.openidea = "^1.23"/' "$c/plugin.toml"
+c="$(fixture api-behind-1)"
+sed -i 's/"api": "1\.24\.0"/"api": "1.25.0"/' "$c/scripts/upstream-baseline.json"
+sed -i 's/"main": "1\.24\.0"/"main": "1.25.0"/' "$c/scripts/upstream-baseline.json"
 run "$c" --strict
-assert_rc "api bumped: strict exits 0 (no RED left)" 0
-assert_has "api bumped: release gap is PASS" '[PASS] api.release-gap:'
-assert_lacks "api bumped: no RED release gap" '[RED] api.release-gap:'
-assert_has "api bumped: stale baseline is flagged" '[WARN] api.baseline-fresh:'
-assert_has "api bumped: main gap narrows to WARN" '[WARN] api.main-gap:'
+assert_rc "api 1 behind: strict exits 0 (WARN only)" 0
+assert_has "api 1 behind: release gap is WARN" '[WARN] api.release-gap:'
+assert_lacks "api 1 behind: not RED" '[RED] api.release-gap:'
+assert_has "api 1 behind: main gap is WARN" '[WARN] api.main-gap:'
+
+c2="$(fixture api-behind-2)"
+sed -i 's/"api": "1\.24\.0"/"api": "1.26.0"/' "$c2/scripts/upstream-baseline.json"
+run "$c2" --strict
+assert_rc "api 2 behind: strict exits 1 (RED)" 1
+assert_has "api 2 behind: release gap is RED" '[RED] api.release-gap:'
+
+# 基线陈旧的提示：基线里记的 pinned 与本仓实际钉值不一致 → WARN
+c3="$(fixture baseline-stale)"
+sed -i 's/"pinned": "1\.24"/"pinned": "1.23"/' "$c3/scripts/upstream-baseline.json"
+run "$c3"
+assert_has "stale baseline: flagged" '[WARN] api.baseline-fresh:'
 
 # ---------------------------------------------------------------------------
 # d. agent jar 字节被换掉：钉值不符即 RED（这正是 AGENT_VERSION 存在的理由）
@@ -150,7 +165,7 @@ assert_has "engine pin broken: names a different jar → RED" '[RED] engine.pin-
 # f. Cargo.toml 的 tag 与 Cargo.lock 的 tag 矛盾
 # ---------------------------------------------------------------------------
 f="$(fixture cargo-tag-drift)"
-sed -i 's/tag = "v0\.1\.58"/tag = "v0.1.60"/' "$f/Cargo.toml"
+sed -i 's/tag = "v0\.1\.61"/tag = "v0.1.60"/' "$f/Cargo.toml"
 run "$f" --strict
 assert_rc "cargo tag drift: strict exits 1" 1
 assert_has "cargo tag drift: mismatch is RED" '[RED] api.pin-tag-agreement:'
@@ -172,12 +187,12 @@ run "$a" --json
 assert_rc "json: exits 0" 0
 json_red="$(node -e 'const o = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
   console.log([o.summary.red, o.summary.pass, o.today].join(" "));' <<< "$out")"
-if [[ "$json_red" == "1 7 2026-12-17" ]]; then
+if [[ "$json_red" == "0 9 2026-12-17" ]]; then
   pass=$((pass + 1))
-  printf 'ok   json: summary.red=1 pass=7 today fixed\n'
+  printf 'ok   json: summary.red=0 pass=9 today fixed\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL json: summary was %s, want "1 7 2026-12-17"\n' "$json_red"
+  printf 'FAIL json: summary was %s, want "0 9 2026-12-17"\n' "$json_red"
   sed 's/^/      /' <<< "$out"
 fi
 assert_lacks "json: no human readable lines" '[PASS] api.pinned:'
