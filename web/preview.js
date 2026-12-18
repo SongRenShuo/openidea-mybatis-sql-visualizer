@@ -240,6 +240,9 @@ const PV_TEXT = {
     copyError: '复制错误信息',
     copyErrorEmpty: '本次渲染没有可复制的错误信息',
     copyErrorCopied: '错误信息已复制',
+    // B-55 / B-56: the strip's 共 N 条 lead and the advice-tier copy label.
+    copyDiagnostics: '复制诊断信息',
+    warningCount: '共 {0} 条',
     explain: '执行计划',
     refresh: '刷新',
     compact: '压缩',
@@ -304,6 +307,8 @@ const PV_TEXT = {
     copyError: 'Copy error',
     copyErrorEmpty: 'This render carries no error text',
     copyErrorCopied: 'Error text copied',
+    copyDiagnostics: 'Copy diagnostics',
+    warningCount: '{0} issues:',
     explain: 'Explain',
     refresh: 'Refresh',
     compact: 'Compact',
@@ -1523,31 +1528,91 @@ export function mountPreview(root, deps) {
   }
 
   // Degradation banner (L35b): the reference's honesty strip.
+  //
+  // B-55: with more than one reason the strip leads with 共 N 条 and the first
+  // entry, and keeps the whole text in its tooltip (the reference's
+  // `DegradationBanner` — a single line that is cut rather than wrapped, with
+  // the full message on hover).
+  //
+  // B-56: the strip is also home to the Copy button, and the button follows
+  // `model.copyKind` — the tier the host copies from, so the label, the
+  // visibility and the payload are one decision made on the host. The
+  // diagnostics tier (performance advice and no reasons) is the one that used
+  // to leave the button hidden; now the strip shows the advice line so the
+  // advice has a copy path.
+  function bannerKey() {
+    const m = preview.model || {};
+    // An older host pushes no `copyKind`: then only a reason makes the strip
+    // copyable, which is the rule that page always had.
+    if (m.copyKind === 'error' || m.copyKind === 'diagnostics') { return m.copyKind; }
+    return (m.reason || '').trim() ? 'error' : 'none';
+  }
+
+  /** The first line of a reason, cut to one strip's width. */
+  function firstLine(text) {
+    const value = String(text == null ? '' : text);
+    const at = value.indexOf('\n');
+    return at < 0 ? value : value.slice(0, at);
+  }
+
   function applyBanner() {
     const banner = node('pvBanner');
     if (!banner) { return; }
     const m = preview.model || {};
     const labels = preview.labels || {};
     const reason = m.reason || '';
+    const warnings = Array.isArray(m.warnings) ? m.warnings : [];
+    const kind = bannerKey();
+    const adviceOnly = kind === 'diagnostics' && !reason.trim();
     if (!m.degraded) {
       // W43: the error text's Copy lives on this row now, so a `partial` render
       // that carries reasons keeps the strip — otherwise the action would
       // vanish for exactly the renders that still have something to say. A
       // render with no reasons at all hides it, as before.
-      if (!reason.trim()) {
+      if (!reason.trim() && !adviceOnly) {
         banner.hidden = true;
         pvBannerDismissed = null;
         return;
       }
     }
-    if (pvBannerDismissed === reason) { banner.hidden = true; return; }
+    // The strip is dismissed per message: a dismissed advice-only strip stays
+    // away until the advice changes, exactly like a dismissed reason.
+    const signatureText = adviceOnly ? (m.advice || '') : reason;
+    if (pvBannerDismissed === signatureText) { banner.hidden = true; return; }
     const text = node('pvBannerText');
     if (text) {
-      text.textContent = reason
-        ? (labels.reasonTitle || '') + '\n' + reason
-        : (labels.reasonTitle || '');
+      if (adviceOnly) {
+        text.textContent = m.advice || '';
+      } else {
+        // 共 N 条 + the first entry; the full text is the tooltip.
+        const count = warnings.length;
+        const head = count > 1
+          ? (labels.warningCount || '').replace('{0}', String(count)) + ' '
+          : '';
+        text.textContent = (labels.reasonTitle ? labels.reasonTitle + ' ' : '')
+          + head + firstLine(reason);
+      }
+      // The tooltip is the complete text, never the cut line (the reference's
+      // `tooltipTextForTest` must be the full message).
+      text.title = adviceOnly ? '' : reason;
     }
     banner.hidden = false;
+  }
+
+  /** The strip's Copy button: label, visibility and tooltip all from the
+   *  host's tier. */
+  function applyCopyError() {
+    const button = node('pvCopyError');
+    if (!button) { return; }
+    const kind = bannerKey();
+    const labels = preview.labels || {};
+    const label = kind === 'diagnostics'
+      ? (labels.copyDiagnostics || L('copyDiagnostics'))
+      : (labels.copyError || L('copyError'));
+    button.hidden = kind === 'none';
+    setText(button, label);
+    button.setAttribute('aria-label', label);
+    button.title = label;
   }
 
   function applyModel() {
@@ -1584,11 +1649,9 @@ export function mountPreview(root, deps) {
     const advice = node('pvAdvice');
     if (perfRow) { perfRow.hidden = !m.advice; }
     if (advice) { advice.textContent = m.advice || ''; }
-    // The error-copy entry exists only while there is error text to copy.
-    const errorButton = node('pvCopyError');
-    if (errorButton) {
-      errorButton.hidden = !(m.reason && m.reason.trim());
-    }
+    // The strip's Copy follows the host's tier (B-56): visible for reasons and
+    // for advice-only renders alike, with the label that names what is copied.
+    applyCopyError();
     // The portable export and the compare entries need a statement; with an
     // empty render they stay disabled instead of reporting a failure later.
     const exportButton = node('pvExport');
@@ -1884,7 +1947,13 @@ export function mountPreview(root, deps) {
     if (more) { more.setAttribute('aria-expanded', menu.hidden ? 'false' : 'true'); }
   });
   on('pvBannerClose', function () {
-    pvBannerDismissed = (preview.model || {}).reason || '';
+    // Dismissed per message: the advice-only strip is keyed by the advice
+    // line, a reason strip by the reason text (the same key `applyBanner`
+    // compares against).
+    const m = preview.model || {};
+    pvBannerDismissed = bannerKey() === 'diagnostics' && !(m.reason || '').trim()
+      ? (m.advice || '')
+      : (m.reason || '');
     const banner = node('pvBanner');
     if (banner) { banner.hidden = true; }
   });

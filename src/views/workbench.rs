@@ -137,6 +137,12 @@ pub struct WorkbenchModel {
     /// there is nothing to explain.
     #[serde(default)]
     pub notes: String,
+    /// The reasons as a list, one entry per reason line of `reason` (B-55). The
+    /// page shows "共 N 条" plus the first entry and keeps the whole list in the
+    /// strip's tooltip; it is derived from `reason` on every push, so the two
+    /// can never disagree. Empty when nothing was left out.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// Localised performance-advice line for the rendered SQL.
     #[serde(default)]
     pub advice: String,
@@ -266,6 +272,7 @@ impl Default for WorkbenchModel {
             kind: String::new(),
             reason: String::new(),
             notes: String::new(),
+            warnings: Vec::new(),
             advice: String::new(),
             statements: Vec::new(),
             statement: String::new(),
@@ -324,6 +331,67 @@ impl WorkbenchModel {
 
     pub fn has_sql(&self) -> bool {
         !self.sql.trim().is_empty()
+    }
+
+    /// The reason text as the list the degradation strip counts (B-55).
+    ///
+    /// `reason` is already one `[key] detail` line per thing the render left
+    /// out, so the list is those lines — never a second source that could
+    /// drift from what the strip paints. Blank lines are dropped, so a reason
+    /// that ends in a newline does not count as an extra warning.
+    pub fn warning_lines(&self) -> Vec<String> {
+        self.reason
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What the strip's Copy button copies, by what the render carries (B-56).
+    ///
+    /// This is the reference's `copyMessageKind` (D320): the button's label,
+    /// its visibility and its payload all come from this one tier, so the label
+    /// can never say one thing while the clipboard holds another.
+    ///
+    /// - [`CopyKind::Error`] — there are reasons. The payload is the reasons
+    ///   **alone**: an error is copied to paste into an issue, and appending
+    ///   unrelated performance advice to it is the defect the reference fixed.
+    /// - [`CopyKind::Diagnostics`] — no reasons, but the performance line
+    ///   carries real findings. The payload is that line, verbatim.
+    /// - [`CopyKind::None`] — nothing to copy; the button hides and a click
+    ///   from a stale page reports that nothing was copied.
+    ///
+    /// "Real findings" is decided on the analyser, not on the display string:
+    /// `advice` is non-empty for every render (a clean statement reads
+    /// "no performance advice"), and that sentence is not advice anyone wants
+    /// on a clipboard.
+    pub fn copy_kind(&self, dialect_name: &str) -> CopyKind {
+        if !self.reason.trim().is_empty() {
+            return CopyKind::Error;
+        }
+        if self.has_perf_findings(dialect_name) {
+            return CopyKind::Diagnostics;
+        }
+        CopyKind::None
+    }
+
+    /// True when `core::perf` reports something for the statement — the tier
+    /// behind [`Self::copy_kind`]'s diagnostics arm and nothing else.
+    fn has_perf_findings(&self, dialect_name: &str) -> bool {
+        !self.sql.trim().is_empty() && !perf::analyze(&self.sql, dialect_name).is_empty()
+    }
+
+    /// The clipboard text for a [`CopyKind`], or `None` when there is none.
+    pub fn copy_payload(&self, kind: CopyKind, dialect_name: &str) -> Option<String> {
+        match kind {
+            CopyKind::Error => Some(self.reason.trim().to_string()).filter(|text| !text.is_empty()),
+            CopyKind::Diagnostics => self
+                .has_perf_findings(dialect_name)
+                .then(|| self.advice.trim().to_string())
+                .filter(|text| !text.is_empty()),
+            CopyKind::None => None,
+        }
     }
 
     /// The column tab's text; empty means the render carried no column info.
@@ -1245,6 +1313,43 @@ fn advice_text(sql: &str, dialect_name: &str) -> String {
 // Model store
 // ---------------------------------------------------------------------------
 
+/// Which message the degradation strip's Copy button offers (B-56).
+///
+/// The wire name travels in the push as `model.copyKind` (`none` / `error` /
+/// `diagnostics`), so the page labels and shows the button from the same tier
+/// the host copies from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    /// Nothing to copy; the button hides.
+    None,
+    /// The render's reasons (the reference's 复制错误信息).
+    Error,
+    /// The performance advice line, when it carries real findings (the
+    /// reference's 复制诊断信息).
+    Diagnostics,
+}
+
+impl CopyKind {
+    /// The wire name (`tabs.preview.model.copyKind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Error => "error",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    /// Parses a wire name; anything unknown is `None`, so a page from another
+    /// build never shows a button that copies nothing.
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "error" => Self::Error,
+            "diagnostics" => Self::Diagnostics,
+            _ => Self::None,
+        }
+    }
+}
+
 /// The four display modes the preview paints (the reference's Format /
 /// keyword-wrap / vertical buttons and the raw text).
 ///
@@ -1368,6 +1473,11 @@ pub fn set_model(model: WorkbenchModel) {
 /// its placeholder. Every other caller passes the model's own SQL and gets the
 /// behaviour of [`set_model`].
 pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
+    // B-55: the list the strip counts is derived here, at the one boundary
+    // every model crosses, so no builder has to remember to fill it and none
+    // can let it disagree with `reason`.
+    let mut model = model;
+    model.warnings = model.warning_lines();
     let mut store = preview_store();
     store.sql_base = base.to_string();
     store.model = model;
@@ -1745,6 +1855,14 @@ pub fn preview_tab() -> Value {
             // guessing one out of the statement text.
             "table": &current.table,
             "reason": &current.reason,
+            // B-55: the same reasons as a list, so the strip can say 共 N 条 and
+            // keep the whole text in its tooltip. Derived from `reason` when
+            // the model was stored, never a second source.
+            "warnings": &current.warnings,
+            // B-56: which message the strip's Copy offers. The page labels and
+            // shows the button from this, and the host copies from the same
+            // tier, so the label and the clipboard cannot disagree.
+            "copyKind": current.copy_kind(&dialect_name).as_str(),
             // The explanation lines, drawn under their own heading below the
             // SQL: a `partial` wrapper render says how final it is here, so the
             // "why it could not be rendered" strip stays about real failures.
@@ -2629,17 +2747,22 @@ fn copy_sql() -> Result<(), Error> {
     Ok(())
 }
 
-/// Copies the render's reasons (the reference's `panel.copyError`): the same
-/// text the degradation strip shows, never a fabricated success when the
-/// render carries none.
+/// Copies what the degradation strip shows (the reference's `panel.copyError`).
+///
+/// The tier is [`WorkbenchModel::copy_kind`]'s, so the clipboard holds exactly
+/// what the button promised: the reasons when there are any, the performance
+/// advice when that is all the render carries. A render with neither is
+/// reported and copies nothing — never a fabricated success.
 fn copy_error_text() -> Result<(), Error> {
     let current = model();
-    let reason = current.reason.trim().to_string();
-    if reason.is_empty() {
+    let (configured, _) = configured_dialect();
+    let dialect_name = effective_dialect(&current, &configured);
+    let kind = current.copy_kind(&dialect_name);
+    let Some(text) = current.copy_payload(kind, &dialect_name) else {
         set_status(t("view.workbench.status.copy_empty"), false);
         return Ok(());
-    }
-    host::copy_to_clipboard(&reason)?;
+    };
+    host::copy_to_clipboard(&text)?;
     set_status(t("view.workbench.copied"), false);
     Ok(())
 }
@@ -4725,6 +4848,128 @@ public class User {
             tab()["status"]["text"],
             t("view.workbench.status.copy_empty")
         );
+    }
+
+    // B-55 / B-56: the strip counts its warnings, and its Copy follows one
+    // tier for label, visibility and payload (the reference's D320).
+
+    #[test]
+    fn the_strip_counts_one_warning_per_reason_line() {
+        let (_host, _guard) = test_host();
+        let mut current = sample();
+        current.confidence = "partial".to_string();
+        current.reason =
+            "[xml.include.not_found] a\n[xml.param.unbound] b\n[ognl.unresolved] c\n".to_string();
+        set_model(current);
+        let warnings = tab()["model"]["warnings"].clone();
+        assert_eq!(
+            warnings.as_array().map(|list| list
+                .iter()
+                .map(|w| w.as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                "[xml.include.not_found] a".to_string(),
+                "[xml.param.unbound] b".to_string(),
+                "[ognl.unresolved] c".to_string(),
+            ]),
+            "three reason lines are three warnings"
+        );
+        // The list is derived from `reason`, never stored beside it: a blank
+        // trailing line does not become a fourth warning.
+        let mut trailing = sample();
+        trailing.reason = "[a] one\n\n".to_string();
+        set_model(trailing);
+        assert_eq!(
+            tab()["model"]["warnings"].as_array().map(Vec::len),
+            Some(1),
+            "a trailing blank line is not a warning"
+        );
+    }
+
+    #[test]
+    fn a_clean_render_offers_no_copy_and_an_advice_only_render_offers_diagnostics() {
+        let (_host, _guard) = test_host();
+        // A statement with a reason: the error tier.
+        let mut warned = sample();
+        warned.reason = "[xml.include.not_found] refid=missing".to_string();
+        set_model(warned);
+        assert_eq!(tab()["model"]["copyKind"], "error");
+        // A statement the perf analyser has something to say about and no
+        // reason: the diagnostics tier. `SELECT *` is a rule it fires on.
+        let mut advised = WorkbenchModel::new("select * from user", Vec::new(), "MySQL");
+        advised.confidence = "exact".to_string();
+        advised.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(advised);
+        assert_eq!(
+            tab()["model"]["copyKind"],
+            "diagnostics",
+            "advice without a reason is the diagnostics tier"
+        );
+        // A statement with neither finding nor reason: nothing to copy.
+        let clean = WorkbenchModel::new("select id from user where id = 1", Vec::new(), "MySQL");
+        set_model(clean);
+        assert_eq!(tab()["model"]["copyKind"], "none");
+    }
+
+    #[test]
+    fn copying_diagnostics_puts_the_advice_line_on_the_clipboard() {
+        let (host, _guard) = test_host();
+        let mut advised = WorkbenchModel::new("select * from user", Vec::new(), "MySQL");
+        advised.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(advised);
+        send(json!({ "op": "preview-copy-error" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("2 findings (1 error, 1 warning)"),
+            "the advice line is the payload, verbatim"
+        );
+        assert_eq!(tab()["status"]["text"], t("view.workbench.copied"));
+    }
+
+    #[test]
+    fn an_error_and_advice_together_copy_the_error_alone() {
+        // D320: an error is copied to paste into an issue; unrelated advice
+        // must not ride along with it.
+        let (host, _guard) = test_host();
+        let mut both = WorkbenchModel::new("select * from user where a = 1", Vec::new(), "MySQL");
+        both.reason = "[xml.include.not_found] refid=missing".to_string();
+        both.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(both);
+        assert_eq!(tab()["model"]["copyKind"], "error", "error wins the tier");
+        send(json!({ "op": "preview-copy-error" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("[xml.include.not_found] refid=missing"),
+            "the reasons alone, never with the advice appended"
+        );
+    }
+
+    #[test]
+    fn the_page_leads_the_strip_with_the_warning_count_and_keeps_the_full_text() {
+        let module = include_str!("../../web/preview.js");
+        assert!(
+            module.contains("function applyCopyError()"),
+            "the strip's Copy has one painter, driven by the host's tier"
+        );
+        assert!(
+            module.contains("button.hidden = kind === 'none';"),
+            "the button hides only when there is nothing to copy — not merely \
+             because there is no reason (B-56)"
+        );
+        assert!(
+            module.contains("(labels.warningCount || '').replace('{0}', String(count)) + ' '"),
+            "more than one warning leads with 共 N 条 (B-55)"
+        );
+        assert!(
+            module.contains("text.title = adviceOnly ? '' : reason;"),
+            "the tooltip carries the full text, not the cut first line"
+        );
+        for text in ["copyDiagnostics", "warningCount"] {
+            assert!(
+                module.contains(&format!("{text}:")),
+                "the page's own text table names {text}"
+            );
+        }
     }
 
     #[test]
