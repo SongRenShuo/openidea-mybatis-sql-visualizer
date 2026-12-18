@@ -2,9 +2,12 @@
 //! owned by lane L2: accepted identifier quote characters (for the quote
 //! mismatch rule) and the canonical quoting style used by the generators.
 //!
-//! Dialect names arrive as plain strings from the caller. Unknown names are
-//! rejected by the generators and make the quote rule stay silent, matching the
-//! reference behaviour ("no context, do not judge").
+//! Dialect names arrive as plain strings from the caller. [`profile`] answers
+//! `None` for a name it does not know — a capability question must never
+//! silently answer "yes" — while the **perf** path asks
+//! [`profile_or_mysql`] instead, because the reference's `DialectRegistry.byName`
+//! falls back to MySQL and `EngineApi.perfAdvice` echoes the *resolved* name
+//! (never a null). The generators keep using [`profile`] and keep refusing.
 
 /// Identifier quoting style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +58,15 @@ impl DialectProfile {
 }
 
 const MYSQL: &[char] = &['`'];
+
+/// The fallback profile: MySQL, the reference's `DialectRegistry.byName`
+/// default for a name the registry has no entry for.
+pub(crate) const MYSQL_PROFILE: DialectProfile = DialectProfile {
+    name: "MySQL",
+    accepted_quotes: MYSQL,
+    style: QuoteStyle::Backtick,
+    mysql_family: true,
+};
 const PG: &[char] = &['"'];
 const ANSI: &[char] = &['"'];
 const SQLSERVER: &[char] = &['[', '"'];
@@ -65,12 +77,7 @@ pub(crate) fn profile(name: &str) -> Option<DialectProfile> {
     let key = name.trim().to_ascii_lowercase();
     let key = key.replace([' ', '-', '_'], "");
     Some(match key.as_str() {
-        "mysql" => DialectProfile {
-            name: "MySQL",
-            accepted_quotes: MYSQL,
-            style: QuoteStyle::Backtick,
-            mysql_family: true,
-        },
+        "mysql" => MYSQL_PROFILE,
         "mariadb" => DialectProfile {
             name: "MariaDB",
             accepted_quotes: MYSQL,
@@ -157,4 +164,16 @@ pub(crate) fn profile(name: &str) -> Option<DialectProfile> {
         },
         _ => return None,
     })
+}
+
+/// Resolve a dialect name for the **perf** path, falling back to MySQL.
+///
+/// The reference asks `DialectRegistry.byName(dialect)`, which answers MySQL for
+/// a name the registry does not carry (the vendored fixture
+/// `perf-unknown-dialect-fallback` pins exactly that: `NoSuchDialect` still
+/// reports `dialect: "MySQL"` and still gets `select_star`), so an unknown or
+/// empty name is not an error here — it is MySQL. This never widens a capability
+/// answer: the generators keep calling [`profile`] and keep refusing.
+pub(crate) fn profile_or_mysql(name: &str) -> DialectProfile {
+    profile(name).unwrap_or(MYSQL_PROFILE)
 }

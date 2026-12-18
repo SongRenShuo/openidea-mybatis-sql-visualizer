@@ -5937,6 +5937,8 @@ public class User {
             confidence: Confidence::Exact,
             notes: vec![note(), note(), note()],
             message_keys: vec!["wrapper.render.note".to_string()],
+            has_dollar_raw_segments: false,
+            dollar_raw_count: 0,
         };
         host.set_locale("zh-CN");
         let (notes, reasons) = diagnostic_lines(&out);

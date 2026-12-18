@@ -1,0 +1,10 @@
+[
+  {
+    "id": "check-mixed",
+    "field": "findingKinds",
+    "expected": ["MISSING_WHERE"],
+    "actual": ["missing_where"],
+    "reason": "同一条命中，两端词表不同：原版 `checkSql` 的 `findings[].kind` 用的是 UpperSnake 枚举名（`MISSING_WHERE`），移植仓 `check` 复用 perf 的小写 `rule_id` 词表（`missing_where`），与面板/其它 MCP 工具共享。契约（contracts/README.md §7）统一小写，原版侧 U1 适配器会把 UpperSnake 映射成小写 —— **待原版侧适配器统一小写 `rule_id`**，本仓不改：把本仓改成 UpperSnake 等于让面板与其它 MCP 工具一起改用另一套词表。findingCount / dangerous / statementCount / statementTypes 四项均已对齐。",
+    "evidence": "src/core/perf/rules.rs:21 与 :72（rule_id = \"missing_where\"）；tests/parity_contract.rs 实测 findings=[{\"kind\":\"missing_where\"}]；原版 sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt:97（`finding.kind.name` 即 UpperSnake）"
+  }
+]

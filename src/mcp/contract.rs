@@ -5,14 +5,20 @@
 //! plain functions over `&str` → `String`; nothing here touches `host::`, so
 //! the whole surface is unit-testable without an IDE.
 //!
-//! Envelopes:
-//! - success: `{"ok":true,"confidence":"exact|partial|unresolved","data":…}`;
-//! - failure: `{"ok":false,"error":{"code","message_key","detail"},
-//!   "confidence":"unresolved"}`.
+//! Envelopes (`contracts/mcp/tools.json` → `envelope`, U7):
+//! - success: `{"ok":true,"confidence":"exact|partial|unresolved","data":…}`
+//!   (plus a few optional top-level fields such as `messageKeys`/`notes`);
+//! - failure: `{"ok":false,"error":{"code","messageKey","detail"},
+//!   "confidence":"unresolved"}` — **output fields are camelCase**; the
+//!   snake_case `message_key` is written alongside `messageKey` for one
+//!   version (see [`failure`]) and removed in the next.
 //!
 //! `partial` is never reported as `exact`, and any `unresolved` result carries
 //! no SQL (each handler also enforces that where the core already guarantees
-//! it).
+//! it). A failure never carries `data`.
+//!
+//! Casing scope: the contract pins the *envelope*. Keys inside `data` are the
+//! tools' own payloads (pinned by the twelve schemas) and are not renamed here.
 
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -28,6 +34,91 @@ pub(crate) const CODE_GENERATION_FAILED: &str = "generation_failed";
 
 pub(crate) const KEY_INVALID_ARGUMENTS: &str = "mcp.error.invalid_arguments";
 pub(crate) const KEY_UNKNOWN_TOOL: &str = "mcp.error.unknown_tool";
+
+// ---- the registered code table (contracts/mcp/tools.json) -----------------
+
+/// The eight registered codes, in the contract's order.
+///
+/// `contracts/mcp/tools.json` → `errorCodes.values` is the sole definition;
+/// this array mirrors it and `cargo test` fails when the two drift apart (see
+/// `envelope_tests::the_code_table_is_the_contracts_eight_codes`). A ninth code
+/// needs the contract to name it first — see [`normalize_code`] for what
+/// happens to anything else.
+pub(crate) const ERROR_CODES: [&str; 8] = [
+    CODE_INVALID_ARGUMENTS, // invalid_arguments
+    CODE_UNKNOWN_TOOL,      // unknown_tool
+    CODE_GENERATION_FAILED, // generation_failed
+    CODE_DISABLED,          // mcp_disabled
+    CODE_TOOL_DISABLED,     // tool_disabled
+    CODE_NO_PROJECT,        // no_project
+    CODE_FILE_UNREADABLE,   // file_unreadable
+    CODE_PATH_REJECTED,     // path_rejected
+];
+
+/// The reference plugin's uppercase codes (its `mcp/McpToolErrors.kt`) mapped
+/// onto the registered ones.
+///
+/// The contract registers them as this side's `aliases` — they are what a
+/// caller migrating off the reference build still sends, and they must land on
+/// a registered code rather than invent a ninth. The mapping is the closest
+/// registered code, not a new concept:
+///
+/// - read-only / shape refusals are argument refusals (`MCP_READ_ONLY`,
+///   `SQL_BLOCKED`, `INVALID_ARGUMENT`);
+/// - "the projection refused to build the answer" is `generation_failed`
+///   (`DATASOURCE_*`, `SCHEMA_NOT_AVAILABLE`, `DIALECT_UNSUPPORTED`);
+/// - "the source file would not yield the statement" is `file_unreadable`
+///   (`SOURCE_NOT_FOUND`);
+/// - the gate and project codes map one-to-one (`TOOL_DISABLED`,
+///   `PROJECT_NOT_READY`).
+const ALIASES: [(&str, &str); 10] = [
+    ("MCP_READ_ONLY", CODE_INVALID_ARGUMENTS),
+    ("SQL_BLOCKED", CODE_INVALID_ARGUMENTS),
+    ("INVALID_ARGUMENT", CODE_INVALID_ARGUMENTS),
+    ("DATASOURCE_NOT_FOUND", CODE_GENERATION_FAILED),
+    ("DATASOURCE_UNREACHABLE", CODE_GENERATION_FAILED),
+    ("SCHEMA_NOT_AVAILABLE", CODE_GENERATION_FAILED),
+    ("DIALECT_UNSUPPORTED", CODE_GENERATION_FAILED),
+    ("SOURCE_NOT_FOUND", CODE_FILE_UNREADABLE),
+    ("TOOL_DISABLED", CODE_TOOL_DISABLED),
+    ("PROJECT_NOT_READY", CODE_NO_PROJECT),
+];
+
+/// The registered code `code` stands for.
+///
+/// A registered code maps to itself, a reference-build alias to its registered
+/// counterpart, and anything else to `invalid_arguments` — the contract's
+/// "未知 / 未登记的 code 落 invalid_arguments 或 unknown_tool 兜底，不许自由发挥
+/// 字符串". Callers that know the fallback is a tool name use
+/// [`normalize_code_or`].
+pub(crate) fn normalize_code(code: &str) -> &'static str {
+    normalize_code_or(code, CODE_INVALID_ARGUMENTS)
+}
+
+/// [`normalize_code`] with an explicit fallback (which must itself be
+/// registered; an unregistered fallback becomes `invalid_arguments`).
+pub(crate) fn normalize_code_or(code: &str, fallback: &str) -> &'static str {
+    let registered = |candidate: &str| {
+        ERROR_CODES
+            .iter()
+            .find(|known| **known == candidate)
+            .copied()
+    };
+    if let Some(known) = registered(code) {
+        return known;
+    }
+    if let Some((_, mapped)) = ALIASES.iter().find(|(alias, _)| *alias == code) {
+        return registered(mapped).unwrap_or(CODE_INVALID_ARGUMENTS);
+    }
+    registered(fallback).unwrap_or(CODE_INVALID_ARGUMENTS)
+}
+
+/// Is `code` one of the eight registered codes? (The tests ask; production
+/// code only ever needs [`normalize_code`], which already lands on one.)
+#[cfg(test)]
+pub(crate) fn is_contract_code(code: &str) -> bool {
+    ERROR_CODES.contains(&code)
+}
 
 // ---- gate and project access (裁决 3 / D-13) ------------------------------
 
@@ -82,12 +173,21 @@ pub(crate) fn success_with(confidence: &str, data: Value, extra: &[(&str, Value)
     Value::Object(envelope).to_string()
 }
 
-/// Failure envelope (the shared error contract).
+/// Failure envelope (the shared error contract, `contracts/mcp/tools.json`).
+///
+/// `code` goes through [`normalize_code`], so an unregistered code can never
+/// reach an agent. The envelope body is camelCase (`messageKey`); the
+/// snake_case `message_key` is written with the same value for one version —
+/// existing callers, audit reads and tests still use it — and is deleted in
+/// the next version. `ok:false` never carries `data` and always says
+/// `confidence:"unresolved"`.
 pub(crate) fn failure(code: &str, message_key: &str, detail: Value) -> String {
     json!({
         "ok": false,
         "error": {
-            "code": code,
+            "code": normalize_code(code),
+            "messageKey": message_key,
+            // Compat one version: same value, removed next version.
             "message_key": message_key,
             "detail": detail,
         },

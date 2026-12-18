@@ -6,6 +6,7 @@
 //! own directory.
 
 pub mod annotation;
+pub mod contract;
 pub mod dialect;
 pub mod format;
 pub mod r#gen;

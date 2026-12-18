@@ -110,7 +110,10 @@ pub fn run(arguments: &str) -> String {
         Err(failure) => return failure,
     };
     if args.text.trim().is_empty() {
-        return invalid("text must not be empty");
+        // The reference `EngineApi.render` refuses an empty text with
+        // "text is empty." (EngineApi.kt:146); same refusal, same wording, so the
+        // vendored fixture `logs-empty-text` reads the same on both sides.
+        return invalid("text is empty.");
     }
     let (options, max_entries) = match args.options {
         Some(options) => match options.into_options() {

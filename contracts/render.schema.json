@@ -1,0 +1,302 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/contracts/render.schema.json",
+  "title": "mpsv.engine.EngineApi 的 JSON 输出（现状描述，零行为变化）",
+  "description": "描述原版仓 sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt 的**当前** JSON 输出形状：renderLogs / checkSql / perfAdvice / render / explain / explainExecute / schema 七个入口。字段名与值域逐条照抄实现（手写 JSON 序列化，零 Gson/Jackson），不做任何「改良」。顶层用 anyOf 而非 oneOf：失败形态（{\"ok\":false,\"error\":…}）被多个入口共用，一份输出可以同时满足多个分支。注：`mpsv.engine.StdioMain` 在请求带 `id` 时会把 `id` 回显进响应首字段——那是 stdio 分发层的字段，不属于 EngineApi 输出，故本 schema 不登记它（校验前应剥掉）。契约里没有 confidence 字段——EngineApi 现状没有它，未解析用 kind=\"unresolved\" 表达（见 $defs.unresolvedRender）。",
+  "x-contractVersion": 1,
+  "x-status": "describes-current-behaviour",
+  "x-source": "sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt",
+  "anyOf": [
+    { "$ref": "#/$defs/logsResult" },
+    { "$ref": "#/$defs/checkResult" },
+    { "$ref": "#/$defs/perfResult" },
+    { "$ref": "#/$defs/unresolvedRender" },
+    { "$ref": "#/$defs/explainResult" },
+    { "$ref": "#/$defs/explainExecuteResult" },
+    { "$ref": "#/$defs/schemaResult" }
+  ],
+  "allOf": [
+    {
+      "$comment": "不变量 I1（ok:false ⇒ 可解释）：失败必须带 error 或 messageKey，禁止「安静的失败」。explainExecute 用 messageKey+detail，其余入口用 error。",
+      "if": { "required": ["ok"], "properties": { "ok": { "const": false } } },
+      "then": { "anyOf": [{ "required": ["error"] }, { "required": ["messageKey"] }] }
+    },
+    {
+      "$comment": "不变量 I2（ok:true ⇒ 不混失败字段）：成功响应里不得出现 error / messageKey / detail。",
+      "if": { "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "then": { "not": { "anyOf": [{ "required": ["error"] }, { "required": ["messageKey"] }] } }
+    },
+    {
+      "$comment": "不变量 I3（unresolved ⇒ 不出 SQL）：kind=\"unresolved\" 的输出不得携带 sql / statements / plan —— 产品纪律「拿不到就说拿不到，绝不伪造 SQL」。",
+      "if": { "required": ["kind"], "properties": { "kind": { "const": "unresolved" } } },
+      "then": { "not": { "anyOf": [{ "required": ["sql"] }, { "required": ["statements"] }, { "required": ["plan"] }] } }
+    }
+  ],
+  "$defs": {
+    "logsResult": {
+      "title": "EngineApi.renderLogs(logText, dialect) / EngineApi.render(\"logs\", …)",
+      "description": "日志原文逐行喂四个解析器（MyBatis / Hibernate / JdbcTemplate / ShardingSphere）后回填的语句表。input 为空白时退化为失败形态 {\"ok\":false,\"error\":\"logText is empty.\"}。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "dialect": {
+          "description": "回填的目标方言名（入参原样回显；入参为 null 时为 JSON null）。日志还原本身与方言无关——ANSI 日期字面量是全域通用形态。",
+          "type": ["string", "null"]
+        },
+        "count": { "description": "statements 的条数。", "type": "integer", "minimum": 0 },
+        "statements": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/logStatement" }
+        },
+        "error": { "description": "仅失败形态（input 为空白）出现。", "type": "string" }
+      },
+      "if": { "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "then": { "required": ["dialect", "count", "statements"] }
+    },
+    "logStatement": {
+      "title": "一条还原后的日志语句",
+      "description": "对应主仓 LogSqlEntry 的四个展示字段（EngineApi 只搬这四个，其余字段不进 JSON）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sql", "source", "sourceLine", "executionTimeMs"],
+      "properties": {
+        "sql": { "description": "参数已填回占位符的还原 SQL。", "type": "string" },
+        "source": {
+          "description": "来源族的线上形态 = SqlSource 枚举名的小写（现状实现：source.name.lowercase()）。值域见 $defs.sqlSource。",
+          "type": "string",
+          "enum": ["mybatis", "ibatis", "hibernate", "jdbc", "shardingsphere", "agent", "mcp", "unknown"]
+        },
+        "sourceLine": {
+          "description": "日志原文行号。现状：四个解析器普遍不回填，实测恒为 0；宿主不得把它当「第 0 行」显示。",
+          "type": "integer"
+        },
+        "executionTimeMs": {
+          "description": "该条的执行耗时（毫秒）；未知为 JSON null。",
+          "type": ["integer", "null"]
+        }
+      }
+    },
+    "sqlSource": {
+      "title": "SqlSource 值域（主仓 log/LogSqlModels.kt:6）",
+      "description": "EngineApi 的四解析器装配只能产出 mybatis / ibatis / hibernate / jdbc / shardingsphere；agent / mcp / unknown 来自 agent 通道与 MCP 执行通道，不经日志解析。移植仓的 family 枚举（mybatis/p6spy/hibernate/jdbc_template/unknown）与本值域**不同源**，两侧各留映射表，契约不改写任何一侧。",
+      "type": "string",
+      "enum": ["mybatis", "ibatis", "hibernate", "jdbc", "shardingsphere", "agent", "mcp", "unknown"]
+    },
+    "checkResult": {
+      "title": "EngineApi.checkSql(sql) / EngineApi.render(\"check\", …)",
+      "description": "SQL 静态核查（不执行、不连库）：语句数 + 逐条类型 + 无界写七规则的发现清单。input 为空白时退化为 {\"ok\":false,\"error\":\"sql is empty.\"}。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "statementCount": { "description": "按顶层分号切出的语句数。", "type": "integer", "minimum": 0 },
+        "statements": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["index", "type"],
+            "properties": {
+              "index": { "description": "1-based 语句序号。", "type": "integer", "minimum": 1 },
+              "type": {
+                "description": "SqlTypeClassifier.SqlType。UNKNOWN / 解析失败一律按危险面处理（fail-closed 语义继承主仓）。",
+                "type": "string",
+                "enum": ["QUERY", "DML", "DDL", "UNKNOWN"]
+              }
+            }
+          }
+        },
+        "dangerous": {
+          "description": "是否存在危险发现。现状口径：SUBQUERY 仅提示不算危险；PARSE_FAILED 算危险（fail-closed）；**DDL 不算危险**（只认无界写）。",
+          "type": "boolean"
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "detail"],
+            "properties": {
+              "kind": {
+                "description": "UnboundedWriteDetector.FindingKind。",
+                "type": "string",
+                "enum": ["MISSING_WHERE", "TAUTOLOGY", "OR_TAUTOLOGY", "LIKE_WILDCARD", "NO_COLUMN_REF", "SUBQUERY", "PARSE_FAILED"]
+              },
+              "detail": {
+                "description": "命中片段原文（截断）。供日志/测试定位，**不进用户文案**；可能为空串。",
+                "type": "string"
+              }
+            }
+          }
+        },
+        "error": { "description": "仅失败形态（input 为空白）出现。", "type": "string" }
+      },
+      "if": { "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "then": { "required": ["statementCount", "statements", "dangerous", "findings"] }
+    },
+    "perfResult": {
+      "title": "EngineApi.perfAdvice(sql, dialect) / EngineApi.render(\"perf\", …)",
+      "description": "性能规则静态分析（不执行、不连库）。input 为空白时退化为 {\"ok\":false,\"error\":\"sql is empty.\"}。文案层（i18n 渲染）留给宿主——引擎只出结构化键与参数。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {
+        "ok": { "type": "boolean" },
+        "dialect": {
+          "description": "解析后的方言规范名（DialectRegistry.byName 的产物，大小写不敏感：入参 \"mysql\" → \"MySQL\"）。未知名按主仓口径回落 MySQL，**不报错**。",
+          "type": "string"
+        },
+        "count": { "description": "warnings 的条数。", "type": "integer", "minimum": 0 },
+        "warnings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/perfWarning" }
+        },
+        "error": { "description": "仅失败形态（input 为空白）出现。", "type": "string" }
+      },
+      "if": { "required": ["ok"], "properties": { "ok": { "const": true } } },
+      "then": { "required": ["dialect", "count", "warnings"] }
+    },
+    "perfWarning": {
+      "title": "一条性能告警（主仓 sql/perf/PerfWarning.kt:13）",
+      "description": "规则只出键与参数，不出文案（i18n 由宿主渲染；未知键回落键本身）。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleId", "severity", "messageKey", "args", "line"],
+      "properties": {
+        "ruleId": {
+          "description": "规则 ID（稳定的程序标识，非文案）。现状 22 条：missing_where / leading_wildcard_like / select_star / order_by_without_limit / order_by_rand / union_instead_of_union_all / join_without_on / subquery_depth / in_clause_overflow / function_on_column / or_condition_count / distinct_with_join / group_by_without_aggregate / no_limit_large_result / correlated_subquery / implicit_type_conversion / between_on_dates / nested_subquery_in_select / offset_pagination / multiple_group_by_orders / dialect_quote_mismatch / param_limit_exceeded。刻意不做成 enum：加规则不应算破坏性变更。",
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "description": "PerfSeverity 枚举名（大写）。",
+          "type": "string",
+          "enum": ["ERROR", "WARN", "INFO"]
+        },
+        "messageKey": {
+          "description": "i18n 消息键（如 perf.missing_where）。注意 messageKey 与 ruleId **不是**一一对应（dialect_quote_mismatch 的键是 perf.dialect_quote_mismatch_ansi_quotes），故两者都要传。",
+          "type": "string",
+          "minLength": 1
+        },
+        "args": {
+          "description": "i18n 参数（如规则名、方言名、引号字符）。缺省为 [] 而非 null。",
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "line": {
+          "description": "告警所在行号（1-based）；未知为 -1。",
+          "type": "integer"
+        }
+      }
+    },
+    "unresolvedRender": {
+      "title": "EngineApi.render(kind, …) 的未解析形态",
+      "description": "wrapper / xml / annotation / jpa / jdbcTemplate 这些 kind 的「文本 → 模型」解析依赖 PSI，引擎 jar 不含 PSI，因此结构化拒绝。契约照实描述：这是现状的置信度表达（EngineApi 没有 confidence 字段），由 wasm 侧自带解析补齐。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok", "kind", "error"],
+      "properties": {
+        "ok": { "const": false },
+        "kind": { "const": "unresolved" },
+        "error": { "description": "形如 \"render kind 'xml' needs PSI, which the engine-only jar does not provide\"。", "type": "string" }
+      }
+    },
+    "explainResult": {
+      "title": "EngineApi.explain(sql, dialect) —— 只包装不执行",
+      "description": "复用 ExplainGate.planExplainSubmit：只读首关键字白名单 + 幂等（已是 EXPLAIN 则原样）+ 方言模板。实际执行由持有连接的一侧完成（引擎 jar 的这条入口不连库）。input 为空白时退化为 {\"ok\":false,\"error\":\"sql is empty.\"} —— 那种形态没有 kind 字段，故下面两个失败分支都允许 error 裸形态。",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "dialect", "explainSql", "format"],
+          "properties": {
+            "ok": { "const": true },
+            "dialect": { "description": "解析后的方言规范名。", "type": "string" },
+            "explainSql": { "description": "可直接提交的 EXPLAIN 语句。", "type": "string" },
+            "format": {
+              "description": "该方言的执行计划输出格式（ExplainSupport.formatFor）；未登记格式为 JSON null。",
+              "type": ["string", "null"],
+              "enum": ["TABLE", "TEXT", "JSON", "XML", null]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "kind", "error"],
+          "properties": {
+            "ok": { "const": false },
+            "kind": {
+              "description": "syntax = 只有只读查询可解释；unsupported = 该方言未接入 EXPLAIN。",
+              "type": "string",
+              "enum": ["syntax", "unsupported"]
+            },
+            "error": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "error"],
+          "properties": {
+            "ok": { "const": false },
+            "error": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "explainExecuteResult": {
+      "title": "EngineApi.explainExecute(url, user, password, sql, timeoutMs) —— 真连库",
+      "description": "引擎 jar 自带 PostgreSQL / SQL Server 驱动并真的提交 EXPLAIN。三层安全边界：静态门（单条只读查询，写/DDL/多语句直接拒绝且**不建连接**）、连接只读（PG SET default_transaction_read_only=on；SQL Server SET SHOWPLAN_XML ON 只编译不执行）、超时（connect/login/query 都按 timeoutMs）。凭据只出现在入参里，不出现在任何输出字段中。",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "format", "plan"],
+          "properties": {
+            "ok": { "const": true },
+            "format": { "description": "PG 走 json，SQL Server 走 xml。", "type": "string", "enum": ["json", "xml"] },
+            "plan": { "description": "执行计划原文。", "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["ok", "kind", "messageKey", "detail"],
+          "properties": {
+            "ok": { "const": false },
+            "kind": {
+              "description": "结构化失败分类。rejected 保留给「本入口明确不支持」的常态（当前实现里 url 只支持 jdbc:postgresql: / jdbc:sqlserver:，其余落 kind=\"other\" + messageKey=explain.reject.dialect）。",
+              "type": "string",
+              "enum": ["timeout", "permission", "syntax", "connection", "other", "rejected"]
+            },
+            "messageKey": {
+              "description": "i18n 消息键，形如 explain.error.<kind> / explain.reject.multiStatement / explain.reject.writeStatement / explain.reject.dialect。",
+              "type": "string",
+              "minLength": 1
+            },
+            "detail": {
+              "description": "单条异常消息（含 sqlState 时形如 \"42501: …\"），**不带栈**。",
+              "type": "string"
+            }
+          }
+        }
+      ]
+    },
+    "schemaResult": {
+      "title": "EngineApi.schema(table, dialect) —— 恒为结构化失败",
+      "description": "引擎 jar 不提供 schema 自省（自带两个驱动只服务 explainExecute），因此恒返回结构化 connection 错误，由持有连接的宿主补齐；绝不返回空表假装成功。table 为空白时退化为 {\"ok\":false,\"error\":\"table is empty.\"}，那种形态没有 kind 字段，故允许下表之外的裸 error 形态。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ok"],
+      "properties": {
+        "ok": { "const": false },
+        "kind": { "description": "现状恒为 connection。", "type": "string", "enum": ["connection"] },
+        "error": { "type": "string" }
+      }
+    }
+  }
+}

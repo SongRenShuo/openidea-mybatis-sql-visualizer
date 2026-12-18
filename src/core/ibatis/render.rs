@@ -92,6 +92,12 @@ pub fn render_statement(
     };
 
     let dollars = token::process_dollar(&sql, params);
+    // U1 dollar facts (same口径 as the reference iBatis chain): the boolean
+    // is "some `$x$` site actually rendered a value" (a null value is dropped
+    // silently and does not set it); the count is the number of `$x$` sites,
+    // including the dropped ones. Two facts, not derived from each other.
+    let has_dollar_raw_segments = !dollars.rendered_values.is_empty();
+    let dollar_raw_count = dollars.site_count;
     for warning in dollars.warnings {
         renderer.warn("ibatis.dollar.unclosed", warning);
     }
@@ -129,6 +135,8 @@ pub fn render_statement(
         },
         notes,
         message_keys,
+        has_dollar_raw_segments,
+        dollar_raw_count,
     }
 }
 

@@ -1,0 +1,32 @@
+{
+  "recordedAt": "2026-12-17",
+  "source": "docs/调研报告/20261217-1638-idea与openidea插件中间层转换层-调研报告.md",
+  "pluginApi": {
+    "pinned": "1.21",
+    "latestRelease": { "tag": "v0.1.60", "api": "1.23.0" },
+    "main": "1.24.0",
+    "recordedAt": "2026-12-17"
+  },
+  "agent": {
+    "sourceBehindCommits": 4,
+    "recordedAt": "2026-12-17"
+  },
+  "engine": {
+    "frozenDays": 22,
+    "recordedAt": "2026-12-17"
+  },
+  "casesParity": {
+    "rustSide": true,
+    "originalSideRunner": true,
+    "recordedAt": "2026-12-17",
+    "note": "原版侧 runner 已于 2026-12-17 落地（原版仓 contracts/fixtures/parity.jsonl + sub-projects/engine-jar 的 ContractParityTest，commit a666a2207）；本仓快照已由 P9 重新 vendor 到 P1（contract.lock sourceCommit=511331846657abf2fde9a0ef08016840ea210a37，21 文件）"
+  },
+  "notes": [
+    "这些数字来自 2026-12-17 的一次人工调研（§2.2 证据基线、§6.2 当前基线读数），不是脚本联网抓来的。脚本只读本地文件与这份基线，永远不联网。",
+    "pluginApi.pinned = 调研时的 plugin.toml `engines.openidea = \"^1.21\"`；latestRelease = 上游 openidea 仓库最新 release v0.1.60（plugin API 1.23）；main = 上游 main 分支当时声明的 API 1.24.0。§2.3 口径更正：按远端版本衡量本仓落后 2 个已发布 minor（旧文档按本地过时 checkout 算出的 8 个已作废）。",
+    "agent.sourceBehindCommits = 原版 IntelliJ 仓的 sql-visualizer-agent 源路径相对 agent/mps-sql-agent.jar（2026.12.5 同步）领先 4 个提交（§6.2）。",
+    "engine.frozenDays = engine/ENGINE_VERSION 停在 0.1.0 已 22 天（§6.2）；engine.downloadUrl 默认空，安装态等于无引擎。",
+    "casesParity.rustSide = 213 例只有 Rust 端在跑（tests/cases_parity.rs + cases/cases.jsonl）；originalSideRunner = 原版 IntelliJ 侧还没有 runner，对拍单向（§6.2）。",
+    "刷新方法（人工，别让脚本联网）：update API → `gh release list -R l0ng-ai/openidea -L 5` + 读其 release 说明里的 plugin API 版本、`gh api repos/l0ng-ai/openidea/contents/...`（或本地 checkout 的 Cargo.toml/Cargo.lock）读 main 的 API；update agent → 在 IntelliJ 仓 `git log --oneline -1 -- sub-projects/sql-visualizer-agent` 与 AGENT_VERSION 里记的同步提交对照，数出提交差；update engine → 看 ENGINE_VERSION 与 jar 构建日；update casesParity → 看 contracts/fixtures/parity.jsonl 是否存在。改完这份文件的同时把相应 recordedAt 改成调研当天——脚本用 recordedAt 算「基线年龄」（--today 与 recordedAt 之差），所以基线越沉，WARN 的可信度提示越明确。"
+  ]
+}

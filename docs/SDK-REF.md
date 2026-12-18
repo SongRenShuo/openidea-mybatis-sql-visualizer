@@ -1,13 +1,21 @@
 # SDK API 速查（子代理必读）
 
 > 权威只有两处：**SDK 源码** 与 **清单参考**。本文只是索引，签名不符时以源码为准。
-> 本机路径（cargo 已 fetch 到本地 checkout）：
+> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.58"`，`Cargo.lock:109` 钉 rev
+> `df1af844087375e459b6cfb366c10e3e76ee990c`；该快照对应**插件 API 1.21**，2026-12-07 发布。
+> cargo 已 fetch 到本地 checkout）：
 
 ```
-SDK_SRC = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\30e72ff\sdk\rust\openidea-plugin\src
-MANIFEST_REF = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\30e72ff\plugins\README.md
-OFFICIAL_PLUGINS = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\30e72ff\plugins\official
+SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\sdk\rust\openidea-plugin\src
+MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\plugins\README.md
+OFFICIAL_PLUGINS = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\df1af84\plugins\official
 ```
+
+> ⚠️ **别再引用 `...\30e72ff\`**：那是 `v0.1.51`（WIT 1.15.0），**不含** API 1.18–1.21 的
+> `schedule` / `cancel_schedule` / `set_view_badge` / `set_console_links` / `set_actionable_decorations` /
+> `open_settings` / `open_permissions` / `invoking_project` 等函数（全仓 grep 零命中）。
+> 记路径前先确认 checkout 是 `df1af84`。`df1af84` 下 `plugins/official/` 仍在（18 个官方插件目录）；
+> 上游 `main` 已移除该目录（404），做「官方插件怎么写」的取证时只能引本快照，按弱证据处理。
 
 `MANIFEST_REF` 里逐节写了 `plugin.toml` 的每个 `[[contributes.*]]`、能力风险分级、provider kinds、
 视图字段、MCP 工具 schema、javaAgent、事件与预算。**写清单前先读对应小节**。
@@ -37,36 +45,167 @@ pub trait Plugin: 'static {
 
 ## 2 常用 host 函数（`openidea_plugin::host`）
 
+> **全量口径（`df1af84`，2026-12-17 逐条核对）**：`host.rs`（2,937 行）共 **105 个顶层 `pub fn`**
+> （`host.rs:1898-2935`）+ 嵌套模块 `host::fs`（7 个）与 `host::storage`（4 个），另有 `Project` 上
+> **45 个方法**（`host.rs:1626-1930`）、`Invocation` 上 4 个方法。**下面的清单只是高频子集**，
+> 缺什么请直接 grep `SDK_SRC/host.rs` 的 `^pub fn ` 与 `    pub fn `。
+
+工程 / 窗口 / 上下文（`host.rs:2229-2243`、`:2636`）：
+
 ```rust
 host::projects() -> Result<Vec<Project>, Error>
 host::project_of(path: &str) -> Option<Project>
-host::read_file(path) / write_file(path, text)          // 路径级（需 FS 能力）
-host::open_editors() -> Vec<OpenEditor>                  // 含 path/selection/text?
-host::output_append(channel, text) / output_clear / output_reveal
-host::notify(level, title, body) / log(level, msg)
-host::copy_to_clipboard(text) / read_clipboard()
-host::begin_task(title, cancellable) -> Task  // Task::report(done,total,msg) / is_cancelled()
-host::setting(key) / setting_bool / setting_string / setting_number
-host::run_process(program, args, stdin) -> ProcessOutput
-host::begin_loopback(path) -> Loopback                   // 本地 HTTP 预览页
-host::WebSocket::connect(&project, &WebSocketRequest{ url, headers? })
-host::subscribe(EventKind) / subscribe_paths(kind, globs)
-host::publish_diagnostics(path, items)
-host::set_decorations / set_file_icon / set_file_icons
-host::reveal_view(view) / refresh_view(view) / post_view_message(view, msg)
-host::fetch(&HttpRequest) -> HttpResponse                // 需 net:<host>
-host::secret_set / secret_is_set / secret_delete
+host::invoking_project() -> Option<Project>            // API 1.18：当前窗口的工程
+host::open_project(path: &str, new_window: bool) -> Result<(), Error>
+host::set_context(key: &str, value: impl Into<ContextValue>) -> Result<(), Error>  // 100 key/插件
+host::remove_context(key: &str)
+```
+
+事件与定时（`host.rs:2467-2521`）：
+
+```rust
+host::subscribe(kind: EventKind) -> Result<(), Error>
+host::unsubscribe(kind: EventKind)
+host::subscribe_paths(kind: &str, globs: &[&str]) -> Result<(), Error>
+host::subscribe_paths_with_options(kind: &str, options: &SubscriptionOptions) -> Result<(), Error>
+host::watch_paths(paths: &[&str]) -> Result<(), Error>
+host::schedule(id: &str, after_ms: u32) -> Result<(), Error>   // API 1.18，命令上下文里可 < 60 s
+host::cancel_schedule(id: &str)                                // API 1.18
+```
+
+任务（`host.rs:2324-2337`）：`host::begin_task(title, cancellable) -> Task`，`Task::report(done, total: Option<u32>, message: Option<&str>)`、`Task::is_cancelled() -> bool`。
+task 打开期间命令预算从 5 s 抬到 60 s，每次 report 续 fuel。
+
+设置与能力（`host.rs:2061-2095`、`:2071-2078`）：
+
+```rust
+host::setting(key: &str) -> Option<String>
+host::setting_bool(key) / setting_string(key) / setting_number(key: &str) -> Option<f64>
+host::open_settings(page: Option<&str>) -> Result<(), Error>   // API 1.19，可直达子页
+host::open_permissions() -> Result<(), Error>                  // API 1.19
+```
+
+输出 / 视图 / 编辑器（`host.rs:2020-2055`、`:2342-2460`、`:2753-2768`）：
+
+```rust
+host::log(level: LogLevel, message: &str)
+host::notify(level, title, body) / host::notify_with_actions(level, title, body, &[NotificationAction]) -> Result<(), Error>
+host::output_append(channel, text) / output_clear(channel) / output_reveal(channel)   // 32 通道 × 1 MiB
+host::reveal_view(view: &str) -> Result<(), Error>
+host::refresh_view(view: &str)                        // 注意：返回 ()
+host::post_view_message(view: &str, message: &str) -> Result<(), Error>
+host::set_view_badge(view: &str, badge: Option<&str>) -> Result<(), Error>   // API 1.18，无能力门槛，≤4 字符
+host::set_console_rules(&[ConsoleRule]) / host::set_console_links(&[ConsoleLinkRule])  // links 是 API 1.21
+host::open_editors() -> Result<Vec<OpenEditor>, Error>
+host::open_editor(path, selection: Option<Range>) / host::open_editor_as_text(path, selection)
+host::open_location(path: &str, line: u32, column: u32) -> Result<(), Error>
+host::problems(path: Option<&str>) -> Result<Vec<FileProblems>, Error>
+```
+
+装饰 / 诊断（`host.rs:1912`、`:2772-2817`）：
+
+```rust
+host::publish_diagnostics(path: &str, items: &[Diagnostic]) -> Result<(), Error>
+host::set_decorations(path, set, &[Decoration]) / set_markdown_decorations / set_styled_decorations
+host::set_actionable_decorations(path, set, &[ActionableDecoration]) -> Result<(), Error>  // API 1.21
+host::clear_decorations(set) / set_file_decoration / clear_file_decorations / set_file_note
+host::set_file_icon(path, set, icon, tooltip) / set_file_icons(set, &[(String, String)])
+```
+
+交互对话框（`host.rs:2413-2437`、`:2622-2628`）——**只在命令 / 事件 / 代码动作里可用**：
+
+```rust
+host::pick(title, &[PickItem]) -> Result<Option<String>, Error> / pick_many(...) -> Result<Option<Vec<String>>, Error>
+host::input(prompt, Option<&str>) / input_multiline(prompt, Option<&str>) -> Result<Option<String>, Error>
+host::confirm(title, body) -> Result<bool, Error>
+host::pick_file(title, &FileDialog) / pick_directory(title, Option<&str>)
+host::copy_to_clipboard(text) -> Result<(), Error> / read_clipboard() -> Result<ClipboardContent, Error>
+host::open_url(url) -> Result<(), Error>
 host::locale() -> String
 ```
 
-`Project`：
+进程 / 网络 / 密钥 / 平台（`host.rs:1919-1928`、`:2101-2224`、`:2700-2735`、`:2903-2935`）：
 
 ```rust
-project.root() -> Result<String>
-project.read_file(path) / document(path) / write_file(path, text)
-project.symbols(query, limit) -> Vec<SymbolInfo>   // 容器限定查询如 "User." 成立
-project.search_text(&TextQuery, limit) -> TextSearch
+host::run_process(program: &str, args: &[String], stdin: Option<&str>) -> Result<ProcessOutput, Error>
+host::run_command(cmd: &Command, project: Option<&Project>, stdin) / run_captured(cmd, project, stdin, options)
+host::start(cmd, project) -> Result<Child, Error> / start_stream(cmd, project, options)  // Child::poll/write/kill
+host::fetch(&HttpRequest) -> Result<HttpResponse, Error> / fetch_stream(...) -> ResponseStream  // 需 net:<host>
+host::secret_set(name, value) / secret_is_set(name) -> bool / secret_delete(name)   // 需 secrets
+host::ipc_connect(name: &str) -> Result<Connection, Error>                          // 需 ipc:<path>
+host::begin_loopback(path: &str) -> Result<Loopback, Error>                        // 最多 2 个监听器
+host::execute_command(id: &str, arg: Option<&str>) -> Result<Option<String>, Error> // 需 ide.commands，≤8 层嵌套
+host::mcp_stdio_command() -> Option<Vec<String>>
+host::extension_contributions(point: &str) -> Result<Vec<Contribution>, Error>
+host::fork_agent_session(agent, session_id, cwd) -> Result<String, Error>   // API 1.18，需 agents
+host::start_agent_task(&NewTask) -> Result<String, Error>                   // API 1.21，需 agents
 ```
+
+`host::fs`（`host.rs:2532-2592`，工程外路径需 `fs.read:<path>` / `fs.write:<path>`，`plugin_dir()` 免授权）：
+
+```rust
+host::fs::plugin_dir() -> Result<String, Error>
+host::fs::read_file(path) -> Result<String, Error> / read_bytes(path) -> Result<Vec<u8>, Error>
+host::fs::stat(path) / read_dir(path)
+host::fs::write_file(path, text) / write_bytes(path, &[u8])     // 16 MiB 上限、原子写
+```
+
+> ⚠️ 旧版本文写的 `host::read_file` / `host::write_file` **不存在**，正确写法是 `host::fs::*`。
+
+`host::storage`（`host.rs:2594-2605`，64 MiB/插件，实测 Windows 上一次 get **300–400 ms**）：
+
+```rust
+host::storage::get(key) -> Result<Option<String>, Error>
+host::storage::set(key, value) / delete(key)
+host::storage::keys(prefix) -> Result<Vec<String>, Error>
+```
+
+`Project`（`host.rs:1626-1930`，全部是 `Result<_, Error>`）：
+
+```rust
+project.root() -> String                        // 需 project.read
+project.read_file(path) / read_bytes(path) / document(path) -> Document / exists(path) / stat(path)
+project.write_file(path, text)                  // 需 project.write
+project.apply_document_edits(path, version, &[TextEdit]) -> u64    // 需 editor.write
+project.find_files(glob, limit) / symbols(query, limit) / search_text(&TextQuery, limit)   // 命中 ≤10,000
+project.generation() -> u64                     // API 1.18
+project.run_process(program, args, stdin)
+project.notify(level, title, body, &[NotificationAction])
+```
+
+- 数据库（`host.rs:1626-1690`，`database.schema` / `database.query` / `database.sources`）：
+  `database_table_schema(&DatabaseTableRef)`、`database_schemas(source_id)`、`database_tables(source_id, schema)`、
+  `database_execute_query(source_id, sql, max_rows: Option<u32>)`（API 1.21，只读、已连接源、钳 1..=1000）、
+  `database_open_console(source_id, sql, schema)`、`database_open_table_data(&DatabaseTableRef)`、
+  `data_sources()`、`connected_data_sources()`、`upsert_data_source(&PluginDataSource)`、
+  `remove_data_source(id)`、`set_data_source_credential(id, password)`、`connect_data_source(id)`。
+- LSP 语义（`host.rs:1691-1726`，`code.semantics` 只放行这 6 个只读方法；`language_server_*` 需 `lsp:<server>`）：
+  `lsp_definition(path, Position)`、`lsp_type_definition`、`lsp_implementations`、
+  `lsp_references(path, at, limit)`、`lsp_hover_info(path, at) -> Option<String>`、
+  `lsp_document_symbols(path)`；`language_server_request(server, method, params)` / `language_server_notify(...)`。
+- 构建 / VCS（`host.rs:1736-1790`，需 `build.read` / `vcs.read`）：
+  `build_dependencies(module)`、`sdks(kind)`、`artifacts()`；`vcs_log(path, limit)`、`vcs_blame(path)`、
+  `vcs_diff(path, against)`、`vcs_status()`、`vcs_remotes()`、`vcs_roots()`、`vcs_repository_at(path)`、`vcs_fetch()`。
+
+`host::WebSocket`（`host.rs:1970-2005`）——宿主拥有的 WSS 传输，纯二进制：
+
+```rust
+host::WebSocket::connect(&project, &WebSocketRequest { url, headers: Vec<(String, String)>, subprotocol: String })
+   -> Result<WebSocket, Error>
+ws.id() / ws.send(&[u8]) / ws.drain(limit) -> WebSocketBatch { messages: Vec<Vec<u8>>, closed: bool } / ws.close()
+```
+
+`Invocation`（`host.rs:1590-1618`）：
+
+```rust
+ctx.project() -> Option<Project> / ctx.editor() -> Option<TextEditor>
+ctx.selected_paths() -> Vec<String>
+ctx.git_action_context() -> Option<GitActionContext>     // API 1.21，需 vcs.read
+```
+
+**预算不等式（写之前先算）**：命令 / 激活 **5 s**、task **60 s**、provider **50 ms 软 / 500 ms 硬**、
+fuel **≈5·10⁹ 指令/调用**、内存 **256 MiB**；一次 `host::fetch` 或 `host::storage::get` 就是 **300–400 ms**，
+所以一个 5 s 命令里最多塞十几次宿主调用。数字与出处见 `docs/能力档.md` §1。
 
 ## 3 视图（L5）
 

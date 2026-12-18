@@ -39,7 +39,8 @@
 ```
 
 - jar 不带 `messages/*.properties`，`perf` 等返回的是 **messageKey**（如 `perf.leading_wildcard`）；本仓负责 key → 本地化文案。
-- 引擎 `EngineApi` 现有三个门面：`renderLogs` / `checkSql` / `perfAdvice`；后续按 P5 扩 `render`/`explain`/`schema`。
+- 引擎 `EngineApi` 现有 **7 个门面**：`renderLogs` / `checkSql` / `perfAdvice` / `render` / `explain` / `explainExecute` / `schema`（`EngineApi.kt:57,82,112,145,165,204,400`；旧文档写「三个门面」已过期）。
+- `render` 的 `wrapper` / `xml` / `annotation` / `jpa` / `jdbcTemplate` **5 个 kind 在引擎侧恒返 `unresolved`**（`{"ok":false,"kind":"unresolved","error":"render kind 'x' needs PSI, …"}`，`EngineApi.kt:151-154`）——引擎 jar 里没有 PSI，这 5 个 kind 的**真实实现由 wasm 侧 `core` 承担**（`src/core/xml/`、`src/analyze/`）；引擎侧真正走解析的只有 `logs` / `check` / `perf` 三个 kind。
 - 版本不匹配或 sidecar 启动失败时：**降级为纯文本模式**并在 UI 明示，不产出可能错的 SQL。
 - **分发（2026-11-25 探针实测修正）**：安装态**读不到包内 jar**——安装只复制 manifest 引用的文件 + wasm，且没有安装目录路径，只有 `fs.plugin_dir()`。因此 jar 由插件**首次使用时通过 `net:` 下载到 `fs.plugin_dir()`**，用 `ENGINE_VERSION.sha256` 校验通过后才允许启动；`link` 开发态可直接用仓库根相对路径。下载地址与 sha256 由 P5 产出并写进 `engine/`。
 

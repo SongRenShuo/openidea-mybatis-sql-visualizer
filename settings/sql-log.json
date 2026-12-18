@@ -216,6 +216,13 @@
       "default": true,
       "description": "识别 Executing prepared SQL statement [...] 一族日志。"
     },
+    "log.shardingSphereEnabled": {
+      "type": "boolean",
+      "title": "启用 ShardingSphere 日志捕获",
+      "group": "ORM capture",
+      "default": true,
+      "description": "开启（默认）时解析 ShardingSphere 双段日志（Logic SQL: 起条目，Actual SQL: 只消费不作回填）；关闭后这两类行按未识别行处理。"
+    },
     "log.autoSaveEnabled": {
       "type": "boolean",
       "title": "自动保存历史 SQL",
@@ -308,13 +315,6 @@
       "group": "未实现（本版）",
       "default": false,
       "description": "本版不可用：本版未实现：来源位置只显示文件名，类名#方法名由 agent 侧的调用点信息提供，当前捕获通道不采集。此项可保存但不生效。"
-    },
-    "log.shardingSphereEnabled": {
-      "type": "boolean",
-      "title": "启用 ShardingSphere 日志捕获（本版不可用）",
-      "group": "未实现（本版）",
-      "default": true,
-      "description": "本版不可用：本版未实现 ShardingSphere 双段日志解析：开启也不会解析该格式的日志。此项可保存但不生效。"
     },
     "log.autoSavePath": {
       "type": "string",

@@ -281,6 +281,46 @@ pub fn nest_depth(node: &SqlNode) -> usize {
     deepest
 }
 
+/// Parse-phase `${…}` fact: true when the built node tree carries any
+/// [`SqlNode::Text`] node.
+///
+/// [`super::script::build`] tags a text node [`SqlNode::Text`] exactly when
+/// `contains_token(text, "${", "}")` holds, so this is the parse-time `${`
+/// token presence the U1 contract's `hasDollarRawSegments` names:
+///
+/// - independent of which `<if>`/`<when>` branches actually render and of
+///   whether the substitution succeeds later;
+/// - `${}` inside SQL string literals is **included** (the token scan is not
+///   string-aware);
+/// - `\${` escapes are not tokens (`contains_token` honours the backslash
+///   escape).
+///
+/// Deliberately **not** [`RenderCtx::dollar_substitutions`]: that counter only
+/// counts substitutions the render walk actually performed (visited branches
+/// only), which is a different fact — the contract forbids conflating them.
+pub fn has_dollar_token(node: &SqlNode) -> bool {
+    let mut stack: Vec<&SqlNode> = vec![node];
+    while let Some(current) = stack.pop() {
+        match current {
+            SqlNode::Mixed(children) => stack.extend(children.iter()),
+            SqlNode::Text(_) => return true,
+            SqlNode::If { contents, .. } => stack.push(contents),
+            SqlNode::Trim(trim) => stack.push(&trim.contents),
+            SqlNode::Foreach(foreach) => stack.push(&foreach.contents),
+            SqlNode::Choose { whens, otherwise } => {
+                for (_, contents) in whens {
+                    stack.push(contents);
+                }
+                if let Some(default) = otherwise {
+                    stack.push(default);
+                }
+            }
+            SqlNode::StaticText(_) | SqlNode::Bind { .. } | SqlNode::SelectKey => {}
+        }
+    }
+    false
+}
+
 /// Where the line scanner is when it reaches a newline.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LexState {

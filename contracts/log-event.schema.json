@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/contracts/log-event.schema.json",
+  "title": "U2 LogEvent —— 线上最小日志事件（agent / 控制台 / 文件尾随的原始事件形状）",
+  "description": "C-unified-interface.md §U2 三层分级的第一层：**LogEvent（本文件，线上最小事件）** → LogEntry（log-entry.schema.json，core 解析产物）→ LogRow（面板行 JSON，属宿主壳）。本文件钉**事件形状**，不钉传输（TCP 长度前缀 / WebSocket 帧 / 文件行都不进契约）。字段名统一 camelCase；数组缺省一律 []；可选字段缺省语义写在各自 description。**原版现状**：`log/agent/AgentEvent.kt` 的 EVENT 帧（紧凑键 `sql / ts / dn / u / err / sf / sl / cands / mk / ff / rt / sd / th / url / c / p`）——本 schema 用语义化 camelCase 名登记同一批字段，紧凑键写在每个字段 description 的「原版线键」里（协议演进只改适配器，不改契约）。**移植仓现状**：无等价线上事件（日志从文本行进来，行来源在面板行的 `source`）→ 本 schema 对移植仓是 port-only 的登记。事件里**不得**出现派生/展示字段（summary / lineNo / dedupeKey / nPlusOneKey / 面板行字段）——那些属 LogEntry / 宿主壳。",
+  "x-contractVersion": 1,
+  "x-layer": "LogEvent",
+  "x-source": [
+    "原版 src/main/kotlin/cn/song/mybatisplus/visualizer/log/agent/AgentEvent.kt（EVENT 帧解析，紧凑键）",
+    "原版 src/main/kotlin/cn/song/mybatisplus/visualizer/log/agent/AgentEventAdapter.kt（事件 → LogSqlEntry 的适配点）"
+  ],
+  "x-not-in-contract": [
+    "派生/展示字段（summary / lineNo / dedupeKey / nPlusOneKey / confidence / class）——由 LogEntry 层产出",
+    "传输层帧格式与心跳/握手帧",
+    "诊断通道（归因诊断单独一条通道，禁止写入 SQL 原文 / 参数值 / 凭据）"
+  ],
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["sql"],
+  "properties": {
+    "family": {
+      "description": "事件自报的来源族（与 log-entry.schema.json 的 `family` 同一枚举）。原版 agent 事件**不带**此键（族由通道决定）→ 缺省 `unknown`，由消费方按通道补判。",
+      "type": "string",
+      "enum": ["mybatis", "ibatis", "hibernate", "jdbc_template", "p6spy", "sharding", "unknown"]
+    },
+    "sql": {
+      "description": "占位符形态的 SQL（`?` 未替换；PreparedStatement 取 prepare 时 SQL，Statement 取 execute 参数，批为拼接）。原版线键 `sql`。**必填**：没有 SQL 的事件不是日志事件（原版 `AgentEvent.parse` 对空/空白 sql 直接丢弃并计数，不断流）。",
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "params": {
+      "description": "参数快照（**按占位符序**展开）。原版线键 `p` 是三元组 `[index, valueText|null, type|null]`——本契约去掉 `index`（顺序即占位符序），保留 `value`/`type` 两键。缺省 = `[]`（不是 null）。`type` 缺省 null（不猜）。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/param" }
+    },
+    "timestampMs": {
+      "description": "采集时间戳（毫秒 epoch）。原版线键 `ts`；缺键时原版现状是回落消费方当前时刻（`System.currentTimeMillis()`）——契约照实登记：**缺省 = 消费方收到事件的时刻**，不得当成「0」或「无时间」。",
+      "type": "integer"
+    },
+    "durationMs": {
+      "description": "执行耗时（毫秒，允许小数）。原版线键 `dn` 是**纳秒**（`durationNanos`）→ 消费方 ÷1e6 后填本字段（原版 `AgentEventAdapter` 即如此换算，并做调试器挂起补偿）。缺省 = 未测量（null，不得当 0）。",
+      "type": ["number", "null"],
+      "minimum": 0
+    },
+    "durationKind": {
+      "description": "耗时档（与 log-entry.schema.json 同名同值域）。**线上通常不传**：档位由通道决定——agent 直测 ⇒ `execution`，控制台/文件文本解析 ⇒ `approximate`。缺省 = 由通道决定。",
+      "type": ["string", "null"],
+      "enum": ["execution", "approximate", null]
+    },
+    "updateCount": {
+      "description": "影响行数（查询为 null）。原版线键 `u`；只有数字型原语才被接受（非数字 → null）。",
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "errorText": {
+      "description": "执行报错（异常类名: 消息；成功为 null）。原版线键 `err`。",
+      "type": ["string", "null"]
+    },
+    "url": {
+      "description": "connect 时的连接 URL。原版线键 `url`。**凭据红线**：原版现状线上带的是**原样 URL**（凭据剔除发生在 IDE 侧解析期 `JdbcUrlDialects.badgeName` / `targetOf`）——本契约要求：① URL 只允许落在本字段里，**禁止**复制进任何其它输出字段或诊断行；② 任何进 LogEntry 的派生字段（`databaseName` / `dialectName` / `networkEndpoint`）必须已剔凭据（user/password、Oracle thin 登录前缀）。null = 未携带。",
+      "type": ["string", "null"]
+    },
+    "sourceFile": {
+      "description": "调用栈过滤后的源文件（相对路径）。原版线键 `sf`。null = 未知。",
+      "type": ["string", "null"]
+    },
+    "sourceLine": {
+      "description": "源文件行号。原版线键 `sl`；缺键/非数字 → 0（原版现状）。`0` = 未知。",
+      "type": "integer",
+      "minimum": 0
+    },
+    "sourceCandidates": {
+      "description": "源码位置候选帧（栈序）。原版线键 `cands` 是四列 `[file, line, className, method]` 的数组；旧 agent 事件缺类名/方法列 → 逐帧 null。缺省 = `[]`。",
+      "type": "array",
+      "items": { "$ref": "#/$defs/candidate" }
+    },
+    "sourceFrameFallback": {
+      "description": "源位置是否来自「前缀剔空后的回退位置」。原版线键 `ff`（仅 true 时写出，>0 视为 true）；缺键/畸形 → false（与修复前行为一致）。",
+      "type": "boolean"
+    },
+    "stackDigest": {
+      "description": "调用栈快照（`类#方法:行 ← …`，栈顶在左）。原版线键 `sd`。null = 无。",
+      "type": ["string", "null"]
+    },
+    "threadName": {
+      "description": "执行线程名。原版线键 `th`。null = 未知。",
+      "type": ["string", "null"]
+    },
+    "requestTag": {
+      "description": "请求聚合标签（同一次请求的多条 SQL 共享同值）。原版线键 `rt`。null = 无标签。",
+      "type": ["string", "null"]
+    },
+    "mapperStatement": {
+      "description": "mapper 语句标识（原版线键 `mk`，形态 `{SimpleClass}#{method}`；`AgentEventAdapter` 直接落进 `LogSqlEntry.mapperStatement`）。null = 未知 / 非 MyBatis 来源。",
+      "type": ["string", "null"]
+    },
+    "aggregatedCount": {
+      "description": "聚合计数：agent 侧事件队列满时同模板（同 sql）事件被聚合成一条，本字段是该条代表的执行次数。原版线键 `c`（仅 > 1 时写出）；缺键/畸形 → 1（按单次执行计，协议双向兼容）。",
+      "type": "integer",
+      "minimum": 1
+    }
+  },
+  "allOf": [
+    {
+      "$comment": "不变量 E1（事件必带 SQL）：`sql` 必须含非空白字符 —— 空事件不是日志事件，接收方应丢弃并计数（原版 `AgentEvent.parse` 现状），不得造一条空 SQL 条目。",
+      "required": ["sql"],
+      "properties": { "sql": { "minLength": 1, "pattern": "\\S" } }
+    },
+    {
+      "$comment": "不变量 E2（聚合计数下限）：`aggregatedCount` 恒 ≥ 1（旧 agent 无 `c` 键 → 1，绝不写 0 或负数——0 会被读成「这条代表 0 次执行」）。",
+      "properties": { "aggregatedCount": { "type": "integer", "minimum": 1 } }
+    }
+  ],
+  "$defs": {
+    "param": {
+      "title": "一个参数（value + type），与 log-entry.schema.json 的 $defs.param 逐字一致",
+      "description": "`type` 为 null = 无类型标注（**不猜**）；`value` 为 null = SQL `null` 字面量。两键恒存在。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["value", "type"],
+      "properties": {
+        "value": { "description": "参数值文本（agent 侧已过脱敏层）。", "type": ["string", "null"] },
+        "type": { "description": "类型标注（agent 侧 `ParamCapture.simpleTypeName` 的 JVM 名，如 `[B`）。", "type": ["string", "null"] }
+      }
+    },
+    "candidate": {
+      "title": "一个源码位置候选帧，与 log-entry.schema.json 的 $defs.candidate 逐字一致",
+      "description": "对应原版线键 `cands` 的四列 `[file, line, className, method]`；旧 agent 缺类名/方法列 → 逐帧 null。",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "line"],
+      "properties": {
+        "file": { "description": "相对项目根的源文件路径。", "type": "string" },
+        "line": { "description": "行号；`0` = 未知。", "type": "integer", "minimum": 0 },
+        "class": { "description": "帧类名；缺列 → null。", "type": ["string", "null"] },
+        "method": { "description": "帧方法名；缺列 → null。", "type": ["string", "null"] }
+      }
+    }
+  }
+}

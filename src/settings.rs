@@ -844,8 +844,8 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.shardingSphereEnabled",
-        title: "启用 ShardingSphere 日志捕获（本版不可用）",
-        group: "未实现（本版）",
+        title: "启用 ShardingSphere 日志捕获",
+        group: "ORM capture",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -1504,6 +1504,11 @@ pub fn log_parse_options() -> crate::core::log::ParseOptions {
         hibernate_sql_prefix: string_setting("log.hibernateSqlPrefix"),
         hibernate_param_prefix: string_setting("log.hibernateParamPrefix"),
         jdbc_enabled: bool_setting("log.jdbcEnabled"),
+        // Lane mw-divergences wired this key: the ShardingSphere family exists
+        // now (`core::log::shardingsphere`), so the switch gates something — the
+        // settings row and its locales were moved out of "未实现（本版）" in the
+        // same P1 change set.
+        shardingsphere_enabled: bool_setting("log.shardingSphereEnabled"),
         ..crate::core::log::ParseOptions::default()
     }
 }
@@ -2691,7 +2696,7 @@ mod tests {
     /// on 2026-12-16 (T-SqlLogDbTypeBadge): the capture decoder now reads the
     /// agent's `url`, so the row badge has a real target-database value for the
     /// switch to gate.
-    const UNAVAILABLE_COUNT: usize = 55;
+    const UNAVAILABLE_COUNT: usize = 54;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
@@ -3458,6 +3463,7 @@ fontSize = 14
         assert_eq!(defaults.hibernate_sql_prefix, "Hibernate:");
         assert_eq!(defaults.hibernate_param_prefix, "binding parameter");
         assert!(defaults.jdbc_enabled);
+        assert!(defaults.shardingsphere_enabled);
         // `log.dedupeWindowMs` follows its declared default, like every other
         // key here: unset means the reference's 60 s window is **on**
         // (`PluginSettings.kt:910`), and a stored 0 still means "off". The
@@ -3484,6 +3490,7 @@ fontSize = 14
         host.set_setting("log.hibernateSqlPrefix", "\"Hibernate SQL:\"");
         host.set_setting("log.hibernateParamPrefix", "\"binding:\"");
         host.set_setting("log.jdbcEnabled", "false");
+        host.set_setting("log.shardingSphereEnabled", "false");
 
         let changed = log_parse_options();
         assert_eq!(changed.slow_threshold_ms, 2500.0);
@@ -3505,6 +3512,7 @@ fontSize = 14
         assert_eq!(changed.hibernate_sql_prefix, "Hibernate SQL:");
         assert_eq!(changed.hibernate_param_prefix, "binding:");
         assert!(!changed.jdbc_enabled);
+        assert!(!changed.shardingsphere_enabled);
 
         // The page says 0 means "no window", and the reader agrees: only a
         // positive window reaches the parser.

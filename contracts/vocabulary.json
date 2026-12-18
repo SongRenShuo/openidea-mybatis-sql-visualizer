@@ -1,0 +1,189 @@
+{
+  "vocabularyVersion": 1,
+  "contractVersion": 1,
+  "title": "U1 渲染契约的词汇表：finding/rule id 映射 + 消息键命名空间登记",
+  "description": "本文件是 `render-result.schema.json` 里 `warnings[].ruleId` / `warnings[].messageKey` / `error.code` 的**登记表**，两端（原版 IntelliJ 插件、移植仓 OpenIDEA 插件）都从这里读，不在各自代码里各写一份。\n\n## 为什么需要它\n\n原版 `checkSql` 的 finding kind 是 **UpperSnake**（`MISSING_WHERE`，`execute/UnboundedWriteDetector.kt:48`），性能规则的 `ruleId` 是**小写下划线**（`missing_where`，`sql/perf/rules/PerfRulesBatch*.kt`），移植仓 `src/core/perf/rules.rs` 的 rule id 也是小写下划线但**集合不同**（33 vs 22，共有 21）。三者混着用会出现「同一件事三个名字」——本表把**契约 ruleId 定为唯一程序标识**（小写下划线），另两个作为别名登记。\n\n## 使用纪律\n\n1. 加规则 / 加消息键 = **非破坏性变更**（本文件只追加，`vocabularyVersion` 不必 +1；删改才算破坏）。\n2. 未登记的 `messageKey`：两端各自回落为**键本身**（移植仓 `i18n.rs` 已如此；原版面板同样不得显示空白）。\n3. 未登记的 `ruleId`：保留原样透传（契约 schema 不做 enum，理由同 `render.schema.json` 的 `perfWarning.ruleId`）。\n4. `sides` 标出谁**产得出**这条 id：`intellij` = 原版仓、`openidea` = 移植仓。两侧都产不出的 id 不许登记（登记即空转）。",
+  "sides": {
+    "intellij": "mybatis-plus-sql-visualizer（本仓；src/main/kotlin + sub-projects/engine-jar）",
+    "openidea": "openidea-mybatis-plus-sql-visualizer（移植仓；src/core/*）"
+  },
+  "ruleIds": [
+    { "id": "missing_where", "sides": ["intellij", "openidea"] },
+    { "id": "leading_wildcard_like", "sides": ["intellij", "openidea"], "note": "消息键在原版/移植仓都是 `perf.leading_wildcard`（id 与键不同名，照实登记）。" },
+    { "id": "select_star", "sides": ["intellij", "openidea"] },
+    { "id": "order_by_without_limit", "sides": ["intellij", "openidea"] },
+    { "id": "order_by_rand", "sides": ["intellij", "openidea"] },
+    { "id": "union_instead_of_union_all", "sides": ["intellij", "openidea"] },
+    { "id": "join_without_on", "sides": ["intellij", "openidea"] },
+    { "id": "subquery_depth", "sides": ["intellij", "openidea"] },
+    { "id": "in_clause_overflow", "sides": ["intellij", "openidea"] },
+    { "id": "function_on_column", "sides": ["intellij", "openidea"] },
+    { "id": "or_condition_count", "sides": ["intellij", "openidea"] },
+    { "id": "distinct_with_join", "sides": ["intellij", "openidea"] },
+    { "id": "group_by_without_aggregate", "sides": ["intellij", "openidea"] },
+    { "id": "no_limit_large_result", "sides": ["intellij", "openidea"] },
+    { "id": "correlated_subquery", "sides": ["intellij", "openidea"] },
+    { "id": "implicit_type_conversion", "sides": ["intellij", "openidea"] },
+    { "id": "between_on_dates", "sides": ["intellij", "openidea"] },
+    { "id": "nested_subquery_in_select", "sides": ["intellij", "openidea"] },
+    { "id": "offset_pagination", "sides": ["intellij", "openidea"] },
+    { "id": "multiple_group_by_orders", "sides": ["intellij", "openidea"] },
+    { "id": "dialect_quote_mismatch", "sides": ["intellij", "openidea"], "note": "消息键有两个（`perf.dialect_quote_mismatch` / `perf.dialect_quote_mismatch_ansi_quotes`），故 ruleId 与 messageKey 不是一一对应。" },
+    { "id": "param_limit_exceeded", "sides": ["intellij"], "note": "原版独有（`PerfRulesBatch5`：`IN` 列表元素数超 MySQL/PostgreSQL 参数上限）；移植仓无对应规则。" },
+    { "id": "not_in_predicate", "sides": ["openidea"], "note": "移植仓扩展规则（EXTENSION_RULE_IDS）。" },
+    { "id": "null_comparison", "sides": ["openidea"], "note": "移植仓扩展规则（EXTENSION_RULE_IDS）。" },
+    { "id": "having_without_group", "sides": ["openidea"], "note": "移植仓扩展规则（EXTENSION_RULE_IDS）。" },
+    { "id": "aggregate_without_group", "sides": ["openidea"], "note": "移植仓扩展规则（EXTENSION_RULE_IDS）。" },
+    { "id": "temporary_table", "sides": ["openidea"], "note": "移植仓扩展规则（EXTENSION_RULE_IDS）。" },
+    { "id": "unbounded_always_true", "sides": ["openidea"], "note": "移植仓写安全规则（WRITE_SAFETY_RULE_IDS）；对应原版 finding kind `TAUTOLOGY`。" },
+    { "id": "unbounded_or_true", "sides": ["openidea"], "note": "对应原版 finding kind `OR_TAUTOLOGY`。" },
+    { "id": "unbounded_self_compare", "sides": ["openidea"], "note": "移植仓把「自比较」从 TAUTOLOGY 里拆出来单独成条；原版没有独立 kind（见 findingKinds 的 TAUTOLOGY 条目）。" },
+    { "id": "unbounded_like_wildcard", "sides": ["openidea"], "note": "对应原版 finding kind `LIKE_WILDCARD`。" },
+    { "id": "unbounded_subquery_only", "sides": ["openidea"], "note": "对应原版 finding kind `SUBQUERY`（仅提示、不算 dangerous）。" },
+    { "id": "unbounded_no_column", "sides": ["openidea"], "note": "对应原版 finding kind `NO_COLUMN_REF`。" },
+    { "id": "unbounded_parse_failure", "sides": ["openidea"], "note": "对应原版 finding kind `PARSE_FAILED`（fail-closed，算 dangerous）。" }
+  ],
+  "findingKinds": [
+    {
+      "upperSnake": "MISSING_WHERE",
+      "ruleId": "missing_where",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48（checkSql 的 findings[].kind）",
+      "note": "原版照实小写化即得契约 id——这是唯一一个**两侧同名**的 kind。"
+    },
+    {
+      "upperSnake": "TAUTOLOGY",
+      "ruleId": "unbounded_always_true",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48",
+      "note": "原版一种 kind 覆盖「恒真谓词」与「自比较（a = a）」两种形态；移植仓拆成 `unbounded_always_true` 与 `unbounded_self_compare`。映射落点是 `unbounded_always_true`（恒真），自比较形态**不**在本表另设别名——原版本来就分不出来，不许在本端猜。"
+    },
+    {
+      "upperSnake": "OR_TAUTOLOGY",
+      "ruleId": "unbounded_or_true",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48"
+    },
+    {
+      "upperSnake": "LIKE_WILDCARD",
+      "ruleId": "unbounded_like_wildcard",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48"
+    },
+    {
+      "upperSnake": "NO_COLUMN_REF",
+      "ruleId": "unbounded_no_column",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48"
+    },
+    {
+      "upperSnake": "SUBQUERY",
+      "ruleId": "unbounded_subquery_only",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48",
+      "note": "原版口径：SUBQUERY 仅提示、**不算 dangerous**（`WriteRisk.dangerous` 判据），映射后仍是同一语义。"
+    },
+    {
+      "upperSnake": "PARSE_FAILED",
+      "ruleId": "unbounded_parse_failure",
+      "sides": ["intellij"],
+      "source": "execute/UnboundedWriteDetector.kt:48",
+      "note": "fail-closed：原版算 dangerous，与移植仓同名规则同义。"
+    }
+  ],
+  "errorCodes": [
+    {
+      "code": "render_unresolved",
+      "messageKey": "panel.banner.renderFailed",
+      "sides": ["intellij"],
+      "note": "U1 唯一的失败码：`PreviewResult.sql` 空白 ⇒ `ok:false` / `renderConfidence:\"unresolved\"` / `sql:null` / `error.code:\"render_unresolved\"`。messageKey 取**既有横幅键**（`{0}` = 散文原因，无散文时由投影器给一句固定说明），不新增键。"
+    }
+  ],
+  "messageKeys": {
+    "description": "按命名空间登记的键（不登记文案；文案在各端 bundle）。`args` = 该键的占位符个数（`MessageFormat` 的 `{0}`… 计数），供两端核对实参个数。",
+    "perf": {
+      "intellij": [
+        "perf.between_on_dates",
+        "perf.correlated_subquery",
+        "perf.dialect_quote_mismatch",
+        "perf.dialect_quote_mismatch_ansi_quotes",
+        "perf.distinct_with_join",
+        "perf.function_on_column",
+        "perf.group_by_without_aggregate",
+        "perf.implicit_type_conversion",
+        "perf.in_clause_overflow",
+        "perf.join_without_on",
+        "perf.leading_wildcard",
+        "perf.missing_where",
+        "perf.multiple_group_by_orders",
+        "perf.nested_subquery_in_select",
+        "perf.no_limit_large_result",
+        "perf.no_where",
+        "perf.no_where_with_limit",
+        "perf.offset_pagination",
+        "perf.or_condition_count",
+        "perf.order_by_missing",
+        "perf.order_by_rand",
+        "perf.order_by_without_limit",
+        "perf.param_limit_exceeded",
+        "perf.param_limit_exceeded_regex",
+        "perf.param_limit_exceeded_unverified",
+        "perf.select_star",
+        "perf.select_star_with_join",
+        "perf.subquery_depth",
+        "perf.union_instead_of_union_all"
+      ],
+      "openidea": [
+        "perf.aggregate_without_group",
+        "perf.between_on_dates",
+        "perf.correlated_subquery",
+        "perf.dialect_quote_mismatch",
+        "perf.dialect_quote_mismatch_ansi_quotes",
+        "perf.distinct_with_join",
+        "perf.function_on_column",
+        "perf.group_by_without_aggregate",
+        "perf.having_without_group",
+        "perf.implicit_type_conversion",
+        "perf.in_clause_overflow",
+        "perf.join_without_on",
+        "perf.leading_wildcard",
+        "perf.missing_where",
+        "perf.multiple_group_by_orders",
+        "perf.nested_subquery_in_select",
+        "perf.no_limit_large_result",
+        "perf.not_in",
+        "perf.null_comparison",
+        "perf.offset_pagination",
+        "perf.or_condition_count",
+        "perf.order_by_rand",
+        "perf.order_by_without_limit",
+        "perf.select_star",
+        "perf.select_star_with_join",
+        "perf.subquery_depth",
+        "perf.temporary_table",
+        "perf.unbounded_always_true",
+        "perf.unbounded_like_wildcard",
+        "perf.unbounded_no_column",
+        "perf.unbounded_or_true",
+        "perf.unbounded_parse_failure",
+        "perf.unbounded_self_compare",
+        "perf.unbounded_subquery_only",
+        "perf.union_instead_of_union_all"
+      ]
+    },
+    "render": {
+      "description": "`kind:\"render\"` 的告警键。原版把 `PreviewResult.warning`（**已本地化的散文**）按面板既有横幅口径投影：`informationalWarning == true` → `panel.banner.renderNote`，否则 `panel.banner.renderFailed`，散文进 `args[0]`（刚好对上 `{0}`）。",
+      "intellij": [
+        { "key": "panel.banner.renderFailed", "args": 1 },
+        { "key": "panel.banner.renderNote", "args": 1 },
+        { "key": "panel.banner.renderFailedMulti", "args": 2 },
+        { "key": "panel.banner.renderNoteMulti", "args": 2 }
+      ],
+      "openidea": [
+        { "key": "ognl.test.unresolved", "args": 0 },
+        { "key": "ibatis.render.degraded", "args": 0 },
+        { "key": "wrapper.render.note", "args": 0 }
+      ]
+    }
+  }
+}
