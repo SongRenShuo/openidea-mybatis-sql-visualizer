@@ -656,7 +656,11 @@ web = "web/log-panel.html"
 # The reference's "管理 SQL 屏蔽规则" is a modal `DialogWrapper`; API 1.18 gives a
 # plugin web page the same shell (title bar, Escape, a resize grip, a remembered
 # size). Opening it is `views::reveal("sqlv-suppress")` from a command or an
-# event; the page closes itself with `openidea.dialog.close()`.
+# event; the page closes itself with `openidea.dialog.close()`. It stays modal
+# (no `modeless`, API 1.24): the rule manager is reached only by an explicit
+# user action, never from a background event, so it needs neither the reveal-
+# without-a-window path nor the persistent shell — and a rule edit should not
+# sit behind a workbench the user is still clicking in.
 [[contributes.dialogs]]
 id = "sqlv-suppress"
 title = "Manage SQL Suppression Rules"
@@ -664,31 +668,52 @@ web = "web/suppress.html"
 width = 760
 height = 520
 
-# The preview as a modal dialog (API 1.18), the IntelliJ edition's
-# `SqlPreviewDialog`. It loads the same page as the fifth tab (`web/preview.html`
-# mounts `web/preview.js`), so the render is identical and only the shell
-# differs. `views::reveal("sqlv-preview")` opens it from the preview commands and
-# from the workbench's "Open in Dialog"; the size below is what it first opens
-# at, and the IDE remembers what the user resizes it to. `preview.presentation`
+# The preview as a dialog (API 1.18), the IntelliJ edition's `SqlPreviewDialog`.
+# It loads the same page as the fifth tab (`web/preview.html` mounts
+# `web/preview.js`), so the render is identical and only the shell differs.
+# `views::reveal("sqlv-preview")` opens it from the preview commands and from
+# the workbench's "Open in Dialog"; the size below is what it first opens at,
+# and the IDE remembers what the user resizes it to. `preview.presentation`
 # picks this shell or the tab (see `settings/sql-preview.json`).
+#
+# `modeless = true` (API 1.24) keeps the workbench interactive while the
+# preview is open and lets a background event reveal it with no window in
+# focus — the same reading as the `SqlPreviewDialog` the IntelliJ edition opens
+# non-modally, and the only reading that works for the log/history hand-offs
+# that arrive while the user is still in the editor. The dialog does not take
+# keyboard focus on open, so Escape needs a click in the page first (the
+# page's own handler is unchanged). `modeless` and `popup` are mutually
+# exclusive; this entry declares neither `popup` nor a popup's click-away
+# close, because the preview holds parameter edits the user should not lose to
+# a stray click.
 [[contributes.dialogs]]
 id = "sqlv-preview"
 title = "SQL Preview"
 web = "web/preview.html"
 width = 900
 height = 600
+modeless = true
 
 # The CRUD chooser: the reference's JBPopup candidate list and non-modal
 # `SqlPreviewDialog` merged into one declared shell. The page lists every
 # generated statement (type to filter, click to select), then renders the
 # chosen SQL in the same window — no second modal for picking. `generate-crud`
 # posts `{op:"crud-state"}` here and reveals this id; it never reveals Output.
+#
+# `modeless = true` (API 1.24) for the same reason the reference's
+# `SqlPreviewDialog` is non-modal: picking a statement is a side errand, the
+# workbench behind it has to stay usable, and the reveal can come from a
+# background path (the `crud-ready` handshake re-pushes state whenever the frame
+# mounts) with no focused window. No `popup`: the filter box holds typing the
+# user should not lose to a click outside, and `modeless` excludes `popup`
+# anyway.
 [[contributes.dialogs]]
 id = "sqlv-crud"
 title = "Generate CRUD SQL"
 web = "web/crud.html"
 width = 900
 height = 600
+modeless = true
 
 # Settings: one node named after the plugin, split into pages like the IntelliJ
 # edition's `Tools › SQL Visualizer` (UI and Actions / Shortcuts / SQL Preview /
