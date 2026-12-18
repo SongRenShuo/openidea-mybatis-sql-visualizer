@@ -138,6 +138,43 @@ fn the_crud_dialog_is_declared_with_a_real_page_and_a_unique_id() {
     assert!((200..=1200).contains(&height), "height {height}");
 }
 
+/// API 1.24 `dialogs.modeless`: the preview and the CRUD chooser keep the
+/// workbench interactive and may be revealed from a background event, while the
+/// suppression manager stays modal. Two ways this goes wrong silently: the flag
+/// spelled on the wrong entry (the host reads `decl["modeless"]` off the one
+/// dialog being revealed, so a typo simply leaves that dialog modal), and
+/// `modeless` combined with `popup`, which the host rejects outright —
+/// `needs_api(…, 24)` is not the only check (`ui_points.rs`), so a manifest that
+/// looks valid to this file still fails to load.
+#[test]
+fn the_preview_and_crud_dialogs_are_modeless_and_the_suppress_one_is_not() {
+    let dialogs = blocks("[[contributes.dialogs]]");
+    let by_id = |id: &str| -> &BTreeMap<String, String> {
+        dialogs
+            .iter()
+            .find(|d| d.get("id").map(String::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("no [[contributes.dialogs]] id = {id:?}: {dialogs:?}"))
+    };
+    for id in ["sqlv-preview", "sqlv-crud"] {
+        assert_eq!(
+            by_id(id).get("modeless").map(String::as_str),
+            Some("true"),
+            "{id} must stay modeless (API 1.24): the workbench behind it stays interactive"
+        );
+    }
+    assert!(
+        !by_id("sqlv-suppress").contains_key("modeless"),
+        "the suppression manager is the reference's modal DialogWrapper and stays modal"
+    );
+    for dialog in &dialogs {
+        let id = dialog.get("id").map(String::as_str).unwrap_or("<no id>");
+        assert!(
+            !(dialog.contains_key("modeless") && dialog.contains_key("popup")),
+            "{id} declares both `modeless` and `popup`, which the host rejects"
+        );
+    }
+}
+
 /// The command id stays single: both menus and Find Action run the same shell.
 #[test]
 fn the_generate_crud_command_is_still_declared_once() {
