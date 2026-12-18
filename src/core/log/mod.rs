@@ -43,6 +43,7 @@ mod params;
 mod parser;
 pub mod prefix;
 mod restore;
+mod router;
 mod shardingsphere;
 mod source;
 pub mod source_file;

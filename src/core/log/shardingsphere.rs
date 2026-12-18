@@ -16,29 +16,27 @@
 //!   text after it is trimmed and stored as-is; a `Logic SQL:` row whose
 //!   remainder is blank opens nothing (5.x has no such shape, and the reference
 //!   rejects it rather than inventing an entry).
-//! * A `Logic SQL:` row **closes the previous statement** and opens a new one;
-//!   the last statement of a text has no successor row, so it is closed by the
-//!   pass's own flush (`Parser::flush_open`, which is what the reference's
-//!   `closePending()` does for `EngineApi.renderLogs`).
+//! * A `Logic SQL:` row **closes the previous statement** in the same thread
+//!   bucket and opens a new one; the last statement of a text has no successor
+//!   row, so it is closed by the pass's own flush (`Parser::flush_open`, which
+//!   is what the reference's `closePending()` does for `EngineApi.renderLogs`).
 //! * Actual parameters are physical-SQL values: pagination rewriting changes
 //!   them, so they can never be mapped back to the Logic SQL. The Logic SQL
 //!   keeps its own text and its own placeholders; the `Actual SQL:` text is a
 //!   separate, read-only note in the reference (`LogSqlEntry.actualSql`), never
 //!   substituted into the statement.
+//! * Per-thread bucketing via [`ThreadRouter`] keeps concurrent ShardingSphere
+//!   `Logic SQL:` / `Actual SQL:` pairs isolated across threads.
 //!
 //! ## Known gap against the reference
 //!
-//! [`super::model::LogEntry`] has no `actual_sql` field (nothing in this build
-//! renders the folded note), so `Actual SQL:` segments are consumed and dropped
-//! instead of being attached. They are **not** turned into a second entry and
-//! **not** merged into the Logic SQL — the two things the reference forbids.
-//!
-//! Noise rows do not close an open statement (the reference keeps the pair until
-//! the next `Logic SQL:` row): interleaving with another family's rows is the
-//! one case the reference's own TODO leaves unsampled.
+//! [`super::model::LogEntry`] has no `actual_sql` field yet (scheduled for
+//! W2-13 / E-05), so `Actual SQL:` segments are consumed without creating a
+//! second entry and without overwriting the Logic SQL.
 
 use super::model::{Confidence, Family, message_keys};
 use super::parser::{Emitter, PendingEntry, cap_sql};
+use super::router::ThreadRouter;
 use super::text::classify;
 
 /// `Logic SQL:` — the statement row (case-sensitive, like the reference).
@@ -46,10 +44,12 @@ const LOGIC_SQL_PREFIX: &str = "Logic SQL:";
 /// `Actual SQL:` — the routing copy printed under a `Logic SQL:` row.
 const ACTUAL_SQL_PREFIX: &str = "Actual SQL:";
 
-/// One open `Logic SQL:` statement, waiting for its successor row.
-struct Pending {
+/// One open `Logic SQL:` statement inside a thread bucket, waiting for its
+/// successor row.
+#[derive(Default)]
+struct ShardingBucket {
     /// Statement text as written after the keyword (trimmed, uncapped).
-    sql: String,
+    sql: Option<String>,
     line_no: usize,
     /// Whole `Logic SQL:` row, kept for `raw_line` when the SQL is truncated.
     raw_line: String,
@@ -58,73 +58,118 @@ struct Pending {
     thread: Option<String>,
 }
 
+impl ShardingBucket {
+    fn is_collecting(&self) -> bool {
+        self.sql.is_some()
+    }
+
+    fn is_idle(&self) -> bool {
+        self.sql.is_none()
+    }
+
+    fn close(&mut self, emitter: &mut Emitter<'_>) {
+        let Some(sql) = self.sql.take() else {
+            return;
+        };
+        let (raw_sql, truncated) = cap_sql(&sql, emitter.opts.max_sql_len);
+        // No parameters are ever restored from the `Actual SQL:` copy, so what
+        // the row printed is already the executable form.
+        let restored = raw_sql.clone();
+        let confidence = if truncated {
+            Confidence::Partial
+        } else {
+            Confidence::Exact
+        };
+        let thread = self.thread.take().or_else(|| emitter.current_thread());
+        emitter.emit(PendingEntry {
+            family: Family::ShardingSphere,
+            line_no: self.line_no,
+            timestamp_ms: self.timestamp,
+            duration_ms: self.duration,
+            raw_sql,
+            sql: restored,
+            params: Vec::new(),
+            class: classify(&sql),
+            confidence,
+            affected_rows: None,
+            raw_line: truncated.then(|| self.raw_line.clone()),
+            message_keys: if truncated {
+                vec![message_keys::ENTRY_SQL_TRUNCATED.to_string()]
+            } else {
+                Vec::new()
+            },
+            thread,
+        });
+        self.line_no = 0;
+        self.raw_line.clear();
+        self.timestamp = None;
+        self.duration = None;
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ShardingSphereState {
-    pending: Option<Pending>,
+    router: ThreadRouter<ShardingBucket>,
 }
 
 impl ShardingSphereState {
     pub(crate) fn feed(&mut self, line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> bool {
+        let token = emitter.current_thread();
+        let now_ms = emitter.current_timestamp();
+        let key = self.router.route(
+            token.as_deref(),
+            now_ms,
+            ShardingBucket::is_collecting,
+            ShardingBucket::is_idle,
+            |evicted| evicted.close(emitter),
+        );
+
         // 1. `Actual SQL:` → consumed. Unpaired rows are dropped (waiting-state
         // pairing, same convention as JdbcTemplate's parameter rows).
         if after_keyword(line, ACTUAL_SQL_PREFIX).is_some() {
             return true;
         }
-        // 2. `Logic SQL:` → close the previous statement, open this one.
+        // 2. `Logic SQL:` → close the previous statement in this bucket, open this one.
         if let Some(segment) = after_keyword(line, LOGIC_SQL_PREFIX) {
-            self.close(emitter);
+            self.router.get_mut(&key).close(emitter);
             let sql = segment.trim();
             // A blank remainder opens nothing (reference: 5.x never prints the
             // keyword alone, so an empty tail is not a statement).
             if sql.is_empty() {
                 return true;
             }
-            self.pending = Some(Pending {
-                sql: sql.to_string(),
-                line_no,
-                raw_line: line.to_string(),
-                timestamp: emitter.current_timestamp(),
-                duration: emitter.current_duration(),
-                thread: emitter.current_thread(),
-            });
+            let bucket = self.router.get_mut(&key);
+            bucket.sql = Some(sql.to_string());
+            bucket.line_no = line_no;
+            bucket.raw_line = line.to_string();
+            bucket.timestamp = emitter.current_timestamp();
+            bucket.duration = emitter.current_duration();
+            bucket.thread = emitter.current_thread();
             return true;
         }
         false
     }
 
-    /// Emit the open statement, if any.
-    pub(crate) fn close(&mut self, emitter: &mut Emitter<'_>) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        let (raw_sql, truncated) = cap_sql(&pending.sql, emitter.opts.max_sql_len);
-        // No parameters are ever restored from the `Actual SQL:` copy, so what
-        // the row printed is already the executable form.
-        let sql = raw_sql.clone();
-        let confidence = if truncated {
-            Confidence::Partial
-        } else {
-            Confidence::Exact
-        };
-        emitter.emit(PendingEntry {
-            family: Family::ShardingSphere,
-            line_no: pending.line_no,
-            timestamp_ms: pending.timestamp,
-            duration_ms: pending.duration,
-            raw_sql,
-            sql,
-            params: Vec::new(),
-            class: classify(&pending.sql),
-            confidence,
-            affected_rows: None,
-            raw_line: truncated.then(|| pending.raw_line.clone()),
-            message_keys: if truncated {
-                vec![message_keys::ENTRY_SQL_TRUNCATED.to_string()]
-            } else {
-                Vec::new()
-            },
-            thread: pending.thread,
-        });
+    /// Flush every open bucket (deterministic order).
+    pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
+        for key in self.router.all_keys_ordered() {
+            self.close_key(&key, emitter);
+        }
+    }
+
+    /// Flush open buckets belonging to `thread` (when `Some`), or all buckets
+    /// when `thread` is `None`.
+    pub(crate) fn close_for_thread(&mut self, thread: Option<&str>, emitter: &mut Emitter<'_>) {
+        match thread {
+            Some(target) => self.close_key(&Some(target.to_string()), emitter),
+            None => self.close_all(emitter),
+        }
+    }
+
+    fn close_key(&mut self, key: &Option<String>, emitter: &mut Emitter<'_>) {
+        if let Some(bucket) = self.router.get_mut_opt(key) {
+            bucket.close(emitter);
+        }
     }
 }
 

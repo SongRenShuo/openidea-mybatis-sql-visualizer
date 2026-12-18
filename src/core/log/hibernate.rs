@@ -13,6 +13,10 @@
 //!   2026-11-26 10:00:01.124 TRACE 4242 --- [nio-8080-exec-1] org.hibernate.orm.jdbc.bind : binding parameter [1] as [BIGINT] - [42]
 //!   ```
 //!
+//! Per-thread bucketing via [`ThreadRouter`] (`route_no_token_to_recent = true`)
+//! keeps concurrent Hibernate statements and their `binding parameter` rows
+//! paired even when stdout `Hibernate:` lines omit the log prefix.
+//!
 //! Not covered:
 //! - schema/DML-DDL rows (`org.hibernate.tool.schema…`), and DDL through the
 //!   SQL logger in general: a logback row is opened only by a
@@ -28,13 +32,14 @@ use super::model::{Confidence, Family, ParseOptions, message_keys};
 use super::params::{Param, parse_binding_with, render_params};
 use super::parser::{Emitter, PendingEntry, cap_sql, is_continuation_candidate};
 use super::restore::restore;
+use super::router::ThreadRouter;
 use super::text::{
     HibernateLoggerKind, after_prefix, classify, find_ci, hibernate_logger_row,
     is_log_framework_line, starts_with_sql_keyword,
 };
 
 #[derive(Default)]
-pub(crate) struct HibernateState {
+struct HibernateBucket {
     collecting: bool,
     in_comment: bool,
     buffer: String,
@@ -42,150 +47,21 @@ pub(crate) struct HibernateState {
     first_raw_line: String,
     timestamp: Option<i64>,
     duration: Option<f64>,
+    thread: Option<String>,
     params: Vec<(usize, Param)>,
     truncated: bool,
-    /// Configured prefixes, already trimmed and lower-cased.
-    sql_prefix: String,
-    param_prefix: String,
 }
 
-impl HibernateState {
-    /// State with the prefixes from `log.hibernateSqlPrefix` /
-    /// `log.hibernateParamPrefix`.
-    pub(crate) fn with_options(opts: &ParseOptions) -> Self {
-        Self {
-            sql_prefix: opts.hibernate_sql_prefix.trim().to_ascii_lowercase(),
-            param_prefix: opts.hibernate_param_prefix.trim().to_ascii_lowercase(),
-            ..Self::default()
-        }
-    }
-
-    pub(crate) fn collecting(&self) -> bool {
+impl HibernateBucket {
+    fn is_collecting(&self) -> bool {
         self.collecting
     }
 
-    pub(crate) fn feed(
-        &mut self,
-        line_no: usize,
-        line: &str,
-        emitter: &mut Emitter<'_>,
-        opts: &ParseOptions,
-    ) -> bool {
-        if let Some(after) = after_prefix(line, &self.sql_prefix, opts.mixed_prefix) {
-            self.close(emitter);
-            let rest = line[after..].trim();
-            if rest.starts_with("/*") {
-                self.start_comment(rest, line_no, line, emitter);
-            } else if rest.is_empty() {
-                self.begin_block(line_no, line, emitter, false);
-            } else {
-                self.begin_block(line_no, line, emitter, false);
-                self.buffer.push_str(rest);
-            }
-            return true;
-        }
-
-        if line.trim_start().starts_with("/*") {
-            self.close(emitter);
-            self.start_comment(line.trim_start(), line_no, line, emitter);
-            return true;
-        }
-
-        // A logback-prefixed row of a Hibernate logger: `org.hibernate.SQL`
-        // prints the statement, `org.hibernate.orm.jdbc.bind` one bound value.
-        if let Some(row) = hibernate_logger_row(line) {
-            match row.kind {
-                HibernateLoggerKind::Statement => {
-                    self.close(emitter);
-                    let rest = line[row.message_start..].trim();
-                    if rest.starts_with("/*") {
-                        self.start_comment(rest, line_no, line, emitter);
-                    } else {
-                        self.begin_block(line_no, line, emitter, false);
-                        self.buffer.push_str(rest);
-                    }
-                }
-                HibernateLoggerKind::Parameter => {
-                    // Same bookkeeping as the unprefixed `binding parameter`
-                    // row: it belongs to whichever statement is open.
-                    if self.collecting
-                        && let Some((index, param)) = parse_binding_with(line, &self.param_prefix)
-                    {
-                        self.params.push((index, param));
-                    }
-                }
-            }
-            return true;
-        }
-
-        if let Some((index, param)) = parse_binding_with(line, &self.param_prefix) {
-            if self.collecting {
-                self.params.push((index, param));
-            }
-            // A binding row without a Hibernate statement is noise; consuming
-            // it keeps MyBatis/Hibernate rows from leaking into `unparsed`.
-            return true;
-        }
-
-        if self.in_comment {
-            if let Some(end) = line.find("*/") {
-                self.in_comment = false;
-                let after = line[end + 2..].trim();
-                if starts_with_sql_keyword(after) {
-                    if !self.buffer.is_empty() {
-                        self.buffer.push(' ');
-                    }
-                    self.buffer.push_str(after);
-                } else {
-                    // The block carried no SQL: stop collecting here, exactly as
-                    // the same-line shape does in [`Self::start_comment`]. Without
-                    // this the half-open block kept swallowing whatever followed
-                    // the comment — a Javadoc `*/` followed by a Java method body
-                    // became one "SQL" entry per comment (the `.java` files
-                    // opened as logs made nineteen of them).
-                    self.collecting = false;
-                }
-            }
-            return true;
-        }
-
-        if self.collecting {
-            if is_log_framework_line(line) && !starts_with_sql_keyword(line.trim()) {
-                self.close(emitter);
-                return false;
-            }
-            if starts_with_sql_keyword(line.trim()) {
-                self.close(emitter);
-                self.begin_block(line_no, line, emitter, false);
-                self.buffer.push_str(line.trim());
-                return true;
-            }
-            if looks_like_foreign(line) {
-                self.close(emitter);
-                return false;
-            }
-            if !line.trim().is_empty() {
-                if self.buffer.len() + 1 + line.trim().len() > opts.max_sql_len {
-                    self.truncated = true;
-                } else {
-                    if !self.buffer.is_empty() {
-                        self.buffer.push(' ');
-                    }
-                    self.buffer.push_str(line.trim());
-                }
-            }
-            return true;
-        }
-
-        if opts.recognize_bare_sql && starts_with_sql_keyword(line.trim()) {
-            self.begin_block(line_no, line, emitter, false);
-            self.buffer.push_str(line.trim());
-            return true;
-        }
-        false
+    fn is_idle(&self) -> bool {
+        !self.collecting && !self.in_comment && self.params.is_empty()
     }
 
-    pub(crate) fn append_continuation(&mut self, line: &str) -> bool {
+    fn append_continuation(&mut self, line: &str) -> bool {
         if !self.collecting || self.in_comment || !is_continuation_candidate(line) {
             return false;
         }
@@ -208,6 +84,7 @@ impl HibernateState {
         self.first_raw_line = line.to_string();
         self.timestamp = emitter.current_timestamp();
         self.duration = emitter.current_duration();
+        self.thread = emitter.current_thread();
         self.params.clear();
         self.truncated = false;
     }
@@ -230,7 +107,7 @@ impl HibernateState {
         }
     }
 
-    pub(crate) fn close(&mut self, emitter: &mut Emitter<'_>) {
+    fn close(&mut self, emitter: &mut Emitter<'_>) {
         if !self.collecting {
             return;
         }
@@ -273,6 +150,7 @@ impl HibernateState {
             confidence = Confidence::Partial;
             message_keys.push(key.to_string());
         }
+        let thread = self.thread.take().or_else(|| emitter.current_thread());
         emitter.emit(PendingEntry {
             family: Family::Hibernate,
             line_no: self.first_line_no,
@@ -286,12 +164,203 @@ impl HibernateState {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| self.first_raw_line.clone()),
             message_keys,
-            thread: emitter.current_thread(),
+            thread,
         });
         self.first_line_no = 0;
         self.first_raw_line.clear();
         self.timestamp = None;
         self.duration = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct HibernateState {
+    router: ThreadRouter<HibernateBucket>,
+    /// Configured prefixes, already trimmed and lower-cased.
+    sql_prefix: String,
+    param_prefix: String,
+}
+
+impl HibernateState {
+    /// State with the prefixes from `log.hibernateSqlPrefix` /
+    /// `log.hibernateParamPrefix`.
+    pub(crate) fn with_options(opts: &ParseOptions) -> Self {
+        Self {
+            router: ThreadRouter::new(true),
+            sql_prefix: opts.hibernate_sql_prefix.trim().to_ascii_lowercase(),
+            param_prefix: opts.hibernate_param_prefix.trim().to_ascii_lowercase(),
+        }
+    }
+
+    pub(crate) fn collecting(&self) -> bool {
+        self.router.any(|b| b.collecting)
+    }
+
+    pub(crate) fn append_continuation_for_current_thread(&mut self, line: &str) -> bool {
+        let Some(key) = self
+            .router
+            .most_recent_where(|b| b.collecting && !b.in_comment)
+        else {
+            return false;
+        };
+        self.router.get_mut(&key).append_continuation(line)
+    }
+
+    pub(crate) fn feed(
+        &mut self,
+        line_no: usize,
+        line: &str,
+        emitter: &mut Emitter<'_>,
+        opts: &ParseOptions,
+    ) -> bool {
+        let token = emitter.current_thread();
+        let now_ms = emitter.current_timestamp();
+        let key = self.router.route(
+            token.as_deref(),
+            now_ms,
+            HibernateBucket::is_collecting,
+            HibernateBucket::is_idle,
+            |evicted| evicted.close(emitter),
+        );
+
+        if let Some(after) = after_prefix(line, &self.sql_prefix, opts.mixed_prefix) {
+            self.router.get_mut(&key).close(emitter);
+            let rest = line[after..].trim();
+            let bucket = self.router.get_mut(&key);
+            if rest.starts_with("/*") {
+                bucket.start_comment(rest, line_no, line, emitter);
+            } else if rest.is_empty() {
+                bucket.begin_block(line_no, line, emitter, false);
+            } else {
+                bucket.begin_block(line_no, line, emitter, false);
+                bucket.buffer.push_str(rest);
+            }
+            return true;
+        }
+
+        if line.trim_start().starts_with("/*") {
+            self.router.get_mut(&key).close(emitter);
+            self.router
+                .get_mut(&key)
+                .start_comment(line.trim_start(), line_no, line, emitter);
+            return true;
+        }
+
+        // A logback-prefixed row of a Hibernate logger: `org.hibernate.SQL`
+        // prints the statement, `org.hibernate.orm.jdbc.bind` one bound value.
+        if let Some(row) = hibernate_logger_row(line) {
+            match row.kind {
+                HibernateLoggerKind::Statement => {
+                    self.router.get_mut(&key).close(emitter);
+                    let rest = line[row.message_start..].trim();
+                    let bucket = self.router.get_mut(&key);
+                    if rest.starts_with("/*") {
+                        bucket.start_comment(rest, line_no, line, emitter);
+                    } else {
+                        bucket.begin_block(line_no, line, emitter, false);
+                        bucket.buffer.push_str(rest);
+                    }
+                }
+                HibernateLoggerKind::Parameter => {
+                    let bucket = self.router.get_mut(&key);
+                    if bucket.collecting
+                        && let Some((index, param)) = parse_binding_with(line, &self.param_prefix)
+                    {
+                        bucket.params.push((index, param));
+                    }
+                }
+            }
+            return true;
+        }
+
+        if let Some((index, param)) = parse_binding_with(line, &self.param_prefix) {
+            let bucket = self.router.get_mut(&key);
+            if bucket.collecting {
+                bucket.params.push((index, param));
+            }
+            // A binding row without a Hibernate statement is noise; consuming
+            // it keeps MyBatis/Hibernate rows from leaking into `unparsed`.
+            return true;
+        }
+
+        if self.router.get_mut(&key).in_comment {
+            if let Some(end) = line.find("*/") {
+                let bucket = self.router.get_mut(&key);
+                bucket.in_comment = false;
+                let after = line[end + 2..].trim();
+                if starts_with_sql_keyword(after) {
+                    if !bucket.buffer.is_empty() {
+                        bucket.buffer.push(' ');
+                    }
+                    bucket.buffer.push_str(after);
+                } else {
+                    // The block carried no SQL: stop collecting here, exactly as
+                    // the same-line shape does in `start_comment`.
+                    bucket.collecting = false;
+                }
+            }
+            return true;
+        }
+
+        if self.router.get_mut(&key).collecting {
+            if is_log_framework_line(line) && !starts_with_sql_keyword(line.trim()) {
+                self.router.get_mut(&key).close(emitter);
+                return false;
+            }
+            if starts_with_sql_keyword(line.trim()) {
+                self.router.get_mut(&key).close(emitter);
+                let bucket = self.router.get_mut(&key);
+                bucket.begin_block(line_no, line, emitter, false);
+                bucket.buffer.push_str(line.trim());
+                return true;
+            }
+            if looks_like_foreign(line) {
+                self.router.get_mut(&key).close(emitter);
+                return false;
+            }
+            if !line.trim().is_empty() {
+                let bucket = self.router.get_mut(&key);
+                if bucket.buffer.len() + 1 + line.trim().len() > opts.max_sql_len {
+                    bucket.truncated = true;
+                } else {
+                    if !bucket.buffer.is_empty() {
+                        bucket.buffer.push(' ');
+                    }
+                    bucket.buffer.push_str(line.trim());
+                }
+            }
+            return true;
+        }
+
+        if opts.recognize_bare_sql && starts_with_sql_keyword(line.trim()) {
+            let bucket = self.router.get_mut(&key);
+            bucket.begin_block(line_no, line, emitter, false);
+            bucket.buffer.push_str(line.trim());
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn close_key(&mut self, key: &Option<String>, emitter: &mut Emitter<'_>) {
+        if let Some(bucket) = self.router.get_mut_opt(key) {
+            bucket.close(emitter);
+        }
+    }
+
+    /// Flush every open bucket (deterministic order).
+    pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
+        for key in self.router.all_keys_ordered() {
+            self.close_key(&key, emitter);
+        }
+    }
+
+    /// Flush open buckets belonging to `thread` (when `Some`), or all buckets
+    /// when `thread` is `None`.
+    pub(crate) fn close_for_thread(&mut self, thread: Option<&str>, emitter: &mut Emitter<'_>) {
+        match thread {
+            Some(target) => self.close_key(&Some(target.to_string()), emitter),
+            None => self.close_all(emitter),
+        }
     }
 }
 

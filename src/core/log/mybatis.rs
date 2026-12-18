@@ -6,15 +6,18 @@
 //! - `==>  Executing: ...` (`statementType="STATEMENT"`, no parameters)
 //! - `<==      Total: N` closes a parameterless statement and records the count
 //! - multi-line SQL: bare rows after `Preparing:` are appended
+//! - per-thread bucketing via [`ThreadRouter`] so concurrent threads never
+//!   cross-pair `Preparing:` and `Parameters:` lines
 
 use super::model::{Confidence, Family, message_keys};
 use super::params::{Param, parse_mybatis, render_params};
-use super::parser::{CloseRow, Emitter, PendingEntry, cap_sql, is_continuation_candidate};
+use super::parser::{CloseRow, Emitter, PendingEntry, cap_sql};
 use super::restore::restore;
+use super::router::ThreadRouter;
 use super::text::{after_ci, after_prefix, classify, find_ci, is_log_framework_line};
 
 #[derive(Default)]
-pub(crate) struct MyBatisState {
+struct MyBatisBucket {
     pending_sql: Option<String>,
     pending_line_no: usize,
     pending_raw_line: String,
@@ -26,166 +29,18 @@ pub(crate) struct MyBatisState {
     wait_params: bool,
     continuing: bool,
     truncated: bool,
-    /// Configured prefixes, already trimmed and lower-cased (computed once so
-    /// the per-line path stays allocation-light).
-    sql_prefix: String,
-    param_prefix: String,
 }
 
-impl MyBatisState {
-    /// State with the prefixes from `log.prefix` / `log.paramPrefix`.
-    pub(crate) fn with_options(opts: &super::model::ParseOptions) -> Self {
-        Self {
-            sql_prefix: opts.sql_prefix.trim().to_ascii_lowercase(),
-            param_prefix: opts.param_prefix.trim().to_ascii_lowercase(),
-            ..Self::default()
-        }
+impl MyBatisBucket {
+    fn is_collecting(&self) -> bool {
+        self.continuing || self.wait_sql || self.wait_params
     }
 
-    pub(crate) fn continuing(&self) -> bool {
-        self.continuing
+    fn is_idle(&self) -> bool {
+        self.pending_sql.is_none() && !self.wait_sql && !self.wait_params
     }
 
-    pub(crate) fn feed(
-        &mut self,
-        line_no: usize,
-        line: &str,
-        emitter: &mut Emitter<'_>,
-        opts: &super::model::ParseOptions,
-    ) -> bool {
-        if let Some(after) = after_prefix(line, &self.sql_prefix, opts.mixed_prefix) {
-            self.close(emitter, None);
-            let rest = line[after..].trim();
-            if rest.is_empty() {
-                self.wait_sql = true;
-                self.wait_params = false;
-                self.continuing = false;
-            } else {
-                self.start(rest, line_no, line, emitter);
-            }
-            return true;
-        }
-
-        if let Some(after) = after_prefix(line, &self.param_prefix, opts.mixed_prefix) {
-            if self.wait_sql || self.pending_sql.is_none() {
-                self.wait_sql = false;
-                self.wait_params = false;
-                emitter.unparsed(line_no, line, message_keys::UNPARSED_ORPHAN_PARAMETERS);
-                return true;
-            }
-            let rest = line[after..].trim();
-            if rest.is_empty() {
-                self.wait_params = true;
-                return true;
-            }
-            self.params.extend(parse_mybatis(rest));
-            self.close(emitter, None);
-            return true;
-        }
-
-        // `SimpleStatementHandler`: `==>  Executing: <sql>` — already complete.
-        if let Some(after) = after_ci(line, "executing:") {
-            self.close(emitter, None);
-            let sql = line[after..].trim();
-            if sql.is_empty() {
-                return true;
-            }
-            let (raw_sql, truncated) = cap_sql(sql, opts.max_sql_len);
-            let restored = restore(&raw_sql, &[]);
-            emitter.emit(PendingEntry {
-                family: Family::MyBatis,
-                line_no,
-                timestamp_ms: emitter.current_timestamp(),
-                duration_ms: emitter.current_duration(),
-                raw_sql: raw_sql.clone(),
-                sql: restored.sql,
-                params: Vec::new(),
-                class: classify(&raw_sql),
-                confidence: if truncated {
-                    Confidence::Partial
-                } else {
-                    Confidence::Exact
-                },
-                affected_rows: None,
-                raw_line: truncated.then(|| line.to_string()),
-                message_keys: if truncated {
-                    vec![message_keys::ENTRY_SQL_TRUNCATED.to_string()]
-                } else {
-                    Vec::new()
-                },
-                thread: emitter.current_thread(),
-            });
-            return true;
-        }
-
-        // Both mybatis close rows finish the current statement: `Total:` reports
-        // result rows, `Updates:` reports changed rows. They also carry the only
-        // end timestamp available, so the statement duration is the gap between
-        // its `Preparing:` line and this row.
-        if let Some(after) = after_ci(line, "total:") {
-            let rows = parse_leading_u64(&line[after..]);
-            if self.pending_sql.is_some() {
-                self.close(emitter, None);
-            }
-            emitter.close_row(line_no, rows, CloseRow::Total);
-            return true;
-        }
-
-        if let Some(after) = after_ci(line, "updates:") {
-            let rows = parse_leading_u64(&line[after..]);
-            if self.pending_sql.is_some() {
-                self.close(emitter, None);
-            }
-            emitter.close_row(line_no, rows, CloseRow::Updates);
-            return true;
-        }
-
-        if self.wait_sql {
-            if line.trim().is_empty() {
-                return true;
-            }
-            if is_log_framework_line(line) || is_foreign_statement_line(line) {
-                return false;
-            }
-            self.wait_sql = false;
-            self.start(line.trim(), line_no, line, emitter);
-            return true;
-        }
-
-        if self.wait_params {
-            self.wait_params = false;
-            if line.trim().is_empty() {
-                return true;
-            }
-            if find_ci(line, "preparing:").is_some() {
-                // The statement has no parameters and the next statement starts
-                // here; close and process this line as a new statement.
-                self.close(emitter, None);
-                return self.feed(line_no, line, emitter, opts);
-            }
-            if is_log_framework_line(line) || is_foreign_statement_line(line) {
-                // The statement really has no parameters (MyBatis prints an
-                // empty `Parameters:` prefix for some versions). Close and let
-                // the line be processed by its own family.
-                self.close(emitter, None);
-                return false;
-            }
-            self.params.extend(parse_mybatis(line.trim()));
-            self.close(emitter, None);
-            return true;
-        }
-
-        if self.continuing {
-            if is_continuation_candidate(line) {
-                self.append_continuation(line);
-                return true;
-            }
-            self.continuing = false;
-        }
-        false
-    }
-
-    pub(crate) fn append_continuation(&mut self, line: &str) -> bool {
+    fn append_continuation(&mut self, line: &str) -> bool {
         if !self.continuing {
             return false;
         }
@@ -218,7 +73,7 @@ impl MyBatisState {
     }
 
     /// Emit the pending statement (if any) and reset.
-    pub(crate) fn close(&mut self, emitter: &mut Emitter<'_>, extra_key: Option<&str>) {
+    fn close(&mut self, emitter: &mut Emitter<'_>, extra_key: Option<&str>) {
         let Some(sql) = self.pending_sql.take() else {
             self.continuing = false;
             self.wait_params = false;
@@ -278,6 +133,218 @@ impl MyBatisState {
         self.pending_raw_line.clear();
         self.pending_timestamp = None;
         self.start_duration = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct MyBatisState {
+    router: ThreadRouter<MyBatisBucket>,
+    /// Configured prefixes, already trimmed and lower-cased (computed once so
+    /// the per-line path stays allocation-light).
+    sql_prefix: String,
+    param_prefix: String,
+}
+
+impl MyBatisState {
+    /// State with the prefixes from `log.prefix` / `log.paramPrefix`.
+    pub(crate) fn with_options(opts: &super::model::ParseOptions) -> Self {
+        Self {
+            router: ThreadRouter::new(false),
+            sql_prefix: opts.sql_prefix.trim().to_ascii_lowercase(),
+            param_prefix: opts.param_prefix.trim().to_ascii_lowercase(),
+        }
+    }
+
+    pub(crate) fn continuing(&self) -> bool {
+        self.router.any(|b| b.continuing)
+    }
+
+    pub(crate) fn append_continuation_for_current_thread(&mut self, line: &str) -> bool {
+        let Some(key) = self.router.most_recent_where(|b| b.continuing) else {
+            return false;
+        };
+        self.router.get_mut(&key).append_continuation(line)
+    }
+
+    pub(crate) fn feed(
+        &mut self,
+        line_no: usize,
+        line: &str,
+        emitter: &mut Emitter<'_>,
+        opts: &super::model::ParseOptions,
+    ) -> bool {
+        let token = emitter.current_thread();
+        let now_ms = emitter.current_timestamp();
+        let key = self.router.route(
+            token.as_deref(),
+            now_ms,
+            MyBatisBucket::is_collecting,
+            MyBatisBucket::is_idle,
+            |evicted| evicted.close(emitter, None),
+        );
+
+        if let Some(after) = after_prefix(line, &self.sql_prefix, opts.mixed_prefix) {
+            self.router.get_mut(&key).close(emitter, None);
+            let rest = line[after..].trim();
+            let bucket = self.router.get_mut(&key);
+            if rest.is_empty() {
+                bucket.wait_sql = true;
+                bucket.wait_params = false;
+                bucket.continuing = false;
+            } else {
+                bucket.start(rest, line_no, line, emitter);
+            }
+            return true;
+        }
+
+        if let Some(after) = after_prefix(line, &self.param_prefix, opts.mixed_prefix) {
+            let bucket = self.router.get_mut(&key);
+            if bucket.wait_sql || bucket.pending_sql.is_none() {
+                bucket.wait_sql = false;
+                bucket.wait_params = false;
+                emitter.unparsed(line_no, line, message_keys::UNPARSED_ORPHAN_PARAMETERS);
+                return true;
+            }
+            let rest = line[after..].trim();
+            if rest.is_empty() {
+                bucket.wait_params = true;
+                return true;
+            }
+            bucket.params.extend(parse_mybatis(rest));
+            bucket.close(emitter, None);
+            return true;
+        }
+
+        // `SimpleStatementHandler`: `==>  Executing: <sql>` — already complete.
+        if let Some(after) = after_ci(line, "executing:") {
+            self.router.get_mut(&key).close(emitter, None);
+            let sql = line[after..].trim();
+            if sql.is_empty() {
+                return true;
+            }
+            let (raw_sql, truncated) = cap_sql(sql, opts.max_sql_len);
+            let restored = restore(&raw_sql, &[]);
+            emitter.emit(PendingEntry {
+                family: Family::MyBatis,
+                line_no,
+                timestamp_ms: emitter.current_timestamp(),
+                duration_ms: emitter.current_duration(),
+                raw_sql: raw_sql.clone(),
+                sql: restored.sql,
+                params: Vec::new(),
+                class: classify(&raw_sql),
+                confidence: if truncated {
+                    Confidence::Partial
+                } else {
+                    Confidence::Exact
+                },
+                affected_rows: None,
+                raw_line: truncated.then(|| line.to_string()),
+                message_keys: if truncated {
+                    vec![message_keys::ENTRY_SQL_TRUNCATED.to_string()]
+                } else {
+                    Vec::new()
+                },
+                thread: emitter.current_thread(),
+            });
+            return true;
+        }
+
+        // Both mybatis close rows finish the current statement: `Total:` reports
+        // result rows, `Updates:` reports changed rows. They also carry the only
+        // end timestamp available, so the statement duration is the gap between
+        // its `Preparing:` line and this row.
+        if let Some(after) = after_ci(line, "total:") {
+            let rows = parse_leading_u64(&line[after..]);
+            if self.router.get_mut(&key).pending_sql.is_some() {
+                self.router.get_mut(&key).close(emitter, None);
+            }
+            emitter.close_row(line_no, rows, CloseRow::Total);
+            return true;
+        }
+
+        if let Some(after) = after_ci(line, "updates:") {
+            let rows = parse_leading_u64(&line[after..]);
+            if self.router.get_mut(&key).pending_sql.is_some() {
+                self.router.get_mut(&key).close(emitter, None);
+            }
+            emitter.close_row(line_no, rows, CloseRow::Updates);
+            return true;
+        }
+
+        if self.router.get_mut(&key).wait_sql {
+            if line.trim().is_empty() {
+                return true;
+            }
+            if is_log_framework_line(line) || is_foreign_statement_line(line) {
+                return false;
+            }
+            let bucket = self.router.get_mut(&key);
+            bucket.wait_sql = false;
+            bucket.start(line.trim(), line_no, line, emitter);
+            return true;
+        }
+
+        if self.router.get_mut(&key).wait_params {
+            let bucket = self.router.get_mut(&key);
+            bucket.wait_params = false;
+            if line.trim().is_empty() {
+                return true;
+            }
+            if find_ci(line, "preparing:").is_some() {
+                // The statement has no parameters and the next statement starts
+                // here; close and process this line as a new statement.
+                bucket.close(emitter, None);
+                return self.feed(line_no, line, emitter, opts);
+            }
+            if is_log_framework_line(line) || is_foreign_statement_line(line) {
+                // The statement really has no parameters (MyBatis prints an
+                // empty `Parameters:` prefix for some versions). Close and let
+                // the line be processed by its own family.
+                bucket.close(emitter, None);
+                return false;
+            }
+            bucket.params.extend(parse_mybatis(line.trim()));
+            bucket.close(emitter, None);
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn close_key(
+        &mut self,
+        key: &Option<String>,
+        emitter: &mut Emitter<'_>,
+        extra_key: Option<&str>,
+    ) {
+        if let Some(bucket) = self.router.get_mut_opt(key) {
+            bucket.close(emitter, extra_key);
+        }
+    }
+
+    /// Flush every open bucket (deterministic order).
+    pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>, extra_key: Option<&str>) {
+        for key in self.router.all_keys_ordered() {
+            self.close_key(&key, emitter, extra_key);
+        }
+    }
+
+    /// Flush open buckets belonging to `thread` (when `Some`), or all buckets
+    /// when `thread` is `None`.
+    pub(crate) fn close_for_thread(
+        &mut self,
+        thread: Option<&str>,
+        emitter: &mut Emitter<'_>,
+        extra_key: Option<&str>,
+    ) {
+        match thread {
+            Some(target) => {
+                let key = Some(target.to_string());
+                self.close_key(&key, emitter, extra_key);
+            }
+            None => self.close_all(emitter, extra_key),
+        }
     }
 }
 

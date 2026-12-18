@@ -288,7 +288,8 @@ impl<'a> Parser<'a> {
         // Error signatures first: MyBatis `### Error` rows start with `###` but
         // are the *head* of an error block, not a stack continuation.
         if is_error_line(line) {
-            self.flush_open();
+            let thread = self.emitter.current_thread();
+            self.flush_open_for_thread(thread.as_deref());
             self.emitter.emit_error(line_no, line);
             return;
         }
@@ -371,37 +372,73 @@ impl<'a> Parser<'a> {
 
     /// Bare continuation routed to whichever statement was opened last.
     fn feed_continuation(&mut self, line: &str) -> bool {
-        if self.jdbc.continuing() && self.jdbc.append_continuation(line, &mut self.emitter) {
+        if self.jdbc.continuing()
+            && self
+                .jdbc
+                .append_continuation_for_current_thread(line, &mut self.emitter)
+        {
             return true;
         }
-        if self.hibernate.collecting() && self.hibernate.append_continuation(line) {
+        if self.hibernate.collecting()
+            && self.hibernate.append_continuation_for_current_thread(line)
+        {
             return true;
         }
-        if self.mybatis.continuing() && self.mybatis.append_continuation(line) {
+        if self.mybatis.continuing() && self.mybatis.append_continuation_for_current_thread(line) {
             return true;
         }
         false
     }
 
+    /// Close open statements for `thread` (or all buckets when an error line
+    /// carries no thread token).
+    fn flush_open_for_thread(&mut self, thread: Option<&str>) {
+        {
+            let mut state = std::mem::take(&mut self.mybatis);
+            state.close_for_thread(thread, &mut self.emitter, None);
+            self.mybatis = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.hibernate);
+            state.close_for_thread(thread, &mut self.emitter);
+            self.hibernate = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.jdbc);
+            state.close_for_thread(thread, &mut self.emitter);
+            self.jdbc = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.shardingsphere);
+            state.close_for_thread(thread, &mut self.emitter);
+            self.shardingsphere = state;
+        }
+    }
+
     /// Close every open statement before the pass ends or an error row arrives.
     pub fn flush_open(&mut self) {
-        let mut state = std::mem::take(&mut self.mybatis);
-        state.close(&mut self.emitter, None);
-        self.mybatis = state;
-
-        let mut state = std::mem::take(&mut self.hibernate);
-        state.close(&mut self.emitter);
-        self.hibernate = state;
-
-        let mut state = std::mem::take(&mut self.jdbc);
-        state.close(&mut self.emitter);
-        self.jdbc = state;
-
+        {
+            let mut state = std::mem::take(&mut self.mybatis);
+            state.close_all(&mut self.emitter, None);
+            self.mybatis = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.hibernate);
+            state.close_all(&mut self.emitter);
+            self.hibernate = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.jdbc);
+            state.close_all(&mut self.emitter);
+            self.jdbc = state;
+        }
         // A `Logic SQL:` row is closed by its successor, so the last statement of
         // a text depends on this flush (the reference's `closePending()`).
-        let mut state = std::mem::take(&mut self.shardingsphere);
-        state.close(&mut self.emitter);
-        self.shardingsphere = state;
+        {
+            let mut state = std::mem::take(&mut self.shardingsphere);
+            state.close_all(&mut self.emitter);
+            self.shardingsphere = state;
+        }
     }
 
     /// Finish the pass and build the analysis indexes.

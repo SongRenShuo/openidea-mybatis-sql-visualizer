@@ -1325,3 +1325,97 @@ fn a_custom_duration_label_is_parsed() {
         "a value without a ms unit is not a duration"
     );
 }
+
+// ---------------------------------------------------------------------------
+// W2-12 / E-03: Per-thread bucketing across families
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mybatis_interleaved_threads_pair_independently() {
+    let parsed = parse_sourced(&[
+        "2026-12-01 10:00:00.100 DEBUG 4242 --- [http-nio-8080-exec-1] c.e.UserMapper.findA : ==>  Preparing: SELECT id FROM user WHERE name = ?",
+        "2026-12-01 10:00:00.101 DEBUG 4242 --- [http-nio-8080-exec-2] c.e.OrderMapper.findB : ==>  Preparing: SELECT id FROM orders WHERE status = ?",
+        "2026-12-01 10:00:00.102 DEBUG 4242 --- [http-nio-8080-exec-1] c.e.UserMapper.findA : ==> Parameters: alice(String)",
+        "2026-12-01 10:00:00.103 DEBUG 4242 --- [http-nio-8080-exec-2] c.e.OrderMapper.findB : ==> Parameters: PAID(String)",
+        "2026-12-01 10:00:00.104 DEBUG 4242 --- [http-nio-8080-exec-1] c.e.UserMapper.findA : <==      Total: 1",
+        "2026-12-01 10:00:00.105 DEBUG 4242 --- [http-nio-8080-exec-2] c.e.OrderMapper.findB : <==      Total: 3",
+    ]);
+    assert_eq!(parsed.analysis.entries.len(), 2);
+    assert_eq!(
+        parsed.analysis.entries[0].sql,
+        "SELECT id FROM user WHERE name = 'alice'"
+    );
+    assert_eq!(parsed.analysis.entries[0].result_rows, Some(1));
+    assert_eq!(parsed.analysis.entries[0].confidence, Confidence::Exact);
+    assert_eq!(
+        parsed.analysis.entries[1].sql,
+        "SELECT id FROM orders WHERE status = 'PAID'"
+    );
+    assert_eq!(parsed.analysis.entries[1].result_rows, Some(3));
+    assert_eq!(parsed.analysis.entries[1].confidence, Confidence::Exact);
+}
+
+#[test]
+fn hibernate_and_jdbc_interleaved_threads_pair_independently() {
+    let text = [
+        "2026-12-01 10:00:01.100 DEBUG 4242 --- [exec-1] org.hibernate.SQL : select u.id from users u where u.name = ?",
+        "2026-12-01 10:00:01.101 DEBUG 4242 --- [exec-2] org.hibernate.SQL : select o.id from orders o where o.code = ?",
+        "2026-12-01 10:00:01.102 TRACE 4242 --- [exec-1] org.hibernate.orm.jdbc.bind : binding parameter [1] as [VARCHAR] - [alice]",
+        "2026-12-01 10:00:01.103 TRACE 4242 --- [exec-2] org.hibernate.orm.jdbc.bind : binding parameter [1] as [VARCHAR] - [ORD-9]",
+        "2026-12-01 10:00:02.100 [TID: abc123] [http-nio-8080-exec-1] DEBUG o.s.j.c.JdbcTemplate - Executing prepared SQL statement [SELECT id FROM a WHERE v = ?]",
+        "2026-12-01 10:00:02.101 [TID: def456] [http-nio-8080-exec-2] DEBUG o.s.j.c.JdbcTemplate - Executing prepared SQL statement [SELECT id FROM b WHERE v = ?]",
+        "2026-12-01 10:00:02.102 [TID: abc123] [http-nio-8080-exec-1] TRACE o.s.j.c.StatementCreatorUtils - Setting SQL statement parameter value: column index 1, parameter value [10], value class [java.lang.Integer], SQL type unknown",
+        "2026-12-01 10:00:02.103 [TID: def456] [http-nio-8080-exec-2] TRACE o.s.j.c.StatementCreatorUtils - Setting SQL statement parameter value: column index 1, parameter value [20], value class [java.lang.Integer], SQL type unknown",
+    ]
+    .join("\n");
+    let analysis = parse(&text, &ParseOptions::default());
+    assert_eq!(analysis.entries.len(), 4);
+    assert_eq!(analysis.entries[0].family, Family::Hibernate);
+    assert_eq!(
+        analysis.entries[0].sql,
+        "select u.id from users u where u.name = 'alice'"
+    );
+    assert_eq!(analysis.entries[1].family, Family::Hibernate);
+    assert_eq!(
+        analysis.entries[1].sql,
+        "select o.id from orders o where o.code = 'ORD-9'"
+    );
+    assert_eq!(analysis.entries[2].family, Family::JdbcTemplate);
+    assert_eq!(analysis.entries[2].sql, "SELECT id FROM a WHERE v = 10");
+    assert_eq!(analysis.entries[3].family, Family::JdbcTemplate);
+    assert_eq!(analysis.entries[3].sql, "SELECT id FROM b WHERE v = 20");
+}
+
+#[test]
+fn thread_token_extracts_logback_skywalking_and_log4j2_shapes() {
+    assert_eq!(
+        super::text::thread_token(
+            "2026-12-01 10:00:00.100 DEBUG 4242 --- [http-nio-8080-exec-1] c.e.M : ==>  Preparing: SELECT 1"
+        )
+        .as_deref(),
+        Some("http-nio-8080-exec-1")
+    );
+    assert_eq!(
+        super::text::thread_token(
+            "2026-12-01 10:00:00.100 [TID: abc-123] [http-nio-8080-exec-4] DEBUG o.s.j.JdbcTemplate : Executing SQL query [SELECT 1]"
+        )
+        .as_deref(),
+        Some("http-nio-8080-exec-4")
+    );
+    assert_eq!(
+        super::text::thread_token("2026-12-01 10:00:00.100 TRACE [main] o.h.SQL : select 1")
+            .as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        super::text::thread_token(
+            "2026-12-01 10:00:00.100 DEBUG 4242 --- [main] c.e.M : ==>  Preparing: SELECT a[1] FROM t WHERE tag = [not-thread]"
+        )
+        .as_deref(),
+        Some("main")
+    );
+    assert_eq!(
+        super::text::thread_token("==>  Preparing: SELECT a[1] FROM t"),
+        None
+    );
+}
