@@ -211,3 +211,87 @@
 {"id":"wrapper-c18-noop-markers-001","kind":"wrapper","input":{"text":"new MPJLambdaWrapper<User>().selectAll(User.class).stringQuery().pageByMain().eq(User::getStatus, \"A\")","entity":{"class":"User","table":"sys_user","columns":{"id":"id","name":"name","status":"status","age":"age","createdAt":"created_at"}}},"expect":{"sql":"SELECT t.age, t.created_at, t.id, t.name, t.status FROM sys_user t WHERE t.status = 'A'","confidence":"exact","params":[],"keys_empty":true,"unsupported":[]}}
 {"id":"wrapper-limit-update-001","kind":"wrapper","input":{"text":"JoinWrappers.update(User.class).set(User::getStatus, \"B\").eq(User::getId, 1).limit(3)","entity":{"class":"User","table":"sys_user","columns":{"id":"id","name":"name","status":"status","age":"age","createdAt":"created_at"}}},"expect":{"sql":"UPDATE sys_user t SET t.status = 'B' WHERE t.id = 1 LIMIT 3","confidence":"exact","params":[],"unsupported":[]}}
 {"id":"wrapper-limit-dialect-gated-001","kind":"wrapper","input":{"text":"JoinWrappers.delete(User.class).eq(User::getStatus, \"A\").limit(3)","entity":{"class":"User","table":"sys_user","columns":{"id":"id","name":"name","status":"status","age":"age","createdAt":"created_at"}},"dialect":"PostgreSQL"},"expect":{"sql":"DELETE t FROM sys_user t WHERE t.status = 'A'","confidence":"partial","params":[],"keys_contains":["wrapper.limit_dialect_gated"],"notes_contains":["PostgreSQL"]}}
+{"id":"corpus-dialect-sqlite-limit-001","kind":"dialect","input":{"dialect":"SQLite","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-sqlite-limit-002","kind":"dialect","input":{"dialect":"SQLite","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-mariadb-limit-001","kind":"dialect","input":{"dialect":"MariaDB","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-mariadb-limit-002","kind":"dialect","input":{"dialect":"MariaDB","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 5, 10"}}
+{"id":"corpus-dialect-dm-limit-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-dm-limit-002","kind":"dialect","input":{"dialect":"DM（达梦）","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 5, 10"}}
+{"id":"corpus-dialect-kingbase-limit-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-kingbase-limit-002","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-oceanbase-limit-001","kind":"dialect","input":{"dialect":"OceanBase","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-oceanbase-limit-002","kind":"dialect","input":{"dialect":"OceanBase","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 5, 10"}}
+{"id":"corpus-dialect-opengauss-limit-001","kind":"dialect","input":{"dialect":"openGauss","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-opengauss-limit-002","kind":"dialect","input":{"dialect":"openGauss","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-gaussdb-limit-001","kind":"dialect","input":{"dialect":"GaussDB","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-gaussdb-limit-002","kind":"dialect","input":{"dialect":"GaussDB","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-highgo-limit-001","kind":"dialect","input":{"dialect":"HighGo","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-highgo-limit-002","kind":"dialect","input":{"dialect":"HighGo","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-vastbase-limit-001","kind":"dialect","input":{"dialect":"Vastbase","op":"limit","limit":10},"expect":{"result":"LIMIT 10"}}
+{"id":"corpus-dialect-vastbase-limit-002","kind":"dialect","input":{"dialect":"Vastbase","op":"limit","limit":10,"offset":5},"expect":{"result":"LIMIT 10 OFFSET 5"}}
+{"id":"corpus-dialect-goldendb-limit-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"limit","limit":5},"expect":{"result":"LIMIT 5"}}
+{"id":"corpus-dialect-goldendb-limit-002","kind":"dialect","input":{"dialect":"GoldenDB","op":"limit","limit":10,"offset":2},"expect":{"result":"LIMIT 2, 10"}}
+{"id":"corpus-dialect-sqlite-upsert-001","kind":"dialect","input":{"dialect":"SQLite","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"}}
+{"id":"corpus-dialect-kingbase-upsert-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name"}}
+{"id":"corpus-dialect-mariadb-upsert-001","kind":"dialect","input":{"dialect":"MariaDB","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON DUPLICATE KEY UPDATE name = VALUES(name)"}}
+{"id":"corpus-dialect-dm-upsert-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":null}}
+{"id":"corpus-dialect-oceanbase-upsert-001","kind":"dialect","input":{"dialect":"OceanBase","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON DUPLICATE KEY UPDATE name = VALUES(name)"}}
+{"id":"corpus-dialect-oceanbase-upsert-002","kind":"dialect","input":{"dialect":"OceanBase","op":"upsert","conflict_key":"id","update_columns":["table","name"]},"expect":{"result":"ON DUPLICATE KEY UPDATE `table` = VALUES(`table`), name = VALUES(name)"}}
+{"id":"corpus-dialect-opengauss-upsert-001","kind":"dialect","input":{"dialect":"openGauss","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON DUPLICATE KEY UPDATE name = VALUES(name)"}}
+{"id":"corpus-dialect-opengauss-upsert-002","kind":"dialect","input":{"dialect":"openGauss","op":"upsert","conflict_key":"id","update_columns":["table","id"]},"expect":{"result":"ON DUPLICATE KEY UPDATE \"table\" = VALUES(\"table\"), id = VALUES(id)"}}
+{"id":"corpus-dialect-opengauss-upsert-003","kind":"dialect","input":{"dialect":"openGauss","op":"upsert_statement","table":"t","columns":["id","name"],"conflict_key":"id"},"expect":{"result":null}}
+{"id":"corpus-dialect-gaussdb-upsert-001","kind":"dialect","input":{"dialect":"GaussDB","op":"upsert","conflict_key":"id","update_columns":["name"]},"expect":{"result":"ON DUPLICATE KEY UPDATE name = VALUES(name)"}}
+{"id":"corpus-dialect-gaussdb-upsert-002","kind":"dialect","input":{"dialect":"GaussDB","op":"upsert_statement","table":"t","columns":["id","name"],"conflict_key":"id"},"expect":{"result":null}}
+{"id":"corpus-dialect-highgo-upsert-001","kind":"dialect","input":{"dialect":"HighGo","op":"upsert","conflict_key":"id","update_columns":["note"]},"expect":{"result":"ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note"}}
+{"id":"corpus-dialect-highgo-upsert-002","kind":"dialect","input":{"dialect":"HighGo","op":"upsert_statement","table":"t","columns":["id","note"],"conflict_key":"id"},"expect":{"result":null}}
+{"id":"corpus-dialect-vastbase-upsert-001","kind":"dialect","input":{"dialect":"Vastbase","op":"upsert","conflict_key":"id","update_columns":["note"]},"expect":{"result":"ON CONFLICT (id) DO UPDATE SET note = EXCLUDED.note"}}
+{"id":"corpus-dialect-vastbase-upsert-002","kind":"dialect","input":{"dialect":"Vastbase","op":"upsert_statement","table":"t","columns":["id","note"],"conflict_key":"id"},"expect":{"result":null}}
+{"id":"corpus-dialect-goldendb-upsert-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"upsert","conflict_key":"id","update_columns":["c"]},"expect":{"result":"ON DUPLICATE KEY UPDATE c = VALUES(c)"}}
+{"id":"corpus-dialect-sqlite-quote-001","kind":"dialect","input":{"dialect":"SQLite","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-mariadb-quote-001","kind":"dialect","input":{"dialect":"MariaDB","op":"quote_identifier","ident":"id"},"expect":{"result":"`id`"}}
+{"id":"corpus-dialect-dm-quote-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-kingbase-quote-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-oceanbase-quote-001","kind":"dialect","input":{"dialect":"OceanBase","op":"quote_identifier","ident":"id"},"expect":{"result":"`id`"}}
+{"id":"corpus-dialect-opengauss-quote-001","kind":"dialect","input":{"dialect":"openGauss","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-gaussdb-quote-001","kind":"dialect","input":{"dialect":"GaussDB","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-highgo-quote-001","kind":"dialect","input":{"dialect":"HighGo","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-vastbase-quote-001","kind":"dialect","input":{"dialect":"Vastbase","op":"quote_identifier","ident":"id"},"expect":{"result":"\"id\""}}
+{"id":"corpus-dialect-goldendb-quote-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"quote_identifier","ident":"order"},"expect":{"result":"`order`"}}
+{"id":"corpus-dialect-oceanbase-quoteif-001","kind":"dialect","input":{"dialect":"OceanBase","op":"quote_if_keyword","ident":"order"},"expect":{"result":"`order`"}}
+{"id":"corpus-dialect-opengauss-quoteif-001","kind":"dialect","input":{"dialect":"openGauss","op":"quote_if_keyword","ident":"table"},"expect":{"result":"\"table\""}}
+{"id":"corpus-dialect-gaussdb-quoteif-001","kind":"dialect","input":{"dialect":"GaussDB","op":"quote_if_keyword","ident":"regexp"},"expect":{"result":"\"regexp\""}}
+{"id":"corpus-dialect-opengauss-quoteif-002","kind":"dialect","input":{"dialect":"openGauss","op":"quote_if_keyword","ident":"regexp"},"expect":{"result":"regexp"}}
+{"id":"corpus-dialect-highgo-quoteif-001","kind":"dialect","input":{"dialect":"HighGo","op":"quote_if_keyword","ident":"flashback"},"expect":{"result":"\"flashback\""}}
+{"id":"corpus-dialect-highgo-quoteif-002","kind":"dialect","input":{"dialect":"HighGo","op":"quote_if_keyword","ident":"sysdate"},"expect":{"result":"\"sysdate\""}}
+{"id":"corpus-dialect-vastbase-quoteif-001","kind":"dialect","input":{"dialect":"Vastbase","op":"quote_if_keyword","ident":"excluded"},"expect":{"result":"\"excluded\""}}
+{"id":"corpus-dialect-vastbase-quoteif-002","kind":"dialect","input":{"dialect":"Vastbase","op":"quote_if_keyword","ident":"user_name"},"expect":{"result":"user_name"}}
+{"id":"corpus-dialect-kingbase-quoteif-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"quote_if_keyword","ident":"enckey"},"expect":{"result":"\"enckey\""}}
+{"id":"corpus-dialect-goldendb-quoteif-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"quote_if_keyword","ident":"storagedb"},"expect":{"result":"`storagedb`"}}
+{"id":"corpus-dialect-goldendb-quoteif-002","kind":"dialect","input":{"dialect":"GoldenDB","op":"quote_if_keyword","ident":"STORAGEDB"},"expect":{"result":"`STORAGEDB`"}}
+{"id":"corpus-dialect-goldendb-quoteif-003","kind":"dialect","input":{"dialect":"GoldenDB","op":"quote_if_keyword","ident":"biz_name"},"expect":{"result":"biz_name"}}
+{"id":"corpus-dialect-kingbase-quoteneeded-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"quote_if_needed","ident":"Issue_New","source":"catalog"},"expect":{"result":"\"Issue_New\""}}
+{"id":"corpus-dialect-kingbase-quoteneeded-002","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"quote_if_needed","ident":"issue_new","source":"catalog"},"expect":{"result":"issue_new"}}
+{"id":"corpus-dialect-kingbase-quoteneeded-003","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"quote_if_needed","ident":"Issue_New","source":"entity"},"expect":{"result":"Issue_New"}}
+{"id":"corpus-dialect-opengauss-quoteneeded-001","kind":"dialect","input":{"dialect":"openGauss","op":"quote_if_needed","ident":"Issue_New","source":"catalog"},"expect":{"result":"\"Issue_New\""}}
+{"id":"corpus-dialect-opengauss-quoteneeded-002","kind":"dialect","input":{"dialect":"openGauss","op":"quote_if_needed","ident":"issue_new","source":"catalog"},"expect":{"result":"issue_new"}}
+{"id":"corpus-dialect-opengauss-quoteneeded-003","kind":"dialect","input":{"dialect":"openGauss","op":"quote_if_needed","ident":"Issue_New","source":"entity"},"expect":{"result":"Issue_New"}}
+{"id":"corpus-dialect-gaussdb-quoteneeded-001","kind":"dialect","input":{"dialect":"GaussDB","op":"quote_if_needed","ident":"Issue_New","source":"catalog"},"expect":{"result":"\"Issue_New\""}}
+{"id":"corpus-dialect-gaussdb-quoteneeded-002","kind":"dialect","input":{"dialect":"GaussDB","op":"quote_if_needed","ident":"issue_new","source":"catalog"},"expect":{"result":"issue_new"}}
+{"id":"corpus-dialect-gaussdb-quoteneeded-003","kind":"dialect","input":{"dialect":"GaussDB","op":"quote_if_needed","ident":"Issue_New","source":"entity"},"expect":{"result":"Issue_New"}}
+{"id":"corpus-dialect-dm-quoteneeded-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"quote_if_needed","ident":"Issue_New","source":"catalog"},"expect":{"result":"Issue_New"}}
+{"id":"corpus-dialect-oceanbase-quoteneeded-001","kind":"dialect","input":{"dialect":"OceanBase","op":"quote_if_needed","ident":"Issue_New","source":"catalog"},"expect":{"result":"Issue_New"}}
+{"id":"corpus-dialect-dm-identity-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"identity_wrap","table":"t_user","sql":"INSERT INTO t_user (id) VALUES (1)"},"expect":{"result":"SET IDENTITY_INSERT t_user ON;\nINSERT INTO t_user (id) VALUES (1)\nSET IDENTITY_INSERT t_user OFF;"}}
+{"id":"corpus-dialect-highgo-identity-001","kind":"dialect","input":{"dialect":"HighGo","op":"identity_wrap","table":"t","sql":"INSERT INTO t VALUES (?)"},"expect":{"result":null}}
+{"id":"corpus-dialect-vastbase-identity-001","kind":"dialect","input":{"dialect":"Vastbase","op":"identity_wrap","table":"t","sql":"INSERT INTO t VALUES (?)"},"expect":{"result":null}}
+{"id":"corpus-dialect-gaussdb-identity-001","kind":"dialect","input":{"dialect":"GaussDB","op":"identity_wrap","table":"t","sql":"INSERT INTO t VALUES (?)"},"expect":{"result":null}}
+{"id":"corpus-dialect-opengauss-identity-001","kind":"dialect","input":{"dialect":"openGauss","op":"identity_wrap","table":"t","sql":"INSERT INTO t VALUES (?)"},"expect":{"result":null}}
+{"id":"corpus-dialect-dm-exists-001","kind":"dialect","input":{"dialect":"DM（达梦）","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-kingbase-exists-001","kind":"dialect","input":{"dialect":"KingBase（人大金仓）","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-oceanbase-exists-001","kind":"dialect","input":{"dialect":"OceanBase","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-opengauss-exists-001","kind":"dialect","input":{"dialect":"openGauss","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-gaussdb-exists-001","kind":"dialect","input":{"dialect":"GaussDB","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-highgo-exists-001","kind":"dialect","input":{"dialect":"HighGo","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-vastbase-exists-001","kind":"dialect","input":{"dialect":"Vastbase","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-goldendb-exists-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-mariadb-exists-001","kind":"dialect","input":{"dialect":"MariaDB","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-dialect-sqlite-exists-001","kind":"dialect","input":{"dialect":"SQLite","op":"exists"},"expect":{"result":true}}
