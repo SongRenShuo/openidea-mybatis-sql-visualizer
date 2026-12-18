@@ -34,6 +34,7 @@
 - 子代理与长命令一律**后台**：Agent 默认异步，派完立刻做下一件事；**禁止**阻塞等待（`TaskOutput(block=true)` 长等、`sleep`、空转）。靠 task-notification 继续；要看进度只 `tail` 一次。
 - 超过约 20 秒的命令一律后台跑，靠通知继续；**禁止** `sleep` 轮询。
 - `openidea-plugin pack` 不校验组件新鲜度：发布前必须「先 build 再 pack」。
+- **CLI 不再在本机源码编译**（Windows 无预编译资产，源码编译约 27 分钟，2026-12-18 起的口径）：CI 的 `build.yml` / `release.yml` 直接下载 release 的 linux CLI 资产（`openidea-plugin-linux-x86_64.gz`）跑 `build`/`check`；本地要验包/清单就 push `ci/gate-*` 分支让 CI 跑。本机 CLI 0.1.61 已装（`~/.cargo/bin`）。
 - CI 的 `build` / `check` 步骤只在 CLI 就绪时跑：`build.yml` 取 CLI 的那一步是 `continue-on-error`，下载、源码构建都失败时改由 cargo 只编 wasm 放行（`dist/plugin.wasm` 照常产出），清单由 `tests/l21_baseline.rs` 走真实 SDK 的 `Manifest::load()` 守。这是 nightly 不发 CLI 期间的降级，**不许**把它当成「build/check 可以长期不跑」：CI 日志里出现 `openidea-plugin CLI was not available` 就说明包门禁没真跑。
 
 ## 引擎（jar）边界
