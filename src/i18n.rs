@@ -3544,6 +3544,29 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "按主键逻辑删除",
     ),
     ("view.crud.kind.batch_insert", "Batch INSERT", "批量插入"),
+    // API 1.23 `ui.message` (T-接入API122-124 §二 lane L4): the `build-info`
+    // command's info dialog. The title reuses the manifest's own wording for
+    // the action (`plugin.toml` `build-info` / locales `构建号`), so the box the
+    // button raises is named the same as the button that raised it. The three
+    // placeholders are filled at the call — `{0}` the MPV-Build stamp, `{1}` its
+    // UTC wall clock, `{2}` the plugin version — the same facts the Output rows
+    // carry, so the dialog and the tab never disagree.
+    ("cmd.build_info.title", "Build number", "构建号"),
+    (
+        "cmd.build_info.body",
+        "MPV-Build: {0} ({1})\nversion: {2}\nReport this number when filing an issue so same-day rebuilds can be told apart.",
+        "MPV-Build：{0}（{1}）\n版本：{2}\n反馈问题时请附上这个构建号，同一天多次构建的版本才能区分开。",
+    ),
+    // The dialog is best-effort: the host refuses `message` when the window is
+    // closing or the request is cancelled, which says nothing about the build
+    // number (the rows above already reached Output). One greppable host-log
+    // line, no change to the command's result — the rule `view.push.degraded`
+    // follows.
+    (
+        "cmd.build_info.refused",
+        "The build number dialog was refused; the rows are in Output",
+        "构建号对话框被拒；构建信息已写入 Output",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
