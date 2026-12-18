@@ -279,33 +279,44 @@ category = "MyBatis SQL Visualizer"
 
 # F26（API 1.20）：Database 工具窗的表/视图节点右键，读列/索引/外键/注释。
 # 参数是宿主给的 JSON 字符串 `{"tables":[…]}`，不含连接配置与凭据。
+# hidden（API 1.22）：管线命令，参数由 `database.table.context` 菜单喂进来，用户
+# 在 Search Everywhere 里敲不出来也填不上参数；隐藏后菜单点击照常可调。
 [[contributes.commands]]
 id = "describe-table"
 title = "Describe Table"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 # API 1.20 + project.write：Database 工具窗表节点右键，按 MyBatis-Plus 惯例生成
 # 实体 / Mapper 接口 / Mapper XML 三个文件。参数与 describe-table 是同一份宿主
 # JSON `{"tables":[…]}`。
+# hidden（API 1.22）：同上，只从 `database.table.context` 菜单调用。
 [[contributes.commands]]
 id = "generate-crud-files"
 title = "Generate CRUD Files"
+hidden = true
 
 # API 1.21：在 IDE 原生 Query Console 里打开，**把语句填进去但不执行**。
 # 四个菜单（table / source / schema / column）共用这一条命令，参数是宿主
 # 为各层级拼的 JSON（`tables` / `sources` / `schemas` / `columns`），不含
 # 连接配置与凭据。用户按不按 Run 由用户自己决定。
+# hidden（API 1.22）：四个菜单共用、参数由宿主拼，只从
+# `database.{table,source,schema,column}.context` 菜单调用。
 [[contributes.commands]]
 id = "open-query-console"
 title = "Open in Query Console"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 # API 1.21：打开 IDE 原生的表数据网格（`database.query`，high risk）。数据行
 # 由 IDE 渲染，不经过本插件；本命令不自己执行任何 SQL。
+# hidden（API 1.22）：参数是宿主给的 JSON，只从 `database.table.context` 与
+# `database.column.context` 两个菜单调用。
 [[contributes.commands]]
 id = "view-table-data"
 title = "View Table Data"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 [[contributes.commands]]
 id = "rollback-plan"
@@ -332,6 +343,10 @@ id = "capture-status"
 title = "Capture Status"
 category = "MyBatis SQL Visualizer"
 
+# 不标 hidden（与 API 1.22 的取舍不同）：这条命令本身只有 Find Action 一个入口。
+# 日志面板那 500 ms 的 tick 走的是视图消息 `{op:"capture-poll"}`，直接进
+# `logs::capture_poll()`（`src/views/log_panel/mod.rs`），不经过 `src/lib.rs` 的
+# 命令分发；本仓也从不调 `host::execute_command`。标了 hidden 这条命令就再无入口。
 [[contributes.commands]]
 id = "capture-poll"
 title = "Poll Capture"
@@ -374,10 +389,14 @@ category = "MyBatis SQL Visualizer"
 # resolved through the in-process indexes and opened with `open_location`; an
 # absent counterpart reports that the index has not reached it yet instead of
 # doing nothing.
+# hidden（API 1.22）：管线命令，参数是 gutter 动作给的
+# `<mapper.xml>#<namespace>[.<id>]` / `<Mapper.java>@<byteOffset>`，用户敲不出来；
+# 隐藏后 gutter 图标与 code-lens 动作照常可点。
 [[contributes.commands]]
 id = "mapper-goto"
 title = "Go to Mapper / XML"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 # The preview icon on a mapper interface's method row (A-01). The host gives one
 # gutter action one command, so the method row carries two markers: this one and
@@ -387,10 +406,13 @@ category = "MyBatis SQL Visualizer"
 # renders it through `preview-sql`, so the preview surface is the same one every
 # other entry point opens. A method with no counterpart and no annotation reports
 # that the XML is still indexing instead of rendering nothing.
+# hidden（API 1.22）：管线命令，参数 `<Mapper.java>@<byteOffset>` 来自 gutter 动作；
+# 隐藏后方法行的预览图标与 code-lens 动作照常可点。
 [[contributes.commands]]
 id = "mapper-preview"
 title = "Preview Mapper Method SQL"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 # About-page actions (the reference's About page closes with two buttons).
 # `cache-clear` empties the runtime indexes — the process-wide Java/XML method
@@ -414,6 +436,8 @@ category = "MyBatis SQL Visualizer"
 # Opens Settings › Plugins at this plugin's permissions (API 1.19). Declared as a
 # command because a notification button can only invoke one: the "open
 # permissions" button on a refused optional capability points here.
+# 不标 hidden（计划 §二 L1 已定）：通知按钮之外，用户也可能自己从 Find Action 找
+# 这个权限页；它是给人按的入口，不是管线命令。
 [[contributes.commands]]
 id = "open-permissions"
 title = "Open permissions"
@@ -460,10 +484,14 @@ key = "Alt+Shift+J"
 # pulls the SQL back out of the line and previews it. Nothing is captured or
 # stored by the link itself — it only turns a log line you already have into a
 # click.
+# hidden（API 1.22）：管线命令，参数是控制台链接载荷 `{ text, line, argument }`；
+# 隐藏后控制台里那些可点的 `Preparing:` / `Parameters:` 行照常可点
+# （`host::set_console_links`，`src/console/mod.rs`）。
 [[contributes.commands]]
 id = "console-sql"
 title = "Preview SQL from Console"
 category = "MyBatis SQL Visualizer"
+hidden = true
 
 # Java agent (L7/L12): captures SQL from Application / Spring Boot / JAR
 # Application run configurations. Declaring it derives the high-risk java.agent
