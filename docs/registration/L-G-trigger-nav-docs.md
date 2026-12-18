@@ -1,0 +1,94 @@
+# L-G 注册申请：触发面 / 导航 / 命令入口 / 文档与语料
+
+> 车道 `lane/L-G-trigger-nav-docs`（工作树 `.worktrees/lane-L-G-trigger-nav-docs`，基座 `639615e`）。
+> 任务书：`.local/lanes/T-gap-alignment/L-G-trigger-nav-docs.md`；权威计划：
+> `docs/开发计划/20261218-2307-T-对齐原版插件-功能缺口深度盘点-开发计划.md`（下称「计划」）。
+> 本文件是车道里**唯一**登记注册类改动的地方——`plugin.toml` / `src/lib.rs` / `scripts/check-manifest-api.sh` /
+> `README.md` / `market/**` / `src/i18n.rs` / `src/settings.rs` 车道都没碰，主控合并时按下面的片段应用。
+> 状态标记：`[待应用]` 主控粘贴即可；`[跨车道]` 点名车道；`[待真机]` 需真机读数。
+
+本文件随车道推进逐节追加；每节末尾的「对账测试」指向车道里已经写好、不依赖注册也能跑的守卫。
+
+<!-- REGISTRATION:SECTIONS -->
+
+## A 文档口径订正里不在本车道手里的条目（计划 §4.6.3 的 D 域 3 处 + F 域转出项）
+
+车道已直接改掉的条目见报告；下面这些的宿主文件归主控 / L-E，**只登记，未改**。
+
+### A1 `README.md`（D-01 ~ D-04，注册类单点）
+
+| 计划编号 | 位置 | 现写 | 应为 |
+| --- | --- | --- | --- |
+| D-01 | `README.md:98` | 设置页「144 项」 | **143 项**（`settings/*.json` 逐文件 1+7+3+5+48+44+8+27 = 143；`src/settings.rs` `DEFINITIONS: [SettingDef; 143]`） |
+| D-02 | `README.md:118` | 「本仓需要插件 API 1.19（`engines.openidea = "^1.19"`，即 OpenIDEA 0.1.56 或更新）」 | **`^1.24` / OpenIDEA 0.1.61 或更新**（`plugin.toml` `engines.openidea = "^1.24"`；`Cargo.toml` `tag = "v0.1.61"`） |
+| D-03 | `README.md:166` | 「该修复已在 `v0.1.57-nightly.20261202.2` 到货…正式版待 `v0.1.57`」 | 已进 `v0.1.57` 正式版（2026-12-03）。依据：`docs/upstream/README.md` #6940 行已写「已进 `v0.1.57` 正式版（2026-12-03 05:59Z）」 |
+| D-04 | `README.md` 权限表（`:137-141` 附近） | 只列到 `[capabilities.reasons]`（API 1.19） | 现清单 `[capabilities.reasons]` 共 **13 条**，含 1.21 以后的 `database.query`（高风险）与 `code.semantics`；见 `plugin.toml` 的 `[capabilities.reasons]` |
+
+> `scripts/check-doc-tables.py`（本车道新增，见 §F）会把 `README.md` 的「设置页 N 项」与 API 线也钉住，
+> 所以这四条**不订正它就一直红**——主控应用 A1 后它才转绿；在车道里它对 `README.md` 的两条断言是红的，
+> 这是预期读数，不是守卫写错。
+
+### A2 `market/PUBLISHING.md`（D-10 ~ D-13，`market/**` 禁改）
+
+| 计划编号 | 位置 | 现写 | 应为 |
+| --- | --- | --- | --- |
+| D-10 | `market/PUBLISHING.md:12` | 「`openidea-plugin --help`（0.1.57）共 11 个子命令」 | CLI **0.1.61**；子命令数**未重数**（本仓没记 0.1.61 的 `--help` 读数，车道纪律禁跑 CLI）——主控跑一次 `openidea-plugin --help` 再填 |
+| D-11 | `market/PUBLISHING.md:26` | 「CI 固定 CLI 0.1.57 + Rust 1.98.1」 | CLI **0.1.61**（Rust 1.98.1 与 `rust-toolchain.toml` 一致，不用改） |
+| D-12 | `market/PUBLISHING.md:35` | 「API 线 `^1.20`（OpenIDEA 0.1.57+）…用到的 1.20 面：…」 | **`^1.24`（OpenIDEA 0.1.61+）**，且用到 1.21–1.24 的面：`run.output`、`code.semantics`、`database_execute_query`、`commands.hidden`、`ui.message`、`dialogs.modeless` |
+| D-13 | `market/PUBLISHING.md:82` | 「0.1.57 仍没有 `revoke` 子命令」 | 需按 0.1.61 重核（同 D-10，车道没跑 CLI） |
+
+### A3 自建索引的引擎下限过期（上架缺陷，`market/**` 禁改）
+
+`market/index.json` 里本插件条目：
+
+```text
+songrenshuo.mybatis-sql-visualizer  2026.12.17  engine ^1.21
+```
+
+而 `plugin.toml` 已是 `engines.openidea = "^1.24"`。后果：0.1.58–0.1.60 的宿主据索引判「能装」，装上后
+宿主 `needs_api(...)` 发现下限不够，**整包不激活**。处置：随下个版本重跑 `scripts/build-index.sh`（计划 §六-8 的
+原话「自建索引随下个版本重跑」）。读数来源：车道内 `python -I` 解析 `market/index.json` 得到的 `engine` 字段。
+
+### A4 `plugin.toml` / `Cargo.toml` 的注释（D-07 / D-08 / D-09）
+
+| 计划编号 | 位置 | 现写 | 应为 |
+| --- | --- | --- | --- |
+| D-08 | `plugin.toml` `[capabilities.reasons]` 上方注释（原 `:236`） | 「校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.21`（1.21 只在 0.1.58-nightly 里）」 | **`^1.24`**（`v0.1.61` 正式版） |
+| D-07 | `plugin.toml` `change-notes` 里 2026.12.17 条目 | 「`engines.openidea` 仍是 ^1.21」 | 历史条目、描述的是当时状态，**可不改**；若改，加半句「（同文件 `engines.openidea` 现为 `^1.24`）」 |
+| D-09 | `Cargo.toml` SDK 依赖上方注释（原 `:15`） | 「Pinned to the SDK shipped with openidea-plugin v0.1.58 (plugin API 1.21, …)」 | **v0.1.61 / plugin API 1.24**（`Cargo.lock` rev `2ecabf4a`） |
+| — | `plugin.toml` `mapper-goto` / `mapper-preview` 注释（原 `:394,410`） | 「隐藏后 gutter 图标与 code-lens 动作照常可点」 | 全仓从未注册 `code-lenses`，删掉「与 code-lens 动作」（计划 §4.1.2 末尾的备注） |
+
+### A5 `process:java` 的授权说明（计划 W6-4 / D-17，上架审核项）——`[待应用]`
+
+现状两处把 `process:java` 说成「for Wrapper rendering」，而 Wrapper 渲染在 wasm 侧、不启任何进程；
+该能力的真实用途只有两个：① 调用方自带 `connection` 时起引擎 jar 跑只读 EXPLAIN；② 派生 `java.agent`（捕获）。
+
+`plugin.toml` 的 optional 能力注释（原 `:177-179`），建议替换为：
+
+```toml
+# process:java: starts the pinned engine jar (engine/ENGINE_VERSION) only for a
+# read-only EXPLAIN whose caller supplies its own JDBC connection (the MCP
+# `sqlv_explain` connection branch), and lets the Java capture agent attach.
+# Wrapper rendering runs in the wasm and starts no process. Refusing it
+# degrades EXPLAIN to a structured "unavailable" note and capture to the
+# log-file path; every other feature still works.
+```
+
+`[capabilities.reasons]` 的 `"process:java"` 一行**已经**与真实行为一致（「…run a read-only EXPLAIN for a
+statement you choose…rendering, checking and generation keep working without the engine」），不用改。
+`docs/能力档.md` §3 的两行（Wrapper 链 / EXPLAIN）车道已直接订正。
+
+> 计划原文建议改成「EXPLAIN（调用方自带连接）」。上面对齐现 `reasons` 文案的口径（不提 agent 是因为
+> `java.agent` 有自己的派生能力条目），主控二选一即可，两处（注释 + reasons）要同口径。
+
+### A6 跨车道的源码注释与登记项 `[跨车道]`
+
+| 车道 | 位置 | 内容 |
+| --- | --- | --- |
+| L-A / L-C | `src/core/xml/script.rs:181` | 注释「the reference implementation reports "Unknown element" instead」已过期：原版 2026-12-12（D330）起同样先摘除再建树。建议改成「原版对非法位另给失败档警告（计划 C-57），本仓一律静默摘除」 |
+| L-E | `src/settings.rs` | 见 §E（G1 的 `PREVIOUSLY_UNNAMED` 差额）与 §D（G4 死键） |
+| L-D | `src/commands/explain.rs` | 见 §B3（光标处标识符回落） |
+| L-B | `src/analyze/sources.rs` | 见 §G（A-32 Wrapper 锚点形态） |
+| L-A | `src/core/xml/mod.rs` `find_statement` | 见 §C3（`database_id` 参数） |
+
+<!-- REGISTRATION:APPEND -->
