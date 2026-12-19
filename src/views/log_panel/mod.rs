@@ -1046,11 +1046,14 @@ fn labels_base() -> Value {
         "menuCopySql": t("view.logs.menu.copy_sql"),
         "menuCopyTime": t("view.logs.menu.copy_time"),
         "menuExport": t("view.logs.menu.export"),
-        // B-13: the four shapes the export entry offers. The labels live here
-        // so the popup is translated with the rest of the page.
+        // B-13: the shapes the export entry offers. The labels live here
+        // so the popup is translated with the rest of the page. E-17 added
+        // `tsv` / `txt`, the two the reference's menu has on top.
         "exportTitle": t("view.logs.export.menu"),
         "exportSql": t("view.logs.export.sql"),
         "exportCsv": t("view.logs.export.csv"),
+        "exportTsv": t("view.logs.export.tsv"),
+        "exportTxt": t("view.logs.export.txt"),
         "exportMd": t("view.logs.export.md"),
         "exportJson": t("view.logs.export.json"),
         // Row actions (lane L28).

@@ -332,7 +332,7 @@ pub(super) struct Store {
 /// display form of a statement (truncated), the full statement lives here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportFile {
-    /// `sql` / `csv` / `md` / `json`.
+    /// `sql` / `csv` / `md` / `json` / `tsv` / `txt`.
     pub format: &'static str,
     /// Default name the dialog starts with; the user picks the directory.
     pub name: String,

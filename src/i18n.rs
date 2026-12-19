@@ -3104,6 +3104,19 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "SQL 文件（.sql）",
     ),
     ("view.logs.export.csv", "Spreadsheet (.csv)", "表格（.csv）"),
+    // E-17 (T-对齐原版 W3-9): the two shapes the reference's export menu has
+    // on top — tab separated for tools that do not read CSV, and the plain
+    // one-block-per-statement text.
+    (
+        "view.logs.export.tsv",
+        "Tab-separated (.tsv)",
+        "制表符分隔（.tsv）",
+    ),
+    (
+        "view.logs.export.txt",
+        "Plain text (.txt)",
+        "纯文本（.txt）",
+    ),
     (
         "view.logs.export.md",
         "Markdown table (.md)",

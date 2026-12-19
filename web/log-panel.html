@@ -1117,12 +1117,15 @@
     <button type="button" data-act="export"></button>
   </div>
 
-  <!-- B-13: the four shapes the export entry offers. A real popup (not a
-       disabled item): each entry asks the host for that format and the host
-       hands the file to the platform's save dialog. -->
+  <!-- B-13 + E-17: the six shapes the export entry offers — the four this
+       panel had and the two the reference's menu has on top (TSV / TXT). A
+       real popup (not a disabled item): each entry asks the host for that
+       format and the host hands the file to the platform's save dialog. -->
   <div id="exportMenu" class="ctxmenu" hidden aria-label="">
     <button type="button" data-exp="sql"></button>
     <button type="button" data-exp="csv"></button>
+    <button type="button" data-exp="tsv"></button>
+    <button type="button" data-exp="txt"></button>
     <button type="button" data-exp="md"></button>
     <button type="button" data-exp="json"></button>
   </div>
@@ -1699,7 +1702,10 @@
         setText($('ctxMenu').querySelector('[data-act="copy-time"]'), L.menuCopyTime);
         setText($('ctxMenu').querySelector('[data-act="export"]'), L.menuExport);
         var expItems = $('exportMenu').querySelectorAll('[data-exp]');
-        var expLabels = { sql: L.exportSql, csv: L.exportCsv, md: L.exportMd, json: L.exportJson };
+        var expLabels = {
+          sql: L.exportSql, csv: L.exportCsv, tsv: L.exportTsv, txt: L.exportTxt,
+          md: L.exportMd, json: L.exportJson
+        };
         for (var ei = 0; ei < expItems.length; ei++) {
           setText(expItems[ei], expLabels[expItems[ei].getAttribute('data-exp')] || '');
         }
@@ -1731,6 +1737,8 @@
       var EXPORT_FILTERS = {
         sql: [{ name: 'SQL', extensions: ['sql'] }],
         csv: [{ name: 'CSV', extensions: ['csv'] }],
+        tsv: [{ name: 'TSV', extensions: ['tsv'] }],
+        txt: [{ name: 'Text', extensions: ['txt'] }],
         md: [{ name: 'Markdown', extensions: ['md'] }],
         json: [{ name: 'JSON', extensions: ['json'] }]
       };

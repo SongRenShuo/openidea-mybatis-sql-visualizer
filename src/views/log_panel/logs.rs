@@ -343,8 +343,79 @@ pub(super) fn export_body(format: &str, rows: &[PanelRow]) -> String {
         "csv" => export_csv(rows),
         "md" => export_md(rows),
         "json" => export_json(rows),
+        "tsv" => export_tsv(rows),
+        "txt" => export_txt(rows),
         _ => export_sql_text(rows),
     }
+}
+
+/// Tab-separated fields (E-17, the reference's `tsvField`): TSV has no escape,
+/// so a tab or a line break inside a field would start a new column or row.
+/// Both become spaces.
+fn tsv_field(value: &str) -> String {
+    value.replace(['\t', '\n', '\r'], " ")
+}
+
+/// `tsv`: the CSV's columns, tab separated.
+fn export_tsv(rows: &[PanelRow]) -> String {
+    let mut out =
+        String::from("time\tduration_ms\ttype\tdb\trows_affected\tclass\tmethod\tthread\tsql\n");
+    for row in rows {
+        let cells = export_cells(row);
+        out.push_str(
+            &cells
+                .iter()
+                .map(|cell| tsv_field(cell))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+/// `txt` (E-17, the reference's `formatTxt`): one block per statement — a
+/// separator, the time / source / duration line, then the statement with its
+/// own line breaks kept. The shape a person reads, not a script.
+fn export_txt(rows: &[PanelRow]) -> String {
+    let mut out = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        out.push_str(&format!("-- === SQL #{} ===\n", index + 1));
+        let mut meta = format!("-- time: {}", row.time_text());
+        if !row.method().is_empty() || !row.class_name().is_empty() {
+            meta.push_str(&format!(" | source: {}#{}", row.class_name(), row.method()));
+        }
+        if let Some(ms) = row.duration_ms {
+            meta.push_str(&format!(" | {ms} ms"));
+        }
+        out.push_str(&meta);
+        out.push('\n');
+        out.push_str(row.sql.trim_end());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// The columns the CSV and TSV exports share, in order.
+fn export_cells(row: &PanelRow) -> Vec<String> {
+    vec![
+        row.time_text(),
+        row.duration_ms
+            .map(|ms| format!("{ms}"))
+            .unwrap_or_default(),
+        row.sql_type.token().to_string(),
+        // T-SqlLogDbTypeBadge: the row's own target-database badge, the
+        // full string (`方言` or `方言 · 库名@host:port`); empty when the
+        // statement's event carried no URL. The export is a record, so it
+        // always carries the full string — `log.dataSourceBadgeDetail` is a
+        // display gate on the page only.
+        row.db.clone(),
+        row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
+        row.class_name().to_string(),
+        row.method().to_string(),
+        row.thread().to_string(),
+        row.sql.clone(),
+    ]
 }
 
 fn export_sql_text(rows: &[PanelRow]) -> String {
@@ -369,26 +440,8 @@ fn csv_field(value: &str) -> String {
 fn export_csv(rows: &[PanelRow]) -> String {
     let mut out = String::from("time,duration_ms,type,db,rows_affected,class,method,thread,sql\n");
     for row in rows {
-        let cells: Vec<String> = vec![
-            row.time_text(),
-            row.duration_ms
-                .map(|ms| format!("{ms}"))
-                .unwrap_or_default(),
-            row.sql_type.token().to_string(),
-            // T-SqlLogDbTypeBadge: the row's own target-database badge, the
-            // full string (`方言` or `方言 · 库名@host:port`); empty when the
-            // statement's event carried no URL. The export is a record, so it
-            // always carries the full string — `log.dataSourceBadgeDetail` is a
-            // display gate on the page only.
-            row.db.clone(),
-            row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
-            row.class_name().to_string(),
-            row.method().to_string(),
-            row.thread().to_string(),
-            row.sql.clone(),
-        ];
         out.push_str(
-            &cells
+            &export_cells(row)
                 .iter()
                 .map(|cell| csv_field(cell))
                 .collect::<Vec<_>>()
@@ -464,10 +517,14 @@ fn export_file_name(format: &'static str) -> String {
 /// `exportFile`; the page reports back with `export-done`, which is what turns
 /// into the single notice.
 pub(super) fn export(message: &Value) -> Result<(), Error> {
+    // E-17: `tsv` and `txt` are the two shapes the reference's export menu has
+    // that this one lacked. An unknown token still falls back to `sql`.
     let format = match message.get("format").and_then(Value::as_str) {
         Some("csv") => "csv",
         Some("md") => "md",
         Some("json") => "json",
+        Some("tsv") => "tsv",
+        Some("txt") => "txt",
         _ => "sql",
     };
     let rows = export_rows();
@@ -2275,5 +2332,136 @@ mod tests {
         let state = state_of(&host);
         assert!(state["filter"]["blocked"].as_array().unwrap().is_empty());
         assert_eq!(state["counts"]["blocked"], 0);
+    }
+    // -----------------------------------------------------------------------
+    // E-17 (T-对齐原版 W3-9): TSV and TXT exports
+    // -----------------------------------------------------------------------
+
+    /// One row as the list shows it, with the columns an export needs.
+    fn export_fixture_rows() -> Vec<PanelRow> {
+        let (_host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        export_rows()
+    }
+
+    #[test]
+    fn the_tsv_export_shares_the_csv_columns_tab_separated() {
+        let rows = export_fixture_rows();
+        let tsv = export_body("tsv", &rows);
+        let csv = export_body("csv", &rows);
+        let header = tsv.lines().next().expect("a header");
+        assert_eq!(
+            header, "time\tduration_ms\ttype\tdb\trows_affected\tclass\tmethod\tthread\tsql",
+            "the same columns as the CSV, in the same order"
+        );
+        assert_eq!(tsv.lines().count(), csv.lines().count(), "{tsv}");
+        // Every data line has exactly the header's number of fields: TSV has no
+        // quoting, so a stray tab would silently shift a column.
+        for (index, line) in tsv.lines().enumerate().skip(1) {
+            assert_eq!(
+                line.split('\t').count() - 1,
+                header.split('\t').count() - 1,
+                "line {index}: {line}"
+            );
+        }
+        assert!(
+            tsv.contains("UserMapper\tselectById\tnio-8080-exec-1\t"),
+            "class, method and thread are their own columns: {tsv}"
+        );
+        assert!(tsv.contains("SELECT id FROM users WHERE id = 1"), "{tsv}");
+    }
+
+    #[test]
+    fn a_tab_or_line_break_inside_a_field_cannot_shift_a_tsv_column() {
+        // TSV has no escape mechanism, so a tab or a newline inside a value
+        // becomes a space rather than a new column or row.
+        let mut rows = export_fixture_rows();
+        rows[0].sql = "SELECT\t'a',\n'b' FROM t".to_string();
+        let tsv = export_body("tsv", &rows);
+        let first = tsv.lines().nth(1).expect("the first row");
+        // Eight separators = nine fields: the value's tab and newline became
+        // spaces inside the last column instead of splitting it.
+        assert_eq!(first.split('\t').count(), 9, "{first}");
+        assert!(first.ends_with("SELECT 'a', 'b' FROM t"), "{first}");
+        assert_eq!(
+            tsv.lines().count(),
+            1 + rows.len(),
+            "no value started a new row: {tsv}"
+        );
+    }
+
+    #[test]
+    fn the_txt_export_is_one_readable_block_per_statement() {
+        let rows = export_fixture_rows();
+        let txt = export_body("txt", &rows);
+        let first = txt
+            .split("\n\n")
+            .find(|block| block.contains("FROM users"))
+            .expect("the users statement");
+        assert!(
+            first.starts_with("-- === SQL #1 ===\n-- time: "),
+            "a separator and a time line open each block: {first}"
+        );
+        assert!(
+            first.contains(" | source: c.e.m.mapper.UserMapper#selectById"),
+            "the logger is stated: {first}"
+        );
+        assert!(
+            first.ends_with("SELECT id FROM users WHERE id = 1"),
+            "the statement is the block's own line: {first}"
+        );
+        assert!(
+            txt.ends_with("\n\n"),
+            "blocks are separated by a blank line: {txt:?}"
+        );
+        assert_eq!(txt.matches("-- === SQL #").count(), rows.len(), "{txt}");
+    }
+
+    #[test]
+    fn the_txt_export_states_a_measured_duration_and_skips_an_absent_one() {
+        let (_host, _guard) = test_host();
+        set_log_text(
+            "==>  Preparing: SELECT 1 FROM a\n==> Parameters: \nelapsed 5 ms\n==>  Preparing: SELECT 2 FROM b\n==> Parameters: \n",
+        );
+        let rows = export_rows();
+        let txt = export_body("txt", &rows);
+        // These lines state no timestamp, so the time line reads `-` (the
+        // list's own word for an unknown time) and the duration is the segment
+        // after it.
+        assert!(
+            txt.contains("-- time: - | 5 ms\n"),
+            "a measured duration is on the time line: {txt}"
+        );
+        assert!(
+            txt.contains("-- time: -\nSELECT 2 FROM b"),
+            "an unmeasured one adds no segment and no bare separator: {txt}"
+        );
+    }
+
+    /// The op accepts the two new tokens and names the file after the format.
+    #[test]
+    fn the_export_op_accepts_tsv_and_txt() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        for format in ["tsv", "txt"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"export\",\"format\":\"{format}\"}}"),
+            )
+            .unwrap();
+            let file = &state_of(&host)["exportFile"];
+            assert_eq!(file["format"], format, "{file}");
+            assert!(
+                file["name"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(".{format}")),
+                "the default name carries the format's extension: {file}"
+            );
+            assert_eq!(file["rows"], json!(3), "{file}");
+        }
+        // An unknown token is still the SQL shape, never a missing file.
+        handle_panel_message(&host, "{\"op\":\"export\",\"format\":\"no-such-format\"}").unwrap();
+        assert_eq!(state_of(&host)["exportFile"]["format"], "sql");
     }
 }
