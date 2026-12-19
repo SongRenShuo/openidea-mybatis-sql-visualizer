@@ -91,4 +91,87 @@ statement you choose…rendering, checking and generation keep working without t
 | L-B | `src/analyze/sources.rs` | 见 §G（A-32 Wrapper 锚点形态） |
 | L-A | `src/core/xml/mod.rs` `find_statement` | 见 §C3（`database_id` 参数） |
 
+## B 触发面补齐（计划 §4.1 的 A-34 / A-35 / A-36 / D-24，波次 W3-1）
+
+车道**没有**改 `plugin.toml`（禁改）。下面三段是可直接粘贴的 TOML，粘到
+`plugin.toml` 的 `editor.context` 三条（现 `:593-613`）之后、`database.table.context` 之前。
+
+### B1 `editor.context` 三条（A-36 SQL→Java / A-35 打开工作台 / A-34·D-24 表名三连）`[待应用]`
+
+```toml
+# A-36：SQL→Java 的编辑器右键项。命令与键位（Alt+Shift+J）早在 `plugin.toml:473-479`，
+# 只是右键菜单里没有它 —— 原版把它挂在 `EditorPopupMenu`（`plugin.xml:662-669`）。
+# 无 `when`：宿主对 `editor.context` 求 `when` 时不带 `resourceExtname`
+# （见同文件 generate-crud 那条的注释），加了就会到处都看不见。
+[[contributes.menus]]
+menu = "editor.context"
+command = "sql-to-java"
+submenu = "SQL Visualizer"
+
+# A-35：打开 SQL 预览工作台（原版 `OpenSqlPreview`，`plugin.xml:675-682` 挂在
+# `ToolsMenu` + 两套 keymap）。项目视图右键里已有它，编辑器里原来点不到。
+[[contributes.menus]]
+menu = "editor.context"
+command = "open-workbench"
+submenu = "SQL Visualizer"
+
+# A-34 / D-24：光标或选区处表名的三连（原版 `SelectedTableSqlTemplateActions`，
+# `plugin.xml:707-726`：EXPLAIN / COUNT / 抽样 10 行）。
+# `explain` 已存在（`src/commands/explain.rs`，ID = "explain"），它现在只吃**选区**；
+# 光标处标识符的回落见 §B3（归 L-D）。后两条是 L-D 的 D-24 命令，id 以 L-D 的
+# registration 为准 —— 若那边用了别的 id，改这两行的 `command` 即可
+# （`tests/lg_editor_entries.rs` 的 `PENDING` 表要同步改，见 §B4）。
+[[contributes.menus]]
+menu = "editor.context"
+command = "explain"
+submenu = "SQL Visualizer"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "console-count"
+submenu = "SQL Visualizer"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "console-sample"
+submenu = "SQL Visualizer"
+```
+
+### B2 `open-workbench` 绑 `Alt+Shift+P`（A-35）`[待应用]`
+
+原版 `OpenSqlPreview` 有 Windows/Linux 与 macOS 两套 keymap（`plugin.xml:675-682`）。
+`[[contributes.keymaps]]` 的 `mac` 键存在（SDK `plugins/README.md:141`）。粘到
+`plugin.toml:479` 的 `sql-to-java` 键位块之后：
+
+```toml
+# A-35：原版 `OpenSqlPreview` 的键位（Windows/Linux `Alt+Shift+P`，macOS 同键位）。
+[[contributes.keymaps]]
+command = "open-workbench"
+key = "Alt+Shift+P"
+mac = "Alt+Shift+P"
+```
+
+> 原版 mac 侧写的是 `alt shift P`（同一组合），所以 `mac` 与 `key` 同值；写出来是为了
+> 明示两平台都有键位，不是为了换键。
+
+### B3 `explain` 的光标处标识符回落（A-34）`[跨车道·L-D]`
+
+`src/commands/explain.rs` 归 L-D，车道只读、没改。需求：**无选区时取光标所在词**做表名，
+即 `explain.rs:241-261` 的选区解析后面加一条回落 —— 取 `editor.selections()[0]` 的空选区
+起点，向前后各扩到标识符边界（`[A-Za-z0-9_$.]`），非空则用它。三条菜单项（§B1）在无选区
+时就会走这条回落。
+
+### B4 对账测试
+
+`tests/lg_editor_entries.rs`：把本文件（`docs/registration/L-G-trigger-nav-docs.md`）里
+**全部 ` ```toml ` 代码块**当清单读，抽出每个 `command = "…"`，然后对账：
+
+* 不在 `PENDING` 表里的 id，必须在 `src/commands/*.rs` 里有 `pub const ID = "<id>"`，
+  且在 `src/commands/mod.rs` 里 `pub mod` 过；
+* `PENDING` 表里的 id（别的车道的 D-24 两条）必须**还没**实现 —— 一旦实现，测试变红，
+  提醒合并的人把它从 `PENDING` 挪走并核对 id 拼写。
+
+同一份清单还断言 `[[contributes.menus]]` 的每一条都有 `menu` 和 `command` 两个键、
+`[[contributes.keymaps]]` 的每一条都有 `command` 和 `key`，免得片段本身写坏。
+
 <!-- REGISTRATION:APPEND -->
