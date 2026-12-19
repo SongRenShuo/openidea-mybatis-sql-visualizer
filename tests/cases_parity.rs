@@ -330,7 +330,10 @@ fn annotation_case(case: &Case) -> Result<Vec<String>, String> {
         );
     }
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
-    let output = annotation::render_annotated(statement, &parameters);
+    // The Java source goes in so a Wrapper fragment keyed by the method's own
+    // parameter name still reaches `${ew.…}` (C-41); every other parameter is
+    // passed through untouched.
+    let output = sources::render_annotation_in(java, statement, &parameters);
     if let Some(expected) = case.expect.get("sql") {
         diff_sql(
             &mut diffs,

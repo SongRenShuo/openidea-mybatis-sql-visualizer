@@ -1388,6 +1388,152 @@ pub fn render_annotation(statement: &AnnotatedStatement, params: &Value) -> Rend
     crate::core::annotation::render_annotated(statement, params)
 }
 
+/// [`render_annotation`] with the Java source at hand, so a Wrapper fragment
+/// keyed by the method's own parameter name still reaches `${ew.…}` (C-41).
+///
+/// The binding name in the SQL is `ew` whatever the mapper wrote —
+/// `@Param("ew")`, `@Param(Constants.WRAPPER)` or a qualified constant — so a
+/// caller who keyed the fragment by the Java identifier would otherwise see the
+/// placeholder resolve to nothing and lose the whole WHERE clause. Every other
+/// parameter is passed through untouched.
+pub fn render_annotation_in(
+    java: &str,
+    statement: &AnnotatedStatement,
+    params: &Value,
+) -> RenderOutput {
+    let params = wrapper_params(java, statement, params);
+    crate::core::annotation::render_annotated(statement, &params)
+}
+
+/// The name a method's Wrapper argument is written under, when it declares one
+/// (C-41).
+///
+/// A mapper writes the Wrapper argument as `@Param(Constants.WRAPPER) Wrapper<T>
+/// ew`, as `@Param("ew")`, or as a qualified constant — the fragment the call
+/// site produces binds under `ew` inside the SQL whatever the spelling, and the
+/// equivalence itself lives in `core::xml::render::wrapper_binding_name` (L-A),
+/// so the two chains cannot drift apart.
+///
+/// `None` means the method declares no Wrapper argument, so `${ew.*}` has no
+/// call-site fragment to be filled from at all.
+pub fn wrapper_argument_name(java: &str, statement: &AnnotatedStatement) -> Option<String> {
+    let params = method_param_text(java, statement)?;
+    for part in split_top_level(params) {
+        let Some(annotation) = param_annotation_arg(&part) else {
+            continue;
+        };
+        if crate::core::xml::render::wrapper_binding_name(&annotation).is_none() {
+            continue;
+        }
+        // The identifier after the type is the parameter's own name.
+        let rest = part.split(')').next_back().unwrap_or(&part);
+        let name = rest
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// The text between the annotated method's parentheses.
+fn method_param_text<'a>(java: &'a str, statement: &AnnotatedStatement) -> Option<&'a str> {
+    let from = statement.method_start?;
+    let open = java.get(from..)?.find('(')? + from;
+    let after = skip_group(java.as_bytes(), open, b'(', b')')?;
+    java.get(open + 1..after.checked_sub(1)?)
+}
+
+/// `params` with the Wrapper fragment also bound under the name the statement's
+/// `${ew.…}` reads (C-41).
+///
+/// A caller that keyed the fragment by the method's own parameter name
+/// (`wrapper`) would otherwise see `${ew.customSqlSegment}` resolve to nothing
+/// and lose the whole WHERE clause. A fragment already under the binding name
+/// is left untouched — the explicit spelling always wins.
+pub fn wrapper_params(java: &str, statement: &AnnotatedStatement, params: &Value) -> Value {
+    let Some(name) = wrapper_argument_name(java, statement) else {
+        return params.clone();
+    };
+    let binding = crate::core::xml::render::WRAPPER_BINDING;
+    if name == binding {
+        return params.clone();
+    }
+    let Some(object) = params.as_object() else {
+        return params.clone();
+    };
+    if object.contains_key(binding) {
+        return params.clone();
+    }
+    let Some(fragment) = object.get(&name) else {
+        return params.clone();
+    };
+    let mut out = object.clone();
+    out.insert(binding.to_string(), fragment.clone());
+    Value::Object(out)
+}
+
+/// The raw argument of a parameter's `@Param(...)`, if it has one.
+///
+/// The text is handed on as written — `"ew"`, `Constants.WRAPPER` or a qualified
+/// constant — because normalising is the renderer's call, not this scan's.
+fn param_annotation_arg(part: &str) -> Option<String> {
+    let at = part.find("@Param")?;
+    let bytes = part.as_bytes();
+    let mut index = at + "@Param".len();
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'(') {
+        return None;
+    }
+    let end = skip_group(bytes, index, b'(', b')')?;
+    Some(part[index + 1..end - 1].trim().to_string())
+}
+
+/// Split a parameter list at its top-level commas, respecting nested brackets
+/// and string literals so a generic argument (`Map<String, Long>`) stays whole.
+fn split_top_level(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => index = skip_quoted(bytes, index, b'"'),
+            b'\'' => index = skip_quoted(bytes, index, b'\''),
+            b'(' | b'<' | b'[' | b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' | b'>' | b']' | b'}' => {
+                depth -= 1;
+                index += 1;
+            }
+            b',' if depth <= 0 => {
+                out.push(text[start..index].trim().to_string());
+                index += 1;
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if start < bytes.len() {
+        let last = text[start..].trim();
+        if !last.is_empty() {
+            out.push(last.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2241,6 +2387,104 @@ public class UserServiceImpl {
             wrapper_entity_class("new LambdaQueryWrapper<User>()").as_deref(),
             Some("User"),
             "the generic argument still wins"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // C-41: @Param(Constants.WRAPPER) and the binding name
+    // -----------------------------------------------------------------------
+
+    /// The three spellings of a Wrapper argument all bind under `ew` inside the
+    /// SQL, so a fragment keyed by the Java identifier still reaches
+    /// `${ew.customSqlSegment}`.
+    #[test]
+    fn the_wrapper_argument_is_named_whatever_the_mapper_wrote_c41() {
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(
+            wrapper_argument_name(java, &statements[0]).as_deref(),
+            Some("ew")
+        );
+
+        // A qualified constant and a bare one (static import) are the same thing.
+        for spelling in ["com.baomidou.Constants.WRAPPER", "WRAPPER"] {
+            let java = format!(
+                r#"interface M {{
+                    @Select("SELECT * FROM user ${{ew.customSqlSegment}}")
+                    List<User> list(@Param({spelling}) Wrapper<User> w);
+                }}"#
+            );
+            let statements = annotation_statements(&java);
+            assert_eq!(
+                wrapper_argument_name(&java, &statements[0]).as_deref(),
+                Some("w"),
+                "spelling={spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fragment_keyed_by_the_java_name_still_fills_the_ew_placeholder() {
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> wrapper);
+        }"#;
+        let statements = annotation_statements(java);
+        let params = json!({"wrapper": {"customSqlSegment": "WHERE (age > 3)"}});
+        let out = render_annotation_in(java, &statements[0], &params);
+        assert_eq!(out.sql, "SELECT * FROM user WHERE (age > 3)");
+        assert_eq!(
+            out.confidence,
+            crate::core::xml::Confidence::Exact,
+            "{:?}",
+            out.message_keys
+        );
+
+        // An explicit `ew` key wins over the parameter's own name.
+        let params = json!({
+            "ew": {"customSqlSegment": "WHERE (age < 9)"},
+            "wrapper": {"customSqlSegment": "WHERE (age > 3)"},
+        });
+        let out = render_annotation_in(java, &statements[0], &params);
+        assert_eq!(out.sql, "SELECT * FROM user WHERE (age < 9)");
+    }
+
+    #[test]
+    fn a_method_with_no_wrapper_argument_leaves_the_placeholder_alone() {
+        // No `@Param` names a Wrapper, so there is no fragment to bind: the
+        // render keeps reporting the missing segment instead of inventing one.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param("id") Long id);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(wrapper_argument_name(java, &statements[0]), None);
+        let out = render_annotation_in(java, &statements[0], &json!({"id": 1}));
+        assert_eq!(out.sql, "SELECT * FROM user");
+        assert!(
+            out.message_keys
+                .iter()
+                .any(|key| key == "xml.ew.missing_segment"),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn a_generic_parameter_does_not_split_the_parameter_list() {
+        // `Map<String, Long>` carries a comma of its own; splitting on it would
+        // read `Long> total` as a parameter and lose the `@Param` before it.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew, Map<String, Long> extra);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(
+            wrapper_argument_name(java, &statements[0]).as_deref(),
+            Some("ew")
         );
     }
 }

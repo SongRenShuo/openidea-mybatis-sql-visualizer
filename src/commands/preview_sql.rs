@@ -1094,7 +1094,7 @@ fn annotation_model(
                 Some(name) => format!("{path}#{name}"),
                 None => format!("{path}#L{}", statement.line),
             };
-            let out = sources::render_annotation(statement, &json!({}));
+            let out = sources::render_annotation_in(java, statement, &json!({}));
             (output_model(&out, java, &label, dialect), label)
         }
         Err(out) => (output_model(&out, java, path, dialect), path.to_string()),
