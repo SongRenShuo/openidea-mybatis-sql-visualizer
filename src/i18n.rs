@@ -2382,6 +2382,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "条件首参是运行时表达式，已按「成立」渲染",
     ),
     (
+        "wrapper.if_exists.runtime_value",
+        "An *IfExists condition's value is a runtime expression, so the condition renders as if the value existed",
+        "*IfExists 条件的取值是运行时表达式，已按「取值存在」渲染该条件",
+    ),
+    (
         "wrapper.receiver_mismatch",
         "The chain is called on a different wrapper than the one detected",
         "链路调用的接收者与识别到的包装器不一致",
@@ -2390,6 +2395,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.entity.not_found",
         "The entity class is not in the project; no column mapping",
         "项目里找不到该实体类，没有字段到列的映射",
+    ),
+    (
+        "wrapper.entity.ambiguous",
+        "Several classes share that name and nothing says which one is meant; use the fully-qualified name",
+        "有多个同名类，无法判断指哪一个；请用全限定名",
     ),
     (
         "wrapper.column.derived",
@@ -2410,6 +2420,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.fragment_input",
         "This is Java wrapper code, not SQL: open the chain in the editor and use Preview SQL, or click the gutter icon beside it",
         "这是 Java Wrapper 代码，不是 SQL：请在编辑器里对该链用「预览 SQL」，或点击行号栏旁的 gutter 图标",
+    ),
+    (
+        "wrapper.too_deep",
+        "The chain nests lambda bodies or sub-selects deeper than this version reads; no SQL is emitted",
+        "该链嵌套的 lambda 体或子查询层数超过本版能读的上限，因此不输出 SQL",
     ),
     // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
     // The three labels are the reference's texts verbatim: `default_true` says

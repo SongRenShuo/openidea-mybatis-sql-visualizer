@@ -445,6 +445,10 @@ pub struct WrapperChain {
     pub set_params: Vec<Value>,
     /// A `JoinWrappers.delete` chain's delete targets, in call order.
     pub delete_targets: Vec<DeleteTarget>,
+    /// `count()` on a chain wrapper (C-45): MyBatis-Plus's `ChainQuery.count()`
+    /// runs `selectCount`, whose projection is `COUNT(*)` whatever columns the
+    /// chain named. The chain is still a query — only the SELECT list changes.
+    pub count_only: bool,
 }
 
 /// How a join combines the joined table (`LEFT JOIN` / `INNER JOIN` / …).
@@ -742,7 +746,7 @@ pub fn render_with_alias_compact(
     compact: bool,
 ) -> WrapperOutput {
     render_inner(
-        text, columns, dialect, disabled, alias, false, compact, true,
+        text, columns, dialect, disabled, alias, false, compact, true, 0,
     )
 }
 
@@ -750,6 +754,11 @@ pub fn render_with_alias_compact(
 /// same rules, but **without** the entity-annotation injection. The injection
 /// belongs to the statement the user wrote, not to a relation or a sub-select
 /// embedded in it (the reference injects into the top-level statement model).
+///
+/// `depth` is how many statements enclose this one; it feeds [`Ctx::depth`] so
+/// the lambda recursion guard sees sub-selects and `and(w -> …)` groups as the
+/// one recursion they are.
+#[allow(clippy::too_many_arguments)]
 fn render_nested_with_alias(
     text: &str,
     columns: &EntityColumns,
@@ -757,6 +766,7 @@ fn render_nested_with_alias(
     alias: Option<&str>,
     sub_column_values: bool,
     compact: bool,
+    depth: usize,
 ) -> WrapperOutput {
     render_inner(
         text,
@@ -767,6 +777,7 @@ fn render_nested_with_alias(
         sub_column_values,
         compact,
         false,
+        depth,
     )
 }
 
@@ -775,11 +786,18 @@ fn render_nested_with_alias(
 /// → `order_id = id`), the way the reference's `QueryWrapperParser` treats a
 /// `ColumnArg` right side — there is no alias context inside a sub-select, so
 /// the column renders without one.
-fn render_sub_statement(text: &str, columns: &EntityColumns, dialect: &Dialect) -> WrapperOutput {
+///
+/// `depth` is the enclosing statement count, as in [`render_nested_with_alias`].
+fn render_sub_statement(
+    text: &str,
+    columns: &EntityColumns,
+    dialect: &Dialect,
+    depth: usize,
+) -> WrapperOutput {
     // Sub-selects render compact (single-line): the reference passes
     // `compact = true` to every nested `generate` — the statement lives
     // inside parentheses of the outer one.
-    render_nested_with_alias(text, columns, dialect, None, true, true)
+    render_nested_with_alias(text, columns, dialect, None, true, true, depth)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +810,7 @@ fn render_inner(
     sub_column_values: bool,
     compact: bool,
     inject_entity_conditions: bool,
+    depth: usize,
 ) -> WrapperOutput {
     // MPJ recognition must come from the whole text, not from the call list: a
     // chain written `JoinWrappers.lambda(User.class)` names its factory in the
@@ -811,6 +830,7 @@ fn render_inner(
         mpj,
         main_alias: alias.unwrap_or("t").to_string(),
         join_aliases: Vec::new(),
+        join_seq: 0,
         join_classes: Vec::new(),
         on_mode: false,
         sub_column_values,
@@ -818,7 +838,17 @@ fn render_inner(
         set_entity_seq: 0,
         unmapped_class: String::new(),
         unmapped_parents: Vec::new(),
+        depth,
     };
+
+    // N-2: refuse a chain nested past the limit before anything else reads a
+    // lambda body. The depth is this statement's own lambda nesting plus the
+    // statements enclosing it (`ctx.depth`), so a sub-select ten levels down
+    // that nests one more lambda is refused as a whole. The scan is linear and
+    // non-recursive, which is what makes refusing a 10⁴-level chain cheap.
+    if depth + lambda_nest_depth(text) > MAX_NEST_DEPTH {
+        return too_deep(non_empty(&columns.table));
+    }
 
     let calls = extract_calls(text);
     let detected = detect_kind(text);
@@ -840,20 +870,32 @@ fn render_inner(
         };
     }
 
-    // Pre-scan the explicit join aliases: a condition may name a joined entity
-    // before the join call appears in the chain, and the alias has to be known
-    // by then. The default (class decapitalised) is computed on demand.
+    // Pre-scan the join aliases: a condition may name a joined entity before
+    // the join call appears in the chain, and the alias has to be known by then.
+    // A class join's default is the join's ordinal (`t1`, `t2`, …, C-47), so the
+    // scan counts every join — a raw-fragment join occupies its ordinal even
+    // though it names no class.
     if mpj {
+        let mut seq = 0usize;
         for call in &calls {
-            if !is_join_method(&call.name) {
+            if !is_join_method(&call.name) && call.name != "join" {
                 continue;
             }
-            if let (Some(class), Some(alias)) = (
-                call.args.first().and_then(|a| class_literal(a)),
-                call.args.get(1).and_then(|a| string_literal(a)),
-            ) {
-                ctx.join_aliases.push((class, alias));
-            }
+            let class_args = if call.name == "join" {
+                // The string form puts the keyword first (C-48).
+                &call.args[1.min(call.args.len())..]
+            } else {
+                &call.args[..]
+            };
+            seq += 1;
+            let Some(class) = class_args.first().and_then(|a| class_literal(a)) else {
+                continue;
+            };
+            let alias = class_args
+                .get(1)
+                .and_then(|a| string_literal(a))
+                .unwrap_or_else(|| format!("t{seq}"));
+            ctx.join_aliases.push((class, alias));
         }
     }
 
@@ -888,7 +930,12 @@ fn render_inner(
         ctx.notes
             .push("the entity table is unknown; pass EntityColumns.table".to_string());
     }
-    if chain.kind == WrapperKind::Update && !mpj {
+    // A plain update wrapper with at least one usable `set` call names the whole
+    // statement (C-61): `UPDATE <table> SET … WHERE …`, which is what MP's
+    // `Update` injection produces. Without a `set` the wrapper is only the
+    // condition fragment — UPDATE and SET come from the mapper, and the render
+    // says so instead of inventing a SET list.
+    if chain.kind == WrapperKind::Update && !mpj && chain.sets.is_empty() {
         ctx.partial = true;
         push_key(&mut ctx, "wrapper.update_fragment_only");
         ctx.notes.push(
@@ -951,7 +998,12 @@ fn render_inner(
         (_, WrapperKind::Delete) => Some(render_delete(
             &effective, columns, dialect, compact, &injection,
         )),
-        (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact, &injection),
+        // A plain update wrapper with a SET list is a whole statement now
+        // (C-61); one without is still only its condition fragment.
+        (_, WrapperKind::Update) => {
+            render_update_plain(&effective, dialect, compact, &injection, &ctx.main_alias)
+                .or_else(|| render_fragment(&effective, dialect, compact, &injection))
+        }
     };
     // `comment("…")` renders as `/* … */` at the end of the statement: MP's
     // `sqlComment` is appended last by every injected method (`SelectList`,
@@ -1071,6 +1123,10 @@ pub(super) struct Ctx<'a> {
     /// Explicit join aliases the chain declared, `(class, alias)`, collected by
     /// the pre-scan so a condition before the join call still resolves.
     pub(super) join_aliases: Vec<(String, String)>,
+    /// How many joins the parser has read. MPJ's default alias for a class join
+    /// is `t<ordinal>` (C-47), so the ordinal is the join's position in the
+    /// statement, not a property of the class.
+    pub(super) join_seq: usize,
     /// The entity class each parsed join belongs to, parallel to
     /// `chain.joins` — `None` for raw fragments and collection joins. The
     /// `selectCollection` post-pass matches a collection to the same-child-class
@@ -1097,6 +1153,263 @@ pub(super) struct Ctx<'a> {
     /// is never reported as "not a field".
     pub(super) unmapped_class: String,
     pub(super) unmapped_parents: Vec<String>,
+    /// How many lambda / sub-statement levels enclose the call list being
+    /// parsed. [`parse_calls`] recurses into every `.and(w -> …)` body and
+    /// every sub-select, and a hand-written or machine-generated chain can
+    /// nest without bound (N-2). The guard stops *before* recursing: a native
+    /// stack overflow is not a panic and `catch_unwind` cannot catch it
+    /// (`panic = "abort"` in release), the same reason `render::MAX_NEST_DEPTH`
+    /// exists. Raised by one on the way into a nested body.
+    pub(super) depth: usize,
+}
+
+/// `messageKey`: the chain nests lambda bodies or sub-selects deeper than
+/// [`MAX_NEST_DEPTH`]. The render is `Unresolved` and ships no SQL. The key is
+/// the renderer's own (`xml.too_deep` is the XML renderer's); it is not in
+/// `src/i18n.rs` yet — registered in `docs/registration/L-B-engine-wrapper.md`.
+pub const KEY_TOO_DEEP: &str = "wrapper.too_deep";
+
+/// How many lambda bodies / sub-selects a chain may nest. 10 is far above what
+/// a hand-written wrapper does (two or three `and(w -> …)` levels is already
+/// unusual); deeper input is a machine-generated or hostile chain, which is
+/// exactly the input the MCP surface can be handed (`sqlv_render_sql`,
+/// `kind=wrapper`, ≤ 1 MiB). The limit counts the nesting, not the number of
+/// conditions: a flat chain of any length is unaffected.
+pub const MAX_NEST_DEPTH: usize = 10;
+
+/// N-2: the deepest lambda nesting of `text`, counted without recursing.
+///
+/// One pass over the bytes: a stack of frames, one per `(`. A `->` inside a
+/// frame marks it as a lambda body; on `)` the frame's depth is `1 + the
+/// deepest child` when it is a lambda, else just `the deepest child`. Sibling
+/// lambdas (`and(w -> …).and(w -> …)`) are two frames at the same level and
+/// do not add up; `and(w -> w.and(x -> …))` does.
+///
+/// This is the pre-scan that keeps a 10⁴-level chain from costing quadratic
+/// time before the recursion guard in [`enter_nested_body`] gets to say no: it
+/// is linear, and a text over the limit is refused right here.
+pub fn lambda_nest_depth(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    // `(is_lambda, deepest_child)` per open frame.
+    let mut stack: Vec<(bool, usize)> = Vec::new();
+    let mut deepest = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                index = skip_string(bytes, index);
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            b'(' => stack.push((false, 0)),
+            b')' => {
+                if let Some((is_lambda, child)) = stack.pop() {
+                    let depth = child + usize::from(is_lambda);
+                    deepest = deepest.max(depth);
+                    if let Some((_, parent_child)) = stack.last_mut() {
+                        *parent_child = (*parent_child).max(depth);
+                    }
+                }
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'>') => {
+                if let Some((is_lambda, _)) = stack.last_mut() {
+                    *is_lambda = true;
+                }
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    deepest
+}
+
+/// The unresolved result for a chain nested past [`MAX_NEST_DEPTH`].
+fn too_deep(table: Option<String>) -> WrapperOutput {
+    WrapperOutput {
+        confidence: Confidence::Unresolved,
+        sql: None,
+        chain: WrapperChain {
+            table,
+            ..Default::default()
+        },
+        params: Vec::new(),
+        param_hints: Vec::new(),
+        message_keys: vec![KEY_TOO_DEEP.to_string()],
+        notes: vec![format!(
+            "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+        )],
+    }
+}
+
+/// N-2: whether the parser may open one more nested body. At or past the limit
+/// the render turns `Unresolved` with [`KEY_TOO_DEEP`] and the caller reads no
+/// further — the caller's own `return` then drops what it had collected, which
+/// is fine because `Unresolved` ships no SQL.
+///
+/// The check is against the depth *before* entering, so a chain nested exactly
+/// [`MAX_NEST_DEPTH`] deep renders and one level more does not.
+fn enter_nested_body(ctx: &mut Ctx) -> bool {
+    if ctx.depth >= MAX_NEST_DEPTH {
+        ctx.unresolved = true;
+        ctx.partial = false;
+        push_key(ctx, KEY_TOO_DEEP);
+        if !ctx.notes.iter().any(|note| note.contains("deeper than")) {
+            ctx.notes.push(format!(
+                "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+            ));
+        }
+        return false;
+    }
+    true
+}
+
+/// Runs `body` one nesting level deeper. Paired with [`enter_nested_body`]:
+/// the caller checks first, then recurses through here.
+fn nested<T>(ctx: &mut Ctx, body: impl FnOnce(&mut Ctx) -> T) -> T {
+    ctx.depth += 1;
+    let out = body(ctx);
+    ctx.depth -= 1;
+    out
+}
+
+/// Carries a sub-render's [`KEY_TOO_DEEP`] up to the enclosing statement: a
+/// sub-select refused for depth is the whole statement refused for depth, and
+/// the reader should see that reason rather than a generic "could not render".
+fn bubble_too_deep(sub: &WrapperOutput, ctx: &mut Ctx) {
+    if sub.message_keys.iter().any(|key| key == KEY_TOO_DEEP) {
+        ctx.unresolved = true;
+        ctx.partial = false;
+        push_key(ctx, KEY_TOO_DEEP);
+        if !ctx.notes.iter().any(|note| note.contains("deeper than")) {
+            ctx.notes.push(format!(
+                "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+            ));
+        }
+    }
+}
+
+/// `messageKey`: an `…IfExists` / `…IfNotEmpty` condition carries a runtime
+/// value, so whether the condition exists at run time is not known; it renders
+/// as if it did. Not in `src/i18n.rs` yet — registered in
+/// `docs/registration/L-B-engine-wrapper.md`.
+pub const KEY_IF_EXISTS_RUNTIME: &str = "wrapper.if_exists.runtime_value";
+
+/// The method an `…IfExists` / `…IfNotEmpty` call is a variant of (W2-1, C-42).
+///
+/// MPJ appends these conditions only when the value exists — not null, not an
+/// empty string, not an empty collection — and otherwise renders exactly the
+/// base method's condition. The suffix is stripped once, here, so every base
+/// arm (`eq`, `like`, `between`, `in`, … and the negated families) handles its
+/// variants without knowing they exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConditionVariant {
+    /// The base method name (`eqIfExists` → `eq`); the call's own name when it
+    /// is not a variant.
+    base: String,
+    /// `None` for a plain method; `Some(true)` for `…IfNotEmpty` (an empty
+    /// collection counts as absent too), `Some(false)` for `…IfExists`.
+    variant: Option<bool>,
+}
+
+impl ConditionVariant {
+    fn of(name: &str) -> Self {
+        for (suffix, non_empty) in [("IfNotEmpty", true), ("IfExists", false)] {
+            if let Some(base) = name.strip_suffix(suffix)
+                && op_of(base).is_some()
+            {
+                return ConditionVariant {
+                    base: base.to_string(),
+                    variant: Some(non_empty),
+                };
+            }
+        }
+        ConditionVariant {
+            base: name.to_string(),
+            variant: None,
+        }
+    }
+
+    /// Decides whether this call's value is known to be absent.
+    ///
+    /// The value is the last argument — the one after the column, with a
+    /// boolean prefix in front of it, the way [`parse_leaf`] reads it. Only a
+    /// literal can prove absence; anything that is not a literal is
+    /// [`Absence::Runtime`], and the caller says so rather than dropping the
+    /// condition on a guess.
+    fn absence(&self, args: &[String]) -> Absence {
+        if self.variant.is_none() {
+            return Absence::Present;
+        }
+        let Some(raw) = args.last() else {
+            return Absence::Runtime;
+        };
+        match parse_value(raw) {
+            Value::Null => Absence::Proven,
+            Value::Str(text) if text.is_empty() => Absence::Proven,
+            Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Column(_)
+            | Value::SubQuery(..) => Absence::Present,
+            // `inIfNotEmpty(col, ids)`: the one collection shape whose emptiness
+            // the text can prove is a factory call with no elements.
+            Value::Param(expression)
+                if self.variant == Some(true) && is_empty_collection(&expression) =>
+            {
+                Absence::Proven
+            }
+            Value::Param(_) => Absence::Runtime,
+        }
+    }
+}
+
+/// Whether an `…IfExists` / `…IfNotEmpty` call's value is known to be absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Absence {
+    /// The value is a literal the runtime would skip: `null`, an empty string,
+    /// or an empty collection literal. The condition is not rendered, and
+    /// that is a fact, not a downgrade.
+    Proven,
+    /// The value is a runtime expression: it may or may not exist at run time.
+    Runtime,
+    /// The value is a non-empty literal: the condition is certainly appended.
+    Present,
+}
+
+/// The empty-collection factories: `Arrays.asList()`, `List.of()`, `Set.of()`,
+/// `Collections.emptyList()`, each with or without its `java.util.` qualifier.
+const EMPTY_COLLECTIONS: [&str; 10] = [
+    "Arrays.asList()",
+    "List.of()",
+    "Set.of()",
+    "Collections.emptyList()",
+    "Collections.emptySet()",
+    "java.util.Arrays.asList()",
+    "java.util.List.of()",
+    "java.util.Set.of()",
+    "java.util.Collections.emptyList()",
+    "java.util.Collections.emptySet()",
+];
+
+fn is_empty_collection(expression: &str) -> bool {
+    let text = expression.trim();
+    EMPTY_COLLECTIONS.iter().any(|known| text.ends_with(known))
 }
 
 /// The methods whose effect cannot be left out of the SQL: dropping them
@@ -1112,7 +1425,7 @@ pub(super) struct Ctx<'a> {
 ///
 /// So this set is "loses structure", not "unsupported": such a chain is
 /// [`Confidence::Unresolved`] and ships no SQL, exactly like an unmapped field.
-const STRUCTURAL_METHODS: [&str; 11] = [
+const STRUCTURAL_METHODS: [&str; 10] = [
     "selectFunc",
     "selectSub",
     "selectCollection",
@@ -1123,7 +1436,6 @@ const STRUCTURAL_METHODS: [&str; 11] = [
     "selectAvg",
     "from",
     "around",
-    "join",
 ];
 
 /// Whether a call builds a FROM-side join clause.
@@ -1334,7 +1646,17 @@ fn parse_calls(
 ) -> Vec<CondNode> {
     let mut nodes = Vec::new();
     for call in calls {
-        match call.name.as_str() {
+        // W2-1 (C-42): MPJ's "append only when the value exists" variants —
+        // `eqIfExists` / `likeIfExists` (12 methods, 1.4.9+),
+        // `betweenIfExists` / `notBetweenIfExists` and `inIfNotEmpty` /
+        // `notInIfNotEmpty` (1.5.6+). Their runtime rule is "skip the condition
+        // when the value is null / an empty string / an empty collection";
+        // otherwise the condition is the base method's. The suffix is stripped
+        // here and the base arm renders it, the reference's own normalisation
+        // (`QueryWrapperParser.parseInternal`).
+        let variant = ConditionVariant::of(&call.name);
+        let name = variant.base.as_str();
+        match name {
             // Factory / meta calls that build the wrapper, not conditions. A
             // non-MPJ chain's `delete` is the mapper's consumption point, a
             // no-op here; the join-delete's `delete(X.class, …)` names the
@@ -1348,6 +1670,43 @@ fn parse_calls(
             // custom method of the reader — recording them as "unsupported"
             // would report a defect that is not there.
             "stringQuery" | "pageByMain" | "fill" => {}
+            // C-45: a chain wrapper's *consumption* methods. `list()` /
+            // `one()` / `listObjs()` run the statement the chain already
+            // describes — they change the result type, not the SQL — and
+            // `count()` runs `selectCount`, whose projection is `COUNT(*)`
+            // whatever columns the chain named. Recording them as unsupported
+            // reported a defect on the most common MyBatis-Plus shape there is
+            // (`service.lambdaQuery().eq(…).list()`).
+            "list" | "one" | "listObjs" | "topOne" => {}
+            "count" if call.args.is_empty() => chain.count_only = true,
+            // MP 纯开关：`checkSqlInjection`（3.5.3.2+）是运行期的注入校验，
+            // `enableAutoMapping` / `disableAutoMapping`（3.5.18+）只影响结果集
+            // 自动映射。三个都不产出 SQL 片段，报出来是误报（W2-1 / C-18；原版
+            // `QueryWrapperParser.SILENT_METHOD_NAMES_COMMON`）。
+            "checkSqlInjection" | "enableAutoMapping" | "disableAutoMapping" => {}
+            // `clear()`：MP 语义清空全部条件——按源码顺序丢弃此前收集的调用，
+            // 自身不入链（原版 `WrapperLocator` 的 `truncatedCalls`）。在此之后的
+            // 调用照常渲染。语句家族、表、主别名与 MPJ 的逻辑删除开关保留：
+            // `clear()` 清的是 `expression` 与参数名序列，不动 wrapper 的属性
+            // (`AbstractWrapper.clear`)，`disableLogicDel` 那类开关在运行时照样生效。
+            "clear" if call.args.is_empty() => {
+                nodes.clear();
+                let kept = WrapperChain {
+                    kind: chain.kind,
+                    table: chain.table.clone(),
+                    main_alias: chain.main_alias.clone(),
+                    logic_del: chain.logic_del,
+                    ..Default::default()
+                };
+                *chain = kept;
+                ctx.join_aliases.clear();
+                ctx.join_classes.clear();
+                // The join ordinal restarts with the call list: the first join
+                // after `clear()` is `t1` again, as the runtime's own alias
+                // counter starts over with the truncated expression.
+                ctx.join_seq = 0;
+                *pending = Connector::And;
+            }
             // The chain-level logic-delete switches (MPJ's official six
             // methods). They decide what `inject::plan` appends; the last call
             // of each pair wins, exactly as the runtime evaluates them.
@@ -1378,7 +1737,7 @@ fn parse_calls(
             "and" | "or" => {
                 // Group form: `.and(w -> w.eq(..).or().eq(..))`, optionally with
                 // a condition prefix: `.and(StringUtils.hasText(x), w -> …)`.
-                let connector = if call.name == "or" {
+                let connector = if name == "or" {
                     Connector::Or
                 } else {
                     Connector::And
@@ -1406,16 +1765,25 @@ fn parse_calls(
                 }
                 let inner_text = args.join(",");
                 let body = strip_lambda_prefix(&inner_text);
+                // N-2: the guard runs before the body is read, not inside the
+                // recursive call. Each level re-scans the text it encloses, so
+                // a machine-generated chain would cost quadratic time before it
+                // ever reached a guard placed one frame deeper.
+                if !enter_nested_body(ctx) {
+                    return nodes;
+                }
                 let inner_calls = extract_calls(&body);
                 if inner_calls.is_empty() {
                     ctx.partial = true;
                     push_key(ctx, "wrapper.unsupported_method");
                     ctx.notes
-                        .push(format!("could not parse the `.{}` group", call.name));
-                    chain.unsupported.push(format!("{}(group)", call.name));
+                        .push(format!("could not parse the `.{}` group", name));
+                    chain.unsupported.push(format!("{}(group)", name));
                 } else {
                     let mut inner_pending = Connector::And;
-                    let inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+                    let inner = nested(ctx, |ctx| {
+                        parse_calls(&inner_calls, &mut inner_pending, chain, ctx)
+                    });
                     nodes.push(CondNode::Group {
                         connector,
                         inner,
@@ -1466,21 +1834,26 @@ fn parse_calls(
             // expansion and `setEntity`'s per-column equalities. They share one
             // text-level judgement — what is a condition prefix, what is SQL —
             // so they live together in `fragment`.
-            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "setEntity") => {
+            // `allEqStr` (W2-1): MPJ's string-column `allEq`, the same six
+            // overloads with the keys as column names — which is what `allEq`
+            // reads here anyway, since the text side has no lambda to resolve.
+            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "allEqStr"
+            | "setEntity") => {
                 let outcome = match name {
                     "inSql" | "notInSql" => fragment::in_sql(name, &call.args, *pending, ctx),
                     "apply" => fragment::apply(&call.args, *pending, ctx),
                     "applyFunc" => fragment::apply_func(&call.args, *pending, ctx),
-                    "allEq" => fragment::all_eq(&call.args, *pending, ctx),
+                    "allEq" | "allEqStr" => fragment::all_eq(&call.args, *pending, ctx),
                     _ => fragment::set_entity(&call.args, *pending, ctx),
                 };
                 apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
             }
-            // A join-update's SET family and a join-delete's target list (the
-            // reference's UpdateJoinConverter / DeleteJoinConverter). Only MPJ
-            // chains carry them; a plain update wrapper keeps its mapper-owned
-            // SET and stays fragment-only.
-            name if ctx.mpj
+            // The SET family of an update wrapper — MPJ's join-update and, since
+            // C-61, a plain `LambdaUpdateWrapper` / `UpdateWrapper` too: a
+            // `set` call is what turns the latter from a condition fragment into
+            // the whole `UPDATE … SET … WHERE …`. A `set` on a query wrapper
+            // still falls through to the unsupported report.
+            name if (ctx.mpj || chain.kind == WrapperKind::Update)
                 && matches!(
                     name,
                     "set"
@@ -1496,6 +1869,8 @@ fn parse_calls(
                 parse_set_call(name, &call.args, ctx, chain)
             }
             name if is_join_method(name) => parse_join(name, &call.args, chain, ctx),
+            // MPJ's string version: the clause is the first argument (C-48).
+            "join" => parse_join_keyword(&call.args, chain, ctx),
             name @ ("selectAll" | "select" | "selectAs" | "selectIgnore" | "selectCount"
             | "selectSum" | "selectMax" | "selectMin" | "selectAvg" | "selectLen") => {
                 parse_select(name, &call.args, ctx, chain)
@@ -1559,7 +1934,7 @@ fn parse_calls(
             "having" => parse_having(&call.args, ctx, chain),
             "distinct" => chain.distinct = true,
             "orderByAsc" | "orderByDesc" => {
-                let desc = call.name == "orderByDesc";
+                let desc = name == "orderByDesc";
                 for arg in &call.args {
                     match resolve_column(arg, ctx) {
                         Some(column) => chain.order_by.push(OrderBy { column, desc }),
@@ -1729,6 +2104,27 @@ fn parse_calls(
             }
             name => {
                 if let Some(op) = op_of(name) {
+                    // W2-1: an `…IfExists` / `…IfNotEmpty` variant drops the
+                    // condition only when the text *proves* the value is absent.
+                    match variant.absence(&call.args) {
+                        Absence::Proven => continue,
+                        Absence::Runtime => {
+                            // The value is a runtime expression: it may be
+                            // null / empty at run time, so the condition may
+                            // not be there. Rendering it (as `?`, as every
+                            // runtime value already renders) and saying so is
+                            // the honest reading — dropping it would claim the
+                            // condition does not exist, which is a guess too.
+                            ctx.partial = true;
+                            push_key(ctx, KEY_IF_EXISTS_RUNTIME);
+                            ctx.notes.push(format!(
+                                "`.{}` only adds its condition when the value exists; the value `{}` is not known here, so the condition renders as if it did",
+                                call.name,
+                                call.args.last().map(String::as_str).unwrap_or("?")
+                            ));
+                        }
+                        Absence::Present => {}
+                    }
                     match parse_leaf(op, &call.args, *pending, ctx) {
                         LeafOutcome::Node(node) => nodes.push(CondNode::Leaf(node)),
                         LeafOutcome::Failed => {}
@@ -1853,6 +2249,10 @@ fn parse_group_family(
 
     let inner_text = parsed.args.join(",");
     let body = strip_lambda_prefix(&inner_text);
+    // N-2: same guard, same place, as the `and` / `or` branch of `parse_calls`.
+    if !enter_nested_body(ctx) {
+        return;
+    }
     let inner_calls = extract_calls(&body);
     if inner_calls.is_empty() {
         ctx.partial = true;
@@ -1863,7 +2263,9 @@ fn parse_group_family(
         return;
     }
     let mut inner_pending = Connector::And;
-    let mut inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+    let mut inner = nested(ctx, |ctx| {
+        parse_calls(&inner_calls, &mut inner_pending, chain, ctx)
+    });
     if inner.is_empty() {
         return;
     }
@@ -2224,12 +2626,49 @@ fn resolve_qualified(raw: &str, ctx: &mut Ctx) -> Option<(String, String)> {
 }
 
 fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut Ctx) {
-    let kind = match name {
+    parse_join_kind(join_kind_of(name), name, args, chain, ctx);
+}
+
+/// The clause a class-join method name spells: `leftJoin` → `LEFT JOIN`.
+fn join_kind_of(name: &str) -> JoinKind {
+    match name {
         "leftJoin" => JoinKind::Left,
         "innerJoin" => JoinKind::Inner,
         "rightJoin" => JoinKind::Right,
         _ => JoinKind::Full,
+    }
+}
+
+/// MPJ's string version writes the clause as the first argument:
+/// `join("LEFT JOIN", Address.class, …)` (C-48). The keyword names the clause
+/// and the rest of the arguments are the class-join form [`parse_join`] already
+/// reads; an unreadable keyword falls back to `INNER JOIN`, the plain `JOIN`
+/// the SQL standard defaults to.
+fn parse_join_keyword(args: &[String], chain: &mut WrapperChain, ctx: &mut Ctx) {
+    let keyword = args
+        .first()
+        .and_then(|a| string_literal(a))
+        .unwrap_or_default();
+    let kind = match keyword.trim().to_ascii_uppercase().as_str() {
+        "LEFT" | "LEFT JOIN" | "LEFT OUTER JOIN" => JoinKind::Left,
+        "RIGHT" | "RIGHT JOIN" | "RIGHT OUTER JOIN" => JoinKind::Right,
+        "FULL" | "FULL JOIN" | "FULL OUTER JOIN" => JoinKind::Full,
+        _ => JoinKind::Inner,
     };
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    parse_join_kind(kind, "join", rest, chain, ctx);
+}
+
+fn parse_join_kind(
+    kind: JoinKind,
+    name: &str,
+    args: &[String],
+    chain: &mut WrapperChain,
+    ctx: &mut Ctx,
+) {
+    // Every join occupies an ordinal, including a raw fragment: the default
+    // alias of the joins after it counts this one (C-47).
+    ctx.join_seq += 1;
     // A raw fragment (`leftJoin("user_address addr on t.id = addr.user_id")`)
     // is rendered verbatim after the join keyword — the caller wrote the whole
     // clause, and nothing here can improve on it.
@@ -2265,14 +2704,18 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
         chain.unsupported.push(name.to_string());
         return;
     };
-    // The alias: MPJ derives it from the entity class; the four/five-argument
-    // forms may override it with a string.
+    // The alias: MPJ's default for a class join is `t<ordinal>` — `t1`, `t2`, …
+    // in call order — not the decapitalised class name (C-47). The four/five-
+    // argument forms may override it with a string. `class_alias` keeps the
+    // class-derived name for the one place that still needs it: a sub-table
+    // join's own alias, which the reference decapitalises too.
     let mut index = 1usize;
-    let mut alias = ctx.columns.alias_of(&class);
+    let mut alias = format!("t{}", ctx.join_seq);
     if let Some(explicit) = args.get(1).and_then(|a| string_literal(a)) {
         alias = explicit;
         index = 2;
     }
+    let class_alias = ctx.columns.alias_of(&class);
     ctx.join_aliases.push((class.clone(), alias.clone()));
 
     let rest = &args[index..];
@@ -2287,8 +2730,14 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
     // (the class decapitalised when it names none).
     if rest.len() == 3 && is_lambda(rest.first().map(String::as_str).unwrap_or("")) {
         let body = strip_lambda_prefix(&rest[0]);
-        // The sub-alias: `setAlias("tt")` inside the lambda, else the default.
-        let sub_alias = extract_string_call(&body, "setAlias").unwrap_or(alias.clone());
+        // The sub-alias: `setAlias("tt")` inside the lambda, else the default —
+        // the class decapitalised, not the join ordinal: the sub-select declares
+        // its own alias.
+        let sub_alias = extract_string_call(&body, "setAlias").unwrap_or(class_alias);
+        // The class→alias map must carry the alias that reaches the SQL.
+        if let Some(entry) = ctx.join_aliases.last_mut() {
+            entry.1 = sub_alias.clone();
+        }
         // The sub-select's own text: the lambda body with `setAlias(…)` removed
         // (the alias moves into the FROM clause the sub-select declares).
         let inner = remove_call(&body, "setAlias");
@@ -2296,8 +2745,17 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
         // the sub-alias so its columns and its conditions agree on one name.
         let sub = {
             let joined = JoinWrappers::rehead(&inner, &entity.class_name);
-            render_nested_with_alias(&joined, &entity, ctx.dialect, Some(&sub_alias), false, true)
+            render_nested_with_alias(
+                &joined,
+                &entity,
+                ctx.dialect,
+                Some(&sub_alias),
+                false,
+                true,
+                ctx.depth + 1,
+            )
         };
+        bubble_too_deep(&sub, ctx);
         if sub.confidence == Confidence::Unresolved {
             ctx.unresolved = true;
             push_key(ctx, "wrapper.structural_method");
@@ -2436,6 +2894,10 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
 /// parser runs with `on_mode` on: the second argument of a comparison resolves
 /// as a column instead of a runtime value.
 fn parse_on_lambda(body: &str, ctx: &mut Ctx, chain: &mut WrapperChain) -> Vec<CondNode> {
+    // N-2: an ON lambda is one nesting level, guarded like `and(w -> …)`.
+    if !enter_nested_body(ctx) {
+        return Vec::new();
+    }
     let calls = extract_calls(body);
     if calls.is_empty() {
         ctx.unresolved = true;
@@ -2449,7 +2911,7 @@ fn parse_on_lambda(body: &str, ctx: &mut Ctx, chain: &mut WrapperChain) -> Vec<C
     let was = ctx.on_mode;
     ctx.on_mode = true;
     let mut pending = Connector::And;
-    let nodes = parse_calls(&calls, &mut pending, chain, ctx);
+    let nodes = nested(ctx, |ctx| parse_calls(&calls, &mut pending, chain, ctx));
     ctx.on_mode = was;
     nodes
 }
@@ -3046,8 +3508,9 @@ fn parse_select_sub(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
     related.extend(ctx.columns.related.iter().cloned());
     sub_entity.related = related;
     let body = strip_lambda_prefix(lambda);
-    let out = render_sub_statement(&body, &sub_entity, ctx.dialect);
+    let out = render_sub_statement(&body, &sub_entity, ctx.dialect, ctx.depth + 1);
     if out.confidence == Confidence::Unresolved || !out.params.is_empty() {
+        bubble_too_deep(&out, ctx);
         refuse(
             ctx,
             chain,
@@ -3109,7 +3572,9 @@ fn parse_from(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
         Some(&sub_alias),
         false,
         true,
+        ctx.depth + 1,
     );
+    bubble_too_deep(&sub, ctx);
     if sub.confidence != Confidence::Exact {
         refuse(
             ctx,
@@ -3310,7 +3775,7 @@ fn parse_exists_subquery(
 /// the statement. Any other gap the sub-render reports (a dropped condition,
 /// an unmapped field) still refuses: embedding a partially-blind sub-select
 /// would read as a complete one.
-fn subquery_sql(class: &str, lambda: &str, ctx: &Ctx) -> Option<(String, Vec<String>)> {
+fn subquery_sql(class: &str, lambda: &str, ctx: &mut Ctx) -> Option<(String, Vec<String>)> {
     let entity = ctx.columns.find(class)?;
     // The sub-render sees the sub entity as its own table plus every entity
     // the main chain projects: a method-reference value may name the main
@@ -3325,7 +3790,10 @@ fn subquery_sql(class: &str, lambda: &str, ctx: &Ctx) -> Option<(String, Vec<Str
         }
     }
     let body = strip_lambda_prefix(lambda);
-    let out = render_sub_statement(&body, &projection, ctx.dialect);
+    let out = render_sub_statement(&body, &projection, ctx.dialect, ctx.depth + 1);
+    if out.message_keys.iter().any(|key| key == KEY_TOO_DEEP) {
+        bubble_too_deep(&out, ctx);
+    }
     let sql = out.sql?;
     if out.confidence != Confidence::Exact && out.params.is_empty() {
         return None;
@@ -3761,7 +4229,18 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     let values: Vec<Value> = args
         .iter()
         .skip(1)
-        .map(|a| parse_value_in(a, ctx))
+        // W2-2 (C-43): `in(col, Arrays.asList("A", "B"))` expands to its
+        // elements when — and only when — every element is a literal. The
+        // reference's D331 reads the same (`ArgResolver.expandCollectionLiteral`);
+        // here a collection with one non-literal element stays the single `?`
+        // it always was, because the number of `?`s a partly-known list would
+        // produce is not something the text can say.
+        .flat_map(|a| match op {
+            Op::In | Op::NotIn => {
+                expand_collection_literal(a).unwrap_or_else(|| vec![parse_value_in(a, ctx)])
+            }
+            _ => vec![parse_value_in(a, ctx)],
+        })
         .collect();
     // A condition the `false` prefix switches off never reaches the statement,
     // so its values must not degrade the result: reporting `wrapper.param_value`
@@ -3922,6 +4401,75 @@ pub(super) fn parse_value(raw: &str) -> Value {
         return Value::Num(t.trim_end_matches(['L', 'l']).to_string());
     }
     Value::Param(t.to_string())
+}
+
+/// The collection factories whose literal elements are expanded into an IN
+/// list (W2-2, C-43; the reference's `COLLECTION_LITERAL_FACTORIES`, plus the
+/// array initializer the task names). A receiver is required where the
+/// reference requires one — a bare `of(…)` is not `List.of`.
+const COLLECTION_FACTORIES: [(&str, Option<&str>); 7] = [
+    ("asList", Some("Arrays")),
+    ("of", Some("List")),
+    ("of", Some("Set")),
+    ("of", Some("ImmutableList")),
+    ("of", Some("ImmutableSet")),
+    ("singletonList", Some("Collections")),
+    ("singleton", Some("Collections")),
+];
+
+/// A collection literal as one [`Value`] per element — `Some(values)` — when
+/// `raw` is a collection literal; `None` when it is not, and the caller keeps
+/// the argument as the single runtime value it always was.
+///
+/// Three things are read: a factory call (`Arrays.asList("A", "B")`), an array
+/// initializer (`new String[] {"A", "B"}`), and nothing else. A factory whose
+/// elements include a variable or a method call is **not** expanded — the
+/// reference would render `IN (?, 'b')` for `Arrays.asList(x, "b")`, but that
+/// commits the preview to one `?` for a list whose runtime length is unknown,
+/// so here it stays the one `?` it was. An empty factory is `Some([])`: no
+/// values, which the caller already reports as `wrapper.empty_in`.
+pub(super) fn expand_collection_literal(raw: &str) -> Option<Vec<Value>> {
+    let text = raw.trim();
+    let (elements, _factory) = collection_elements(text)?;
+    let values: Vec<Value> = elements.iter().map(|e| parse_value(e)).collect();
+    let all_literal = values.iter().all(|value| {
+        matches!(
+            value,
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null
+        )
+    });
+    all_literal.then_some(values)
+}
+
+/// The element texts of a collection literal, or `None` when `text` is not one.
+fn collection_elements(text: &str) -> Option<(Vec<String>, &'static str)> {
+    // `new T[] {a, b}` / `new T[]{a, b}`.
+    if let Some(rest) = text.strip_prefix("new ") {
+        let open = rest.find("{")?;
+        if !rest[open..].ends_with('}') {
+            return None;
+        }
+        let header = rest[..open].trim();
+        if !header.ends_with("[]") {
+            return None;
+        }
+        return Some((
+            split_args(&rest[open + 1..rest.len() - 1]),
+            "array-initializer",
+        ));
+    }
+    // `Receiver.method(args)`.
+    let open = text.find('(')?;
+    if !text.ends_with(')') {
+        return None;
+    }
+    let head = text[..open].trim_end();
+    let (receiver, method) = head.rsplit_once('.')?;
+    let known = COLLECTION_FACTORIES
+        .iter()
+        .find(|(name, owner)| *name == method && owner.map(|o| o == receiver).unwrap_or(false))
+        .map(|(name, _)| *name)?;
+    Some((split_args(&text[open + 1..text.len() - 1]), known))
 }
 
 /// A lambda field reference `User::getStatus` → `(User, getStatus)`.
@@ -4095,16 +4643,20 @@ fn render_select(
     }
     // T-M21-07: `from(sub-lambda)` replaces the FROM target with the rendered
     // sub-select, aliased by the main table's alias.
+    //
+    // C-45: `count()` on a chain wrapper is MP's `selectCount`, so the
+    // projection is `COUNT(*)` whatever columns the chain named — the table,
+    // joins and conditions are untouched.
     if let (Some(sub), Some(alias)) = (&chain.from_sub, chain.main_alias.as_deref()) {
         sql.push_str(&format!(
             "SELECT {} FROM ({sub}) {alias}",
-            render_select_list(chain, columns, dialect)
+            select_projection(chain, columns, dialect)
         ));
     } else {
         sql.push_str(&match chain.table.as_deref() {
             Some(t) if chain.main_alias.is_some() => format!(
                 "SELECT {} FROM {} {}",
-                render_select_list(chain, columns, dialect),
+                select_projection(chain, columns, dialect),
                 quote(t, dialect),
                 chain.main_alias.as_deref().unwrap_or("t"),
             ),
@@ -4112,10 +4664,21 @@ fn render_select(
             // the mapper's `<select>` supplies it (`SELECT *` is the neutral case).
             Some(t) => format!(
                 "SELECT {} FROM {}",
-                render_single_table_list(chain, dialect),
+                if chain.count_only {
+                    "COUNT(*)".to_string()
+                } else {
+                    render_single_table_list(chain, dialect)
+                },
                 quote(t, dialect)
             ),
-            None => format!("SELECT {}", render_single_table_list(chain, dialect)),
+            None => format!(
+                "SELECT {}",
+                if chain.count_only {
+                    "COUNT(*)".to_string()
+                } else {
+                    render_single_table_list(chain, dialect)
+                }
+            ),
         });
     }
     for (index, join) in chain.joins.iter().enumerate() {
@@ -4138,6 +4701,19 @@ fn render_select(
     }
     sql.push_str(&render_clauses(chain, dialect, compact));
     sql
+}
+
+/// The SELECT list the statement projects: `COUNT(*)` for a chain that ended in
+/// `count()` (C-45), the chain's own columns otherwise.
+///
+/// MP's `ChainQuery.count()` runs `selectCount`, which counts rows — whatever
+/// columns the chain named are dropped, and the rest of the statement is the
+/// one the chain already built.
+fn select_projection(chain: &WrapperChain, columns: &EntityColumns, dialect: &Dialect) -> String {
+    if chain.count_only {
+        return "COUNT(*)".to_string();
+    }
+    render_select_list(chain, columns, dialect)
 }
 
 /// The single-table SELECT list: the chain's own columns when it named any,
@@ -4281,6 +4857,80 @@ fn render_join(join: &Join, dialect: &Dialect, on_suffix: Option<&str>) -> Strin
     format!("{} {} {}{}", join.kind.sql(), relation, join.alias, on)
 }
 
+/// The plain update wrapper's own statement (C-61):
+/// `UPDATE <table> SET … WHERE …`.
+///
+/// MP's `Update` injection builds exactly this shape from the wrapper's SET
+/// list and its conditions, so a `LambdaUpdateWrapper` that carries at least one
+/// `set` call names the whole statement. The columns take no table alias — the
+/// statement declares none, unlike the join-update — so the `t.` prefix the SET
+/// list holds (every `set(col, …)` is qualified with the main alias) is dropped
+/// here. `None` when there is no SET entry at all: an UPDATE without SET is not
+/// a statement, and the caller falls back to the condition fragment.
+fn render_update_plain(
+    chain: &WrapperChain,
+    dialect: &Dialect,
+    compact: bool,
+    injection: &inject::Injection,
+    main_alias: &str,
+) -> Option<String> {
+    let nl = if compact { " " } else { "\n" };
+    let table = chain.table.as_deref().unwrap_or("");
+    let mut sets: Vec<String> = chain
+        .sets
+        .iter()
+        .map(|item| match item {
+            SetItem::Assign { column, value } => format!(
+                "{} = {}",
+                render_column_name(unqualified(column, Some(main_alias)), dialect),
+                render_value(value, dialect)
+            ),
+            SetItem::Raw(fragment) => fragment.clone(),
+        })
+        .collect();
+    // The optimistic lock's assignment trails every `set(…)` call, as in the
+    // join-update; `set_suffix` renders it unqualified when the statement
+    // declares no alias, which is this one.
+    if let Some(fragment) = &injection.set_fragment {
+        sets.push(fragment.clone());
+    }
+    if sets.is_empty() {
+        return None;
+    }
+    let mut sql = format!("UPDATE {} SET {}", quote(table, dialect), sets.join(", "));
+    if let Some(where_sql) = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    ) {
+        sql.push_str(nl);
+        sql.push_str(&where_sql);
+    }
+    if let Some(tail) = write_limit_tail(chain, dialect) {
+        // `UPDATE … LIMIT` exists only where the dialect has a row-limited
+        // write (the MySQL family). The parse-time gate cannot know yet whether
+        // this chain carries a SET list, so the dialect check is repeated here:
+        // an Oracle `FETCH FIRST n ROWS ONLY` is not a valid UPDATE tail.
+        if dialect.capabilities.supports_delete_limit {
+            sql.push_str(nl);
+            sql.push_str(&tail);
+        }
+    }
+    if let Some(last) = &chain.last {
+        sql.push_str(nl);
+        sql.push_str(last);
+    }
+    Some(sql)
+}
+
+/// `t.name` → `name` when the prefix is the statement's own main alias; anything
+/// else (`t1.tel`, a caller-written qualifier) stays verbatim.
+fn unqualified<'a>(column: &'a str, main_alias: Option<&str>) -> &'a str {
+    match (column.split_once('.'), main_alias) {
+        (Some((alias, rest)), Some(main)) if alias == main => rest,
+        _ => column,
+    }
+}
+
 fn render_fragment(
     chain: &WrapperChain,
     dialect: &Dialect,
@@ -4413,7 +5063,20 @@ fn render_delete(
                 {
                     alias.to_string()
                 } else {
-                    columns.alias_of(class)
+                    // A joined class is deleted through the alias the statement
+                    // actually declares for it (`t1`, `t2`, … or the explicit
+                    // one) — naming the class-derived default would delete from
+                    // an alias no join in the statement carries (C-47).
+                    columns
+                        .find(class)
+                        .and_then(|entity| {
+                            chain
+                                .joins
+                                .iter()
+                                .find(|join| join.table == entity.table)
+                                .map(|join| join.alias.clone())
+                        })
+                        .unwrap_or_else(|| columns.alias_of(class))
                 };
                 push_target(&mut targets, name);
             }
@@ -4983,6 +5646,134 @@ mod tests {
         );
     }
 
+    /// C-61: a `set` family makes the plain update wrapper a whole statement.
+    /// Without one the wrapper stays a condition fragment (the test above).
+    #[test]
+    fn an_update_wrapper_with_set_calls_renders_the_whole_statement() {
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().set(User::getName, "x").eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET name = 'x' WHERE id = 1")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.update_fragment_only".to_string()),
+            "the statement is complete: {:?}",
+            out.message_keys
+        );
+
+        // A runtime value in the SET list renders as `?` and its parameter comes
+        // first, the way the statement orders it.
+        let out = render(
+            "new LambdaUpdateWrapper<User>().set(User::getName, nameVar).eq(User::getId, 1)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET name = ? WHERE id = 1")
+        );
+        assert_eq!(out.params, vec!["nameVar"], "{out:?}");
+
+        // `setSql` carries its own fragment; the columns around it stay
+        // unqualified — the statement declares no alias.
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().setSql("age = age + 1").set(User::getStatus, "B").eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET age = age + 1, status = 'B' WHERE id = 1"),
+            "{out:?}"
+        );
+
+        // `limit` / `last` trail the statement, as they do on the join-update.
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().set(User::getStatus, "B").eq(User::getId, 1).last("LIMIT 1")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET status = 'B' WHERE id = 1 LIMIT 1"),
+            "{out:?}"
+        );
+    }
+
+    /// C-45: a chain wrapper's consumption methods. `count()` is MP's
+    /// `selectCount` — the projection becomes `COUNT(*)` and the rest of the
+    /// statement is the one the chain built. `list()` / `one()` change the
+    /// result type, not the SQL, and were reported as unsupported methods
+    /// before this — a defect on the most common MyBatis-Plus shape there is.
+    #[test]
+    fn a_chain_ending_in_count_selects_count_star() {
+        let out = render(
+            r#"service.lambdaQuery().eq(User::getStatus, "A").count()"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT COUNT(*) FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.unsupported_method".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+
+        // The columns a chain named are dropped: `selectCount` counts rows.
+        let out = render(
+            "new MPJLambdaWrapper<User>().selectAll(User.class).eq(User::getStatus, \"A\").count()",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT COUNT(*) FROM sys_user t WHERE t.status = 'A'"),
+            "{out:?}"
+        );
+
+        // `count()` takes no argument in MP's `ChainQuery`; a chain method that
+        // merely starts with the name is not the consumption point.
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(User::getStatus, \"A\").countAll()",
+            &cols(),
+            mysql(),
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.unsupported_method".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn the_chain_terminals_that_only_consume_are_not_unsupported_methods() {
+        for src in [
+            r#"service.lambdaQuery().eq(User::getStatus, "A").list()"#,
+            r#"service.lambdaQuery().eq(User::getStatus, "A").one()"#,
+            r#"service.lambdaQuery().eq(User::getStatus, "A").listObjs()"#,
+        ] {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user WHERE status = 'A'"),
+                "src={src}"
+            );
+        }
+    }
+
     #[test]
     fn a_receiver_mismatch_degrades_to_partial_but_still_resolves_the_column() {
         let out = render(
@@ -5099,8 +5890,8 @@ mod tests {
             one_line(sql),
             "SELECT t.id, t.station_id, t.device_name \
              FROM car_device_info t \
-             LEFT JOIN station_info stationInfoEntity ON stationInfoEntity.station_id = t.station_id \
-             LEFT JOIN driver_info driverInfoEntity ON driverInfoEntity.car_id = t.id \
+             LEFT JOIN station_info t1 ON t1.station_id = t.station_id \
+             LEFT JOIN driver_info t2 ON t2.car_id = t.id \
              WHERE t.id = 1"
         );
     }
@@ -5120,11 +5911,11 @@ mod tests {
         );
         let sql = out.sql.expect("the chain renders");
         assert!(
-            sql.contains("ON areaDO.id = addressDO.area_id"),
+            sql.contains("ON t2.id = t1.area_id"),
             "right side follows its own entity: {sql}"
         );
         assert!(
-            sql.contains("ON addressDO.user_id = t.id"),
+            sql.contains("ON t1.user_id = t.id"),
             "the main side keeps the main alias: {sql}"
         );
         assert!(!sql.contains("t.area_id"), "A47 regression: {sql}");
@@ -5167,13 +5958,11 @@ mod tests {
         );
         let sql = out.sql.expect("the chain renders");
         assert!(
-            sql.contains(
-                "LEFT JOIN user_address addressDO ON addressDO.user_id = t.id AND addressDO.status = 1"
-            ),
+            sql.contains("LEFT JOIN user_address t1 ON t1.user_id = t.id AND t1.status = 1"),
             "{sql}"
         );
         assert!(
-            sql.contains("LEFT JOIN area areaDO ON areaDO.id = addressDO.area_id AND areaDO.province = '浙江省'"),
+            sql.contains("LEFT JOIN area t2 ON t2.id = t1.area_id AND t2.province = '浙江省'"),
             "{sql}"
         );
     }
@@ -5306,7 +6095,7 @@ mod tests {
         );
         // `user` is a reserved word — the reference quotes the table name too.
         assert!(sql.contains("FROM `user` t"), "{sql}");
-        assert!(sql.contains("LEFT JOIN user_address addressDO"), "{sql}");
+        assert!(sql.contains("LEFT JOIN user_address t1"), "{sql}");
     }
 
     #[test]
@@ -5537,7 +6326,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("LEFT JOIN station_info stationInfoEntity ON stationInfoEntity.station_id = t.station_id"),
+            sql.contains("LEFT JOIN station_info t1 ON t1.station_id = t.station_id"),
             "{sql}"
         );
     }
@@ -5623,7 +6412,7 @@ mod tests {
             sql.starts_with("SELECT t.id, t.name, t.sex, t.age, t.head_img, "),
             "{sql}"
         );
-        assert!(sql.contains("addressDO.tel, "), "{sql}");
+        assert!(sql.contains("t1.tel, "), "{sql}");
         assert!(sql.contains(" AS deviceName"), "{sql}");
         assert!(sql.contains("COUNT(t.id) AS total"), "{sql}");
     }
@@ -6115,7 +6904,7 @@ mod tests {
         assert_eq!(
             one_line(sql),
             "UPDATE `user` t \
-             INNER JOIN user_address addressDO ON addressDO.user_id = t.id \
+             INNER JOIN user_address t1 ON t1.user_id = t.id \
              SET t.name = ?, t.sex = ?, t.age = ?, t.head_img = ?, \
              t.tel = '13800000000', t.age = t.age + 1, t.sex = t.sex - 1, \
              t.name = concat(t.name, '_u') \
@@ -6152,7 +6941,7 @@ mod tests {
                 .as_deref()
                 .expect("the chain renders"),
             "UPDATE `user` u \
-             LEFT JOIN user_address addressDO ON addressDO.user_id = u.id \
+             LEFT JOIN user_address t1 ON t1.user_id = u.id \
              SET u.name = 'x' \
              WHERE u.id = 1"
         );
@@ -6227,7 +7016,7 @@ mod tests {
                 .as_deref()
                 .expect("the chain renders"),
             "DELETE t FROM `user` t \
-             INNER JOIN user_address addressDO ON addressDO.user_id = t.id \
+             INNER JOIN user_address t1 ON t1.user_id = t.id \
              WHERE t.status = 0"
         );
 
@@ -6246,7 +7035,7 @@ mod tests {
                 .map(one_line)
                 .as_deref()
                 .expect("the chain renders"),
-            "DELETE t, addressDO FROM `user` t \
+            "DELETE t, addr FROM `user` t \
              INNER JOIN user_address addr ON addr.user_id = t.id \
              WHERE t.head_img IS NULL"
         );
@@ -6265,8 +7054,8 @@ mod tests {
                 .map(one_line)
                 .as_deref()
                 .expect("the chain renders"),
-            "DELETE t, addressDO FROM `user` t \
-             LEFT JOIN user_address addressDO ON addressDO.user_id = t.id \
+            "DELETE t, t1 FROM `user` t \
+             LEFT JOIN user_address t1 ON t1.user_id = t.id \
              WHERE t.id = 1001"
         );
     }
@@ -6402,7 +7191,7 @@ mod tests {
         assert!(sql.contains("WHERE t.status = 1"), "{sql}");
         assert!(sql.contains("ORDER BY t.tel ASC"), "{sql}");
         // The ON sides still follow their own entities.
-        assert!(sql.contains("ON addressDO.user_id = t.id"), "{sql}");
+        assert!(sql.contains("ON t1.user_id = t.id"), "{sql}");
     }
 
     #[test]
@@ -6438,20 +7227,51 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_keyword_join_is_structural_not_partial() {
-        // `join("FULL JOIN", …)` cannot be dropped from the FROM clause: a
-        // single-table statement would answer a different question, so the
-        // chain stays unresolved rather than partial-with-SQL.
+    fn a_custom_keyword_join_renders_its_clause() {
+        // C-48: MPJ's string version puts the clause in the first argument, so
+        // `join("FULL JOIN", …)` is a join the renderer reads — the keyword is
+        // the clause and the rest is the class-join shape `leftJoin` already
+        // takes. The raw fragment goes out verbatim after the keyword.
+        for (keyword, clause) in [
+            ("LEFT JOIN", "LEFT JOIN"),
+            ("FULL JOIN", "FULL JOIN"),
+            ("left join", "LEFT JOIN"),
+        ] {
+            let out = render(
+                &format!(
+                    r#"JoinWrappers.lambda(UserDO.class)
+                .selectAll(UserDO.class)
+                .join("{keyword}", "user_address addr on t.id = addr.user_id")
+                .eq(UserDO::getId, 1)"#
+                ),
+                &user_cols(),
+                mysql(),
+            );
+            assert_eq!(out.confidence, Confidence::Exact, "{keyword}: {out:?}");
+            let sql = out.sql.expect("the chain renders");
+            assert!(
+                sql.contains(&format!(
+                    "{clause} user_address addr on t.id = addr.user_id"
+                )),
+                "{keyword}: {sql}"
+            );
+        }
+        // The class form reads the same: the keyword picks the clause and the
+        // join takes its ordinal alias like every other class join.
         let out = render(
             r#"JoinWrappers.lambda(UserDO.class)
                 .selectAll(UserDO.class)
-                .join("FULL JOIN", "user_address addr on t.id = addr.user_id")
+                .join("INNER JOIN", AddressDO.class, AddressDO::getUserId, UserDO::getId)
                 .eq(UserDO::getId, 1)"#,
             &user_cols(),
             mysql(),
         );
-        assert_eq!(out.confidence, Confidence::Unresolved);
-        assert_eq!(out.sql, None);
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = out.sql.expect("the chain renders");
+        assert!(
+            sql.contains("INNER JOIN user_address t1 ON t1.user_id = t.id"),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -6568,10 +7388,29 @@ mod tests {
     }
 
     #[test]
-    fn in_with_a_list_literal_is_not_guessed_and_becomes_a_param() {
-        // `Arrays.asList(...)` is not a literal we evaluate — it is a `?`.
+    fn in_with_a_literal_collection_expands_to_its_elements() {
+        // W2-2 (C-43): a collection whose every element is a literal expands,
+        // the reference's D331. The old expectation here was `IN (?)` — a
+        // behaviour that contradicted the reference and left the preview with
+        // one empty box for a list the source spelled out.
         let out = render(
             r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList("A", "B"))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status IN ('A', 'B')")
+        );
+    }
+
+    #[test]
+    fn in_with_a_collection_holding_a_runtime_element_stays_one_param() {
+        // One non-literal element and the list's runtime length is unknown:
+        // the whole argument stays the single `?` it was, not `IN (?, 'B')`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList(status, "B"))"#,
             &cols(),
             mysql(),
         );
@@ -6580,6 +7419,105 @@ mod tests {
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
         );
+        assert_eq!(out.params, vec!["Arrays.asList(status, \"B\")".to_string()]);
+    }
+
+    /// W2-2 acceptance: four containers × string / numeric literals, and the
+    /// two shapes that are deliberately not expanded.
+    #[test]
+    fn the_four_literal_containers_expand_for_strings_and_numbers() {
+        let cases: [(&str, &str); 8] = [
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, Arrays.asList(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, List.of("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, List.of(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, Set.of("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, Set.of(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, new String[]{"A", "B"})"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, new Integer[]{1, 2})"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+        ];
+        for (src, expected) in cases {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some(expected),
+                "src={src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_inside_an_expanded_string_is_escaped_and_numbers_stay_bare() {
+        // String elements go through the dialect's quoting rule, numeric ones
+        // do not — the same rule a hand-written value follows.
+        let out = render(
+            r#"new QueryWrapper<User>().in("name", Arrays.asList("O'Brien", 7L))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some(r"SELECT * FROM sys_user WHERE name IN ('O''Brien', 7)")
+        );
+    }
+
+    #[test]
+    fn a_bare_of_or_an_unknown_receiver_is_not_a_collection_literal() {
+        // `of(…)` with no receiver, or one the reference does not list, is a
+        // runtime expression: nothing about it says the elements are the list.
+        for src in [
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, of("A", "B"))"#,
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, foo.of("A", "B"))"#,
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, ids)"#,
+        ] {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Partial, "src={src}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user WHERE status IN (?)"),
+                "src={src}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_collection_literal_reports_the_empty_in() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().in(User::getStatus, List.of())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status IN (NULL)")
+        );
+        assert!(out.message_keys.contains(&"wrapper.empty_in".to_string()));
     }
 
     // Boolean condition prefixes (W1) --------------------------------
@@ -7692,8 +8630,8 @@ public class D254AddressEntity {
         let sql = one_line(out.sql.as_deref().expect("SQL"));
         assert!(
             sql.contains(
-                "LEFT JOIN d254_address d254AddressEntity \
-                 ON d254AddressEntity.user_id = t.id AND d254AddressEntity.deleted = 0"
+                "LEFT JOIN d254_address t1 \
+                 ON t1.user_id = t.id AND t1.deleted = 0"
             ),
             "{sql}"
         );
@@ -7759,6 +8697,423 @@ public class D254AddressEntity {
         assert_eq!(
             sql,
             "SELECT * FROM d254_user WHERE id = 1 AND deleted = 0 ORDER BY id ASC FOR UPDATE"
+        );
+    }
+
+    // W2-1 (C-42 / C-18): the IfExists family, `allEqStr`, marker methods ------
+
+    /// The twelve `…IfExists` methods and the two `…IfNotEmpty` pairs all
+    /// normalise to their base condition. A literal value renders the base
+    /// condition verbatim and stays `Exact`.
+    #[test]
+    fn the_if_exists_family_renders_its_base_condition() {
+        let cases: [(&str, &str); 12] = [
+            (".eqIfExists(User::getStatus, \"A\")", "status = 'A'"),
+            (".neIfExists(User::getStatus, \"A\")", "status <> 'A'"),
+            (".gtIfExists(User::getAge, 18)", "age > 18"),
+            (".geIfExists(User::getAge, 18)", "age >= 18"),
+            (".ltIfExists(User::getAge, 18)", "age < 18"),
+            (".leIfExists(User::getAge, 18)", "age <= 18"),
+            (".likeIfExists(User::getName, \"ab\")", "name LIKE '%ab%'"),
+            (
+                ".notLikeIfExists(User::getName, \"ab\")",
+                "name NOT LIKE '%ab%'",
+            ),
+            (
+                ".likeLeftIfExists(User::getName, \"ab\")",
+                "name LIKE '%ab'",
+            ),
+            (
+                ".likeRightIfExists(User::getName, \"ab\")",
+                "name LIKE 'ab%'",
+            ),
+            (
+                ".notLikeLeftIfExists(User::getName, \"ab\")",
+                "name NOT LIKE '%ab'",
+            ),
+            (
+                ".notLikeRightIfExists(User::getName, \"ab\")",
+                "name NOT LIKE 'ab%'",
+            ),
+        ];
+        for (call, expected) in cases {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            let sql = one_line(&out.sql.expect("SQL"));
+            assert!(sql.contains(expected), "src={src}\n{sql}");
+            assert!(
+                !out.message_keys
+                    .contains(&"wrapper.unsupported_method".to_string()),
+                "src={src}\n{:?}",
+                out.message_keys
+            );
+            assert!(out.chain.unsupported.is_empty(), "src={src}");
+        }
+    }
+
+    #[test]
+    fn between_and_in_variants_render_their_base_condition() {
+        for (call, expected) in [
+            (
+                ".betweenIfExists(User::getAge, 18, 30)",
+                "age BETWEEN 18 AND 30",
+            ),
+            (
+                ".notBetweenIfExists(User::getAge, 18, 30)",
+                "age NOT BETWEEN 18 AND 30",
+            ),
+            (".inIfNotEmpty(User::getAge, 18, 30)", "age IN (18, 30)"),
+            (
+                ".notInIfNotEmpty(User::getAge, 18, 30)",
+                "age NOT IN (18, 30)",
+            ),
+        ] {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert!(one_line(&out.sql.expect("SQL")).contains(expected), "{src}");
+        }
+    }
+
+    /// A value the text proves absent: the runtime would skip the condition,
+    /// so it is not rendered — and the result stays `Exact`, because nothing
+    /// was guessed.
+    #[test]
+    fn an_if_exists_condition_with_a_proven_absent_value_is_skipped() {
+        for call in [
+            ".eqIfExists(User::getName, null)",
+            ".eqIfExists(User::getName, \"\")",
+            ".likeIfExists(User::getName, \"\")",
+        ] {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user"),
+                "src={src}"
+            );
+            assert!(out.chain.conditions.is_empty(), "src={src}");
+        }
+        // An empty collection literal is the `IfNotEmpty` family's absent value.
+        let out = render(
+            "new LambdaQueryWrapper<User>().inIfNotEmpty(User::getAge, List.of())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+    }
+
+    /// A runtime value: the condition may or may not exist at run time. It
+    /// renders as if it did, with the runtime key and a note naming the
+    /// expression — never dropped on a guess that it was empty.
+    #[test]
+    fn an_if_exists_condition_with_a_runtime_value_renders_and_says_so() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().eqIfExists(User::getStatus, dto.getStatus())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = ?")
+        );
+        assert!(
+            out.message_keys
+                .contains(&KEY_IF_EXISTS_RUNTIME.to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(
+            out.notes.iter().any(|note| note.contains("eqIfExists")),
+            "{:?}",
+            out.notes
+        );
+        // The runtime collection of an `inIfNotEmpty` is the same case.
+        let out = render(
+            "new LambdaQueryWrapper<User>().inIfNotEmpty(User::getAge, ages)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE age IN (?)")
+        );
+    }
+
+    /// The variant keeps the base method's boolean prefix and arity rules.
+    #[test]
+    fn an_if_exists_condition_keeps_the_boolean_prefix() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eqIfExists(false, User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+        assert_eq!(default_off_ids(&out.chain).len(), 1, "the row stays listed");
+    }
+
+    #[test]
+    fn a_variant_of_an_unknown_method_is_still_unsupported() {
+        // `fooIfExists` is not a variant of anything: stripping the suffix
+        // must not turn an unknown method into a supported one by accident.
+        let out = render(
+            "new LambdaQueryWrapper<User>().statusEqIfExists(\"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert!(
+            out.chain
+                .unsupported
+                .contains(&"statusEqIfExists".to_string())
+        );
+    }
+
+    #[test]
+    fn the_mp_marker_methods_are_not_reported_unsupported() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().checkSqlInjection().enableAutoMapping().disableAutoMapping().eq(User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.chain.unsupported.is_empty(),
+            "{:?}",
+            out.chain.unsupported
+        );
+        assert!(out.message_keys.is_empty(), "{:?}", out.message_keys);
+    }
+
+    /// `clear()` drops every condition before it and keeps the ones after; the
+    /// statement family, the table and the MPJ switches survive.
+    #[test]
+    fn clear_drops_the_conditions_before_it() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A").gt(User::getAge, 18).clear().eq(User::getName, "bob")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE name = 'bob'")
+        );
+        assert!(out.chain.unsupported.is_empty());
+        assert!(out.message_keys.is_empty(), "{:?}", out.message_keys);
+    }
+
+    #[test]
+    fn clear_also_drops_the_order_by_and_limit_before_it() {
+        // The reference truncates the *whole* collected call list at `clear()`,
+        // not only the conditions — `orderBy` / `limit` are dropped with them.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderByAsc(User::getAge).limit(5).clear().eq(User::getId, 1).orderByDesc(User::getId)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id = 1 ORDER BY id DESC")
+        );
+    }
+
+    #[test]
+    fn clear_keeps_the_mpj_logic_delete_switches() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().disableLogicDel().selectAll(User.class).clear().eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        // `selectAll` came before `clear()` and is dropped with it: the list
+        // falls back to the main table's columns, still `Exact`.
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some(
+                "SELECT t.id, t.name, t.status, t.age, t.created_at FROM sys_user t WHERE t.status = 'A'"
+            )
+        );
+        assert!(
+            !out.chain.logic_del.main_active,
+            "the switch survives clear()"
+        );
+    }
+
+    /// `allEqStr`: MPJ's string-column `allEq`, the same Map expansion.
+    #[test]
+    fn all_eq_str_expands_a_map_literal_like_all_eq() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().selectAll(User.class).allEqStr(Map.of("status", "A", "age", 18))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert!(
+            sql.contains("WHERE (t.status = 'A' AND t.age = 18)"),
+            "{sql}"
+        );
+        assert!(
+            out.chain.unsupported.is_empty(),
+            "{:?}",
+            out.chain.unsupported
+        );
+    }
+
+    #[test]
+    fn all_eq_str_with_a_map_variable_is_the_readable_raw_condition() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().selectAll(User.class).allEqStr(params)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert!(
+            sql.contains("<Map 等值条件: col = ? AND col = ? ...>"),
+            "{sql}"
+        );
+    }
+
+    // N-2: the nested-lambda recursion guard -------------------------------
+
+    /// `.and(w -> …)` nested `levels` deep around one condition.
+    fn nested_group(levels: usize, inner: &str) -> String {
+        let mut text = String::from("new LambdaQueryWrapper<User>()");
+        for _ in 0..levels {
+            text.push_str(".and(w -> w");
+        }
+        text.push_str(inner);
+        for _ in 0..levels {
+            text.push(')');
+        }
+        text
+    }
+
+    #[test]
+    fn a_chain_nested_at_the_limit_renders() {
+        let src = nested_group(MAX_NEST_DEPTH, ".eq(User::getStatus, \"A\")");
+        let out = render(&src, &cols(), mysql());
+        assert_ne!(out.confidence, Confidence::Unresolved, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert_eq!(sql.matches('(').count(), MAX_NEST_DEPTH, "{sql}");
+        assert!(sql.contains("status = 'A'"), "{sql}");
+        assert!(
+            !out.message_keys.iter().any(|key| key == KEY_TOO_DEEP),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn a_chain_nested_one_past_the_limit_is_unresolved_with_a_stable_key() {
+        let src = nested_group(MAX_NEST_DEPTH + 1, ".eq(User::getStatus, \"A\")");
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert!(out.sql.is_none(), "unresolved ships no SQL: {:?}", out.sql);
+        assert!(
+            out.message_keys.contains(&KEY_TOO_DEEP.to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|note| note.contains(&MAX_NEST_DEPTH.to_string())),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// The acceptance input: 10⁴ nested `and(w -> …)`. Refused, not crashed,
+    /// and in linear time — the pre-scan reads the text once and never enters
+    /// the recursion.
+    #[test]
+    fn ten_thousand_nested_groups_are_refused_not_crashed() {
+        let src = nested_group(10_000, ".eq(User::getStatus, \"A\")");
+        let started = std::time::Instant::now();
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert!(out.sql.is_none());
+        assert_eq!(out.message_keys, vec![KEY_TOO_DEEP.to_string()]);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "the refusal must be linear, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The limit counts nesting, not the number of groups: thirty sibling
+    /// `and(w -> …)` groups are one level deep and all render.
+    #[test]
+    fn sibling_groups_do_not_add_up_to_the_limit() {
+        let mut src = String::from("new LambdaQueryWrapper<User>()");
+        for index in 0..30 {
+            src.push_str(&format!(".and(w -> w.eq(User::getAge, {index}))"));
+        }
+        assert_eq!(lambda_nest_depth(&src), 1);
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(one_line(&out.sql.expect("SQL")).matches('(').count(), 30);
+    }
+
+    /// The non-recursive depth counter behind the pre-scan: siblings are not
+    /// summed, nesting is, strings and comments are skipped.
+    #[test]
+    fn lambda_nest_depth_counts_nesting_not_occurrences() {
+        assert_eq!(lambda_nest_depth("w.eq(User::getId, 1)"), 0);
+        assert_eq!(lambda_nest_depth("w.and(a -> a.eq(User::getId, 1))"), 1);
+        assert_eq!(
+            lambda_nest_depth("w.and(a -> a.and(b -> b.eq(User::getId, 1)))"),
+            2
+        );
+        assert_eq!(
+            lambda_nest_depth("w.and(a -> a.eq(User::getId, 1)).and(a -> a.eq(User::getAge, 2))"),
+            1,
+            "two sibling lambdas are one level"
+        );
+        // A `->` inside a string or a comment is not a lambda.
+        assert_eq!(lambda_nest_depth(r#"w.eq(User::getName, "a -> b")"#), 0);
+        assert_eq!(lambda_nest_depth("w.eq(User::getName, \"x\") // a -> b"), 0);
+        assert_eq!(lambda_nest_depth("w.eq(User::getName, \"x\") /* -> */"), 0);
+        // An unbalanced text does not panic; the deepest closed frame wins.
+        assert_eq!(lambda_nest_depth("w.and(a -> a.eq(User::getId, 1)"), 0);
+    }
+
+    /// A sub-select is a statement of its own: its depth adds to the enclosing
+    /// statement's, so a union nested ten levels down that nests one more
+    /// lambda is refused as a whole, with the same key.
+    #[test]
+    fn a_sub_select_nested_past_the_limit_bubbles_the_key_up() {
+        let inner = nested_group(MAX_NEST_DEPTH, ".eq(User::getId, 1)")
+            .replace("new LambdaQueryWrapper<User>()", "u");
+        let src = format!(
+            "new MPJLambdaWrapper<User>().selectAll(User.class).union(Address.class, u -> {inner})"
+        );
+        let out = render(&src, &user_cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert!(out.sql.is_none());
+        assert!(
+            out.message_keys.contains(&KEY_TOO_DEEP.to_string()),
+            "{:?}",
+            out.message_keys
         );
     }
 }

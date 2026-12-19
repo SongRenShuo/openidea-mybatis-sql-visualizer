@@ -31,9 +31,12 @@ use crate::core::ibatis;
 use crate::core::xml::{Confidence, Note, RenderOutput, xmltree};
 
 /// The wrapper classes whose generic argument names the entity.
-const WRAPPER_TOKENS: [&str; 4] = [
+const WRAPPER_TOKENS: [&str; 7] = [
     "LambdaUpdateWrapper",
     "LambdaQueryWrapper",
+    "MPJLambdaQueryWrapper",
+    "MPJLambdaWrapper",
+    "MPJQueryWrapper",
     "UpdateWrapper",
     "QueryWrapper",
 ];
@@ -46,12 +49,23 @@ const WRAPPERS_FACTORY: &str = "Wrappers";
 const WRAPPERS_FACTORY_DOT: &str = "Wrappers.";
 
 /// The constructor forms as literals, for the same reason.
-const WRAPPER_NEW_TOKENS: [&str; 4] = [
+const WRAPPER_NEW_TOKENS: [&str; 7] = [
     "new LambdaUpdateWrapper",
     "new LambdaQueryWrapper",
+    "new MPJLambdaQueryWrapper",
+    "new MPJLambdaWrapper",
+    "new MPJQueryWrapper",
     "new UpdateWrapper",
     "new QueryWrapper",
 ];
+
+/// The service-layer chain entries (A-32): MyBatis-Plus's `IService.lambdaQuery()`
+/// / `lambdaUpdate()` return a chain wrapper, so a whole statement is written
+/// with no wrapper class in it at all — `service.lambdaQuery().eq(User::getId,
+/// 1).list()`. The leading `.` is part of the token so a *declaration*
+/// (`LambdaQueryChainWrapper<User> lambdaQuery() {`) and a static import cannot
+/// match; [`service_chain_start`] adds the receiver guard on top.
+const SERVICE_CHAIN_TOKENS: [&str; 2] = [".lambdaQuery(", ".lambdaUpdate("];
 
 /// The wrapper's entity class could not be found, so there is no column mapping.
 pub const KEY_ENTITY_UNKNOWN: &str = "wrapper.entity.not_found";
@@ -119,16 +133,20 @@ pub const KEY_IBATIS_STATEMENT_REQUIRED: &str = "ibatis.statement.required";
 ///
 /// The class name alone is not enough: `import …QueryWrapper;` and a Javadoc
 /// mention both contain it. A chain needs a construction (`new …Wrapper`,
-/// `Wrappers.`) or at least one `.method(…)` call.
+/// `Wrappers.`) or at least one `.method(…)` call. A service-layer chain
+/// (`service.lambdaQuery().eq(…)`, A-32) names no wrapper class at all, so its
+/// call is the token.
 pub fn looks_like_wrapper(text: &str) -> bool {
     // One sufficient gate first: every token below carries the class suffix, so
     // a text without it cannot be a chain (T-D305 §3 — the gutter calls this on
     // every statement of every document).
-    if !text.contains("Wrapper") {
+    let service = service_chain_start(text).is_some();
+    if !text.contains("Wrapper") && !service {
         return false;
     }
     let has_token = WRAPPER_TOKENS.iter().any(|token| text.contains(token))
-        || text.contains(WRAPPERS_FACTORY_DOT);
+        || text.contains(WRAPPERS_FACTORY_DOT)
+        || service;
     if !has_token {
         return false;
     }
@@ -212,7 +230,36 @@ pub fn wrapper_entity_class(text: &str) -> Option<String> {
             }
         }
     }
-    class_literal(text)
+    class_literal(text).or_else(|| accessor_class(text))
+}
+
+/// The class a bean accessor method reference names (`User::getName` → `User`).
+///
+/// A service-layer chain (A-32) writes no wrapper class at all — `service
+/// .lambdaQuery().eq(User::getId, 1)` — so the lambda's receiver is the only
+/// place the entity is named. Only a *type* counts: the receiver must start
+/// uppercase, which is what keeps a variable's own reference (`wrapper::…`,
+/// `this::…`) out.
+fn accessor_class(text: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(found) = text[from..].find("::") {
+        let at = from + found;
+        from = at + 2;
+        let receiver: String = text[..at]
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let first = receiver.chars().next();
+        if first.is_some_and(|ch| ch.is_uppercase()) && !WRAPPER_TOKENS.contains(&receiver.as_str())
+        {
+            return Some(receiver);
+        }
+    }
+    None
 }
 
 /// The `User` in `User.class`, when it is not one of the wrapper classes.
@@ -293,6 +340,46 @@ fn is_type_token(text: &str) -> bool {
             }
             chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
         })
+}
+
+/// Where a service-layer chain begins (byte offset inside `text`), or `None`.
+///
+/// A-32: `service.lambdaQuery().eq(User::getId, 1).list()` is how MyBatis-Plus
+/// is written at the service layer, and it names no wrapper class — the chain
+/// factory is the call. The receiver guard is what keeps the token honest:
+/// `lambdaQuery()` is also what a chain-wrapper *declaration* in an interface
+/// is called (`LambdaQueryChainWrapper<User> lambdaQuery();`), and a static
+/// import writes it with no receiver at all. So a `.` must be preceded by an
+/// identifier (`service`, `this`, `baseMapper`) before the token.
+///
+/// The offset returned is the *receiver's* start, not the token's, so the chain
+/// text (`service.lambdaQuery()…`) is what the composer wrote and names its own
+/// receiver — the wrapper renderer's no-op factory arm reads `.lambdaQuery(…)`
+/// off it.
+fn service_chain_start(text: &str) -> Option<usize> {
+    SERVICE_CHAIN_TOKENS
+        .iter()
+        .filter_map(|token| text.find(token))
+        .filter_map(|dot| receiver_start(text, dot))
+        .min()
+}
+
+/// Start of the receiver the `.` at `dot` is called on, or `None` when there is
+/// none (`dot == 0`, or only whitespace/an operator before it).
+fn receiver_start(text: &str, dot: usize) -> Option<usize> {
+    let head = text[..dot].trim_end();
+    let start = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_' || *ch == '$' || *ch == '.')
+        .last()
+        .map(|(at, _)| at)?;
+    // A receiver is an identifier or a dotted path to one — a `.` left dangling
+    // at the front (`..lambdaQuery()`) is not one.
+    if head[start..].starts_with('.') {
+        return None;
+    }
+    Some(start)
 }
 
 /// A `.method(…)` call anywhere in the text (string literals skipped).
@@ -622,9 +709,12 @@ pub fn method_chain_at(java: &str, caret: usize) -> Option<String> {
 
 /// The wrapper constructions and factories a statement may hold. Longest-first
 /// inside a family so `new LambdaQueryWrapper` is not cut down to a prefix.
-const CHAIN_TOKENS: [&str; 8] = [
+const CHAIN_TOKENS: [&str; 11] = [
     "new LambdaUpdateWrapper",
     "new LambdaQueryWrapper",
+    "new MPJLambdaQueryWrapper",
+    "new MPJLambdaWrapper",
+    "new MPJQueryWrapper",
     "new UpdateWrapper",
     "new QueryWrapper",
     "ChainWrappers.",
@@ -638,22 +728,34 @@ const CHAIN_TOKENS: [&str; 8] = [
 /// the constructor is often a diamond. Starting the chain at the constructor
 /// would drop the only mention of the entity class, so the type counts as an
 /// entry point too.
-const TYPE_TOKENS: [&str; 4] = [
+const TYPE_TOKENS: [&str; 7] = [
     "LambdaUpdateWrapper<",
     "LambdaQueryWrapper<",
+    "MPJLambdaQueryWrapper<",
+    "MPJLambdaWrapper<",
+    "MPJQueryWrapper<",
     "UpdateWrapper<",
     "QueryWrapper<",
 ];
 
 /// Where a statement's wrapper chain begins (byte offset inside `statement`),
 /// or `None` when the statement is not a chain root.
+///
+/// Three anchors are recognised (A-32): a wrapper class token (`new
+/// LambdaQueryWrapper<User>()`, `Wrappers.<User>lambdaQuery()`), a declared
+/// generic type (`LambdaQueryWrapper<User> q = …`), and the service-layer
+/// call (`service.lambdaQuery()`). A wrapper-less empty-wrapper call
+/// (`mapper.delete(null)`, `service.remove(null)`, `update(entity, null)`)
+/// names no chain at all — there is no condition, so there is no SQL beyond
+/// the method's own skeleton — and stays out on purpose.
 fn chain_token_at(statement: &str) -> Option<usize> {
-    // Every token below carries the class suffix; one `contains` skips the
-    // twelve `find`s for the many statements that cannot be a chain.
-    if !statement.contains("Wrapper") {
+    // Every token below carries the class suffix and the service-layer call is
+    // one `find`; the guard skips the twelve `find`s for the many statements
+    // that cannot be a chain.
+    if !statement.contains("Wrapper") && service_chain_start(statement).is_none() {
         return None;
     }
-    let mut earliest: Option<usize> = None;
+    let mut earliest: Option<usize> = service_chain_start(statement);
     for token in CHAIN_TOKENS.into_iter().chain(TYPE_TOKENS) {
         if let Some(found) = statement.find(token) {
             earliest = Some(earliest.map_or(found, |at: usize| at.min(found)));
@@ -694,9 +796,13 @@ fn as_chain_at(statement: &str, at: Option<usize>) -> Option<String> {
 /// is not a chain either: it has neither a construction nor a call.
 pub fn wrapper_chain_starts(java: &str) -> Vec<usize> {
     let mut out = Vec::new();
-    // A document without the class suffix cannot hold a chain; skip the
-    // statement split entirely (T-D305 §3).
-    if !java.contains("Wrapper") {
+    // A document holding neither a wrapper class nor a service-layer chain
+    // call cannot hold a chain; skip the statement split entirely (T-D305 §3).
+    if !java.contains("Wrapper")
+        && !SERVICE_CHAIN_TOKENS
+            .iter()
+            .any(|token| java.contains(token))
+    {
         return out;
     }
     for (start, end) in statements(java) {
@@ -1282,6 +1388,152 @@ pub fn render_annotation(statement: &AnnotatedStatement, params: &Value) -> Rend
     crate::core::annotation::render_annotated(statement, params)
 }
 
+/// [`render_annotation`] with the Java source at hand, so a Wrapper fragment
+/// keyed by the method's own parameter name still reaches `${ew.…}` (C-41).
+///
+/// The binding name in the SQL is `ew` whatever the mapper wrote —
+/// `@Param("ew")`, `@Param(Constants.WRAPPER)` or a qualified constant — so a
+/// caller who keyed the fragment by the Java identifier would otherwise see the
+/// placeholder resolve to nothing and lose the whole WHERE clause. Every other
+/// parameter is passed through untouched.
+pub fn render_annotation_in(
+    java: &str,
+    statement: &AnnotatedStatement,
+    params: &Value,
+) -> RenderOutput {
+    let params = wrapper_params(java, statement, params);
+    crate::core::annotation::render_annotated(statement, &params)
+}
+
+/// The name a method's Wrapper argument is written under, when it declares one
+/// (C-41).
+///
+/// A mapper writes the Wrapper argument as `@Param(Constants.WRAPPER) Wrapper<T>
+/// ew`, as `@Param("ew")`, or as a qualified constant — the fragment the call
+/// site produces binds under `ew` inside the SQL whatever the spelling, and the
+/// equivalence itself lives in `core::xml::render::wrapper_binding_name` (L-A),
+/// so the two chains cannot drift apart.
+///
+/// `None` means the method declares no Wrapper argument, so `${ew.*}` has no
+/// call-site fragment to be filled from at all.
+pub fn wrapper_argument_name(java: &str, statement: &AnnotatedStatement) -> Option<String> {
+    let params = method_param_text(java, statement)?;
+    for part in split_top_level(params) {
+        let Some(annotation) = param_annotation_arg(&part) else {
+            continue;
+        };
+        if crate::core::xml::render::wrapper_binding_name(&annotation).is_none() {
+            continue;
+        }
+        // The identifier after the type is the parameter's own name.
+        let rest = part.split(')').next_back().unwrap_or(&part);
+        let name = rest
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect::<String>();
+        if !name.is_empty() {
+            return Some(name);
+        }
+    }
+    None
+}
+
+/// The text between the annotated method's parentheses.
+fn method_param_text<'a>(java: &'a str, statement: &AnnotatedStatement) -> Option<&'a str> {
+    let from = statement.method_start?;
+    let open = java.get(from..)?.find('(')? + from;
+    let after = skip_group(java.as_bytes(), open, b'(', b')')?;
+    java.get(open + 1..after.checked_sub(1)?)
+}
+
+/// `params` with the Wrapper fragment also bound under the name the statement's
+/// `${ew.…}` reads (C-41).
+///
+/// A caller that keyed the fragment by the method's own parameter name
+/// (`wrapper`) would otherwise see `${ew.customSqlSegment}` resolve to nothing
+/// and lose the whole WHERE clause. A fragment already under the binding name
+/// is left untouched — the explicit spelling always wins.
+pub fn wrapper_params(java: &str, statement: &AnnotatedStatement, params: &Value) -> Value {
+    let Some(name) = wrapper_argument_name(java, statement) else {
+        return params.clone();
+    };
+    let binding = crate::core::xml::render::WRAPPER_BINDING;
+    if name == binding {
+        return params.clone();
+    }
+    let Some(object) = params.as_object() else {
+        return params.clone();
+    };
+    if object.contains_key(binding) {
+        return params.clone();
+    }
+    let Some(fragment) = object.get(&name) else {
+        return params.clone();
+    };
+    let mut out = object.clone();
+    out.insert(binding.to_string(), fragment.clone());
+    Value::Object(out)
+}
+
+/// The raw argument of a parameter's `@Param(...)`, if it has one.
+///
+/// The text is handed on as written — `"ew"`, `Constants.WRAPPER` or a qualified
+/// constant — because normalising is the renderer's call, not this scan's.
+fn param_annotation_arg(part: &str) -> Option<String> {
+    let at = part.find("@Param")?;
+    let bytes = part.as_bytes();
+    let mut index = at + "@Param".len();
+    while index < bytes.len() && bytes[index].is_ascii_whitespace() {
+        index += 1;
+    }
+    if bytes.get(index) != Some(&b'(') {
+        return None;
+    }
+    let end = skip_group(bytes, index, b'(', b')')?;
+    Some(part[index + 1..end - 1].trim().to_string())
+}
+
+/// Split a parameter list at its top-level commas, respecting nested brackets
+/// and string literals so a generic argument (`Map<String, Long>`) stays whole.
+fn split_top_level(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' => index = skip_quoted(bytes, index, b'"'),
+            b'\'' => index = skip_quoted(bytes, index, b'\''),
+            b'(' | b'<' | b'[' | b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' | b'>' | b']' | b'}' => {
+                depth -= 1;
+                index += 1;
+            }
+            b',' if depth <= 0 => {
+                out.push(text[start..index].trim().to_string());
+                index += 1;
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    if start < bytes.len() {
+        let last = text[start..].trim();
+        if !last.is_empty() {
+            out.push(last.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1856,6 +2108,21 @@ public interface UserMapper {
     }
 
     #[test]
+    fn the_mpj_constructors_are_chain_roots_c48() {
+        // C-48: MPJ's own constructors are entry points too. A `new
+        // MPJQueryWrapper<User>()` chain used to have no root at all, so the
+        // gutter icon never appeared on it (the MCP path rendered it fine).
+        for source in [
+            "class A { void run() {\n  mapper.selectList(new MPJLambdaWrapper<User>().selectAll(User.class).eq(User::getId, 1));\n} }",
+            "class A { void run() {\n  q(new MPJQueryWrapper<User>().selectAll().eq(\"id\", 1));\n} }",
+            "class A { void run() {\n  q(new MPJLambdaQueryWrapper<User>().selectAll().eq(User::getId, 1));\n} }",
+        ] {
+            let starts = wrapper_chain_starts(source);
+            assert_eq!(starts.len(), 1, "{source}\n{starts:?}");
+        }
+    }
+
+    #[test]
     fn a_wrapper_parameter_is_not_a_chain_root() {
         // A mapper interface's `@Param("ew") Wrapper<T> ew` is a placeholder for
         // `${ew.customSqlSegment}`, not a chain: an icon there would sit on the
@@ -2049,5 +2316,175 @@ public class UserServiceImpl {
         assert!(is_method_head("synchronized void f() "));
         assert!(is_method_head("@Override\npublic List<User> f() "));
         assert!(is_method_head("static void main(String[] args) "));
+    }
+
+    // -----------------------------------------------------------------------
+    // A-32: the service-layer anchor
+    // -----------------------------------------------------------------------
+
+    /// The service-layer chain names no wrapper class, so the anchor has to
+    /// come from the call itself — and the chain text must keep its receiver,
+    /// which is what the renderer's no-op factory arm reads.
+    #[test]
+    fn a_service_layer_chain_is_a_chain_root_a32() {
+        let text =
+            "class A { void run() {\n  service.lambdaQuery().eq(User::getId, 1).list();\n} }";
+        let starts = wrapper_chain_starts(text);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert!(
+            text[starts[0]..].starts_with("service.lambdaQuery()"),
+            "the root is the receiver the call is made on: {:?}",
+            &text[starts[0]..]
+        );
+        assert!(looks_like_wrapper(
+            "service.lambdaQuery().eq(User::getId, 1)"
+        ));
+        assert_eq!(
+            wrapper_chain_near(text, None).as_deref(),
+            Some("service.lambdaQuery().eq(User::getId, 1).list()")
+        );
+    }
+
+    #[test]
+    fn the_service_layer_lambdaUpdate_is_a_chain_root_too() {
+        let text = "class A { void run() {\n  this.lambdaUpdate().set(User::getName, \"x\").eq(User::getId, 1).update();\n} }";
+        let starts = wrapper_chain_starts(text);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert!(
+            text[starts[0]..].starts_with("this.lambdaUpdate()"),
+            "{:?}",
+            &text[starts[0]..]
+        );
+    }
+
+    #[test]
+    fn a_declaration_of_the_service_factory_is_not_a_chain_root() {
+        // The chain-wrapper interface declares exactly these two names, so the
+        // token alone would light up every interface in the project.
+        let text = "public interface UserService {\n  LambdaQueryChainWrapper<User> lambdaQuery();\n  LambdaUpdateChainWrapper<User> lambdaUpdate();\n}\n";
+        assert!(wrapper_chain_starts(text).is_empty(), "{text}");
+        // A static import writes the same call with no receiver at all.
+        assert!(!looks_like_wrapper(
+            "import static x.UserService.lambdaQuery;"
+        ));
+    }
+
+    #[test]
+    fn a_service_layer_chain_names_its_entity_through_the_accessor() {
+        // No wrapper class means no generic argument; the lambda's receiver is
+        // the only place the entity is named (`User::getId`).
+        assert_eq!(
+            wrapper_entity_class("service.lambdaQuery().eq(User::getId, 1)").as_deref(),
+            Some("User")
+        );
+        // A variable's own reference is not a type: the receiver has to start
+        // uppercase, so `wrapper::…` / `this::…` name nothing.
+        assert_eq!(
+            wrapper_entity_class("service.lambdaQuery().eq(wrapper::getId, 1)"),
+            None
+        );
+        assert_eq!(
+            wrapper_entity_class("new LambdaQueryWrapper<User>()").as_deref(),
+            Some("User"),
+            "the generic argument still wins"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // C-41: @Param(Constants.WRAPPER) and the binding name
+    // -----------------------------------------------------------------------
+
+    /// The three spellings of a Wrapper argument all bind under `ew` inside the
+    /// SQL, so a fragment keyed by the Java identifier still reaches
+    /// `${ew.customSqlSegment}`.
+    #[test]
+    fn the_wrapper_argument_is_named_whatever_the_mapper_wrote_c41() {
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(
+            wrapper_argument_name(java, &statements[0]).as_deref(),
+            Some("ew")
+        );
+
+        // A qualified constant and a bare one (static import) are the same thing.
+        for spelling in ["com.baomidou.Constants.WRAPPER", "WRAPPER"] {
+            let java = format!(
+                r#"interface M {{
+                    @Select("SELECT * FROM user ${{ew.customSqlSegment}}")
+                    List<User> list(@Param({spelling}) Wrapper<User> w);
+                }}"#
+            );
+            let statements = annotation_statements(&java);
+            assert_eq!(
+                wrapper_argument_name(&java, &statements[0]).as_deref(),
+                Some("w"),
+                "spelling={spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fragment_keyed_by_the_java_name_still_fills_the_ew_placeholder() {
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> wrapper);
+        }"#;
+        let statements = annotation_statements(java);
+        let params = json!({"wrapper": {"customSqlSegment": "WHERE (age > 3)"}});
+        let out = render_annotation_in(java, &statements[0], &params);
+        assert_eq!(out.sql, "SELECT * FROM user WHERE (age > 3)");
+        assert_eq!(
+            out.confidence,
+            crate::core::xml::Confidence::Exact,
+            "{:?}",
+            out.message_keys
+        );
+
+        // An explicit `ew` key wins over the parameter's own name.
+        let params = json!({
+            "ew": {"customSqlSegment": "WHERE (age < 9)"},
+            "wrapper": {"customSqlSegment": "WHERE (age > 3)"},
+        });
+        let out = render_annotation_in(java, &statements[0], &params);
+        assert_eq!(out.sql, "SELECT * FROM user WHERE (age < 9)");
+    }
+
+    #[test]
+    fn a_method_with_no_wrapper_argument_leaves_the_placeholder_alone() {
+        // No `@Param` names a Wrapper, so there is no fragment to bind: the
+        // render keeps reporting the missing segment instead of inventing one.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param("id") Long id);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(wrapper_argument_name(java, &statements[0]), None);
+        let out = render_annotation_in(java, &statements[0], &json!({"id": 1}));
+        assert_eq!(out.sql, "SELECT * FROM user");
+        assert!(
+            out.message_keys
+                .iter()
+                .any(|key| key == "xml.ew.missing_segment"),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn a_generic_parameter_does_not_split_the_parameter_list() {
+        // `Map<String, Long>` carries a comma of its own; splitting on it would
+        // read `Long> total` as a parameter and lose the `@Param` before it.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew, Map<String, Long> extra);
+        }"#;
+        let statements = annotation_statements(java);
+        assert_eq!(
+            wrapper_argument_name(java, &statements[0]).as_deref(),
+            Some("ew")
+        );
     }
 }

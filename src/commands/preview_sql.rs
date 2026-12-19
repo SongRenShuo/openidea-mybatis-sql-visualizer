@@ -1175,7 +1175,7 @@ fn annotation_model(
                 Some(name) => format!("{path}#{name}"),
                 None => format!("{path}#L{}", statement.line),
             };
-            let out = sources::render_annotation(statement, &json!({}));
+            let out = sources::render_annotation_in(java, statement, &json!({}));
             (output_model(&out, java, &label, dialect), label)
         }
         Err(out) => (output_model(&out, java, path, dialect), path.to_string()),
@@ -2253,7 +2253,7 @@ public class Car extends CarBase {
             // `CarBase`.
             assert!(sql.contains("FROM `user` t"), "{model}");
             assert!(
-                sql.contains("LEFT JOIN car car ON car.user_id = t.id"),
+                sql.contains("LEFT JOIN car t1 ON t1.user_id = t.id"),
                 "{model}"
             );
             assert!(sql.contains("t.device_id = 1"), "{model}");

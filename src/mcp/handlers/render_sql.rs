@@ -258,7 +258,7 @@ fn from_source_file(args: &Args, path: &str, text: &str, line: u32, params: &Val
         return invalid(format!("line {line} is past the end of {path}"));
     };
     if let Some(statement) = sources::annotation_at(text, caret) {
-        let output = sources::render_annotation(&statement, params);
+        let output = sources::render_annotation_in(text, &statement, params);
         return success_with(
             confidence_str(output.confidence),
             render_value(output),
@@ -497,7 +497,7 @@ fn annotation(args: &Args, params: &Value) -> String {
     let statements = sources::annotation_statements(java);
     match sources::annotation_pick(java, &statements, args.method.as_deref(), None, "<text>") {
         Ok(statement) => {
-            let output = sources::render_annotation(statement, params);
+            let output = sources::render_annotation_in(java, statement, params);
             success_with(
                 confidence_str(output.confidence),
                 render_value(output),
