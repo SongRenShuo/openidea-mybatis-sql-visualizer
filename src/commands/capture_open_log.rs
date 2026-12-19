@@ -13,12 +13,26 @@
 //! of its Javadoc blocks and save them into "SQL history" (lane
 //! history-sql-source). A source file is refused before anything is read into
 //! the buffer, so the panel keeps its rows and no snapshot is written.
+//!
+//! **Follow mode (W2-14).** The first call in a window reads the whole file, as
+//! it always did. Calling the command again on the *same* path while the panel
+//! still holds what this command left there appends only what appeared since:
+//! [`crate::capture::file_tail::TailState`] keeps the byte offset of the last
+//! complete line, so a second call on a grown file hands the panel the new lines
+//! instead of re-reading (and re-parsing) the whole log. A file that shrank
+//! (rotation) says `reset` and the whole text is loaded again. The host's
+//! `read_file` has no incremental form, so the read itself is still the whole
+//! file — what follow mode saves is the panel replace plus the panel's re-parse
+//! of everything already there, not the I/O.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::{Mutex, OnceLock};
 
 use openidea_plugin::{Error, Invocation, host};
 
 use crate::capture::bridge;
+use crate::capture::file_tail::{LineSink, TailChunk, TailState};
 use crate::commands::common::{self, CliError};
 use crate::core::log::{parse, source_file};
 use crate::views::log_panel;
@@ -63,6 +77,91 @@ fn not_a_log(path: &str, text: &str) -> Option<String> {
     source_file::source_tell(path, text)
 }
 
+/// The file one window's panel is following (W2-14).
+struct Follower {
+    /// The path the panel was filled from; a different path starts over.
+    path: String,
+    /// Where the next incremental read starts (byte offset + next line).
+    state: TailState,
+    /// Bytes the panel held right after this command left it. A panel that no
+    /// longer holds that many was replaced by another writer (the live capture
+    /// feed, `render-log`), so the next call loads the whole file instead of
+    /// appending onto somebody else's log. Wrong in the safe direction only.
+    held_bytes: usize,
+}
+
+/// What one call should do to the panel.
+enum Step {
+    /// Read the whole file into the panel (first call, another path, another
+    /// writer's rows, or a file that shrank).
+    Whole,
+    /// The file has not grown since the last call: leave the panel alone.
+    Unchanged,
+    /// Append exactly these new complete lines.
+    Append(TailChunk),
+}
+
+/// The sink `read_increment` insists on. The appended text itself comes back in
+/// [`TailChunk::appended`], so this only has to exist.
+struct NoLines;
+
+impl LineSink for NoLines {
+    fn push_line(&mut self, _line_no: u32, _line: &str) {}
+}
+
+/// The per-window follow table. Keyed like the panel store itself
+/// ([`bridge::WaitKey`]), so window B following a file never touches window A's
+/// offsets (lane multiwindow-isolation).
+fn followers() -> &'static Mutex<BTreeMap<bridge::WaitKey, Follower>> {
+    static FOLLOW: OnceLock<Mutex<BTreeMap<bridge::WaitKey, Follower>>> = OnceLock::new();
+    FOLLOW.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Follows `path` for `key` when the panel still holds what this command left
+/// there, and says what the caller must do.
+fn follow_step(key: &bridge::WaitKey, path: &str, held_bytes: usize, text: &str) -> Step {
+    if held_bytes == 0 {
+        return Step::Whole;
+    }
+    let mut table = followers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let Some(entry) = table.get_mut(key) else {
+        return Step::Whole;
+    };
+    if entry.path != path || entry.held_bytes != held_bytes {
+        return Step::Whole;
+    }
+    let chunk = entry.state.read_increment(text, &mut NoLines);
+    if chunk.reset {
+        // The file shrank (rotation/truncation): the offset is meaningless now,
+        // so the whole text is loaded and a fresh tail state is recorded.
+        table.remove(key);
+        return Step::Whole;
+    }
+    if chunk.lines_emitted == 0 {
+        return Step::Unchanged;
+    }
+    Step::Append(chunk)
+}
+
+/// Records `state` as the tail position of `path` in `key`'s window, together
+/// with the byte count the panel holds now (the guard [`step`] reads back).
+fn remember(key: &bridge::WaitKey, path: &str, state: TailState) {
+    let held_bytes = log_panel::buffered_len();
+    let mut table = followers()
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    table.insert(
+        key.clone(),
+        Follower {
+            path: path.to_owned(),
+            state,
+            held_bytes,
+        },
+    );
+}
+
 fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let arg = common::arg_or_selected(ctx, arg, USAGE)?;
     let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
@@ -90,13 +189,44 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     }
 
     let options = bridge::parse_options();
-    let analysis = parse(&text, &options);
+    // Follow mode (W2-14): the same window calling the command again on the same
+    // path while the panel still holds what this command left there only hands
+    // the panel the lines that appeared since (`file_tail::TailState`).
+    let key = bridge::WaitKey::of_ctx(ctx);
+    let step = follow_step(&key, path, log_panel::buffered_len(), &text);
+    let (summary_text, followed) = match &step {
+        Step::Whole | Step::Unchanged => (text.as_str(), None),
+        Step::Append(chunk) => (chunk.appended.as_str(), Some(chunk)),
+    };
+    let analysis = parse(summary_text, &options);
     task.report(1, Some(3), None);
 
     // The imported log belongs to the window's project (lane
     // multiwindow-isolation): a file opened in window B must land in B's panel,
     // and a push that happens to be built for another window must not move it.
-    log_panel::set_log_text_in(&bridge::WaitKey::of_ctx(ctx), &text);
+    match &step {
+        Step::Whole => {
+            log_panel::set_log_text_in(&key, &text);
+            let mut state = TailState::new();
+            let _ = state.read_increment(&text, &mut NoLines);
+            remember(&key, path, state);
+        }
+        // Nothing new: the panel keeps its rows and no snapshot is rewritten.
+        Step::Unchanged => {}
+        Step::Append(chunk) => {
+            log_panel::append_text_in(&key, &chunk.appended);
+            // `step` already advanced the stored offset/line; the byte count the
+            // panel holds now is the guard the next call reads back.
+            let held_bytes = log_panel::buffered_len();
+            if let Some(entry) = followers()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get_mut(&key)
+            {
+                entry.held_bytes = held_bytes;
+            }
+        }
+    }
     task.report(2, Some(3), None);
     // A loaded log becomes a history file (the reference's auto-saver); the
     // file stem names it so the history list is readable.
@@ -119,16 +249,26 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let _ = writeln!(
         out,
         "-- capture-open-log: {path} (lines: {}, entries: {}, unparsed: {})",
-        text.lines().count(),
+        summary_text.lines().count(),
         analysis.entries.len(),
         analysis.unparsed_lines.len()
     );
+    if let Some(chunk) = followed {
+        let _ = writeln!(
+            out,
+            "-- followed: +{} lines (offset {})",
+            chunk.lines_emitted, chunk.next_offset
+        );
+    }
+    if matches!(step, Step::Unchanged) {
+        let _ = writeln!(out, "-- followed: no new lines");
+    }
     if analysis.entries.is_empty() {
         // D1 (12-05): `entries: 0` used to be the whole story even when the file
         // was full of MyBatis rows the configured `log.prefix` could not match.
         // The probe runs only here, and the panel's empty state shows the same
         // sentence (one wording, two channels).
-        if let Some(notice) = crate::notice::prefix_notice(&text, &options) {
+        if let Some(notice) = crate::notice::prefix_notice(summary_text, &options) {
             let _ = writeln!(out, "-- {notice}");
         }
         let _ = writeln!(
@@ -452,6 +592,70 @@ Parameters: 2(Long)
             host.revealed_views().is_empty(),
             "the panel was never opened"
         );
+    }
+
+    #[test]
+    fn commands_capture_open_log_follows_a_growing_file_on_the_second_call() {
+        // W2-14: the same window pointing at the same path again appends only
+        // what appeared since — the rows already in the panel are not replaced
+        // and not re-parsed.
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        assert_eq!(log_panel::snapshot().entries.len(), 2);
+
+        let grown = format!(
+            "{LOG}Preparing: UPDATE user SET name = ? WHERE id = ?\nParameters: 3(String), 4(Long)\n"
+        );
+        host.add_file("/project/app.log", &grown);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let out = host.output()[common::CHANNEL].clone();
+        assert!(out.contains("-- followed: +2 lines"), "{out}");
+        assert_eq!(
+            log_panel::snapshot().entries.len(),
+            3,
+            "the two old rows are still there and the new one joined them"
+        );
+    }
+
+    #[test]
+    fn commands_capture_open_log_says_when_the_followed_file_has_not_grown() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let out = host.output()[common::CHANNEL].clone();
+        assert!(out.contains("-- followed: no new lines"), "{out}");
+        assert_eq!(log_panel::snapshot().entries.len(), 2);
+    }
+
+    #[test]
+    fn commands_capture_open_log_reads_a_different_path_whole() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        host.add_file("/project/other.log", LOG);
+        run(&host.invocation(), Some("/project/other.log")).unwrap();
+        let out = host.output()[common::CHANNEL].clone();
+        assert!(
+            !out.contains("-- followed:"),
+            "another file replaces the panel instead of appending: {out}"
+        );
+        assert!(out.contains("entries: 2"), "{out}");
+    }
+
+    #[test]
+    fn commands_capture_open_log_rereads_a_file_that_shrank() {
+        // Rotation: the offset is past EOF, so the whole text is loaded again
+        // instead of appending onto the old rows.
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        host.add_file("/project/app.log", "Preparing: SELECT 1\n");
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        let out = host.output()[common::CHANNEL].clone();
+        assert!(!out.contains("-- followed:"), "{out}");
+        assert_eq!(log_panel::snapshot().entries.len(), 1);
     }
 
     #[test]
