@@ -98,6 +98,12 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
             analysis.entries.len()
         );
     }
+    // N-3 / D-11 (T-对齐原版 W1-2): the settings page promises that `render-log`
+    // masks phone numbers, ID numbers and e-mail addresses once a masking
+    // switch is on. The switch is read once for the whole file; the statement
+    // is masked as it is written, so the parsed entries keep the originals for
+    // the counts and the line numbers.
+    let mask = crate::settings::mask_enabled();
     for (index, entry) in analysis.entries.iter().take(shown).enumerate() {
         let _ = write!(
             out,
@@ -125,6 +131,10 @@ fn render(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         out.push('\n');
         if entry.sql.is_empty() {
             out.push_str("  <no SQL>");
+        } else if mask {
+            // Same shape as the unmasked line below: only the sensitive shapes
+            // change, never the indentation or the terminator.
+            out.push_str(&crate::settings::mask_text(&entry.sql));
         } else {
             out.push_str(&entry.sql);
         }
@@ -275,6 +285,80 @@ mod tests {
         host.add_file("/project/empty.log", "nothing to see here\n");
         run(&host.invocation(), Some("/project/empty.log")).unwrap();
         assert!(text(&host).contains(KEY_NO_ENTRIES));
+    }
+
+    /// A log whose statements carry one sensitive shape each — a mainland
+    /// mobile number, an 18-digit ID number and an e-mail address — plus an
+    /// ordinary literal that must survive masking untouched.
+    const SENSITIVE_LOG: &str = "\
+==>  Preparing: SELECT id FROM user WHERE phone = ? OR id_no = ? OR email = ? OR age = ?
+==> Parameters: 13812345678(String), 11010519900307123X(String), zhang.san@corp.example.com(String), 42(Integer)
+";
+
+    /// The three original values, as the parser renders them.
+    const SENSITIVE_ORIGINALS: [&str; 3] = [
+        "13812345678",
+        "11010519900307123X",
+        "zhang.san@corp.example.com",
+    ];
+
+    /// N-3 / D-11 (T-对齐原版 W1-2): the settings page promises that
+    /// `render-log` masks phone numbers, ID numbers and e-mail addresses once a
+    /// masking switch is on. This is that promise, in both directions.
+    #[test]
+    fn render_log_masks_the_sensitive_shapes_only_while_a_masking_switch_is_on() {
+        let host = MockHost::install();
+        host.add_file("/project/sensitive.log", SENSITIVE_LOG);
+
+        // Off (the default): the original values are rendered as before.
+        run(&host.invocation(), Some("/project/sensitive.log")).unwrap();
+        let plain = text(&host);
+        for original in SENSITIVE_ORIGINALS {
+            assert!(
+                plain.contains(original),
+                "off must show {original}: {plain}"
+            );
+        }
+        assert!(!plain.contains("***"), "off must not mask: {plain}");
+
+        // Each of the three keys that make one masking switch turns it on.
+        for key in ["mcp.mask", "log.desensitize", "log.displayMask"] {
+            host.set_setting(key, "true");
+            run(&host.invocation(), Some("/project/sensitive.log")).unwrap();
+            let masked = text(&host);
+            for original in SENSITIVE_ORIGINALS {
+                assert!(
+                    !masked.contains(original),
+                    "{key} on must mask {original}: {masked}"
+                );
+            }
+            assert_eq!(
+                masked.matches("***").count(),
+                3,
+                "exactly the three sensitive values are masked: {masked}"
+            );
+            // Everything that is not a sensitive shape is unchanged: the
+            // statement still names its columns, the ordinary literal keeps its
+            // value, and the row count and line numbers are the same. The
+            // literals keep the quotes the restored statement gives them.
+            assert!(
+                masked.contains("phone = '***' OR id_no = '***' OR email = '***' OR age = 42"),
+                "{masked}"
+            );
+            assert!(masked.contains("entries: 1"), "{masked}");
+            host.set_setting(key, "false");
+        }
+
+        // And off again: the original values come straight back — the entries
+        // were never rewritten, only the line that was written out.
+        run(&host.invocation(), Some("/project/sensitive.log")).unwrap();
+        let again = text(&host);
+        for original in SENSITIVE_ORIGINALS {
+            assert!(
+                again.contains(original),
+                "off again must show {original}: {again}"
+            );
+        }
     }
 
     #[test]

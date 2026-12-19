@@ -266,11 +266,20 @@ pub(super) fn all_sql() -> String {
     // Suppressed statements were never meant to be seen again; "Copy all" and
     // the export keep them out, like the rows themselves (lane E).
     let suppression = suppress::matcher();
+    // N-3: the host-toolbar "copy all" is a copy exit like the row menu's, so a
+    // masking switch on masks it the same way.
+    let mask = settings::mask_enabled();
     snapshot()
         .entries
         .iter()
         .filter(|entry| entry.has_sql() && !suppression.hidden(&entry.sql, &entry.raw_sql))
-        .map(|entry| entry.sql.as_str())
+        .map(|entry| {
+            if mask {
+                settings::mask_text(&entry.sql)
+            } else {
+                entry.sql.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(";\n")
 }
@@ -291,9 +300,25 @@ pub fn visible_sql() -> String {
 /// The visible rows themselves: filtered, capped, sorted, suppression applied,
 /// statement present — exactly what the list shows (B-13).
 ///
-/// The four export formats all read this one list, so `.sql`, `.csv`, `.md` and
-/// `.json` can never disagree about which rows are in the file.
+/// The export formats all read this one list, so `.sql`, `.csv`, `.md`, `.json`,
+/// `.tsv` and `.txt` can never disagree about which rows are in the file.
+///
+/// N-3 / D-11 (T-对齐原版 W1-2): with a masking switch on
+/// ([`crate::settings::mask_enabled`]) the copy-ready text of every row is
+/// passed through [`crate::settings::mask_text`] here — once, at the last exit
+/// before a row leaves the plugin. The store keeps the original: masking is a
+/// projection for the reader, not a rewrite of what was captured (that half is
+/// the agent's CONFIG, lane L-D), so turning the switch off needs no re-parse.
 fn export_rows() -> Vec<PanelRow> {
+    let rows = visible_rows();
+    if !settings::mask_enabled() {
+        return rows;
+    }
+    rows.into_iter().map(mask_row).collect()
+}
+
+/// [`export_rows`] without the masking projection.
+fn visible_rows() -> Vec<PanelRow> {
     let mut state = store();
     ensure_parsed(&mut state);
     let slow_threshold_ms = slow_threshold();
@@ -332,6 +357,27 @@ fn export_rows() -> Vec<PanelRow> {
         .collect()
 }
 
+/// One row with its sensitive shapes masked (N-3): the statement, its
+/// placeholder form, its parameters and the original line an error row shows.
+///
+/// The identity of a row — line number, times, counts, the logger it came from
+/// — is untouched: the reader still has to be able to tell *which* statement
+/// ran. [`crate::settings::mask_text`] is the one implementation; this only
+/// decides which fields of a row go through it.
+pub(super) fn mask_row(row: PanelRow) -> PanelRow {
+    PanelRow {
+        sql: settings::mask_text(&row.sql),
+        raw_sql: settings::mask_text(&row.raw_sql),
+        params: row
+            .params
+            .iter()
+            .map(|param| settings::mask_text(param))
+            .collect(),
+        raw_line: row.raw_line.as_deref().map(settings::mask_text),
+        ..row
+    }
+}
+
 /// One export format of the visible rows (B-13).
 ///
 /// `format` is the page's token; an unknown one falls back to `sql` instead of
@@ -343,8 +389,79 @@ pub(super) fn export_body(format: &str, rows: &[PanelRow]) -> String {
         "csv" => export_csv(rows),
         "md" => export_md(rows),
         "json" => export_json(rows),
+        "tsv" => export_tsv(rows),
+        "txt" => export_txt(rows),
         _ => export_sql_text(rows),
     }
+}
+
+/// Tab-separated fields (E-17, the reference's `tsvField`): TSV has no escape,
+/// so a tab or a line break inside a field would start a new column or row.
+/// Both become spaces.
+fn tsv_field(value: &str) -> String {
+    value.replace(['\t', '\n', '\r'], " ")
+}
+
+/// `tsv`: the CSV's columns, tab separated.
+fn export_tsv(rows: &[PanelRow]) -> String {
+    let mut out =
+        String::from("time\tduration_ms\ttype\tdb\trows_affected\tclass\tmethod\tthread\tsql\n");
+    for row in rows {
+        let cells = export_cells(row);
+        out.push_str(
+            &cells
+                .iter()
+                .map(|cell| tsv_field(cell))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+/// `txt` (E-17, the reference's `formatTxt`): one block per statement — a
+/// separator, the time / source / duration line, then the statement with its
+/// own line breaks kept. The shape a person reads, not a script.
+fn export_txt(rows: &[PanelRow]) -> String {
+    let mut out = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        out.push_str(&format!("-- === SQL #{} ===\n", index + 1));
+        let mut meta = format!("-- time: {}", row.time_text());
+        if !row.method().is_empty() || !row.class_name().is_empty() {
+            meta.push_str(&format!(" | source: {}#{}", row.class_name(), row.method()));
+        }
+        if let Some(ms) = row.duration_ms {
+            meta.push_str(&format!(" | {ms} ms"));
+        }
+        out.push_str(&meta);
+        out.push('\n');
+        out.push_str(row.sql.trim_end());
+        out.push_str("\n\n");
+    }
+    out
+}
+
+/// The columns the CSV and TSV exports share, in order.
+fn export_cells(row: &PanelRow) -> Vec<String> {
+    vec![
+        row.time_text(),
+        row.duration_ms
+            .map(|ms| format!("{ms}"))
+            .unwrap_or_default(),
+        row.sql_type.token().to_string(),
+        // T-SqlLogDbTypeBadge: the row's own target-database badge, the
+        // full string (`方言` or `方言 · 库名@host:port`); empty when the
+        // statement's event carried no URL. The export is a record, so it
+        // always carries the full string — `log.dataSourceBadgeDetail` is a
+        // display gate on the page only.
+        row.db.clone(),
+        row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
+        row.class_name().to_string(),
+        row.method().to_string(),
+        row.thread().to_string(),
+        row.sql.clone(),
+    ]
 }
 
 fn export_sql_text(rows: &[PanelRow]) -> String {
@@ -369,26 +486,8 @@ fn csv_field(value: &str) -> String {
 fn export_csv(rows: &[PanelRow]) -> String {
     let mut out = String::from("time,duration_ms,type,db,rows_affected,class,method,thread,sql\n");
     for row in rows {
-        let cells: Vec<String> = vec![
-            row.time_text(),
-            row.duration_ms
-                .map(|ms| format!("{ms}"))
-                .unwrap_or_default(),
-            row.sql_type.token().to_string(),
-            // T-SqlLogDbTypeBadge: the row's own target-database badge, the
-            // full string (`方言` or `方言 · 库名@host:port`); empty when the
-            // statement's event carried no URL. The export is a record, so it
-            // always carries the full string — `log.dataSourceBadgeDetail` is a
-            // display gate on the page only.
-            row.db.clone(),
-            row.affected_rows.map(|n| n.to_string()).unwrap_or_default(),
-            row.class_name().to_string(),
-            row.method().to_string(),
-            row.thread().to_string(),
-            row.sql.clone(),
-        ];
         out.push_str(
-            &cells
+            &export_cells(row)
                 .iter()
                 .map(|cell| csv_field(cell))
                 .collect::<Vec<_>>()
@@ -464,10 +563,14 @@ fn export_file_name(format: &'static str) -> String {
 /// `exportFile`; the page reports back with `export-done`, which is what turns
 /// into the single notice.
 pub(super) fn export(message: &Value) -> Result<(), Error> {
+    // E-17: `tsv` and `txt` are the two shapes the reference's export menu has
+    // that this one lacked. An unknown token still falls back to `sql`.
     let format = match message.get("format").and_then(Value::as_str) {
         Some("csv") => "csv",
         Some("md") => "md",
         Some("json") => "json",
+        Some("tsv") => "tsv",
+        Some("txt") => "txt",
         _ => "sql",
     };
     let rows = export_rows();
@@ -585,13 +688,62 @@ pub(super) fn copy_all() -> Result<(), Error> {
 }
 
 /// `copy-line`: one row's full statement.
+///
+/// N-3: a masking switch on masks what goes to the clipboard — the row on
+/// screen is masked, so a copy that restored the original would be the one
+/// unmasked exit left in the panel.
 pub(super) fn copy_line(message: &Value) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
         let sql = sql_of_line(line).unwrap_or_default();
+        let sql = mask_if_enabled(&sql);
         if !sql.is_empty() {
             host::copy_to_clipboard(&sql)?;
         }
     }
+    Ok(())
+}
+
+/// `sql` through [`settings::mask_text`] when a masking switch is on, unchanged
+/// otherwise. The one place a copy asks; the row projection and the exports
+/// go through [`mask_row`].
+pub(super) fn mask_if_enabled(sql: &str) -> String {
+    if settings::mask_enabled() {
+        settings::mask_text(sql)
+    } else {
+        sql.to_string()
+    }
+}
+
+/// `copy-line-mode` (E-11 / B-40, T-对齐原版 W3-9): one row's statement copied
+/// in one of the three display shapes — `single` / `keyword_wrap` /
+/// `formatted` — through the very transform the list uses
+/// ([`rows::list_display_sql`]), so what lands on the clipboard is what the row
+/// shows. The reference's `CopySqlAction` (`SqlLogPanelActions.kt:187-190`).
+///
+/// The statement is taken from the store, not from the page: the page's text is
+/// truncated to `render.truncateSql`, and a copy built from it would be a
+/// shortened copy. The masking switch is applied here exactly as in
+/// [`copy_line`], so this is not a new unmasked exit.
+pub(super) fn copy_line_mode(message: &Value) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    let sql = sql_of_line(line).unwrap_or_default();
+    if sql.is_empty() {
+        return Ok(());
+    }
+    let mode = match message.get("mode").and_then(Value::as_str) {
+        Some("keyword_wrap") => "keyword_wrap",
+        Some("formatted") => "formatted",
+        _ => "single",
+    };
+    // The row's own dialect when its captured URL named one, the configured one
+    // otherwise — the same choice the list formatter makes (`mod.rs`), so a
+    // PostgreSQL statement is formatted as PostgreSQL in the copy too.
+    let (configured, _) = crate::views::workbench::configured_dialect();
+    let dialect = super::row_dialect(line).unwrap_or(configured);
+    let (text, _tail) = super::rows::list_display_sql(&sql, mode, &dialect);
+    host::copy_to_clipboard(&mask_if_enabled(&text))?;
     Ok(())
 }
 
@@ -2275,5 +2427,408 @@ mod tests {
         let state = state_of(&host);
         assert!(state["filter"]["blocked"].as_array().unwrap().is_empty());
         assert_eq!(state["counts"]["blocked"], 0);
+    }
+
+    // -----------------------------------------------------------------------
+    // N-3 / D-11 (T-对齐原版 W1-2): masking at the panel's exits
+    // -----------------------------------------------------------------------
+    //
+    // `settings::mask_text` existed and only `src/mcp` called it, while the SQL
+    // Log page promised that the panel rows and `render-log` would mask too.
+    // These pin every exit a row has out of this panel: the pushed row text,
+    // the row menu's copy, "copy all", and every export format.
+
+    /// One statement with the three sensitive shapes and one ordinary literal.
+    const SENSITIVE_SQL: &str = "SELECT id FROM user WHERE phone = '13812345678' OR id_no = '11010519900307123X' OR email = 'zhang.san@corp.example.com' OR age = 42";
+
+    /// The log that produces [`SENSITIVE_SQL`].
+    const SENSITIVE_LOG: &str = "\
+==>  Preparing: SELECT id FROM user WHERE phone = ? OR id_no = ? OR email = ? OR age = ?
+==> Parameters: 13812345678(String), 11010519900307123X(String), zhang.san@corp.example.com(String), 42(Integer)
+";
+
+    const SENSITIVE_ORIGINALS: [&str; 3] = [
+        "13812345678",
+        "11010519900307123X",
+        "zhang.san@corp.example.com",
+    ];
+
+    /// The statement with its three sensitive values masked and the ordinary
+    /// literal kept.
+    const SENSITIVE_MASKED: &str =
+        "SELECT id FROM user WHERE phone = '***' OR id_no = '***' OR email = '***' OR age = 42";
+
+    fn assert_no_original(text: &str, context: &str) {
+        for original in SENSITIVE_ORIGINALS {
+            assert!(
+                !text.contains(original),
+                "{context} leaks {original}: {text}"
+            );
+        }
+    }
+
+    /// The pushed row: the list's text, the docked preview's source and the
+    /// keyword filter's haystack all read this one field. On → masked, off →
+    /// the original, on again → masked: the store was never rewritten.
+    ///
+    /// The default `keyword_wrap` mode folds the statement onto clause lines,
+    /// so the assertion is "the originals are there / are gone", not the exact
+    /// text; the exact masked line is pinned by [`SENSITIVE_MASKED`] against
+    /// the single-line mode.
+    #[test]
+    fn the_pushed_row_text_follows_the_masking_switch() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.displayMode", "\"single\"");
+        set_log_text(SENSITIVE_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let row = row_of_line(&state_of(&host), 1).clone();
+        assert_eq!(
+            row["sql"], SENSITIVE_SQL,
+            "off (the default) shows the original"
+        );
+
+        host.set_setting("log.displayMask", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let row = row_of_line(&state_of(&host), 1).clone();
+        assert_eq!(row["sql"], SENSITIVE_MASKED, "on masks the three shapes");
+        assert_eq!(row["sqlTail"], "", "a short statement has no folded tail");
+        // The row's identity is untouched: it is still the same statement at
+        // the same line, with the same type and logger.
+        assert_eq!(row["line"], json!(1));
+        assert_eq!(row["sql_type"], "select");
+        let whole = state_of(&host).to_string();
+        assert_no_original(&whole, "the whole state frame");
+
+        host.set_setting("log.displayMask", "false");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["sql"],
+            SENSITIVE_SQL,
+            "off again: the original was never rewritten in the store"
+        );
+    }
+
+    /// The display modes derive their text from the masked statement too, so
+    /// switching the mode cannot bring the original back through the formatter.
+    #[test]
+    fn every_display_mode_derives_its_text_from_the_masked_statement() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        host.set_setting("log.displayMask", "true");
+        for mode in ["single", "keyword_wrap", "formatted"] {
+            host.set_setting("logs.displayMode", &format!("\"{mode}\""));
+            handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+            let row = row_of_line(&state_of(&host), 1).clone();
+            assert_no_original(&row.to_string(), &format!("{mode} row"));
+            assert!(
+                row["sql"].as_str().unwrap().contains("phone = '***'"),
+                "{mode} keeps the masked literal: {row}"
+            );
+            assert!(
+                row["sql"].as_str().unwrap().contains("age = 42"),
+                "{mode} keeps the ordinary literal: {row}"
+            );
+        }
+    }
+
+    /// An error row's original line and the parameters the search runs over are
+    /// masked in the frame as well — both are row text the page prints or
+    /// searches.
+    #[test]
+    fn an_error_rows_original_line_is_masked_in_the_frame() {
+        let (host, _guard) = test_host();
+        set_log_text(
+            "java.sql.SQLException: duplicate entry 'zhang.san@corp.example.com' for key 'uq_user_email'\n",
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert!(
+            row_of_line(&state_of(&host), 1)["error_text"]
+                .as_str()
+                .unwrap()
+                .contains("zhang.san@corp.example.com"),
+            "off shows the original line"
+        );
+        host.set_setting("log.displayMask", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let error_text = row_of_line(&state_of(&host), 1)["error_text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            error_text.contains("duplicate entry '***'"),
+            "the e-mail in the error is masked: {error_text}"
+        );
+        assert_no_original(&error_text, "the error row");
+    }
+
+    /// The row menu's "copy SQL" and "copy all": the row on screen is masked, so
+    /// a copy that restored the original would be the one unmasked exit left.
+    #[test]
+    fn copy_line_and_copy_all_follow_the_masking_switch() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        let line = snapshot().entries[0].line_no;
+
+        handle_panel_message(&host, &format!("{{\"op\":\"copy-line\",\"line\":{line}}}")).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(SENSITIVE_SQL));
+
+        host.set_setting("mcp.mask", "true");
+        handle_panel_message(&host, &format!("{{\"op\":\"copy-line\",\"line\":{line}}}")).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(SENSITIVE_MASKED));
+
+        handle_panel_message(&host, "{\"op\":\"copy-all\"}").unwrap();
+        let copied = host.clipboard().expect("copy all wrote the clipboard");
+        assert_no_original(&copied, "copy-all");
+        assert!(copied.contains("phone = '***'"), "{copied}");
+
+        host.set_setting("mcp.mask", "false");
+        handle_panel_message(&host, "{\"op\":\"copy-all\"}").unwrap();
+        assert!(
+            host.clipboard()
+                .is_some_and(|text| text.contains(SENSITIVE_SQL)),
+            "off again shows the original: {:?}",
+            host.clipboard()
+        );
+    }
+
+    /// Every export format — the four this panel had and the two E-17 added —
+    /// reads the one masked row set, so no format can be the one that leaks.
+    #[test]
+    fn every_export_format_follows_the_masking_switch() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        host.set_setting("log.displayMask", "true");
+        let rows = export_rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            let body = export_body(format, &rows);
+            assert_no_original(&body, &format!("the {format} export"));
+            assert!(
+                body.contains("age = 42") || body.contains("age = 42;"),
+                "the {format} export keeps the ordinary literal: {body}"
+            );
+            assert!(
+                body.contains("***"),
+                "the {format} export carries the mask: {body}"
+            );
+        }
+        // And through the op the page posts, not only the formatter: the payload
+        // the page hands to the save dialog is built from the masked rows.
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"export\",\"format\":\"{format}\"}}"),
+            )
+            .unwrap();
+            let file = &state_of(&host)["exportFile"];
+            assert_eq!(file["format"], format, "{file}");
+            assert_no_original(file["text"].as_str().expect("the file text"), format);
+        }
+        // `export-output`, the fallback for a host without `saveFile`.
+        handle_panel_message(&host, "{\"op\":\"export-output\"}").unwrap();
+        let out = &host.output()[common::CHANNEL];
+        assert_no_original(out, "export-output");
+        assert!(out.contains("phone = '***'"), "{out}");
+
+        // Off: every format carries the original again.
+        host.set_setting("log.displayMask", "false");
+        let rows = export_rows();
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            let body = export_body(format, &rows);
+            assert!(
+                body.contains(SENSITIVE_SQL) || body.contains("13812345678"),
+                "off: the {format} export shows the original: {body}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // E-17 (T-对齐原版 W3-9): TSV and TXT exports
+    // -----------------------------------------------------------------------
+
+    /// One row as the list shows it, with the columns an export needs.
+    fn export_fixture_rows() -> Vec<PanelRow> {
+        let (_host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        export_rows()
+    }
+
+    #[test]
+    fn the_tsv_export_shares_the_csv_columns_tab_separated() {
+        let rows = export_fixture_rows();
+        let tsv = export_body("tsv", &rows);
+        let csv = export_body("csv", &rows);
+        let header = tsv.lines().next().expect("a header");
+        assert_eq!(
+            header, "time\tduration_ms\ttype\tdb\trows_affected\tclass\tmethod\tthread\tsql",
+            "the same columns as the CSV, in the same order"
+        );
+        assert_eq!(tsv.lines().count(), csv.lines().count(), "{tsv}");
+        // Every data line has exactly the header's number of fields: TSV has no
+        // quoting, so a stray tab would silently shift a column.
+        for (index, line) in tsv.lines().enumerate().skip(1) {
+            assert_eq!(
+                line.split('\t').count() - 1,
+                header.split('\t').count() - 1,
+                "line {index}: {line}"
+            );
+        }
+        assert!(
+            tsv.contains("UserMapper\tselectById\tnio-8080-exec-1\t"),
+            "class, method and thread are their own columns: {tsv}"
+        );
+        assert!(tsv.contains("SELECT id FROM users WHERE id = 1"), "{tsv}");
+    }
+
+    #[test]
+    fn a_tab_or_line_break_inside_a_field_cannot_shift_a_tsv_column() {
+        // TSV has no escape mechanism, so a tab or a newline inside a value
+        // becomes a space rather than a new column or row.
+        let mut rows = export_fixture_rows();
+        rows[0].sql = "SELECT\t'a',\n'b' FROM t".to_string();
+        let tsv = export_body("tsv", &rows);
+        let first = tsv.lines().nth(1).expect("the first row");
+        // Eight separators = nine fields: the value's tab and newline became
+        // spaces inside the last column instead of splitting it.
+        assert_eq!(first.split('\t').count(), 9, "{first}");
+        assert!(first.ends_with("SELECT 'a', 'b' FROM t"), "{first}");
+        assert_eq!(
+            tsv.lines().count(),
+            1 + rows.len(),
+            "no value started a new row: {tsv}"
+        );
+    }
+
+    #[test]
+    fn the_txt_export_is_one_readable_block_per_statement() {
+        let rows = export_fixture_rows();
+        let txt = export_body("txt", &rows);
+        let first = txt
+            .split("\n\n")
+            .find(|block| block.contains("FROM users"))
+            .expect("the users statement");
+        assert!(
+            first.starts_with("-- === SQL #1 ===\n-- time: "),
+            "a separator and a time line open each block: {first}"
+        );
+        assert!(
+            first.contains(" | source: c.e.m.mapper.UserMapper#selectById"),
+            "the logger is stated: {first}"
+        );
+        assert!(
+            first.ends_with("SELECT id FROM users WHERE id = 1"),
+            "the statement is the block's own line: {first}"
+        );
+        assert!(
+            txt.ends_with("\n\n"),
+            "blocks are separated by a blank line: {txt:?}"
+        );
+        assert_eq!(txt.matches("-- === SQL #").count(), rows.len(), "{txt}");
+    }
+
+    #[test]
+    fn the_txt_export_states_a_measured_duration_and_skips_an_absent_one() {
+        let (_host, _guard) = test_host();
+        set_log_text(
+            "==>  Preparing: SELECT 1 FROM a\n==> Parameters: \nelapsed 5 ms\n==>  Preparing: SELECT 2 FROM b\n==> Parameters: \n",
+        );
+        let rows = export_rows();
+        let txt = export_body("txt", &rows);
+        // These lines state no timestamp, so the time line reads `-` (the
+        // list's own word for an unknown time) and the duration is the segment
+        // after it.
+        assert!(
+            txt.contains("-- time: - | 5 ms\n"),
+            "a measured duration is on the time line: {txt}"
+        );
+        assert!(
+            txt.contains("-- time: -\nSELECT 2 FROM b"),
+            "an unmeasured one adds no segment and no bare separator: {txt}"
+        );
+    }
+
+    /// The op accepts the two new tokens and names the file after the format.
+    #[test]
+    fn the_export_op_accepts_tsv_and_txt() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        for format in ["tsv", "txt"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"export\",\"format\":\"{format}\"}}"),
+            )
+            .unwrap();
+            let file = &state_of(&host)["exportFile"];
+            assert_eq!(file["format"], format, "{file}");
+            assert!(
+                file["name"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&format!(".{format}")),
+                "the default name carries the format's extension: {file}"
+            );
+            assert_eq!(file["rows"], json!(3), "{file}");
+        }
+        // An unknown token is still the SQL shape, never a missing file.
+        handle_panel_message(&host, "{\"op\":\"export\",\"format\":\"no-such-format\"}").unwrap();
+        assert_eq!(state_of(&host)["exportFile"]["format"], "sql");
+    }
+
+    // -----------------------------------------------------------------------
+    // E-11 (T-对齐原版 W3-9): "copy SQL by display mode" — the 14th row action.
+    // -----------------------------------------------------------------------
+
+    /// Each of the three shapes copies exactly what the list would render for
+    /// that mode, from the full statement in the store (never from the page's
+    /// truncated text).
+    #[test]
+    fn copy_line_mode_copies_the_statement_in_the_three_display_shapes() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        let line = snapshot().entries[0].line_no;
+        let sql = snapshot().entries[0].sql.clone();
+        let (configured, _) = crate::views::workbench::configured_dialect();
+        let dialect = super::super::row_dialect(line).unwrap_or(configured);
+        let mut seen: Vec<String> = Vec::new();
+        for mode in ["single", "keyword_wrap", "formatted"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"{mode}\"}}"),
+            )
+            .unwrap();
+            let copied = host.clipboard().expect("the copy reached the clipboard");
+            let (expected, _) = super::super::rows::list_display_sql(&sql, mode, &dialect);
+            assert_eq!(copied, expected, "the {mode} shape");
+            assert!(!copied.is_empty(), "the {mode} shape is not empty");
+            seen.push(copied);
+        }
+        // The three shapes are three different texts: a "mode" that fell back
+        // to one shape would make two of these equal.
+        assert_ne!(seen[0], seen[1], "single and keyword wrap differ");
+        assert_ne!(seen[1], seen[2], "keyword wrap and formatted differ");
+
+        // An unknown mode is the single-line shape, not an error and not the
+        // full multi-line statement.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"nope\"}}"),
+        )
+        .unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(seen[0].as_str()));
+
+        // N-3: with a masking switch on this exit masks too — it is a copy.
+        host.set_setting("log.displayMask", "true");
+        set_log_text(
+            "==>  Preparing: SELECT id FROM user WHERE email = ?\n==> Parameters: zhang.san@corp.example.com(String)\n",
+        );
+        let line = snapshot().entries[0].line_no;
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"single\"}}"),
+        )
+        .unwrap();
+        let copied = host.clipboard().expect("the copy reached the clipboard");
+        assert!(!copied.contains("zhang.san@corp.example.com"), "{copied}");
+        assert!(copied.contains("'***'"), "{copied}");
     }
 }

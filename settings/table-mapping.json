@@ -5,7 +5,7 @@
       "title": "添加表前缀",
       "group": "Table Mapping",
       "default": "",
-      "description": "加在所有表名前（@TableName 显式表名同样生效）；单值。仅存储，尚未接线：预览暂不应用表前缀，接线后 XML、注解与 Wrapper 预览共用这一项。"
+      "description": "加在所有表名前（@TableName 显式表名同样生效）；单值。已接线：XML、注解与 Wrapper 预览共用这一项（settings::table_prefix()，预览侧 src/views/workbench.rs）；留空表示不加前缀。"
     },
     "table.suffix": {
       "type": "string",

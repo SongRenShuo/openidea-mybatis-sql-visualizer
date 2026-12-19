@@ -233,6 +233,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.badge.dedupe_prefix", "⨉", "⨉"),
     ("view.logs.badge.group_prefix", "×", "×"),
     ("view.logs.menu.copy_sql", "Copy SQL", "复制 SQL"),
+    // E-11 (T-对齐原版 W3-9): the 14th row action — copy the statement in one
+    // of the three display shapes the list itself renders.
+    (
+        "view.logs.menu.copy_sql_mode",
+        "Copy SQL (by display mode)",
+        "复制 SQL（按显示模式）",
+    ),
+    ("view.logs.copy_mode.single", "Single line", "单行"),
+    (
+        "view.logs.copy_mode.keyword_wrap",
+        "Keyword wrap",
+        "关键字换行",
+    ),
+    ("view.logs.copy_mode.formatted", "Formatted", "格式化"),
     ("view.logs.menu.copy_time", "Copy timestamp", "复制时间戳"),
     (
         "view.logs.menu.export",
@@ -1176,6 +1190,48 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "选中一条 SQL 在此快速预览。",
     ),
     ("view.logs.tab.history.copy", "Copy SQL", "复制 SQL"),
+    // E-13 (T-对齐原版 W3-9): the four history row actions added on top of
+    // copy / preview / jump, plus the compare pane's own words.
+    (
+        "view.logs.tab.history.copy_time",
+        "Copy timestamp",
+        "复制时间戳",
+    ),
+    (
+        "view.logs.tab.history.compare",
+        "Compare with the previewed row",
+        "与预览行比较",
+    ),
+    (
+        "view.logs.tab.history.export",
+        "Export this history…",
+        "导出这份历史…",
+    ),
+    (
+        "view.logs.tab.history.focus_template",
+        "Focus by template",
+        "按模板聚焦",
+    ),
+    (
+        "view.logs.tab.history.compare_same",
+        "same structure",
+        "结构相同",
+    ),
+    (
+        "view.logs.tab.history.compare_diff",
+        "different structure",
+        "结构不同",
+    ),
+    (
+        "view.logs.tab.history.focus_chip",
+        "template focus: {template}",
+        "模板聚焦：{template}",
+    ),
+    (
+        "view.logs.tab.history.export_empty",
+        "nothing to export",
+        "没有可导出的语句",
+    ),
     ("view.logs.tab.history.jump_java", "Go to Java", "跳转 Java"),
     (
         "view.logs.tab.history.jump_xml",
@@ -3104,6 +3160,19 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "SQL 文件（.sql）",
     ),
     ("view.logs.export.csv", "Spreadsheet (.csv)", "表格（.csv）"),
+    // E-17 (T-对齐原版 W3-9): the two shapes the reference's export menu has
+    // on top — tab separated for tools that do not read CSV, and the plain
+    // one-block-per-statement text.
+    (
+        "view.logs.export.tsv",
+        "Tab-separated (.tsv)",
+        "制表符分隔（.tsv）",
+    ),
+    (
+        "view.logs.export.txt",
+        "Plain text (.txt)",
+        "纯文本（.txt）",
+    ),
     (
         "view.logs.export.md",
         "Markdown table (.md)",
@@ -3189,8 +3258,88 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // watchdog stopped capture, `{dropped}` events the agent's ledger dropped.
     (
         "view.logs.status.health_why",
-        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · watchdog {gate} · dropped {dropped}",
-        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 看门狗 {gate} · 丢弃 {dropped}",
+        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · skipped by version {skipped} · interface-woven {interface} · watchdog {gate} · dropped {dropped}",
+        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 版本闸跳过 {skipped} · 接口兜底织入 {interface} · 看门狗 {gate} · 丢弃 {dropped}",
+    ),
+    // E-16 (T-对齐原版 W2-10): the diagnosis segment's cause notes and its
+    // next step. The reference's `log.diag.*` family (`CaptureDiagnostics.kt`
+    // `attachCoverageNotes`): each note states one fact the heartbeat counters
+    // prove, and the hint names the one action that fits the cause.
+    (
+        "view.logs.diag.attach_zero",
+        "attach matched no driver — the enhanced channel has no event source this session",
+        "attach 未命中任何驱动——增强捕获本次会话没有事件来源",
+    ),
+    (
+        "view.logs.diag.attach_no_weave",
+        "attach matched {matched} driver(s) but wove none (weavable {weavable} / woven {woven})",
+        "attach 命中 {matched} 个驱动但未织入（可织 {weavable} / 已织 {woven}）",
+    ),
+    (
+        "view.logs.diag.attach_skipped_version",
+        "{n} class(es) skipped: class-file version too high",
+        "{n} 个类因类文件版本过高被跳过",
+    ),
+    (
+        "view.logs.diag.attach_failed",
+        "attach failed on {n} class(es) (the JVM refused retransform)",
+        "attach 失败 {n} 个类（JVM 拒绝重转换）",
+    ),
+    (
+        "view.logs.diag.attach_catch_all_killed",
+        "interface fallback tripped (fell back to the whitelist after repeated failures)",
+        "接口兜底已熔断（连续失败后整体退回白名单）",
+    ),
+    (
+        "view.logs.diag.attach_interface",
+        "interface fallback matched {n} driver(s)",
+        "接口兜底匹配 {n} 个驱动",
+    ),
+    (
+        "view.logs.diag.attach_unregistered",
+        "unregistered JDBC implementation found: {names} (not on the driver whitelist; woven through the interface fallback only)",
+        "发现未登记的 JDBC 驱动类：{names}（未纳入驱动白名单，增强仅靠接口兜底）",
+    ),
+    (
+        "view.logs.diag.blind",
+        "blind-spot implementation class: {names} (the agent cannot see its statements; capture them from the console log instead)",
+        "盲区实现类：{names}（agent 看不到它的语句；请改用控制台日志捕获）",
+    ),
+    (
+        "view.logs.diag.nest_stale",
+        "{n} nested class(es) not re-transformed (a stale nest member)",
+        "{n} 个嵌套类未重新转换（嵌套成员过期）",
+    ),
+    (
+        "view.logs.diag.assemble_failed",
+        "{n} statement(s) could not be assembled (a frame arrived without its SQL)",
+        "{n} 条语句组装失败（帧到了但没有 SQL）",
+    ),
+    (
+        "view.logs.diag.suppressed",
+        "suppressed by your own rules: {n} (see “Manage suppress rules”)",
+        "被自建屏蔽规则拦了 {n} 条（见「管理屏蔽规则」）",
+    ),
+    // The three next steps, in the reference's order.
+    (
+        "view.logs.diag.hint.gate",
+        "next: start capture again — the agent stopped because it never got its CONFIG",
+        "下一步：重新开始捕获——agent 没收到 CONFIG 才自停的",
+    ),
+    (
+        "view.logs.diag.hint.no_source",
+        "next: the agent matched nothing — check that the JDBC driver is on the agent's whitelist, then restart the application with the agent",
+        "下一步：agent 一个驱动都没命中——确认 JDBC 驱动在 agent 白名单里，再带 agent 重启应用",
+    ),
+    (
+        "view.logs.diag.hint.no_weave",
+        "next: drivers matched but nothing wove — check the class-file version gate and the JVM's retransform refusals above",
+        "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数",
+    ),
+    (
+        "view.logs.diag.hint.no_sql",
+        "next: hooks are woven — trigger a query in the application, or check that your suppress rules are not hiding every row",
+        "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行",
     ),
     // B-18 (lane W10): the empty state is an action row, not a dead end. Three
     // entries, each a real path to data: start the enhanced channel, convert a

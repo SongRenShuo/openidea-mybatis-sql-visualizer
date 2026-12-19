@@ -1053,6 +1053,15 @@ impl Matcher {
     }
 }
 
+/// Does `haystack` satisfy `keyword` under the list's own matcher?
+///
+/// The history tab's search goes through this so the two searches cannot
+/// disagree about what a regular expression is or whether case matters
+/// (E-14: the history search used to be `to_lowercase().contains()`).
+pub fn keyword_matches(keyword: &str, case_sensitive: bool, regex: bool, haystack: &str) -> bool {
+    Matcher::new(keyword, case_sensitive, regex).is_match(haystack)
+}
+
 /// True when `row` passes `filter` at `slow_threshold_ms`.
 pub fn row_matches(row: &PanelRow, filter: &Filter, slow_threshold_ms: f64) -> bool {
     if !filter.types.matches(row.sql_type) {
