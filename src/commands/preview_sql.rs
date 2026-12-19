@@ -346,7 +346,7 @@ fn resolve_argument(ctx: &Invocation, raw: &str) -> Result<Input, CliError> {
     let (text, source) = common::sql_arg(ctx, Some(raw))?;
     Ok(match source {
         // A whole file: its type decides before its content does.
-        Some(path) => document_input(ctx, &path, text),
+        Some(path) => document_input(ctx, &path, text, None),
         None => text_input(ctx, text, None),
     })
 }
@@ -531,7 +531,15 @@ fn text_input(ctx: &Invocation, text: String, source: Option<String>) -> Input {
 }
 
 /// A whole file: its type decides first, its content second.
-fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
+///
+/// `caret` is the editor's cursor as a byte offset, when the caller has one
+/// (`editor_input` does; a bare path argument does not). A-03: inside a mapper
+/// XML the caret picks the statement — the reference's
+/// `ConvertToSqlAction.kt:806-860` dispatches a document on "no statement / one
+/// statement / several", and "the caret is in one" is the case that made
+/// `Alt+Shift+Q` in a long mapper render the whole file instead of the statement
+/// the user was looking at.
+fn document_input(ctx: &Invocation, path: &str, text: String, caret: Option<usize>) -> Input {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") {
         // Even a Java file with no annotation goes to the annotation model: it
@@ -549,7 +557,7 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
             path: path.to_string(),
             java: text,
             method: None,
-            caret: None,
+            caret,
         };
     }
     if lower.ends_with(".xml") && !looks_like_mapper(&text) && !sources::looks_like_ibatis(&text) {
@@ -560,7 +568,59 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
             source: Some(path.to_string()),
         };
     }
+    // A-03: the caret's statement, when it is in one. `<mapper>` and `<sqlMap>`
+    // both answer the same way — one statement element contains the caret.
+    if let Some(id) = caret.and_then(|caret| statement_id_at(&text, caret)) {
+        if sources::looks_like_ibatis(&text) {
+            return Input::Ibatis {
+                path: path.to_string(),
+                xml: text,
+                statement: Some(id),
+            };
+        }
+        if looks_like_mapper(&text) {
+            return Input::Mapper {
+                path: path.to_string(),
+                xml: text,
+                statement: Some(id),
+            };
+        }
+    }
     text_input(ctx, text, Some(path.to_string()))
+}
+
+/// The `id` of the statement whose element contains `offset` (A-03).
+///
+/// The innermost match wins: a `<select>` nested in nothing is the common case,
+/// and a `<selectKey>` inside an `<insert>` must answer with its own id. Only
+/// elements that carry an `id` count — a `<if>`/`<where>` has none, so the walk
+/// lands on the statement that holds it.
+fn statement_id_at(text: &str, offset: usize) -> Option<String> {
+    let elements = crate::indexer::scan::elements(text);
+    let root = elements
+        .iter()
+        .position(|element| element.parent.is_none())?;
+    if !matches!(elements[root].name, "mapper" | "sqlMap") {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (index, element) in elements.iter().enumerate() {
+        if index == root || !(element.start..element.end).contains(&offset) {
+            continue;
+        }
+        let Some(id) = element
+            .attr("id")
+            .map(|attr| attr.value.trim())
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let width = element.end - element.start;
+        if best.as_ref().is_none_or(|(known, _)| width < *known) {
+            best = Some((width, id.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// What the project said about a wrapper's entity class.
@@ -823,8 +883,8 @@ fn editor_input(ctx: &Invocation) -> Result<Input, CliError> {
     // annotation in it, the annotation model reports `preview.no_sql` — no
     // wrapper chain and no statement annotation — rather than blaming a missing
     // `@Select` value the file never had.
+    let caret = caret_offset(&document, &selections);
     if path.to_ascii_lowercase().ends_with(".java") {
-        let caret = caret_offset(&document, &selections);
         // A wrapper chain is read at the caret (or as the document's only
         // chain), never as the whole file: every `.method(…)` in the file is
         // not one statement.
@@ -840,7 +900,9 @@ fn editor_input(ctx: &Invocation) -> Result<Input, CliError> {
             caret,
         });
     }
-    Ok(document_input(ctx, &path, document.text))
+    // A-03: the caret is handed to the document route as well, so a mapper XML
+    // opened in the editor renders the statement the caret is in.
+    Ok(document_input(ctx, &path, document.text, caret))
 }
 
 /// The caret as a byte offset into `document`, when the selection is empty.
@@ -1080,6 +1142,16 @@ fn ibatis_model(
 }
 
 /// Render the statement annotation on one Java method into the model.
+///
+/// A-03: when the file has several annotated statements and neither the method
+/// argument nor the caret picks one, the command asks instead of answering
+/// `unresolved` with a list of ids. The reference's `ConvertToSqlAction` opens
+/// a chooser for exactly this case (`:806-860`, the "several" arm); before this
+/// the user had to read the list, find a method name and retype the command.
+///
+/// A dismissed chooser keeps the old answer — the `unresolved` render listing
+/// what the file offers — so nothing is lost when the host refuses or the user
+/// presses Escape.
 fn annotation_model(
     path: &str,
     java: &str,
@@ -1088,7 +1160,16 @@ fn annotation_model(
     dialect: &str,
 ) -> (workbench::WorkbenchModel, String) {
     let statements = sources::annotation_statements(java);
-    match sources::annotation_pick(java, &statements, method, caret, path) {
+    // A dismissed chooser keeps the old answer: the `Err` still carries the
+    // `unresolved` render that lists what the file offers.
+    let picked = match sources::annotation_pick(java, &statements, method, caret, path) {
+        Ok(statement) => Ok(statement),
+        Err(out) => match pick_annotation(&statements, method, &out) {
+            Some(statement) => Ok(statement),
+            None => Err(out),
+        },
+    };
+    match picked {
         Ok(statement) => {
             let label = match &statement.method_name {
                 Some(name) => format!("{path}#{name}"),
@@ -1098,6 +1179,65 @@ fn annotation_model(
             (output_model(&out, java, &label, dialect), label)
         }
         Err(out) => (output_model(&out, java, path, dialect), path.to_string()),
+    }
+}
+
+/// Asks which annotated statement to preview, when the answer is "several"
+/// (A-03). `None` when the failure is a different one (no annotation at all, a
+/// named method that does not exist) or the user dismissed the chooser.
+fn pick_annotation<'a>(
+    statements: &'a [crate::core::annotation::AnnotatedStatement],
+    method: Option<&str>,
+    out: &RenderOutput,
+) -> Option<&'a crate::core::annotation::AnnotatedStatement> {
+    let several = out.message_keys.iter().any(|key| {
+        key == sources::KEY_ANNOTATION_METHOD_REQUIRED
+            || key == sources::KEY_ANNOTATION_METHOD_AMBIGUOUS
+    });
+    if !several {
+        return None;
+    }
+    // An ambiguous `path#method` only offers that method's overloads; the
+    // "several statements" case offers every statement of the file.
+    let wanted = method.map(str::trim).filter(|name| !name.is_empty());
+    let candidates: Vec<(usize, &crate::core::annotation::AnnotatedStatement)> = statements
+        .iter()
+        .enumerate()
+        .filter(|(_, statement)| match wanted {
+            Some(name) => statement.method_name.as_deref() == Some(name),
+            None => true,
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return None;
+    }
+    let items: Vec<openidea_plugin::PickItem> = candidates
+        .iter()
+        .map(|(index, statement)| {
+            let label = match &statement.method_name {
+                Some(name) => format!("{name} (line {})", statement.line),
+                None => format!("line {}", statement.line),
+            };
+            let mut item = openidea_plugin::PickItem::new(&index.to_string(), &label);
+            item.description = statement
+                .sql
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.chars().take(80).collect());
+            item
+        })
+        .collect();
+    // The picker's title: the workbench's own "Statement" label. A dedicated
+    // key (`preview.pick.title`) belongs in `src/i18n.rs`, which this lane does
+    // not own — registered in docs/registration/L-G-trigger-nav-docs.md §D.
+    let title = crate::i18n::t("view.workbench.statement");
+    match host::pick(&title, &items) {
+        Ok(Some(key)) => key
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| statements.get(index)),
+        _ => None,
     }
 }
 
@@ -2819,5 +2959,131 @@ public class User {
             offset += line.len();
         }
         out
+    }
+
+    // --- A-03: the caret picks the statement --------------------------------
+
+    /// The innermost `id`-carrying element around an offset.
+    #[test]
+    fn the_statement_at_an_offset_is_the_innermost_one_with_an_id() {
+        let text = "<mapper namespace=\"n\">\n\
+  <select id=\"outer\">select <include refid=\"cols\"/> from t\n\
+    <selectKey id=\"inner\">select 1</selectKey>\n\
+  </select>\n\
+</mapper>";
+        let outer = text.find("select <include").unwrap();
+        assert_eq!(statement_id_at(text, outer).as_deref(), Some("outer"));
+        let inner = text.find("select 1").unwrap();
+        assert_eq!(
+            statement_id_at(text, inner).as_deref(),
+            Some("inner"),
+            "the innermost element with an id wins"
+        );
+        // Between two statements there is no statement: the `<mapper>` root has
+        // no id either.
+        let between = text.find("</select>\n</mapper>").unwrap() + 10;
+        assert_eq!(statement_id_at(text, between), None);
+        assert_eq!(
+            statement_id_at("<beans><select id=\"x\">1</select></beans>", 20),
+            None
+        );
+    }
+
+    #[test]
+    fn commands_preview_sql_renders_only_the_statement_under_the_caret() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            // The caret sits inside the `<update>`; before A-03 the whole file
+            // was rendered and the tab showed the first statement instead.
+            host.open_editor("/project/UserMapper.xml", "xml", MAPPER, &[(3, 40, 3, 40)]);
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "com.example.UserMapper.touch");
+            assert!(
+                compact(model["sql"].as_str().unwrap_or("")).contains("UPDATE users SET name = ?"),
+                "{model}"
+            );
+            assert!(
+                !model["sql"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("FROM users WHERE id"),
+                "only the statement under the caret is rendered: {model}"
+            );
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_outside_a_statement_still_renders_the_document() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            // The caret is on the `<mapper>` line, outside every statement: the
+            // document route is what it was before A-03 — every statement is
+            // rendered and the tab shows the document's first one.
+            host.open_editor("/project/UserMapper.xml", "xml", MAPPER, &[(0, 3, 0, 3)]);
+            run(&host.invocation(), None).unwrap();
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "com.example.UserMapper.findById");
+            let statements = model["statements"].as_array().cloned().unwrap_or_default();
+            assert!(
+                statements.len() > 1,
+                "the whole document is offered, not one statement: {model}"
+            );
+        });
+    }
+
+    /// A-03: several annotated statements and no caret → the command asks
+    /// (`host::pick`) instead of answering with a list of ids.
+    #[test]
+    fn commands_preview_sql_asks_which_annotated_statement_to_render() {
+        const JAVA: &str = "package com.example;\n\
+public interface UserMapper {\n\
+    @Select(\"SELECT id FROM users WHERE id = #{id}\")\n\
+    User findById(Long id);\n\
+    @Update(\"UPDATE users SET name = #{name}\")\n\
+    int rename(String name);\n\
+}\n";
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.open_editor("/project/UserMapper.java", "java", JAVA, &[(0, 0, 0, 0)]);
+            // Pick the second entry (`rename`, index 1).
+            host.answer_next_prompt(Some(&["1"]));
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "/project/UserMapper.java#rename");
+            assert!(
+                compact(model["sql"].as_str().unwrap_or("")).contains("UPDATE users SET name = ?"),
+                "{model}"
+            );
+        });
+    }
+
+    /// A dismissed chooser keeps the previous answer: the `unresolved` render
+    /// that lists what the file offers.
+    #[test]
+    fn a_dismissed_chooser_keeps_the_unresolved_listing() {
+        const JAVA: &str = "package com.example;\n\
+public interface UserMapper {\n\
+    @Select(\"SELECT 1\")\n\
+    int one();\n\
+    @Select(\"SELECT 2\")\n\
+    int two();\n\
+}\n";
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.open_editor("/project/UserMapper.java", "java", JAVA, &[(0, 0, 0, 0)]);
+            // No scripted answer: the mock dismisses the prompt.
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "unresolved");
+            let reason = model["reason"].as_str().unwrap_or("").to_string();
+            assert!(
+                reason.contains("annotation.method.required"),
+                "the listing that names the candidates: {model}"
+            );
+        });
     }
 }
