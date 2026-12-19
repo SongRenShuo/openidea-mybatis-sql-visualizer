@@ -518,6 +518,7 @@ pub fn wrapper_chain_at(java: &str, caret: usize) -> Option<String> {
     };
 
     let mut chain = as_chain(&java[statements[root].0..statements[root].1])?;
+    let mut consumer: Option<String> = None;
     // A declaration's chain is what the statements after it keep adding to, and
     // that set does not depend on which of the icons the reader clicked: both
     // have to reach the same SQL. Stop at the first statement that no longer
@@ -528,6 +529,9 @@ pub fn wrapper_chain_at(java: &str, caret: usize) -> Option<String> {
         for (piece_start, piece_end) in statements.iter().skip(root + 1) {
             let piece = java[*piece_start..*piece_end].trim();
             if !piece.starts_with(&call_prefix) {
+                // The consuming call (`mapper.selectList(buildQuery(w))`): its
+                // arguments may hand the wrapper to a helper (C-44).
+                consumer = Some(piece.to_string());
                 break;
             }
             chain.push('\n');
@@ -535,7 +539,14 @@ pub fn wrapper_chain_at(java: &str, caret: usize) -> Option<String> {
         }
     }
     if looks_like_wrapper(&chain) {
-        Some(chain)
+        // C-44: the chain may hand the wrapper to a helper method (or the call
+        // that consumes it may); that helper's own `w.…` statements are part of
+        // the same SQL.
+        let mut expanded = expand_helper_chains(java, &chain);
+        if let Some(consumer) = consumer {
+            expanded.push_str(&helper_conditions(java, &consumer));
+        }
+        Some(expanded)
     } else {
         None
     }
@@ -573,6 +584,7 @@ pub fn wrapper_chain_near(java: &str, caret: Option<usize>) -> Option<String> {
     let mut chains: Vec<String> = statements(java)
         .into_iter()
         .filter_map(|(start, end)| as_chain(&java[start..end]))
+        .map(|chain| expand_helper_chains(java, &chain))
         .filter(|chain| looks_like_wrapper(chain))
         .collect();
     if chains.len() == 1 {
@@ -580,6 +592,221 @@ pub fn wrapper_chain_near(java: &str, caret: Option<usize>) -> Option<String> {
     } else {
         None
     }
+}
+
+// ---------------------------------------------------------------------------
+// Helper methods that take the wrapper (C-44)
+// ---------------------------------------------------------------------------
+
+/// How many helper methods one chain may pull in. A helper that calls a helper
+/// that calls a helper stops here; a cycle (`a` calls `b`, `b` calls `a`) stops
+/// at the visited-method gate before this even matters.
+const MAX_HELPER_DEPTH: usize = 5;
+
+/// A chain's text plus the conditions its helper methods add to the wrapper.
+///
+/// `mapper.selectList(buildQuery(w))` is the one shape a statement split cannot
+/// see: the conditions live in the body of `buildQuery`, not at the call site.
+/// So every `helper(arg)` call in the chain whose single argument is a bare
+/// identifier — and whose helper declares that identifier as a wrapper
+/// parameter in **this same file** — is expanded to the `arg.…` statements of
+/// that helper's body, then appended in call order.
+///
+/// The gates, in order: same file, wrapper-typed parameter with that exact
+/// name, method not already expanded (the visited gate, which is what makes a
+/// cycle terminate), at most [`MAX_HELPER_DEPTH`] rounds. Text the plugin cannot
+/// tie to a wrapper parameter is left exactly as written — an expansion that
+/// guesses is worse than no expansion.
+pub fn expand_helper_chains(java: &str, chain: &str) -> String {
+    let added = helper_conditions(java, chain);
+    if added.is_empty() {
+        chain.to_string()
+    } else {
+        format!("{chain}{added}")
+    }
+}
+
+/// The `w.…` statements the helper methods named in `text` add to a chain.
+fn helper_conditions(java: &str, text: &str) -> String {
+    let mut out = text.to_string();
+    let mut added_all = String::new();
+    let mut visited: Vec<String> = Vec::new();
+    for _ in 0..MAX_HELPER_DEPTH {
+        let mut added = String::new();
+        let mut expanded: Vec<String> = Vec::new();
+        for (method, arg) in helper_calls(&out) {
+            if visited.contains(&method) || expanded.contains(&method) {
+                continue;
+            }
+            let Some((body, param)) = helper_body(java, &method) else {
+                continue;
+            };
+            // The helper's body calls on its **own** parameter name, which need
+            // not be the variable the call site passes (`buildQuery(w)` against
+            // `void buildQuery(LambdaQueryWrapper<User> wrapper)`).
+            let _ = &arg;
+            let call_prefix = format!("{param}.");
+            let mut piece = String::new();
+            for (start, end) in statements(body) {
+                let statement = body[start..end].trim();
+                if !statement.starts_with(&call_prefix) {
+                    // The first statement that is not a call on the parameter
+                    // ends the helper's contribution; anything after it (a
+                    // second wrapper, a return) belongs to the helper's own
+                    // logic, not to this chain.
+                    if !piece.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                piece.push('\n');
+                piece.push_str(statement);
+            }
+            if !piece.is_empty() {
+                added.push_str(&piece);
+                expanded.push(method);
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        out.push_str(&added);
+        added_all.push_str(&added);
+        visited.extend(expanded);
+    }
+    added_all
+}
+
+/// True when only whitespace sits between `start` and the closest statement
+/// boundary: the start of the text, `;`, `{` or `}`.
+fn is_statement_start(bytes: &[u8], start: usize) -> bool {
+    let mut index = start;
+    while index > 0 {
+        let byte = bytes[index - 1];
+        if byte.is_ascii_whitespace() {
+            index -= 1;
+            continue;
+        }
+        return matches!(byte, b';' | b'{' | b'}');
+    }
+    true
+}
+
+/// Every `method(arg)` in `text` whose single argument is a bare identifier.
+fn helper_calls(text: &str) -> Vec<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric()
+                    || bytes[index] == b'_'
+                    || bytes[index] == b'$')
+            {
+                index += 1;
+            }
+            // A method call, not a name: `.method(` or a statement-level
+            // `method(arg)` — the character before it is neither a member dot
+            // chain nor part of a longer expression, which keeps a constructor
+            // (`new Query()`) and a declaration (`void f(x)`) out.
+            // A call, not a declaration: it is written on a receiver (`.m(`), as
+            // an argument (`f(m(w))`, `m(w)` in a list) or at a statement start.
+            let callable = bytes.get(index) == Some(&b'(')
+                && (start > 0 && matches!(bytes[start - 1], b'.' | b'(' | b',' | b'=')
+                    || is_statement_start(bytes, start));
+            if callable {
+                if let Some(close) = skip_group(bytes, index, b'(', b')') {
+                    let arg = text[index + 1..close - 1].trim();
+                    if !arg.is_empty()
+                        && arg
+                            .chars()
+                            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+                    {
+                        out.push((text[start..index].to_string(), arg.to_string()));
+                        index = close;
+                        continue;
+                    }
+                    // Not a bare identifier: the call may still hand the wrapper
+                    // to a helper inside its own arguments
+                    // (`mapper.selectList(buildQuery(w))`), so keep scanning.
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
+    out
+}
+
+/// The body of `method` in `java` and the name of its one wrapper-typed
+/// parameter.
+///
+/// Two wrapper parameters (`void f(Wrapper<A> a, Wrapper<B> b)`) mean the call
+/// alone does not say which one the chain reached, so nothing is expanded.
+fn helper_body<'a>(java: &'a str, method: &str) -> Option<(&'a str, String)> {
+    let bytes = java.as_bytes();
+    let needle = format!("{method}(");
+    let mut from = 0usize;
+    while let Some(relative) = java[from..].find(&needle) {
+        let name_start = from + relative;
+        let open = name_start + method.len();
+        from = open + 1;
+        let previous = name_start.checked_sub(1).map(|at| bytes[at]);
+        if previous.is_some_and(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte == b'.'
+        }) {
+            continue;
+        }
+        let Some(param_close) = skip_group(bytes, open, b'(', b')') else {
+            continue;
+        };
+        let params = &java[open + 1..param_close - 1];
+        let wrapper_params = wrapper_typed_params(params);
+        if wrapper_params.len() != 1 {
+            continue;
+        }
+        // The declaration either opens a body or ends in `;` (an interface
+        // method, where there is nothing to expand).
+        let rest = &java[param_close..];
+        let at = rest.find(['{', ';'])?;
+        if rest.as_bytes()[at] != b'{' {
+            continue;
+        }
+        let body_start = param_close + at;
+        let body_end = skip_group(bytes, body_start, b'{', b'}')?;
+        return Some((
+            &java[body_start + 1..body_end - 1],
+            wrapper_params[0].clone(),
+        ));
+    }
+    None
+}
+
+/// The parameter names of a declaration whose declared type names a wrapper.
+fn wrapper_typed_params(params: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in params.split(',') {
+        let piece = piece.trim();
+        let name: String = piece
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        if name.is_empty() {
+            continue;
+        }
+        let type_name = piece[..piece.len() - name.len()].trim();
+        if type_name.contains("Wrapper") {
+            out.push(name);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -2470,6 +2697,68 @@ public class UserServiceImpl {
                 .any(|key| key == "xml.ew.missing_segment"),
             "{:?}",
             out.message_keys
+        );
+    }
+
+    /// C-44: `mapper.selectList(buildQuery(w))` — the conditions live in the
+    /// body of `buildQuery`, in the same file, so the chain read at the call
+    /// site has to pull them in.
+    const HELPER_JAVA: &str = r#"public class UserService {
+        public void list() {
+            LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();
+            w.eq(User::getName, "a");
+            mapper.selectList(buildQuery(w));
+        }
+
+        private Wrapper<User> buildQuery(LambdaQueryWrapper<User> wrapper) {
+            wrapper.gt(User::getAge, 18);
+            return wrapper;
+        }
+    }"#;
+
+    #[test]
+    fn a_helper_method_that_takes_the_wrapper_adds_its_conditions() {
+        let caret = HELPER_JAVA.find("w.eq").expect("the chain");
+        let chain = wrapper_chain_at(HELPER_JAVA, caret).expect("a chain");
+        assert!(chain.contains("w.eq(User::getName"), "{chain}");
+        assert!(
+            chain.contains("wrapper.gt(User::getAge, 18)"),
+            "the helper's own condition is part of the chain: {chain}"
+        );
+    }
+
+    #[test]
+    fn a_helper_cycle_stops_at_the_visited_gate() {
+        let java = r#"public class S {
+            void list() {
+                LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();
+                first(w);
+            }
+            void first(LambdaQueryWrapper<User> a) { second(a); }
+            void second(LambdaQueryWrapper<User> b) { first(b); }
+        }"#;
+        let expanded =
+            expand_helper_chains(java, "LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();");
+        assert_eq!(
+            expanded, "LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();",
+            "no wrapper condition from either helper, and no runaway loop: {expanded}"
+        );
+    }
+
+    #[test]
+    fn a_helper_for_another_variable_contributes_nothing() {
+        let java = r#"public class S {
+            void list() {
+                LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();
+                other(x);
+            }
+            void other(LambdaQueryWrapper<User> y) { y.eq(User::getAge, 1); }
+        }"#;
+        let expanded =
+            expand_helper_chains(java, "LambdaQueryWrapper<User> w = Wrappers.lambdaQuery();");
+        assert!(
+            !expanded.contains("y.eq"),
+            "the helper declares `y`, the call passes `x`: {expanded}"
         );
     }
 
