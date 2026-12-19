@@ -33,6 +33,11 @@ impl Param {
 /// Values may contain commas and parentheses (`a, b(String)`, `c(x)(String)`),
 /// so the scanner takes the earliest `(TYPE)` that is followed by a comma or
 /// the end of the text, mirroring the reference non-greedy regex.
+///
+/// Three inputs stay distinct:
+/// - bare `null` → `Param { value: None, ty: None }` → `NULL`
+/// - `null(TYPE)` → `Param { value: None, ty: Some(TYPE) }` → `NULL`
+/// - `(TYPE)` (empty string, e.g. `(String)`) → `Param { value: Some(""), ty: Some(TYPE) }` → `''`
 pub(crate) fn parse_mybatis(text: &str) -> Vec<Param> {
     let mut out = Vec::new();
     let mut rest = text.trim();
@@ -48,14 +53,23 @@ pub(crate) fn parse_mybatis(text: &str) -> Vec<Param> {
         }
         match find_typed(rest) {
             Some((value, ty, consumed)) => {
-                out.push(Param {
-                    value: if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    },
-                    ty: Some(ty.to_string()),
-                });
+                let ty_str = ty.to_string();
+                if value.eq_ignore_ascii_case("null") {
+                    out.push(Param {
+                        value: None,
+                        ty: Some(ty_str),
+                    });
+                } else if value.is_empty() && is_plain_type(&ty_str) {
+                    out.push(Param {
+                        value: None,
+                        ty: Some(ty_str),
+                    });
+                } else {
+                    out.push(Param {
+                        value: Some(value.to_string()),
+                        ty: Some(ty_str),
+                    });
+                }
                 rest = &rest[consumed..];
             }
             None => break,
@@ -255,6 +269,83 @@ pub(crate) fn map_class_name(class_name: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Split an iBatis 2.x `List.toString()` payload (`[a, null, b]`) into trimmed
+/// non-empty elements. Returns `None` when the text is not wrapped in `[...]`.
+pub(crate) fn split_list_elements(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.len() < 2 || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let body = trimmed[1..trimmed.len() - 1].trim();
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        body.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Parse an iBatis 2.x `{pstm-N} Parameters: [v1, null, v2]` payload.
+/// Bare `null` becomes SQL `NULL`; other elements stay untyped until `Types:`.
+pub(crate) fn parse_ibatis_params(text: &str) -> Vec<Param> {
+    let Some(elements) = split_list_elements(text) else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .map(|element| {
+            if element == "null" {
+                Param::null()
+            } else {
+                Param {
+                    value: Some(element),
+                    ty: None,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Parse an iBatis 2.x `{pstm-N} Types: [java.lang.String, null, java.lang.Long]`
+/// payload. Bare `null` maps to `None` (no type guessed).
+pub(crate) fn parse_ibatis_types(text: &str) -> Vec<Option<String>> {
+    let Some(elements) = split_list_elements(text) else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .map(|element| (element != "null").then_some(element))
+        .collect()
+}
+
+/// Merge iBatis `Types:` into `Parameters:` by position; out-of-range entries
+/// stay untyped and bare `null` values remain SQL `NULL`.
+pub(crate) fn apply_ibatis_types(params: &[Param], types: &[Option<String>]) -> Vec<Param> {
+    if types.is_empty() {
+        return params.to_vec();
+    }
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            if param.value.is_none() {
+                return param.clone();
+            }
+            match types.get(index).and_then(|ty| ty.as_deref()) {
+                Some(ty) => Param {
+                    value: param.value.clone(),
+                    ty: Some(ty.to_string()),
+                },
+                None => param.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Split a NamedParameterJdbcTemplate map body (`a=1, b=x,y`) on `, key=`
 /// boundaries; values may contain commas and `=`.
 pub(crate) fn parse_named_map(body: &str) -> Vec<(String, String)> {
@@ -336,6 +427,15 @@ pub(crate) fn render_param_with_note(param: &Param) -> (String, Option<&'static 
             None,
         ),
     }
+}
+
+/// Declared Java types of `params`, in placeholder order (E-20).
+///
+/// `None` means the row stated no type (or the family never carries one);
+/// nothing is guessed from the rendered literal. The contract's `param.type`
+/// is `null` for those, which is "unknown", not "no such key".
+pub(crate) fn param_types(params: &[Param]) -> Vec<Option<String>> {
+    params.iter().map(|param| param.ty.clone()).collect()
 }
 
 /// Render every parameter, also reporting the first degradation key (if any).
@@ -554,5 +654,42 @@ mod tests {
         let params = parse_mybatis("1, abc");
         assert_eq!(render_param(&params[0]), "1");
         assert_eq!(render_param(&params[1]), "'abc'");
+    }
+
+    /// E-01: MyBatis prints an empty String as bare `(String)` — it must render
+    /// as `''`, never `NULL`, while bare `null`, `null(String)` and primitive
+    /// empty values still render as `NULL`.
+    #[test]
+    fn mybatis_empty_string_renders_as_empty_quotes_not_null() {
+        let cases = [
+            ("(String), 7(Integer)", vec!["''", "7"]),
+            ("(String)", vec!["''"]),
+            ("(String), null, 9(Long)", vec!["''", "NULL", "9"]),
+            ("null, (String), 7(Integer)", vec!["NULL", "''", "7"]),
+            ("(String), (String), 7(Integer)", vec!["''", "''", "7"]),
+            ("null(String), 7(Integer)", vec!["NULL", "7"]),
+            ("null(java.lang.String), null", vec!["NULL", "NULL"]),
+            ("(Integer)", vec!["NULL"]),
+            ("(java.lang.Long)", vec!["NULL"]),
+        ];
+        for (input, expected) in cases {
+            let params = parse_mybatis(input);
+            assert_eq!(params.len(), expected.len(), "input: {input:?}");
+            let rendered: Vec<String> = params.iter().map(render_param).collect();
+            assert_eq!(rendered, expected, "input: {input:?}");
+        }
+
+        // Distinguish the three representations on Param itself:
+        let empty_str = &parse_mybatis("(String)")[0];
+        assert_eq!(empty_str.value.as_deref(), Some(""));
+        assert_eq!(empty_str.ty.as_deref(), Some("String"));
+
+        let bare_null = &parse_mybatis("null")[0];
+        assert_eq!(bare_null.value, None);
+        assert_eq!(bare_null.ty, None);
+
+        let typed_null = &parse_mybatis("null(String)")[0];
+        assert_eq!(typed_null.value, None);
+        assert_eq!(typed_null.ty.as_deref(), Some("String"));
     }
 }

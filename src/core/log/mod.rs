@@ -43,6 +43,7 @@ mod params;
 mod parser;
 pub mod prefix;
 mod restore;
+mod router;
 mod shardingsphere;
 mod source;
 pub mod source_file;
@@ -56,7 +57,10 @@ pub use model::{
     Confidence, DuplicateGroup, EntryClass, Family, LogAnalysis, LogEntry, NPlusOneGroup,
     ParseOptions, UnparsedLine, message_keys,
 };
-pub use parser::{Parser, classify_sql, parse, parse_with_sources};
+pub use parser::{
+    DEFAULT_SETTLE_MS, ERROR_BIND_WINDOW_MS, N_PLUS_ONE_WINDOW_MS, Parser, classify_sql, parse,
+    parse_with_sources,
+};
 pub use source::{
     LineSource, LogSources, ParsedLog, SourceRef, by_line, source_of_line, sources_for,
 };

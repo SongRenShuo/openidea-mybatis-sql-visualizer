@@ -3220,6 +3220,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     ("view.logs.n1.back", "Back to all", "返回全部"),
     (
+        "view.logs.row.actual_sql",
+        "ShardingSphere routing SQL",
+        "ShardingSphere 路由 SQL",
+    ),
+    (
         "view.logs.n1.expand",
         "Show this N+1 group's summary",
         "查看该 N+1 同组摘要",

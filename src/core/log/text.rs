@@ -54,32 +54,135 @@ pub(crate) fn after_prefix(haystack: &str, needle_lower: &str, mixed: bool) -> O
         .then_some(start + needle_lower.len())
 }
 
-/// Console thread token, used to keep a `<== Total:` / `<== Updates:` row with
-/// the statement that produced it.
+/// Console thread token, used both for per-thread parser bucketing and for
+/// attributing `<== Total:` / `<== Updates:` close rows and error lines.
 ///
-/// Spring Boot / logback rows carry the thread in brackets
-/// (`2026-11-25 21:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] … : ==>  Preparing: …`).
-/// The token is only looked for **before** the family keyword that starts the
-/// message body (`preparing:`, `parameters:`, `total:`, …), so a bracketed
-/// fragment inside SQL text (`a[1]`) can never pass as a thread name. `TID:`
-/// correlation ids and bare numbers are skipped and the bracket closest to the
-/// message wins, mirroring the reference `LogThreadRouter.threadTokenOf`.
+/// Extraction order (mirrors the reference `LogThreadRouter.threadTokenOf`
+/// without mistaking SQL brackets like `a[1]` for a thread name):
 ///
-/// `None` means "not extractable"; callers then fall back to the single-slot
-/// behaviour, which keeps prefix-less console formats working.
+/// 1. Logback / Spring Boot `--- [thread]` (unambiguous across all families).
+/// 2. SkyWalking / Log4j2 `[TID: …] [thread] LEVEL`: last valid bracket in the
+///    35-byte window before a word-bounded log level keyword.
+/// 3. Logback without `---`: `LEVEL [thread]` — bracket immediately following
+///    a level keyword (only whitespace in between).
+/// 4. Keyword-bounded fallback: last valid bracket before a family marker
+///    (`preparing:`, `parameters:`, `executing:`, `total:`, `updates:`, …) for
+///    custom console prefixes that omit a log level.
+///
+/// `TID:` correlation ids and bare numbers (`[1]`, `[42]`) are skipped.
+/// `None` means "not extractable"; callers then fall back to the shared default
+/// bucket, keeping prefix-less console formats working.
 pub(crate) fn thread_token(line: &str) -> Option<String> {
+    if let Some(token) = thread_after_dashes(line) {
+        return Some(token);
+    }
+    if let Some(level_pos) = first_log_level_pos(line) {
+        if let Some(token) = last_thread_bracket_before(line, level_pos) {
+            return Some(token);
+        }
+        if let Some(token) = thread_bracket_immediately_after(line, level_pos) {
+            return Some(token);
+        }
+    }
     let boundary = [
         "preparing:",
         "parameters:",
         "executing:",
+        "executing statement:",
+        "statement:",
+        "{pstm-",
+        "{conn-",
+        "{stmt-",
         "total:",
         "updates:",
+        "logic sql:",
+        "actual sql:",
+        "hibernate:",
+        "binding parameter",
+        "executing prepared sql",
+        "executing sql",
+        "calling stored procedure",
+        "setting sql statement parameter value",
     ]
     .iter()
     .filter_map(|marker| find_ci(line, marker))
     .min()?;
     // Every byte `find_ci` matches is ASCII, so `boundary` is a char boundary.
-    let prefix = &line[..boundary];
+    last_thread_bracket_in(&line[..boundary])
+}
+
+fn thread_after_dashes(line: &str) -> Option<String> {
+    let marker = find_ci(line, "---")?;
+    let rest = line[marker + 3..].trim_start();
+    let bracket = rest.strip_prefix('[')?;
+    let close = bracket.find(']')?;
+    let candidate = &bracket[..close];
+    is_thread_name(candidate).then(|| candidate.trim().to_string())
+}
+
+/// Byte offset of the first word-bounded log level keyword outside quotes,
+/// scanning only the line prefix (first 128 bytes, char-boundary safe).
+fn first_log_level_pos(line: &str) -> Option<usize> {
+    let head = line.get(..128).unwrap_or(line);
+    let bytes = head.as_bytes();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            in_quote = !in_quote;
+            i += 1;
+            continue;
+        }
+        if !in_quote && b.is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let word = &head[start..i];
+            if matches!(
+                word.to_ascii_uppercase().as_str(),
+                "DEBUG" | "TRACE" | "INFO" | "WARN" | "ERROR" | "FATAL"
+            ) {
+                return Some(start);
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Window width before a log level keyword, matching reference
+/// `LogThreadRouter.THREAD_WINDOW = 35`.
+const THREAD_WINDOW: usize = 35;
+
+fn last_thread_bracket_before(line: &str, level_pos: usize) -> Option<String> {
+    let mut win_start = level_pos.saturating_sub(THREAD_WINDOW);
+    while win_start < level_pos && !line.is_char_boundary(win_start) {
+        win_start += 1;
+    }
+    last_thread_bracket_in(&line[win_start..level_pos])
+}
+
+fn thread_bracket_immediately_after(line: &str, level_pos: usize) -> Option<String> {
+    let mut win_end = (level_pos + THREAD_WINDOW).min(line.len());
+    while win_end < line.len() && !line.is_char_boundary(win_end) {
+        win_end += 1;
+    }
+    let mut rest = line[level_pos..win_end].trim_start();
+    // Strip the level keyword itself.
+    let after_level = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    rest = rest[after_level..].trim_start();
+    let bracket = rest.strip_prefix('[')?;
+    let close = bracket.find(']')?;
+    let candidate = &bracket[..close];
+    is_thread_name(candidate).then(|| candidate.trim().to_string())
+}
+
+fn last_thread_bracket_in(prefix: &str) -> Option<String> {
     let mut token: Option<String> = None;
     let mut from = 0;
     while let Some(open) = prefix[from..].find('[') {
@@ -89,7 +192,7 @@ pub(crate) fn thread_token(line: &str) -> Option<String> {
         };
         let candidate = &prefix[start..start + close];
         if is_thread_name(candidate) {
-            token = Some(candidate.to_string());
+            token = Some(candidate.trim().to_string());
         }
         from = start + close + 1;
     }

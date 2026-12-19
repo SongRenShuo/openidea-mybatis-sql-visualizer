@@ -177,6 +177,14 @@ fn message_start(line: &str) -> Option<usize> {
             consider(at);
         }
     }
+    // iBatis 2.x proxy markers (`{pstm-N}` / `{stmt-N}` / `{conn-N}`): the
+    // logger name before the marker is a Java class name (e.g.
+    // `java.sql.PreparedStatement`), not a `Class#method` statement id.
+    for marker in ["{pstm-", "{stmt-", "{conn-"] {
+        if let Some(at) = find_ci(line, marker) {
+            consider(at);
+        }
+    }
     // Hibernate logger rows (`… org.hibernate.SQL : select …`, `… bind : binding
     // parameter …`): the body starts right after the logger, so a
     // `request_id = 'x'` predicate inside the SQL is not read as an id.
@@ -197,6 +205,12 @@ fn logger_of(prefix: &str) -> Option<SourceRef> {
         }
     }
     let head = head.trim_end();
+    let is_ibatis = head.ends_with("{pstm-")
+        || head.ends_with("{stmt-")
+        || head.ends_with("{conn-}")
+        || head.rfind("{pstm-").is_some()
+        || head.rfind("{stmt-").is_some()
+        || head.rfind("{conn-").is_some();
     let head = head.trim_end_matches(':').trim_end();
     let head = head.trim_end_matches('-').trim_end();
     let token = head.rsplit(|c: char| c.is_whitespace()).next()?;
@@ -212,6 +226,17 @@ fn logger_of(prefix: &str) -> Option<SourceRef> {
         return None;
     }
     let method = segments[segments.len() - 1];
+    if is_ibatis {
+        // iBatis loggers are Java class names (`java.sql.PreparedStatement`,
+        // `com.ibatis.sqlmap.engine.mapping.sql.SqlText`, etc.): record as
+        // class_name / class_simple with empty method so `source()` stays None
+        // for non-MyBatis families.
+        return Some(SourceRef {
+            class_name: token.to_owned(),
+            class_simple: method.to_owned(),
+            method: String::new(),
+        });
+    }
     // A method name starts lower-case; a logger whose last segment is a class
     // (`org.hibernate.SQL`, `…JdbcTemplate`, `p6spy`) has no method part and
     // must yield nothing.

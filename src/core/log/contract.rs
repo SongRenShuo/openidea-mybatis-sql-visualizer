@@ -14,19 +14,21 @@
 //! | `lineNo` | `LogEntry.line_no` (1-based line in the analysed text) |
 //! | `timestampMs` / `durationMs` | `timestamp_ms` / `duration_ms` (`null` = 未知) |
 //! | `sql` / `rawSql` | `sql` / `raw_sql` |
-//! | `params` | `params: Vec<String>` → `[{value, type: null}]` (no type on this side — never guessed) |
+//! | `params` | `params: Vec<String>` + `param_types` → `[{value, type}]` (`type: null` when the row stated no type — never guessed) |
 //! | `class` | `class: EntryClass` via [`class_of`] |
 //! | `confidence` | `confidence: Confidence` via [`confidence_of`] |
 //! | `affectedRows` / `resultRows` | `affected_rows` / `result_rows` (`<== Updates:` / `<== Total:`) |
 //! | `messageKeys` | `message_keys` (keys only, never text) |
 //! | `threadName` / `mapperStatement` / `requestTag` | `LineSource.thread` / `SourceRef::key()` / `LineSource.request_id`, when the caller passes the row's [`LineSource`] |
+//! | `errorText` | `LogEntry.error_text` (error text bound back from the same thread, E-04) |
+//! | `actualSql` | `LogEntry.actual_sql` (ShardingSphere `Actual SQL:` note, E-05) |
 //!
 //! Deliberately **omitted** (no source on this side; an absent key is the
 //! schema's documented default, a made-up value would be a lie): `durationKind`,
-//! `errorText`, `dedupeKey`, `nPlusOneKey`, `sourceFile`, `sourceLine`,
+//! `dedupeKey`, `nPlusOneKey`, `sourceFile`, `sourceLine`,
 //! `sourceCandidates`, `stackDigest`, `sourceFrameFallback`,
-//! `sourceFrameJarOnly`, `databaseName`, `dialectName`, `actualSql`,
-//! `captureProvenance`, `networkEndpoint`. `errorText` / `dedupeKey` /
+//! `sourceFrameJarOnly`, `databaseName`, `dialectName`,
+//! `captureProvenance`, `networkEndpoint`. `dedupeKey` /
 //! `nPlusOneKey` / `sourceFile` / `sourceLine` live on the panel row or the
 //! analysis (`LogRow` is host-shell, not contract); the rest are facts only the
 //! IntelliJ-side capture produces.
@@ -53,6 +55,7 @@ use super::source::LineSource;
 pub fn family_of(family: Family) -> &'static str {
     match family {
         Family::MyBatis => "mybatis",
+        Family::Ibatis => "ibatis",
         Family::P6Spy => "p6spy",
         Family::Hibernate => "hibernate",
         Family::JdbcTemplate => "jdbc_template",
@@ -108,7 +111,17 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
         "params": entry
             .params
             .iter()
-            .map(|param| json!({ "value": param, "type": Value::Null }))
+            .enumerate()
+            .map(|(index, param)| {
+                let ty = entry
+                    .param_types
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                json!({ "value": param, "type": ty })
+            })
             .collect::<Vec<_>>(),
         "class": class_of(entry.class),
         "confidence": confidence_of(entry.confidence),
@@ -117,6 +130,12 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
         "messageKeys": entry.message_keys,
     });
     let fields = value.as_object_mut().expect("object literal");
+    if let Some(error_text) = &entry.error_text {
+        fields.insert("errorText".to_string(), json!(error_text));
+    }
+    if let Some(actual_sql) = &entry.actual_sql {
+        fields.insert("actualSql".to_string(), json!(actual_sql));
+    }
     if let Some(line) = source {
         if let Some(thread) = &line.thread {
             fields.insert("threadName".to_string(), json!(thread));
@@ -399,6 +418,10 @@ mod tests {
             result_rows: Some(2),
             raw_line: None,
             message_keys: vec!["log.entry.params_unused".to_string()],
+            error_text: None,
+            actual_sql: None,
+            param_types: Vec::new(),
+            thread: None,
         }
     }
 
@@ -413,6 +436,7 @@ mod tests {
     #[test]
     fn family_maps_every_variant_into_the_contract_enum() {
         assert_eq!("mybatis", family_of(Family::MyBatis));
+        assert_eq!("ibatis", family_of(Family::Ibatis));
         assert_eq!("p6spy", family_of(Family::P6Spy));
         assert_eq!("hibernate", family_of(Family::Hibernate));
         assert_eq!("jdbc_template", family_of(Family::JdbcTemplate));
@@ -423,6 +447,7 @@ mod tests {
         let contract: BTreeSet<&str> = CONTRACT_FAMILIES.into_iter().collect();
         for family in [
             Family::MyBatis,
+            Family::Ibatis,
             Family::P6Spy,
             Family::Hibernate,
             Family::JdbcTemplate,
@@ -562,6 +587,38 @@ mod tests {
             2,
             params[1].as_object().expect("obj").len(),
             "只有 value/type 两键"
+        );
+    }
+
+    #[test]
+    fn params_carry_the_declared_type_when_the_row_stated_one() {
+        let analysis = super::super::parse(
+            "==>  Preparing: SELECT * FROM t WHERE a = ? AND b = ?\n==> Parameters: 1(Long), x(String)",
+            &super::super::ParseOptions::default(),
+        );
+        let value = value_of(&analysis.entries[0]);
+        let params = value["params"].as_array().expect("params array");
+        assert_eq!("1", params[0]["value"]);
+        assert_eq!(
+            "Long", params[0]["type"],
+            "E-20: 原版 LogSqlParam(value, type) 的类型原样带出，不猜"
+        );
+        assert_eq!("'x'", params[1]["value"]);
+        assert_eq!("String", params[1]["type"]);
+    }
+
+    #[test]
+    fn actual_sql_is_projected_only_when_the_row_folded_one() {
+        let mut entry = entry();
+        assert!(
+            value_of(&entry).get("actualSql").is_none(),
+            "无 Actual 段时不出键（schema 缺省 = null）"
+        );
+        entry.actual_sql = Some("ds_0 ::: SELECT * FROM t_0 WHERE a = 1 ::: []".to_string());
+        let value = value_of(&entry);
+        assert_eq!(
+            "ds_0 ::: SELECT * FROM t_0 WHERE a = 1 ::: []",
+            value["actualSql"]
         );
     }
 

@@ -325,6 +325,13 @@
       margin-top: 2px; font-family: var(--openidea-font-mono, monospace);
       font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--openidea-danger);
     }
+    /* E-05: the ShardingSphere `Actual SQL:` routing note — muted, so it reads
+       as an annotation on the Logic SQL rather than as a second statement. */
+    .actualSql {
+      margin-top: 2px; font-family: var(--openidea-font-mono, monospace);
+      font-size: 12px; white-space: pre-wrap; word-break: break-word;
+      color: var(--openidea-fg-muted);
+    }
     /* Empty state: the platform draws a JList's `StatusText` as muted, plain,
        centred text; lane A matches that (grey ink, no italic, no bold) and keeps
        the reference's two lines — what to do, then the shorter guidance. */
@@ -2000,9 +2007,11 @@
             meta.appendChild(makePart('badge dedupe', dedupeText));
           }
         }
-        if (row.group_count > 1) {
-          // The reference's phrase form (`同结构 N 条`); the old `×N` prefix
-          // stays as the fallback for a label set that predates the key.
+        if (row.group_count >= 3) {
+          // The reference's amber `同结构 N 条` badge shows from three repeats
+          // (`TEMPLATE_BADGE_MIN_COUNT = 3`, E-07); two repeats are not a
+          // pattern worth a badge. Phrase form first, the old `×N` prefix stays
+          // as the fallback for a label set that predates the key.
           var groupText = L.groupBadge
             ? L.groupBadge.replace('{n}', String(row.group_count))
             : (L.groupBadgePrefix || '') + row.group_count;
@@ -2090,6 +2099,16 @@
           // reads as an error even before the red ink is noticed.
           err.textContent = '⛔ ' + row.error_text;
           content.appendChild(err);
+        }
+        if (row.actual_sql) {
+          // E-05: the ShardingSphere routing copy is a read-only note under the
+          // Logic SQL — it is never substituted into `row.sql`, because the
+          // physical parameters are pagination-rewritten.
+          var actual = document.createElement('div');
+          actual.className = 'actualSql';
+          actual.textContent = '↳ ' + (L.actualSql || 'Actual SQL') + ': ' + row.actual_sql;
+          actual.title = row.actual_sql;
+          content.appendChild(actual);
         }
 
         content.addEventListener('click', function () { selectLine(row.line); });
