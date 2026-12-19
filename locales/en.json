@@ -518,7 +518,7 @@
   "文件名模板": "File name pattern",
   "历史快照的显示名，支持 $yyyy$ / $MM$ / $dd$ / $HH$ / $mm$ / $ss$ 占位符（默认值就用了一个）；留空或展开为空时退回内置的 sql-log-<时间戳>.log。": "The snapshot's name. The placeholders $yyyy$ / $MM$ / $dd$ / $HH$ / $mm$ / $ss$ are expanded (the default value uses one); blank, or expanding to nothing, falls back to the built-in sql-log-<timestamp>.log.",
   "历史文件保留上限": "History files kept",
-  "历史快照保留数量。storage 预算是 10 个（每个 ≤512KB），所以填 30（默认）等于「不收紧」，填 3 只留最近 3 个。": "How many snapshots are kept. The storage budget is 10 files of up to 512 KB each, so 30 (the default) means \"no tighter than the budget\" while 3 keeps only the newest three.",
+  "历史快照保留数量，上限 10（每个 ≤512KB，storage 预算所限）：填超过 10 的值（含默认 30）按 10 保留，填 3 只留最近 3 个，填 0 或负数按 1 个。打开自动保存后，采集进行中也会按节流间隔落盘，不必点开历史页签。": "How many history snapshots are kept, at most 10 (each up to 512 KB, the storage budget): a value above 10 (the default 30 included) keeps 10, 3 keeps the latest 3, and 0 or a negative number keeps 1. With auto-save on, snapshots are also written at a throttled interval while capture is running, so the history tab does not have to be opened.",
   "自动注入源码捕获拦截器（推荐使用增强捕获）（本版不可用）": "Auto-inject the source capture interceptor (prefer enhanced capture) (unavailable in this build)",
   "本版不可用：本版不改写工程源码（原版亦已删掉该功能并留了防回归测试）：没有拦截器注入链，来源位置由导航索引与日志解析提供。此项可保存但不生效。": "Not available in this build: This build never rewrites project sources (the original removed the feature too and kept a regression test): there is no interceptor-injection chain, and source locations come from the navigation index and log parsing. This can be saved but has no effect.",
   "增强捕获（agent 字节码通道，失败自动回落）": "Enhanced capture (agent bytecode channel, falls back automatically)",

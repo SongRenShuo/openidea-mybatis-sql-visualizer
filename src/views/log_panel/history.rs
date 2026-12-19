@@ -31,7 +31,7 @@ use crate::i18n::t;
 use crate::indexer;
 
 use super::logs::try_open;
-use super::rows::{locate_java_source, locate_xml_source};
+use super::rows::{keyword_matches, locate_java_source, locate_xml_source};
 use super::state::{ensure_parsed, store};
 use super::{
     civil_from_days, format_epoch_ms, message_line, now_ms, push_state, sql_display_chars,
@@ -162,6 +162,12 @@ pub(super) struct HistoryTab {
     focus_template: Option<String>,
     /// Whether a keyword has been applied at this level.
     ran: bool,
+    /// E-14: the list's own search switches. The history search used to be
+    /// `to_lowercase().contains()`, so `order_*id` or `Order.*Id` could not be
+    /// expressed at all; these travel with the keyword through the same
+    /// matcher the list uses.
+    match_case: bool,
+    regex: bool,
 }
 
 /// One statement as it is stored (the reference's `LogSqlEntry`).
@@ -287,6 +293,8 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
         "previewLine": tab.preview_line,
         "compare": compare,
         "focusTemplate": tab.focus_template,
+        "matchCase": tab.match_case,
+        "regex": tab.regex,
     })
 }
 /// Saves the current buffer as a history file (the reference's auto-saver).
@@ -298,6 +306,46 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
 pub fn history_capture(ctx: &Invocation, name: &str) {
     set_history_scope(ctx);
     let _ = save_history(Some(name));
+}
+
+/// How often the live buffer is snapshotted while capture is running (E-15).
+///
+/// 20 s: `push_state` fires many times a second and `save_history` re-parses
+/// and re-hashes the whole buffer, so the tick has to be rare; and a crash or an
+/// IDE restart should lose at most the last few statements of a session, so it
+/// has to be short. A quiet session writes nothing at all — the write is
+/// content-hashed and returns early when the buffer did not move.
+const AUTO_SAVE_THROTTLE_MS: i64 = 20_000;
+
+thread_local! {
+    /// When the throttled tick last ran, so the common case is one integer
+    /// compare rather than a parse.
+    static LAST_AUTO_SAVE_TICK: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The panel's own save trigger (E-15, §六-7: the *moment* of the write changes,
+/// not where it goes).
+///
+/// Called from every state push — `capture::bridge` is lane L-D's file, so the
+/// hook lives on this side, on the one path every captured row reaches. Without
+/// it a session was only saved when the history tab was opened, so an agent
+/// capture that never opened the tab left nothing behind.
+pub(super) fn auto_save_tick() {
+    if !crate::settings::auto_save_enabled() {
+        return;
+    }
+    let now = now_ms() as i64;
+    let due = LAST_AUTO_SAVE_TICK.with(|cell| {
+        if now - cell.get() < AUTO_SAVE_THROTTLE_MS {
+            false
+        } else {
+            cell.set(now);
+            true
+        }
+    });
+    if due {
+        let _ = save_history(None);
+    }
 }
 
 fn save_history(source_name: Option<&str>) -> Option<String> {
@@ -546,6 +594,10 @@ fn stored_entries(analysis: &LogAnalysis, sources: &LogSources) -> Vec<StoredEnt
 }
 
 fn open_history_file(id: &str, keyword: &str) -> bool {
+    // E-14: the search switches are the tab's own, read here so every path that
+    // re-filters the list (`history`, `history-refresh`, opening a file with a
+    // keyword) applies the same two.
+    let (case_sensitive, regex) = search_switches();
     let key = format!("{}{id}", history_prefix());
     let Some(encoded) = host::storage::get(&key).ok().flatten() else {
         return false;
@@ -559,7 +611,8 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
     if !snapshot.is_current() {
         return false;
     }
-    let (entries, total, truncated) = build_history_entries(&snapshot, keyword);
+    let (entries, total, truncated) =
+        build_history_entries(&snapshot, keyword, case_sensitive, regex);
     let listing = list_history_files();
     let mut state = store();
     state.history = HistoryTab {
@@ -576,6 +629,8 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
         compare: None,
         focus_template: None,
         ran: !keyword.trim().is_empty(),
+        match_case: case_sensitive,
+        regex,
     };
     true
 }
@@ -583,8 +638,14 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
 fn build_history_entries(
     snapshot: &HistorySnapshot,
     keyword: &str,
+    case_sensitive: bool,
+    regex: bool,
 ) -> (Vec<HistoryEntry>, usize, bool) {
-    let keyword = keyword.trim().to_lowercase();
+    let keyword = keyword.trim().to_string();
+    // E-14: `#123` is a line number, not a keyword — the same reading the list's
+    // own search gives it. Anything else goes through the list's matcher, so
+    // `order_*id` is a regular expression here exactly as it is there.
+    let line_wanted = line_search(&keyword);
     // `render.truncateSql`: read once for the whole list, not per entry, and
     // applied here rather than stored, so changing the setting reshapes the
     // rows of the files already saved.
@@ -593,17 +654,23 @@ fn build_history_entries(
     let mut total = 0usize;
     for stored in &snapshot.entries {
         if !keyword.is_empty() {
-            let haystack = format!(
-                "{}\n{}\n{}",
-                stored.sql.to_lowercase(),
-                stored.location.to_lowercase(),
-                stored
-                    .source
-                    .as_ref()
-                    .map(|value| value.key().to_lowercase())
-                    .unwrap_or_default()
-            );
-            if !haystack.contains(&keyword) {
+            let matched = match line_wanted {
+                Some(line) => stored.line == line,
+                None => {
+                    let haystack = format!(
+                        "{}\n{}\n{}",
+                        stored.sql,
+                        stored.location,
+                        stored
+                            .source
+                            .as_ref()
+                            .map(SourceRef::key)
+                            .unwrap_or_default()
+                    );
+                    keyword_matches(&keyword, case_sensitive, regex, &haystack)
+                }
+            };
+            if !matched {
                 continue;
             }
         }
@@ -668,14 +735,14 @@ fn run_history(keyword: &str) {
     match level {
         HistoryLevel::Files => {
             let listing = list_history_files();
-            let folded = keyword.to_lowercase();
-            let files: Vec<HistoryFile> = if folded.is_empty() {
+            let (case_sensitive, regex) = search_switches();
+            let files: Vec<HistoryFile> = if keyword.is_empty() {
                 listing.files
             } else {
                 listing
                     .files
                     .into_iter()
-                    .filter(|file| file.name.to_lowercase().contains(&folded))
+                    .filter(|file| keyword_matches(&keyword, case_sensitive, regex, &file.name))
                     .collect()
             };
             let total = files.len();
@@ -685,6 +752,18 @@ fn run_history(keyword: &str) {
         }
         HistoryLevel::Entries => filter_history(&keyword),
     }
+}
+
+/// The two search switches the tab is holding (`log` search's own pair).
+fn search_switches() -> (bool, bool) {
+    let state = store();
+    (state.history.match_case, state.history.regex)
+}
+
+/// `#123` as a line number (E-14). `None` for every other keyword, including a
+/// `#` that is not followed by a number.
+fn line_search(keyword: &str) -> Option<usize> {
+    keyword.strip_prefix('#')?.trim().parse::<usize>().ok()
 }
 
 fn history_entry(line: usize) -> Option<HistoryEntry> {
@@ -855,8 +934,23 @@ pub(super) fn refresh() -> Result<(), Error> {
 }
 
 /// `history`: filters the files (level 1) or the statements (level 2).
+///
+/// E-14: the two switches the list's own search has (`match_case` / `regex`)
+/// travel with the keyword; a page that sends neither gets the old
+/// case-insensitive substring search.
 pub(super) fn run(message: &Value) -> Result<(), Error> {
     let keyword = message.get("keyword").and_then(Value::as_str).unwrap_or("");
+    {
+        let mut state = store();
+        state.history.match_case = message
+            .get("match_case")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        state.history.regex = message
+            .get("regex")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    }
     run_history(keyword);
     let _ = push_state();
     Ok(())
@@ -2219,6 +2313,120 @@ mod tests {
         );
         handle_panel_message(&host, "{\"op\":\"history-export\",\"format\":\"nope\"}").unwrap();
         assert_eq!(state_of(&host)["exportFile"]["format"], "sql");
+    }
+
+    // -----------------------------------------------------------------------
+    // E-14 / E-15 (T-对齐原版 W3-13): the history search's two switches plus
+    // `#line`, and the throttled snapshot the panel writes while capture runs.
+    // -----------------------------------------------------------------------
+
+    /// The history search is the list's own search: a regular expression, a
+    /// case switch, and `#123` as a line number.
+    #[test]
+    fn the_history_search_takes_regex_case_and_a_line_number() {
+        let (host, _guard) = test_host();
+        let entries = history_entries(&host);
+        let select_line = entries
+            .iter()
+            .find(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("SELECT"))
+            })
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("a SELECT");
+
+        // `SELECT.*FROM` is a shape no substring search could express: the two
+        // SELECTs match, the DELETE does not.
+        handle_panel_message(
+            &host,
+            "{\"op\":\"history\",\"keyword\":\"SELECT.*FROM\",\"regex\":true}",
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["regex"], json!(true), "{tab}");
+        assert_eq!(tab["total"], json!(2), "{tab}");
+
+        // Case matters only when the switch says so. `WHERE` is written in
+        // upper case in all three statements, so a case-sensitive `where`
+        // matches none of them and a case-insensitive one matches all three.
+        handle_panel_message(&host, "{\"op\":\"history\",\"keyword\":\"where\"}").unwrap();
+        assert_eq!(state_of(&host)["tabs"]["history"]["total"], json!(3));
+        handle_panel_message(
+            &host,
+            "{\"op\":\"history\",\"keyword\":\"where\",\"match_case\":true}",
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["matchCase"], json!(true), "{tab}");
+        assert_eq!(tab["total"], json!(0), "{tab}");
+        handle_panel_message(
+            &host,
+            "{\"op\":\"history\",\"keyword\":\"WHERE\",\"match_case\":true}",
+        )
+        .unwrap();
+        assert_eq!(state_of(&host)["tabs"]["history"]["total"], json!(3));
+
+        // A regular expression that does not compile matches nothing instead of
+        // taking the tab down.
+        handle_panel_message(
+            &host,
+            "{\"op\":\"history\",\"keyword\":\"SELECT(((\",\"regex\":true}",
+        )
+        .unwrap();
+        assert_eq!(state_of(&host)["tabs"]["history"]["total"], json!(0));
+
+        // `#123` is a line number, not a keyword.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history\",\"keyword\":\"#{select_line}\"}}"),
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["total"], json!(1), "{tab}");
+        assert_eq!(tab["entries"][0]["line"], json!(select_line), "{tab}");
+
+        // The switches are part of the tab, so a refresh keeps them.
+        handle_panel_message(
+            &host,
+            "{\"op\":\"history\",\"keyword\":\"SELECT.*FROM\",\"regex\":true}",
+        )
+        .unwrap();
+        handle_panel_message(&host, "{\"op\":\"history-refresh\"}").unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["total"], json!(2), "the refresh kept the regex: {tab}");
+    }
+
+    /// E-15: the snapshot is written while capture runs, without the history tab
+    /// ever being opened — and no more than once per throttle window.
+    #[test]
+    fn the_throttled_tick_saves_without_the_history_tab_being_opened() {
+        let (host, _guard) = test_host();
+        auto_save_on(&host);
+        set_log_text(SOURCED_LOG);
+        // Nothing has listed the history tab; the push is the only writer.
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            list_history_files().files.len(),
+            1,
+            "the state push saved the buffer"
+        );
+
+        // A second push inside the throttle window writes nothing, even though
+        // the buffer moved: the window is 20 s and a test runs in milliseconds.
+        set_log_text(HISTORY_ACTIONS_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            list_history_files().files.len(),
+            1,
+            "the second push stayed inside the throttle window"
+        );
+
+        // With auto-save off nothing is written at all, however long the panel
+        // runs (the tick is one settings read in that case).
+        host.set_setting("log.autoSaveEnabled", "false");
+        super::auto_save_tick();
+        assert_eq!(list_history_files().files.len(), 1);
     }
 
     /// The template is literal-parameterised and whitespace-normalised, so two

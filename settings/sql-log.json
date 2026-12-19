@@ -243,7 +243,7 @@
       "group": "Auto save",
       "default": 30,
       "minimum": 0,
-      "description": "历史快照保留数量。storage 预算是 10 个（每个 ≤512KB），所以填 30（默认）等于「不收紧」，填 3 只留最近 3 个。"
+      "description": "历史快照保留数量，上限 10（每个 ≤512KB，storage 预算所限）：填超过 10 的值（含默认 30）按 10 保留，填 3 只留最近 3 个，填 0 或负数按 1 个。打开自动保存后，采集进行中也会按节流间隔落盘，不必点开历史页签。"
     },
     "log.enhancedCapture": {
       "type": "boolean",

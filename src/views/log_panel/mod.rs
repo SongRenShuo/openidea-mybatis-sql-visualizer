@@ -837,6 +837,12 @@ pub fn push_state_for(key: &WaitKey) -> Result<(), Error> {
     #[cfg(test)]
     crate::views::assert_state_lock_held("log_panel::push_state");
     crate::mem::sample();
+    // E-15 (T-对齐原版 W3-13): the throttled history snapshot. Every captured
+    // row reaches the page through this push, so this is the one hook the panel
+    // owns — `capture::bridge` is lane L-D's file. Throttled to one write per
+    // 20 s, and content-hashed inside `save_history`, so a quiet session costs
+    // one integer compare and writes nothing.
+    history::auto_save_tick();
     // `serde_json::Error` has no `From` into the host's `Error`, and this push
     // has always been infallible apart from the host call itself (the previous
     // form was `(&state).to_string()`, which cannot fail). A `Value` built by

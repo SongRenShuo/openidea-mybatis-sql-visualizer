@@ -1073,6 +1073,11 @@
 <rect x="8" y="7.5" width="4" height="1" rx="0.5" fill="currentColor"/>
 <rect x="8" y="10" width="4" height="1" rx="0.5" fill="currentColor"/></svg><span data-btnlabel></span></button>
         <input id="histKw" class="kw" type="text" autocomplete="off" spellcheck="false">
+        <!-- E-14: the two switches the list's own search has (case / regular
+             expression), so the history search is the same search. `#N` is a
+             line number in both. -->
+        <button id="histCaseBtn" class="tog" type="button"></button>
+        <button id="histRegexBtn" class="tog" type="button"></button>
         <button id="histSearchBtn" class="btn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4.5" stroke="currentColor"/>
 <path d="M10.1992 10.2002L13.4992 13.4961" stroke="currentColor" stroke-linecap="round"/></svg><span data-btnlabel></span></button>
         <span id="histCount" class="muted"></span>
@@ -1950,6 +1955,11 @@
         setText($('s2jReturnLabel'), L.tabSqlToJavaReturnLabel);
         $('s2jReturnType').placeholder = L.tabSqlToJavaReturnHint || '';
         setText($('histSearchBtn'), L.tabHistorySearch);
+        // E-14: the history search's two switches carry the list's own words.
+        setText($('histCaseBtn'), L.matchCase);
+        $('histCaseBtn').title = L.matchCaseTitle || '';
+        setText($('histRegexBtn'), L.regex);
+        $('histRegexBtn').title = L.regexTitle || '';
         setText($('histBackBtn'), L.tabHistoryBack);
         setText($('histRefreshBtn'), L.tabHistoryRefresh);
         setText($('histScrollBtn'), L.tabHistoryScrollEnd);
@@ -3193,6 +3203,10 @@
         $('histKw').placeholder = level === 'files'
           ? (L.tabHistorySearchFiles || '')
           : (L.tabHistorySearchEntries || '');
+        // E-14: the switches are part of the search, so they are restored from
+        // the tab (a reopened history tab keeps the search it was left with).
+        $('histCaseBtn').classList.toggle('on', !!tab.matchCase);
+        $('histRegexBtn').classList.toggle('on', !!tab.regex);
 
         var target = level === 'files' ? $('histFiles') : $('histEntries');
         var items = level === 'files' ? (tab.files || []) : (tab.entries || []);
@@ -3616,7 +3630,26 @@
       bindEditorSplitter('l2sSplitter', 'panelLogToSql', '.p-top');
       bindEditorSplitter('s2jSplitter', 'panelSqlToJava', '.p-top');
       $('histSearchBtn').addEventListener('click', function () {
-        post({ op: 'history', keyword: $('histKw').value });
+        postHistorySearch();
+      });
+      // E-14: the two switches the list's own search has. They travel with the
+      // search, so the host's matcher is the one that decides (a regular
+      // expression that does not compile matches nothing instead of panicking).
+      function postHistorySearch() {
+        post({
+          op: 'history',
+          keyword: $('histKw').value,
+          match_case: $('histCaseBtn').classList.contains('on'),
+          regex: $('histRegexBtn').classList.contains('on')
+        });
+      }
+      $('histCaseBtn').addEventListener('click', function () {
+        this.classList.toggle('on');
+        postHistorySearch();
+      });
+      $('histRegexBtn').addEventListener('click', function () {
+        this.classList.toggle('on');
+        postHistorySearch();
       });
       $('histKw').addEventListener('keydown', function (event) {
         if (event.key === 'Enter') { event.preventDefault(); $('histSearchBtn').click(); }
