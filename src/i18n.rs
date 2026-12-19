@@ -3025,6 +3025,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "这个 IN 列表超过了该数据库允许的参数个数上限，真机上这条语句会直接报错，而不是变慢。改成分批查询或临时表关联。",
     ),
     (
+        "dialect.oracle_limit_rownum_unprobed",
+        "Oracle pagination shape depends on the Hibernate major version: 5.x always wraps the query in a ROWNUM subquery and only 6.x on 12c+ uses OFFSET…FETCH, which 11g and older do not support. This preview shows the 12c+ FETCH shape because nothing said which one runs.",
+        "Oracle 分页形态取决于 Hibernate 大版本：5.x 一律包成 ROWNUM 子查询，6.x + 12c 才用 OFFSET…FETCH，11g 及以前不支持 FETCH 语法。本次没有探测到版本，预览按 12c+ 的 FETCH 形态渲染。",
+    ),
+    (
         "perf.param_limit_exceeded_unverified",
         "The IN list is over the limit this database is believed to accept (the number is unverified).",
         "这个 IN 列表超过了该数据库推测的参数个数上限（这个数字没有真机验证过）。先按超限处理，分批查询最稳。",

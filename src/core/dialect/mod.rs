@@ -18,6 +18,7 @@
 pub mod infer;
 pub mod jdbc_url;
 pub mod keywords;
+pub mod oracle_limit;
 
 /// How a dialect folds an unquoted identifier (O-51 family).
 ///

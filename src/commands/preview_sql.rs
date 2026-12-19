@@ -98,7 +98,7 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// (`preview-sql-diff`), and — for a wrapper chain — the projection the preview
 /// keeps so the page can re-render without the host re-reading the entity.
 pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliError> {
-    match resolve(ctx, arg)? {
+    let (mut model, detail, raw, context) = match resolve(ctx, arg)? {
         Input::Mapper {
             path,
             xml,
@@ -183,7 +183,89 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             );
             Ok((model, detail, text, None))
         }
+    }?;
+    // C-63: an Oracle page has two shapes — the 12c+ `OFFSET…FETCH` this build
+    // renders and the `ROWNUM` wrapper Hibernate 5.x sends — and nothing in this
+    // edition probes which one runs (see `core::dialect::oracle_limit`). The
+    // render therefore keeps the `FETCH` tail and says so, the way the
+    // reference's `oracleLimitShapeWarning` does: the reader must not take the
+    // preview for the only truth the runtime has.
+    if let Some(note) = oracle_limit_note(&model.dialect, &model.sql) {
+        if model.notes.is_empty() {
+            model.notes = note;
+        } else {
+            model.notes.push_str("\n");
+            model.notes.push_str(&note);
+        }
     }
+    Ok((model, detail, raw, context))
+}
+
+/// The C-63 note: an Oracle statement that carries a row-limit clause and says
+/// nothing about which pagination shape the runtime uses.
+///
+/// `None` for every other dialect and for a statement with no limit — the note
+/// is about the shape of a page, so it only appears where there is a page.
+fn oracle_limit_note(dialect: &str, sql: &str) -> Option<String> {
+    let entry = crate::core::dialect::resolve(dialect)?;
+    if entry.capabilities.pagination != crate::core::dialect::PaginationStyle::OracleFetch {
+        return None;
+    }
+    let key = crate::core::dialect::oracle_limit::hint_key(
+        crate::core::dialect::oracle_limit::OracleLimitShape::UNKNOWN,
+    )?;
+    if !has_row_limit(sql) {
+        return None;
+    }
+    Some(format!("[{key}] {}", crate::i18n::t(key)))
+}
+
+/// Does `sql` carry a top-level row limit — `LIMIT`, `OFFSET`, `FETCH` or
+/// `ROWNUM` — at paren depth zero, outside string literals?
+fn has_row_limit(sql: &str) -> bool {
+    let mut depth = 0i32;
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut out = false;
+    let flush = |word: &mut String, depth: i32, out: &mut bool| {
+        if depth == 0 {
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "LIMIT" | "OFFSET" | "FETCH" | "ROWNUM"
+            )
+            .then(|| *out = true);
+        }
+        word.clear();
+    };
+    for c in sql.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                flush(&mut word, depth, &mut out);
+                quote = Some(c);
+            }
+            '(' => {
+                flush(&mut word, depth, &mut out);
+                depth += 1;
+            }
+            ')' => {
+                flush(&mut word, depth, &mut out);
+                depth -= 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => word.push(c),
+            _ => flush(&mut word, depth, &mut out),
+        }
+        if out {
+            return true;
+        }
+    }
+    flush(&mut word, depth, &mut out);
+    out
 }
 
 /// One resolved input: the model, its one-line summary, the raw text the diff
@@ -1656,6 +1738,37 @@ mod tests {
             )
             .unwrap();
             assert_eq!(model.dialect, "MySQL");
+        });
+    }
+
+    /// C-63: an Oracle page keeps the `FETCH` tail and says that the runtime may
+    /// wrap it in `ROWNUM` instead — the note appears only on a statement that
+    /// carries a row limit, and only on Oracle.
+    #[test]
+    fn an_oracle_page_carries_the_limit_shape_note() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting(common::DIALECT_SETTING, "\"Oracle\"");
+
+            let (model, _, _, _) =
+                model_for(&host.invocation(), Some("SELECT id FROM t LIMIT 10")).unwrap();
+            assert!(
+                model.notes.contains("dialect.oracle_limit_rownum_unprobed"),
+                "{}",
+                model.notes
+            );
+
+            // A statement with no row limit has no page, so no note.
+            let (model, _, _, _) = model_for(&host.invocation(), Some("SELECT id FROM t")).unwrap();
+            assert!(model.notes.is_empty(), "{}", model.notes);
+        });
+
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            let (model, _, _, _) =
+                model_for(&host.invocation(), Some("SELECT id FROM t LIMIT 10")).unwrap();
+            assert!(model.notes.is_empty(), "{}", model.notes);
         });
     }
 
