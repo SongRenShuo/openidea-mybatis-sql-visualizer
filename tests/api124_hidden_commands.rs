@@ -65,6 +65,7 @@ const USER_COMMANDS: &[&str] = &[
     "console-count-table",
     "console-explain-table",
     "explain",
+    "feedback",
     "generate-crud",
     "index-stats",
     "mcp-audit",

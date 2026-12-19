@@ -243,6 +243,9 @@ fn preview(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
 fn dialect_name() -> String {
     let configured = common::configured_dialect();
     if configured.trim().is_empty() {
+        // 方言没配 → 用兜底方言渲染，同时给一次「去设置里选方言」的提示（R-C / G1，
+        // 只提示一次；用户关掉 `ui.dialectTip` 就不再提）。
+        crate::onboarding::note_dialect_gap();
         FALLBACK_DIALECT.to_string()
     } else {
         configured

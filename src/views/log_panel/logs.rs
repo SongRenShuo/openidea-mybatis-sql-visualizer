@@ -1136,6 +1136,10 @@ pub(super) fn capture_poll() -> Result<(), Error> {
             // the bar kept claiming 「已收事件 N」 until the *next* tick's failed
             // drain pushed, i.e. up to 500 ms of the panel saying something
             // untrue.
+            // 首次真的收到 SQL 行 → 一次性引导（R-C / G1）。提示过就不再提。
+            if report.entries > 0 {
+                crate::onboarding::note_first_capture();
+            }
             if report.fetched > 0 || report.closed {
                 let _ = push_state();
             }

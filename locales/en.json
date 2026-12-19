@@ -325,11 +325,8 @@
   "报告 SQL 里查不到的列；没有列来源时不产生告警。": "Reports columns the SQL references but that cannot be found. Nothing is reported while no column source resolves.",
   "报告方言引号不匹配": "Report dialect quote mismatches",
   "报告与所选方言不匹配的标识符引号（例如 MySQL 里用了双引号）。": "Reports identifier quotes that do not match the selected dialect — double quotes under MySQL, for instance.",
-  "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）": "One-time onboarding tip when previewable SQL is first detected (unavailable in this build)",
   "本版不可用：本版未实现首次可预览引导通知：没有该通知，改动不生效。此项可保存但不生效。": "Not available in this build: No one-time tip when previewable SQL is first detected in this build: that notification does not exist, so changing this has no effect. This can be saved but has no effect.",
-  "SQL 方言无法确定时显示一次性提示（本版不可用）": "One-time tip when the dialect cannot be determined (unavailable in this build)",
   "本版不可用：本版未实现方言未确定提示：没有该提示，改动不生效。此项可保存但不生效。": "Not available in this build: No one-time tip for an undetermined dialect in this build: that notification does not exist, so changing this has no effect. This can be saved but has no effect.",
-  "首次捕获 SQL 时显示一次性提示（本版不可用）": "One-time tip on the first captured SQL (unavailable in this build)",
   "本版不可用：本版未实现首次捕获引导：没有该提示，改动不生效。此项可保存但不生效。": "Not available in this build: No one-time guide on the first captured SQL in this build: that notification does not exist, so changing this has no effect. This can be saved but has no effect.",
   "界面语言（本版不可用）": "Interface language (unavailable in this build)",
   "本版不可用：本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。此项可保存但不生效。": "Not available in this build: This build cannot switch the interface language per plugin: the IDE-wide setting decides it (Settings › Appearance › Language), so changing this has no effect. This can be saved but has no effect.",
@@ -544,6 +541,8 @@
   "Clear caches": "Clear caches",
   "Build number": "Build number",
   "Export settings": "Export settings",
+  "Send feedback": "Send feedback",
+  "Call stack": "Call stack",
   "Click a frame to open its source in this project": "Click a frame to open its source in this project",
   "No source in this project — cannot jump (the frame is from a JAR, or the file is outside the project)": "No source in this project — cannot jump (the frame is from a JAR, or the file is outside the project)",
   "Source candidates reported by the agent": "Source candidates reported by the agent",
@@ -587,5 +586,9 @@
   "JAR 业务帧包名前缀（一行一个）": "JAR business frame prefixes (one per line)",
   "标出 JAR 里的业务代码帧（一行一个，也认逗号分隔）；空项忽略。随 CONFIG 帧下发（bizJarPrefixes）给增强捕获的 agent，命中这些前缀的帧按业务帧对待而不是当库帧跳过。日志文件通道不采集调用栈。下次 CONFIG 帧生效。": "Marks JAR frames that are business code (one per line; commas also split); blank entries are ignored. Sent to the enhanced-capture agent in the CONFIG frame (bizJarPrefixes); frames matching these prefixes are treated as business frames rather than skipped as library frames. The log-file channel collects no stack traces. Takes effect on the next CONFIG frame.",
   "Java 可执行文件": "Java executable",
-  "引擎启动所用的 java / java.exe 全路径；留空则依次回落 JAVA_HOME 与 PATH。按填写内容原样使用（不校验是否存在），填错会以「无法启动该路径」报错，不会悄悄换一个 JVM。即时生效。": "Full path to the java / java.exe used to start the engine; leave blank to fall back to JAVA_HOME and then PATH. Used as given (no existence check): a wrong path fails with \"cannot start <that path>\" rather than silently switching JVMs. Takes effect immediately."
+  "引擎启动所用的 java / java.exe 全路径；留空则依次回落 JAVA_HOME 与 PATH。按填写内容原样使用（不校验是否存在），填错会以「无法启动该路径」报错，不会悄悄换一个 JVM。即时生效。": "Full path to the java / java.exe used to start the engine; leave blank to fall back to JAVA_HOME and then PATH. Used as given (no existence check): a wrong path fails with \"cannot start <that path>\" rather than silently switching JVMs. Takes effect immediately.",
+  "首次打开可预览的文件时显示一次性引导通知": "One-time onboarding tip when previewable SQL is first detected (unavailable in this build)",
+  "SQL 方言无法确定时显示一次性提示": "One-time tip when the dialect cannot be determined (unavailable in this build)",
+  "首次捕获 SQL 时显示一次性提示": "One-time tip on the first captured SQL (unavailable in this build)",
+  "引导（一次性提示）": "Onboarding tips"
 }

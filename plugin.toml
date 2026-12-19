@@ -457,6 +457,13 @@ id = "console-count-table"
 title = "Count Rows in This Table"
 category = "MyBatis SQL Visualizer"
 
+# G1（第二轮 R-C）：反馈入口。拼一条 GitHub issue 的 new 链接（正文预填版本 + MPV-Build +
+# 方言设置），交给宿主的 `open_url`；打不开就把链接写进 Output 并放剪贴板。不含工程内容。
+[[contributes.commands]]
+id = "feedback"
+title = "Send feedback"
+category = "MyBatis SQL Visualizer"
+
 [[contributes.commands]]
 id = "settings-export"
 title = "Export settings"
@@ -896,6 +903,7 @@ actions = [
     { title = "Build number", command = "build-info" },
     { title = "Export settings", command = "settings-export" },
     { title = "Import settings", command = "settings-import" },
+    { title = "Send feedback", command = "feedback" },
 ]
 
 [[contributes.settings.pages]]

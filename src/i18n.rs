@@ -4086,6 +4086,50 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Used when the project index cannot place the statement",
         "工程索引定位不到语句时用这些候选跳转",
     ),
+    (
+        "onboarding.anchor.title",
+        "Preview this SQL here",
+        "在这里预览这段 SQL",
+    ),
+    (
+        "onboarding.anchor.body",
+        "This file holds SQL the plugin can render. Open the preview to see the statement with its parameters filled in.",
+        "这个文件里有本插件能渲染的 SQL。打开预览就能看到参数填好后的语句。",
+    ),
+    ("onboarding.anchor.action", "Preview now", "现在预览"),
+    ("onboarding.capture.title", "SQL captured", "已捕获 SQL"),
+    (
+        "onboarding.capture.body",
+        "Statements from this run are being recorded. Open the SQL Log panel to inspect them.",
+        "插件已在记录本次运行的语句。打开 SQL 日志面板就能看到。",
+    ),
+    ("onboarding.capture.action", "Open SQL Log", "打开 SQL 日志"),
+    (
+        "onboarding.dialect.title",
+        "SQL dialect is not set",
+        "SQL 方言未设置",
+    ),
+    (
+        "onboarding.dialect.body",
+        "Preview falls back to a generic dialect. Pick yours in Settings › MyBatis SQL Visualizer › Dialect so quoting and paging stay correct.",
+        "预览用的是通用方言。到 设置 › MyBatis SQL Visualizer › 方言 里选一下，引号与分页才会正确。",
+    ),
+    ("cmd.feedback.title", "Feedback", "问题反馈"),
+    (
+        "cmd.feedback.body",
+        "The issue page is open in your browser with the version and build number filled in.",
+        "已在浏览器打开反馈页，版本与构建号已填好。",
+    ),
+    (
+        "cmd.feedback.fell_back",
+        "The browser could not be opened: the link is in Output and on the clipboard.",
+        "打不开浏览器；链接已写入 Output 并放进剪贴板。",
+    ),
+    (
+        "cmd.feedback.copy_refused",
+        "Copying to the clipboard was refused; copy the link from Output.",
+        "复制到剪贴板被拒；请从 Output 里复制链接。",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

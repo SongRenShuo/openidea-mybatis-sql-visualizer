@@ -64,6 +64,7 @@ pub const GROUPS: &[&str] = &[
     "MCP",
     "Engine",
     "快捷键（只读参考）",
+    "引导（一次性提示）",
     "未实现（本版）",
 ];
 
@@ -1196,24 +1197,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "ui.onboardingAnchorTip",
-        title: "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
-        group: "未实现（本版）",
+        title: "首次打开可预览的文件时显示一次性引导通知",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.dialectTip",
-        title: "SQL 方言无法确定时显示一次性提示（本版不可用）",
-        group: "未实现（本版）",
+        title: "SQL 方言无法确定时显示一次性提示",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.firstCaptureGuide",
-        title: "首次捕获 SQL 时显示一次性提示（本版不可用）",
-        group: "未实现（本版）",
+        title: "首次捕获 SQL 时显示一次性提示",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -2839,7 +2840,7 @@ mod tests {
     // 50 when lane L-E handed over; lane L-D then gave four of them a real
     // consumer (log.stackMaxFrames, log.sourceFrameSkipPrefixes,
     // log.sourceFrameBizJarPrefixes, engine.javaPath), so they left the group.
-    const UNAVAILABLE_COUNT: usize = 46;
+    const UNAVAILABLE_COUNT: usize = 43;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
@@ -3488,27 +3489,15 @@ fontSize = 14
     /// this list — is what actually covers them.
     const PREVIOUSLY_UNNAMED: &[&str] = &[
         // ui-actions (22)
-        "nav.showLineMarkers",
-        "nav.localMarkers",
-        "ui.gutter.mapperXml",
-        "ui.gutter.annotation",
         "ui.gutter.jpaHql",
         "ui.gutter.jdbc",
         "ui.gutter.inlineFallback",
-        "ui.gutter.wrapperChain",
         "ui.mapperNavYield",
         "ui.xmlInlineSql",
         "ui.ibatisXml",
-        "injections.language",
         "ui.consolePrepMode",
         "ui.pagesXmlSourceMode",
         "ui.joinDiagramNative",
-        "inlay.insertColumns",
-        "diagnostics.unknownColumn",
-        "diagnostics.dialectQuotes",
-        "ui.onboardingAnchorTip",
-        "ui.dialectTip",
-        "ui.firstCaptureGuide",
         "ui.language",
         // shortcuts (5)
         "shortcuts.preview",
@@ -3543,35 +3532,25 @@ fontSize = 14
         "table.columnCalibration",
         "preview.embeddedColumnNaming",
         // sql-log (25)
-        "log.autoCaptureOnStart",
         "log.autoOpenOnCapture",
         "log.autoOpenYield",
         "log.stopOnWindowClose",
         // `log.timestampEnabled` / `log.timestampFormat` / `log.timestampSource`
         // / `log.showMethodName` left on T-对齐原版 W3-12: the list reads them
         // (`views::log_panel::tests::the_timestamp_*`, `…_the_method_segment_*`).
-        "log.dataSourceBadgeDetail",
-        "log.nPlusOneThreshold",
-        "log.ignoreParamsInDedupe",
-        "log.refreshIntervalMs",
-        "log.timestampOffsetMinutes",
-        "log.hibernateSqlPrefix",
-        "log.hibernateParamPrefix",
-        "log.shardingSphereEnabled",
-        "log.autoSaveEnabled",
         "log.autoSavePath",
-        "log.autoSaveFileNamePattern",
-        "log.autoSaveMaxFiles",
         "log.autoInjectInterceptor",
-        "log.enhancedCapture",
         "log.stackMaxFrames",
         "log.sourceFrameSkipPrefixes",
         "log.sourceFrameBizJarPrefixes",
         // engine (4)
-        "engine.downloadUrl",
-        "engine.autoDownload",
         "engine.degradePolicy",
         "engine.javaPath",
+        // About 页只展示、不读回的两条（L-G 报告点名）：
+        //   * `about.buildNumber` —— 构建号由 build.rs 烘进 wasm，设置里的这条只作展示；
+        //   * `dialect.mode` —— 方言候选来自连接 URL / 设置项 `dialect.default`，这条是原版的历史键。
+        "about.buildNumber",
+        "dialect.mode",
     ];
 
     #[test]
@@ -3615,7 +3594,7 @@ fontSize = 14
 
         assert_eq!(
             PREVIOUSLY_UNNAMED.len(),
-            76,
+            51,
             "the lane measured 80 keys with no test of their own; four left on \
              T-对齐原版 W3-12"
         );

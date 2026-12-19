@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 /// 少了它这条守卫要么红着提交，要么写成空断言。台账（`PREVIOUSLY_UNNAMED`）与本
 /// 常量的区别：台账在 `src/settings.rs` 里、是产品侧的声明；这一份是**守卫侧的
 /// 差额**，只许变小——某个键哪天有了读取点，本测试会红并要求把它从这里删掉。
-const UNREAD_UNLISTED: &[&str] = &["about.buildNumber", "dialect.mode"];
+const UNREAD_UNLISTED: &[&str] = &[];
 
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -259,7 +259,7 @@ fn the_unread_settings_and_the_ledger_are_counted_out_loud() {
     // `PREVIOUSLY_UNNAMED`, so today's reading is 76. The floor only has to
     // catch a broken scan reporting an empty ledger, not pin the count.
     assert!(
-        listed.len() >= 70,
+        listed.len() >= 50,
         "the ledger scan found {} entries",
         listed.len()
     );

@@ -36,6 +36,8 @@ pub mod mem;
 // the log panel and both log commands show the same text, so it belongs to
 // neither layer.
 pub mod notice;
+// 三条一次性引导（R-C / G1）：`file-opened`、首次捕获、方言未配。
+pub mod onboarding;
 pub mod providers;
 pub mod settings;
 pub mod sidecar;
@@ -99,6 +101,8 @@ impl Plugin for Main {
         // grants and a pending retry backoff is dropped (see
         // [`run_output::ensure_subscription_at_activate`]).
         crate::capture::run_output::ensure_subscription_at_activate(ctx);
+        // 一次性引导（R-C / G1）：`file-opened` 不需要能力，订阅失败只失去引导。
+        crate::onboarding::ensure_subscription_at_activate();
         // No probe here (lane capture-probe-budget): one `host::fetch` costs
         // 300–400 ms and this call is killed at 500 ms, so the port walk lives in
         // `capture_start::probe_if_due`, which runs from a command (5 s). The
@@ -198,6 +202,8 @@ impl Plugin for Main {
             // Lane R-D (B-49): settings export / import.
             commands::settings_io::ID_EXPORT => commands::settings_io::run_export(ctx, arg),
             commands::settings_io::ID_IMPORT => commands::settings_io::run_import(ctx, arg),
+            // Lane R-C (G1): 反馈入口（把诊断预填进 GitHub issue）。
+            commands::feedback::ID => commands::feedback::run(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
@@ -269,6 +275,7 @@ impl Plugin for Main {
             if let Some(root) = root.as_deref() {
                 run_trigger(event, root);
             }
+            crate::onboarding::on_event(event);
             crate::capture::run_output::on_event(event, &key);
         }
         let folders = crate::indexer::tree::collect(events);

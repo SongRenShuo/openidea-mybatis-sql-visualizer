@@ -98,6 +98,27 @@
       "default": false,
       "description": "只写日志、不改行为、默认关闭。开启后在 gutter 提供器、文档索引与插件启动时各写一行 [mpsv-timing] 计时日志，用于判断冷启动时 provider 是「进入被推迟」还是「执行完但结果被丢」。"
     },
+    "ui.onboardingAnchorTip": {
+      "type": "boolean",
+      "title": "首次打开可预览的文件时显示一次性引导通知",
+      "group": "引导（一次性提示）",
+      "default": true,
+      "description": "本版不可用：本版未实现首次可预览引导通知：没有该通知，改动不生效。此项可保存但不生效。"
+    },
+    "ui.dialectTip": {
+      "type": "boolean",
+      "title": "SQL 方言无法确定时显示一次性提示",
+      "group": "引导（一次性提示）",
+      "default": true,
+      "description": "本版不可用：本版未实现方言未确定提示：没有该提示，改动不生效。此项可保存但不生效。"
+    },
+    "ui.firstCaptureGuide": {
+      "type": "boolean",
+      "title": "首次捕获 SQL 时显示一次性提示",
+      "group": "引导（一次性提示）",
+      "default": true,
+      "description": "本版不可用：本版未实现首次捕获引导：没有该提示，改动不生效。此项可保存但不生效。"
+    },
     "ui.gutter.jpaHql": {
       "type": "boolean",
       "title": "JPA / HQL 族（本版不可用）",
@@ -144,7 +165,11 @@
       "type": "string",
       "title": "执行控制台（本版不可用）",
       "group": "未实现（本版）",
-      "enum": ["lazy", "lazy_silent", "eager"],
+      "enum": [
+        "lazy",
+        "lazy_silent",
+        "eager"
+      ],
       "default": "lazy",
       "description": "本版不可用：本版未实现执行控制台准备阶段：预览直接读编辑器里的 SQL，没有控制台预热，改动不生效。此项可保存但不生效。"
     },
@@ -152,7 +177,11 @@
       "type": "string",
       "title": "自研框架数据源语言（HQL/SQL）（本版不可用）",
       "group": "未实现（本版）",
-      "enum": ["auto", "sql", "hql"],
+      "enum": [
+        "auto",
+        "sql",
+        "hql"
+      ],
       "default": "auto",
       "description": "本版不可用：本版未实现 <pages> 自研框架数据源解析：没有该解析链，改动不生效。此项可保存但不生效。"
     },
@@ -163,32 +192,15 @@
       "default": true,
       "description": "本版不可用：本版未实现 JOIN 图：没有图视图可渲染，改动不生效。此项可保存但不生效。"
     },
-    "ui.onboardingAnchorTip": {
-      "type": "boolean",
-      "title": "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
-      "group": "未实现（本版）",
-      "default": true,
-      "description": "本版不可用：本版未实现首次可预览引导通知：没有该通知，改动不生效。此项可保存但不生效。"
-    },
-    "ui.dialectTip": {
-      "type": "boolean",
-      "title": "SQL 方言无法确定时显示一次性提示（本版不可用）",
-      "group": "未实现（本版）",
-      "default": true,
-      "description": "本版不可用：本版未实现方言未确定提示：没有该提示，改动不生效。此项可保存但不生效。"
-    },
-    "ui.firstCaptureGuide": {
-      "type": "boolean",
-      "title": "首次捕获 SQL 时显示一次性提示（本版不可用）",
-      "group": "未实现（本版）",
-      "default": true,
-      "description": "本版不可用：本版未实现首次捕获引导：没有该提示，改动不生效。此项可保存但不生效。"
-    },
     "ui.language": {
       "type": "string",
       "title": "界面语言（本版不可用）",
       "group": "未实现（本版）",
-      "enum": ["auto", "zh", "en"],
+      "enum": [
+        "auto",
+        "zh",
+        "en"
+      ],
       "default": "auto",
       "description": "本版不可用：本版无法在插件内切换界面语言：语言由 IDE 全局设置决定（设置 › 外观 › 语言），此项改动不生效。此项可保存但不生效。"
     }

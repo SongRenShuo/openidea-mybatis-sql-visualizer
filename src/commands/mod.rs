@@ -27,6 +27,7 @@ pub mod console_table;
 pub mod db_menu;
 pub mod describe_table;
 pub mod explain;
+pub mod feedback;
 pub mod generate_crud;
 pub mod generate_crud_files;
 pub mod index_stats;
