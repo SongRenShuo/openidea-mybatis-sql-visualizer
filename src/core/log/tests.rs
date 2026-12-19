@@ -1419,3 +1419,243 @@ fn thread_token_extracts_logback_skywalking_and_log4j2_shapes() {
         None
     );
 }
+
+// ---------------------------------------------------------------------------
+// W2-11 / E-02: iBatis 2.x log family ({pstm-N} / {stmt-N} / {conn-N})
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ibatis_pstm_three_line_group_merges_types_and_consumes_conn() {
+    let analysis = parse_lines(&[
+        "{conn-100022} Preparing Statement: SELECT id, code, remark FROM account WHERE id = ? AND code = ? AND remark = ?",
+        "{pstm-100021} Executing Statement: SELECT id, code, remark FROM account WHERE id = ? AND code = ? AND remark = ?",
+        "{pstm-100021} Parameters: [42, 003400250022, null]",
+        "{pstm-100021} Types: [java.lang.Long, java.lang.String, null]",
+        "{pstm-100021} Closing statement",
+    ]);
+    assert_eq!(analysis.entries.len(), 1, "{:?}", analysis.entries);
+    let entry = &analysis.entries[0];
+    assert_eq!(entry.family, Family::Ibatis);
+    assert_eq!(entry.class, EntryClass::Select);
+    assert_eq!(entry.confidence, Confidence::Exact);
+    assert_eq!(
+        entry.sql,
+        "SELECT id, code, remark FROM account WHERE id = 42 AND code = '003400250022' AND remark = NULL"
+    );
+    assert_eq!(entry.params, vec!["42", "'003400250022'", "NULL"]);
+    assert!(analysis.unparsed_lines.is_empty());
+}
+
+#[test]
+fn ibatis_stmt_direct_and_conn_only_consumed() {
+    let analysis = parse_lines(&[
+        "{conn-100010} Preparing Statement: SELECT 1",
+        "{conn-100010} Closing connection",
+        "{stmt-100011} Statement: UPDATE account SET status = 'ACTIVE' WHERE id = 7",
+        "{stmt-100011} Closing statement",
+    ]);
+    assert_eq!(analysis.entries.len(), 1);
+    assert_eq!(analysis.entries[0].family, Family::Ibatis);
+    assert_eq!(analysis.entries[0].class, EntryClass::Update);
+    assert_eq!(
+        analysis.entries[0].sql,
+        "UPDATE account SET status = 'ACTIVE' WHERE id = 7"
+    );
+    assert!(analysis.entries[0].params.is_empty());
+    assert!(analysis.unparsed_lines.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// W2-11 / E-04: Error text back-binding to preceding SQL entry
+// ---------------------------------------------------------------------------
+
+#[test]
+fn error_line_binds_to_same_thread_sql_while_keeping_standalone_error_entry() {
+    let analysis = parse_lines(&[
+        "2026-12-01 10:00:00.100 DEBUG 1 --- [exec-1] c.e.UserMapper.insert : ==>  Preparing: INSERT INTO user (name) VALUES (?)",
+        "2026-12-01 10:00:00.101 DEBUG 1 --- [exec-1] c.e.UserMapper.insert : ==> Parameters: dup(String)",
+        "2026-12-01 10:00:02.100 DEBUG 1 --- [exec-2] c.e.OrderMapper.find : ==>  Preparing: SELECT id FROM orders WHERE id = ?",
+        "2026-12-01 10:00:02.101 DEBUG 1 --- [exec-2] c.e.OrderMapper.find : ==> Parameters: 9(Long)",
+        "2026-12-01 10:00:02.200 ERROR 1 --- [exec-1] c.e.Handler : java.sql.SQLIntegrityConstraintViolationException: Duplicate entry 'dup'",
+    ]);
+    // Two SQL entries + one standalone Error entry (preserved for panel rows).
+    assert_eq!(analysis.entries.len(), 3);
+    assert_eq!(analysis.errors.len(), 1);
+    // exec-1's SQL received the bound error text; exec-2's SQL did not.
+    assert_eq!(
+        analysis.entries[0].error_text.as_deref(),
+        Some(
+            "2026-12-01 10:00:02.200 ERROR 1 --- [exec-1] c.e.Handler : java.sql.SQLIntegrityConstraintViolationException: Duplicate entry 'dup'"
+        )
+    );
+    assert_eq!(analysis.entries[1].error_text, None);
+    // Standalone error entry stays intact with empty sql and unresolved confidence.
+    assert_eq!(analysis.entries[2].class, EntryClass::Error);
+    assert_eq!(analysis.entries[2].sql, "");
+    assert_eq!(analysis.entries[2].error_text, None);
+    assert!(
+        analysis.entries[2]
+            .raw_line
+            .as_deref()
+            .is_some_and(|s| s.contains("Duplicate entry 'dup'"))
+    );
+
+    // Contract projection emits `errorText` on the bound SQL entry.
+    let contract_val: serde_json::Value =
+        serde_json::from_str(&contract::log_entry_to_contract(&analysis.entries[0])).unwrap();
+    assert!(
+        contract_val["errorText"]
+            .as_str()
+            .is_some_and(|s| s.contains("Duplicate entry 'dup'"))
+    );
+}
+
+#[test]
+fn error_outside_five_minute_window_does_not_bind_to_old_sql() {
+    let analysis = parse_lines(&[
+        "2026-12-01 10:00:00.000 INFO 1 --- [main] c.e.M : ==>  Preparing: SELECT id FROM user WHERE id = ?",
+        "2026-12-01 10:00:00.001 INFO 1 --- [main] c.e.M : ==> Parameters: 1(Long)",
+        // 6 minutes later (> 5 min ERROR_BIND_WINDOW_MS)
+        "2026-12-01 10:06:00.000 ERROR 1 --- [main] c.e.M : java.sql.SQLException: unrelated late failure",
+    ]);
+    assert_eq!(analysis.entries.len(), 2);
+    assert_eq!(analysis.entries[0].error_text, None);
+    assert_eq!(analysis.entries[1].class, EntryClass::Error);
+}
+
+// ---------------------------------------------------------------------------
+// W2-11 / E-06: Silence-driven flush_settled (complete vs incomplete)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn flush_settled_releases_complete_statements_and_holds_incomplete_ones() {
+    let opts = ParseOptions::default();
+    let mut parser = Parser::new(&opts);
+
+    // 1. Complete parameterless MyBatis statement at t = 1000ms.
+    parser.feed(
+        1,
+        "2026-12-01 10:00:01.000 INFO 1 --- [exec-1] c.e.M : ==>  Preparing: SELECT COUNT(*) FROM user",
+    );
+    // 2. Incomplete MyBatis statement awaiting Parameters at t = 1500ms.
+    parser.feed(
+        2,
+        "2026-12-01 10:00:01.500 INFO 1 --- [exec-2] c.e.M : ==>  Preparing: SELECT id FROM user WHERE id = ?",
+    );
+    // 3. Complete JdbcTemplate statement (TRACE params off) at t = 1600ms.
+    parser.feed(
+        3,
+        "2026-12-01 10:00:01.600 DEBUG 1 --- [exec-3] o.s.j.JdbcTemplate : Executing SQL query [SELECT 1 FROM dual]",
+    );
+    // 4. Incomplete unclosed JdbcTemplate bracket at t = 1700ms.
+    parser.feed(
+        4,
+        "2026-12-01 10:00:01.700 DEBUG 1 --- [exec-4] o.s.j.JdbcTemplate : Executing prepared SQL statement [SELECT id FROM orders",
+    );
+    // 5. Complete ShardingSphere Logic SQL at t = 1800ms. The row carries its
+    // own log-framework prefix + thread: a bare `Logic SQL:` row would be
+    // swallowed as a continuation of exec-4's still-open JDBC bracket.
+    parser.feed(
+        5,
+        "2026-12-01 10:00:01.800 INFO 1 --- [exec-6] ShardingSphere-SQL : Logic SQL: SELECT id FROM shard_t WHERE id = 1",
+    );
+    // 6. Incomplete bare Hibernate: header awaiting SQL body at t = 1900ms.
+    parser.feed(
+        6,
+        "2026-12-01 10:00:01.900 DEBUG 1 --- [exec-5] org.hibernate.SQL : Hibernate:",
+    );
+
+    // At t = 1999ms, exec-1 has only been silent 999ms (< 1000ms): nothing flushed.
+    let t_1999 = super::timestamp::parse_line("2026-12-01 10:00:01.999", 0).unwrap();
+    let flushed_early = parser.flush_settled(t_1999);
+    assert_eq!(flushed_early, 0);
+    assert_eq!(parser.entries_len(), 0);
+
+    // At t = 2500ms:
+    // - exec-1 (last=1000, silent 1500ms >= 1000, complete parameterless MyBatis) -> FLUSH
+    // - exec-2 (last=1500, silent 1000ms, INCOMPLETE awaiting params) -> HOLD
+    // - exec-3 (last=1600, silent 900ms < 1000) -> HOLD
+    // - exec-4 (last=1700, incomplete unclosed `[`) -> HOLD
+    // - exec-6 (last=1800, silent 700ms < 1000) -> HOLD
+    // - exec-5 (last=1900, incomplete empty `Hibernate:`) -> HOLD
+    let t_2500 = super::timestamp::parse_line("2026-12-01 10:00:02.500", 0).unwrap();
+    let n1 = parser.flush_settled(t_2500);
+    assert_eq!(n1, 1, "only exec-1 (parameterless MyBatis) should flush");
+    assert_eq!(parser.entries_len(), 1);
+
+    // At t = 3500ms (all buckets silent >= 1600ms):
+    // - exec-3 (complete JDBC) -> FLUSH
+    // - sharding (complete Logic SQL) -> FLUSH
+    // - exec-2 (incomplete MyBatis awaiting params) -> STILL HELD
+    // - exec-4 (incomplete JDBC unclosed `[`) -> STILL HELD
+    // - exec-5 (incomplete empty Hibernate:) -> STILL HELD
+    let t_3500 = super::timestamp::parse_line("2026-12-01 10:00:03.500", 0).unwrap();
+    let n2 = parser.flush_settled(t_3500);
+    assert_eq!(
+        n2,
+        2,
+        "exec-3 (JDBC) and sharding (Logic SQL) should flush; entries so far: {}",
+        parser.entries_len()
+    );
+    assert_eq!(parser.entries_len(), 3);
+
+    // Feeding exec-2's Parameters still succeeds (it was NOT prematurely flushed!).
+    parser.feed(
+        7,
+        "2026-12-01 10:00:03.600 INFO 1 --- [exec-2] c.e.M : ==> Parameters: 42(Long)",
+    );
+    assert_eq!(parser.entries_len(), 4);
+
+    let analysis = parser.finish();
+    let sqls: Vec<&str> = analysis.entries.iter().map(|e| e.sql.as_str()).collect();
+    assert!(sqls.contains(&"SELECT COUNT(*) FROM user"));
+    assert!(sqls.contains(&"SELECT 1 FROM dual"));
+    assert!(sqls.contains(&"SELECT id FROM shard_t WHERE id = 1"));
+    assert!(sqls.contains(&"SELECT id FROM user WHERE id = 42"));
+}
+
+#[test]
+fn flush_settled_holds_single_line_preparing_with_placeholder_and_flushes_settled_ibatis() {
+    let opts = ParseOptions::default();
+    let mut parser = Parser::new(&opts);
+
+    // Single-line Preparing with `?` is incomplete until Parameters arrives.
+    parser.feed(
+        1,
+        "2026-12-01 10:00:01.000 INFO 1 --- [exec-1] c.e.M : ==>  Preparing: SELECT id FROM user WHERE id = ?",
+    );
+    // Complete iBatis {pstm-N} with non-numeric string code + Types arrives.
+    parser.feed(
+        2,
+        "2026-12-01 10:00:01.100 INFO 1 --- [main] java.sql.PreparedStatement : {pstm-101} Executing Statement: SELECT code FROM acct WHERE id = ?",
+    );
+    parser.feed(
+        3,
+        "2026-12-01 10:00:01.101 INFO 1 --- [main] java.sql.PreparedStatement : {pstm-101} Parameters: [ABC-0099]",
+    );
+    parser.feed(
+        4,
+        "2026-12-01 10:00:01.102 INFO 1 --- [main] java.sql.PreparedStatement : {pstm-101} Types: [java.lang.String]",
+    );
+    let t_2500 = super::timestamp::parse_line("2026-12-01 10:00:02.500", 0).unwrap();
+    let n = parser.flush_settled(t_2500);
+    // The incomplete MyBatis Preparing with `?` stays open!
+    assert_eq!(n, 0);
+    assert_eq!(parser.entries_len(), 1);
+
+    // Late Parameters still pairs with the held MyBatis statement.
+    parser.feed(
+        5,
+        "2026-12-01 10:00:02.600 INFO 1 --- [exec-1] c.e.M : ==> Parameters: 7(Long)",
+    );
+    let analysis = parser.finish();
+    assert_eq!(analysis.entries.len(), 2);
+    assert_eq!(analysis.entries[0].family, Family::MyBatis);
+    assert_eq!(analysis.entries[0].sql, "SELECT id FROM user WHERE id = 7");
+    assert_eq!(analysis.entries[0].confidence, Confidence::Exact);
+    assert_eq!(analysis.entries[1].family, Family::Ibatis);
+    assert_eq!(
+        analysis.entries[1].sql,
+        "SELECT code FROM acct WHERE id = 'ABC-0099'"
+    );
+}

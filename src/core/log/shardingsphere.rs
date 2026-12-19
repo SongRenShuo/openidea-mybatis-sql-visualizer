@@ -67,6 +67,10 @@ impl ShardingBucket {
         self.sql.is_none()
     }
 
+    fn has_settleable_complete(&self) -> bool {
+        self.sql.is_some()
+    }
+
     fn close(&mut self, emitter: &mut Emitter<'_>) {
         let Some(sql) = self.sql.take() else {
             return;
@@ -98,6 +102,7 @@ impl ShardingBucket {
             } else {
                 Vec::new()
             },
+            error_text: None,
             thread,
         });
         self.line_no = 0;
@@ -115,7 +120,7 @@ pub(crate) struct ShardingSphereState {
 impl ShardingSphereState {
     pub(crate) fn feed(&mut self, line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> bool {
         let token = emitter.current_thread();
-        let now_ms = emitter.current_timestamp();
+        let now_ms = emitter.effective_timestamp();
         let key = self.router.route(
             token.as_deref(),
             now_ms,
@@ -154,6 +159,24 @@ impl ShardingSphereState {
     pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
         for key in self.router.all_keys_ordered() {
             self.close_key(&key, emitter);
+        }
+    }
+
+    /// True when any bucket holds a settle-eligible complete statement.
+    pub(crate) fn any_settleable_complete(&self) -> bool {
+        self.router.any(ShardingBucket::has_settleable_complete)
+    }
+
+    /// Flush only settle-eligible complete buckets (E-06).
+    pub(crate) fn close_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        for key in self.router.settled_keys(now_ms, settle_ms) {
+            if self
+                .router
+                .get_mut_opt(&key)
+                .is_some_and(|b| b.has_settleable_complete())
+            {
+                self.router.get_mut(&key).close(emitter);
+            }
         }
     }
 

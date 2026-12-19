@@ -11,6 +11,9 @@ pub enum Family {
     /// MyBatis `Preparing:` / `Parameters:` / `Total:` triples.
     #[serde(rename = "mybatis")]
     MyBatis,
+    /// iBatis 2.x `{pstm-N}` / `{stmt-N}` / `{conn-N}` rows.
+    #[serde(rename = "ibatis")]
+    Ibatis,
     /// p6spy `#epoch | elapsed | statement | sql` rows.
     #[serde(rename = "p6spy")]
     P6Spy,
@@ -35,6 +38,7 @@ impl Family {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MyBatis => "mybatis",
+            Self::Ibatis => "ibatis",
             Self::P6Spy => "p6spy",
             Self::Hibernate => "hibernate",
             Self::JdbcTemplate => "jdbc_template",
@@ -129,6 +133,11 @@ pub struct LogEntry {
     pub raw_line: Option<String>,
     /// Dotted lower-case message keys explaining `Partial` / diagnostics.
     pub message_keys: Vec<String>,
+    /// Error text bound back from a subsequent error block on the same thread
+    /// within the 5-minute binding window (E-04). Standalone `EntryClass::Error`
+    /// entries keep their original text in `raw_line` and leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
 }
 
 impl LogEntry {

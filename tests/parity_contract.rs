@@ -57,6 +57,7 @@ const DIVERGENCES: &str = include_str!("../contracts/fixtures/parity.divergences
 fn contract_source(family: Family) -> &'static str {
     match family {
         Family::MyBatis => "mybatis",
+        Family::Ibatis => "ibatis",
         Family::Hibernate => "hibernate",
         Family::JdbcTemplate => "jdbc",
         Family::P6Spy => "p6spy",

@@ -21,6 +21,15 @@ use super::text::{
 /// through the missing tail).
 const MAX_UNPARSED: usize = 1000;
 
+/// Default silence threshold for [`Parser::flush_settled`] (1 second, matching
+/// the reference `MyBatisLogParser.DEFAULT_SETTLE_MS`).
+pub const DEFAULT_SETTLE_MS: i64 = 1000;
+
+/// Time window for binding a console error row back to the preceding SQL entry
+/// on the same thread (5 minutes, matching the reference
+/// `SqlLogEntryBuffer.DEFAULT_ERROR_BIND_WINDOW_MS`).
+pub const ERROR_BIND_WINDOW_MS: i64 = 5 * 60 * 1000;
+
 /// One statement ready to be finalised by [`Emitter`].
 pub(crate) struct PendingEntry {
     pub family: Family,
@@ -35,6 +44,8 @@ pub(crate) struct PendingEntry {
     pub affected_rows: Option<u64>,
     pub raw_line: Option<String>,
     pub message_keys: Vec<String>,
+    /// Error text bound back onto a SQL entry (always `None` on initial emit).
+    pub error_text: Option<String>,
     /// Console thread that started the statement, when the line carried one.
     /// Kept on the pending state (not the closing line) so a late `Total:` row
     /// from another thread cannot claim this statement.
@@ -64,8 +75,14 @@ pub(crate) struct Emitter<'a> {
     /// Last entry emitted per console thread, so a close row is resolved by
     /// thread instead of by "whatever was emitted last".
     last_by_thread: HashMap<String, usize>,
+    /// Last SQL-bearing entry emitted per console thread, so error blocks bind
+    /// back to the failing statement of the same thread rather than to a prior
+    /// error line or another thread's statement.
+    last_sql_by_thread: HashMap<String, usize>,
+    last_sql_entry: Option<usize>,
     /// `log.filterKeywords`, lower-cased once.
     filter_keywords: Vec<String>,
+    last_line_timestamp_ms: Option<i64>,
 }
 
 impl<'a> Emitter<'a> {
@@ -80,12 +97,15 @@ impl<'a> Emitter<'a> {
             pending_duration: None,
             last_entry: None,
             last_by_thread: HashMap::new(),
+            last_sql_by_thread: HashMap::new(),
+            last_sql_entry: None,
             filter_keywords: opts
                 .filter_keywords
                 .iter()
                 .map(|key| key.trim().to_ascii_lowercase())
                 .filter(|key| !key.is_empty())
                 .collect(),
+            last_line_timestamp_ms: None,
         }
     }
 
@@ -95,6 +115,14 @@ impl<'a> Emitter<'a> {
 
     pub(crate) fn current_timestamp(&self) -> Option<i64> {
         self.current_timestamp
+    }
+
+    /// Effective stream timestamp for bucket activity tracking: prefers the
+    /// current line's own timestamp, falling back to the last observed line
+    /// timestamp so prefix-less lines (e.g. `Logic SQL:`) still participate in
+    /// `flush_settled`.
+    pub(crate) fn effective_timestamp(&self) -> Option<i64> {
+        self.current_timestamp.or(self.last_line_timestamp_ms)
     }
 
     pub(crate) fn current_thread(&self) -> Option<String> {
@@ -107,8 +135,10 @@ impl<'a> Emitter<'a> {
             // row or later duration may attach to an older entry instead.
             if let Some(thread) = pending.thread.as_ref().or(self.current_thread.as_ref()) {
                 self.last_by_thread.remove(thread.as_str());
+                self.last_sql_by_thread.remove(thread.as_str());
             }
             self.last_entry = None;
+            self.last_sql_entry = None;
             return;
         }
         if pending.duration_ms.is_none() {
@@ -143,15 +173,22 @@ impl<'a> Emitter<'a> {
             result_rows: None,
             raw_line: pending.raw_line,
             message_keys: pending.message_keys,
+            error_text: pending.error_text,
         };
         self.entries.push(entry);
         let index = self.entries.len() - 1;
         self.last_entry = Some(index);
-        self.last_by_thread.insert(thread_key, index);
+        self.last_by_thread.insert(thread_key.clone(), index);
+        self.last_sql_entry = Some(index);
+        self.last_sql_by_thread.insert(thread_key, index);
     }
 
     /// Emit an error row. Per the confidence model, unresolved rows never carry
     /// SQL, so `sql` stays empty and the original line goes to `raw_line`.
+    ///
+    /// E-04: also binds `text` onto the most recent SQL-bearing entry on the
+    /// same thread within [`ERROR_BIND_WINDOW_MS`] (5 minutes), while keeping
+    /// the standalone `EntryClass::Error` entry intact.
     pub(crate) fn emit_error(&mut self, line_no: usize, line: &str) {
         let text = line.trim();
         let entry = LogEntry {
@@ -168,9 +205,39 @@ impl<'a> Emitter<'a> {
             result_rows: None,
             raw_line: Some(text.to_string()),
             message_keys: vec![message_keys::ENTRY_SQL_MISSING.to_string()],
+            error_text: None,
         };
         self.entries.push(entry);
         self.last_entry = Some(self.entries.len() - 1);
+        self.bind_error_to_recent(text);
+    }
+
+    /// Bind `text` to the most recent SQL-bearing entry on the current thread
+    /// when within [`ERROR_BIND_WINDOW_MS`].
+    fn bind_error_to_recent(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let target = match self.current_thread.as_deref() {
+            Some(thread) => self.last_sql_by_thread.get(thread).copied(),
+            None => self.last_sql_entry,
+        };
+        let Some(index) = target else {
+            return;
+        };
+        let Some(entry) = self.entries.get_mut(index) else {
+            return;
+        };
+        if !entry.has_sql() {
+            return;
+        }
+        if let (Some(err_ts), Some(entry_ts)) = (self.current_timestamp, entry.timestamp_ms) {
+            let gap = err_ts.saturating_sub(entry_ts);
+            if !(0..=ERROR_BIND_WINDOW_MS).contains(&gap) {
+                return;
+            }
+        }
+        entry.error_text = Some(text.to_string());
     }
 
     /// True when `log.filterKeywords` drops the statement with this restored SQL.
@@ -215,7 +282,9 @@ impl<'a> Emitter<'a> {
         let close_timestamp = self.current_timestamp;
         let measured = self.current_duration;
         let entry = &mut self.entries[index];
-        if entry.family != Family::MyBatis || line_no.saturating_sub(entry.line_no) > 10 {
+        if !matches!(entry.family, Family::MyBatis | Family::Ibatis)
+            || line_no.saturating_sub(entry.line_no) > 10
+        {
             return;
         }
         if let Some(rows) = rows {
@@ -259,6 +328,15 @@ pub struct Parser<'a> {
     hibernate: super::hibernate::HibernateState,
     jdbc: super::jdbc::JdbcState,
     shardingsphere: super::shardingsphere::ShardingSphereState,
+    /// Most recent timestamp extracted from a fed line, used as the default
+    /// clock when [`Self::flush_settled`] is called between lines.
+    last_line_timestamp_ms: Option<i64>,
+}
+
+impl<'a> Emitter<'a> {
+    pub(crate) fn set_stream_timestamp(&mut self, ts: Option<i64>) {
+        self.last_line_timestamp_ms = ts;
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -270,7 +348,70 @@ impl<'a> Parser<'a> {
             hibernate: super::hibernate::HibernateState::with_options(opts),
             jdbc: super::jdbc::JdbcState::default(),
             shardingsphere: super::shardingsphere::ShardingSphereState::default(),
+            last_line_timestamp_ms: None,
         }
+    }
+
+    /// Flush buckets whose last activity is at least [`DEFAULT_SETTLE_MS`]
+    /// (1000 ms) before `now_ms`, emitting only complete statements (E-06).
+    ///
+    /// Incomplete statements still awaiting `Parameters:`, a closing `]` on a
+    /// multi-line JdbcTemplate bracket, a `*/` comment terminator, or the SQL
+    /// body after a bare `Hibernate:` line are left open.
+    ///
+    /// Returns the number of newly emitted entries.
+    pub fn flush_settled(&mut self, now_ms: i64) -> usize {
+        self.flush_settled_with_window(now_ms, DEFAULT_SETTLE_MS)
+    }
+
+    /// Same as [`Self::flush_settled`] with an explicit silence threshold.
+    pub fn flush_settled_with_window(&mut self, now_ms: i64, settle_ms: i64) -> usize {
+        let before = self.emitter.entries.len();
+        {
+            let mut state = std::mem::take(&mut self.mybatis);
+            state.close_settled(now_ms, settle_ms, &mut self.emitter);
+            self.mybatis = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.hibernate);
+            state.close_settled(now_ms, settle_ms, &mut self.emitter);
+            self.hibernate = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.jdbc);
+            state.close_settled(now_ms, settle_ms, &mut self.emitter);
+            self.jdbc = state;
+        }
+        {
+            let mut state = std::mem::take(&mut self.shardingsphere);
+            state.close_settled(now_ms, settle_ms, &mut self.emitter);
+            self.shardingsphere = state;
+        }
+        self.emitter.entries.len().saturating_sub(before)
+    }
+
+    /// Flush buckets that have been silent for at least `settle_ms` relative to
+    /// the parser's last observed log timestamp. Returns `0` when no timestamped
+    /// line has been seen yet.
+    pub fn flush_settled_latest(&mut self, settle_ms: i64) -> usize {
+        let Some(now_ms) = self.last_line_timestamp_ms else {
+            return 0;
+        };
+        self.flush_settled_with_window(now_ms, settle_ms)
+    }
+
+    /// True when at least one bucket currently holds a settle-eligible complete
+    /// statement (independent of elapsed silence duration).
+    pub fn has_settleable_pending(&self) -> bool {
+        self.mybatis.has_settleable_complete()
+            || self.hibernate.any_settleable_complete()
+            || self.jdbc.any_settleable_complete()
+            || self.shardingsphere.any_settleable_complete()
+    }
+
+    /// Number of entries emitted so far.
+    pub fn entries_len(&self) -> usize {
+        self.emitter.entries.len()
     }
 
     /// Feed one logical line (1-based `line_no`).
@@ -281,6 +422,15 @@ impl<'a> Parser<'a> {
         }
         self.emitter.current_timestamp =
             super::timestamp::parse_line(line, self.opts.timestamp_offset_minutes);
+        if let Some(ts) = self.emitter.current_timestamp {
+            // Settle other threads' buckets that have already been silent for
+            // >= DEFAULT_SETTLE_MS before touching the incoming line's bucket.
+            if self.last_line_timestamp_ms.is_some() {
+                self.flush_settled_with_window(ts, DEFAULT_SETTLE_MS);
+            }
+            self.last_line_timestamp_ms = Some(ts);
+            self.emitter.set_stream_timestamp(Some(ts));
+        }
         self.emitter.current_duration =
             super::duration::extract_with_prefix(line, Some(&self.opts.time_prefix));
         self.emitter.current_thread = super::text::thread_token(line);

@@ -125,6 +125,7 @@ pub(crate) fn feed(line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> boo
         affected_rows: None,
         raw_line: (confidence != Confidence::Exact).then(|| line.to_string()),
         message_keys,
+        error_text: None,
         thread: emitter.current_thread(),
     });
     true

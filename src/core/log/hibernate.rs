@@ -61,6 +61,12 @@ impl HibernateBucket {
         !self.collecting && !self.in_comment && self.params.is_empty()
     }
 
+    /// Settle-eligible (E-06): complete SQL block (not inside an unclosed
+    /// `/* ...` comment, not an empty `Hibernate:` header awaiting its SQL).
+    fn has_settleable_complete(&self) -> bool {
+        self.collecting && !self.in_comment && !self.buffer.trim().is_empty()
+    }
+
     fn append_continuation(&mut self, line: &str) -> bool {
         if !self.collecting || self.in_comment || !is_continuation_candidate(line) {
             return false;
@@ -164,6 +170,7 @@ impl HibernateBucket {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| self.first_raw_line.clone()),
             message_keys,
+            error_text: None,
             thread,
         });
         self.first_line_no = 0;
@@ -214,7 +221,7 @@ impl HibernateState {
         opts: &ParseOptions,
     ) -> bool {
         let token = emitter.current_thread();
-        let now_ms = emitter.current_timestamp();
+        let now_ms = emitter.effective_timestamp();
         let key = self.router.route(
             token.as_deref(),
             now_ms,
@@ -351,6 +358,24 @@ impl HibernateState {
     pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
         for key in self.router.all_keys_ordered() {
             self.close_key(&key, emitter);
+        }
+    }
+
+    /// True when any bucket holds a settle-eligible complete SQL block.
+    pub(crate) fn any_settleable_complete(&self) -> bool {
+        self.router.any(HibernateBucket::has_settleable_complete)
+    }
+
+    /// Flush only settle-eligible complete buckets (E-06).
+    pub(crate) fn close_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        for key in self.router.settled_keys(now_ms, settle_ms) {
+            if self
+                .router
+                .get_mut_opt(&key)
+                .is_some_and(|b| b.has_settleable_complete())
+            {
+                self.router.get_mut(&key).close(emitter);
+            }
         }
     }
 

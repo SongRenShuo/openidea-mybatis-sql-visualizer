@@ -226,8 +226,8 @@ impl<B: Default> ThreadRouter<B> {
         let seq = self.bump_seq();
         if let Some(slot) = self.buckets.get_mut(&key.cloned()) {
             slot.last_seq = seq;
-            if now_ms.is_some() {
-                slot.last_activity_ms = now_ms;
+            if let Some(now) = now_ms {
+                slot.last_activity_ms = Some(now);
             }
         }
     }

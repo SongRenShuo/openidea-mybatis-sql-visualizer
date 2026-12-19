@@ -1294,6 +1294,7 @@ mod tests {
             result_rows: None,
             raw_line: None,
             message_keys: Vec::new(),
+            error_text: None,
         };
         sql_type_of(&entry)
     }

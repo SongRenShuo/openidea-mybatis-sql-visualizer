@@ -59,6 +59,12 @@ impl JdbcBucket {
         self.pending_sql.is_none() && !self.collecting
     }
 
+    /// Settle-eligible (E-06): complete `[...]` SQL awaiting optional TRACE
+    /// parameter rows; unclosed multi-line `[...` stays buffered.
+    fn has_settleable_complete(&self) -> bool {
+        self.pending_sql.is_some() && !self.collecting
+    }
+
     fn is_boundary(&self, line: &str) -> bool {
         find_action(line).is_some()
             || find_named_row(line).is_some()
@@ -147,6 +153,7 @@ impl JdbcBucket {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| line.to_string()),
             message_keys,
+            error_text: None,
             thread: emitter.current_thread(),
         });
     }
@@ -220,6 +227,7 @@ impl JdbcBucket {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| self.pending_raw_line.clone()),
             message_keys,
+            error_text: None,
             thread,
         });
         self.pending_line_no = 0;
@@ -241,7 +249,7 @@ impl JdbcState {
 
     pub(crate) fn feed(&mut self, line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> bool {
         let token = emitter.current_thread();
-        let now_ms = emitter.current_timestamp();
+        let now_ms = emitter.effective_timestamp();
         let key = self.router.route(
             token.as_deref(),
             now_ms,
@@ -349,6 +357,24 @@ impl JdbcState {
     pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
         for key in self.router.all_keys_ordered() {
             self.close_key(&key, emitter);
+        }
+    }
+
+    /// True when any bucket holds a settle-eligible complete statement.
+    pub(crate) fn any_settleable_complete(&self) -> bool {
+        self.router.any(JdbcBucket::has_settleable_complete)
+    }
+
+    /// Flush only settle-eligible complete buckets (E-06).
+    pub(crate) fn close_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        for key in self.router.settled_keys(now_ms, settle_ms) {
+            if self
+                .router
+                .get_mut_opt(&key)
+                .is_some_and(|b| b.has_settleable_complete())
+            {
+                self.router.get_mut(&key).close(emitter);
+            }
         }
     }
 

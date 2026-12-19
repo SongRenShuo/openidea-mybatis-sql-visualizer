@@ -1,20 +1,30 @@
-//! MyBatis console family (reference `MyBatisLogParser`).
+//! MyBatis & iBatis 2.x console family (reference `MyBatisLogParser`).
 //!
 //! Supported shapes:
-//! - `==> Preparing: SELECT ...` / `==> Parameters: 1(Long), abc(String)`
-//! - native `Preparing:` / `Parameters:`
+//! - MyBatis: `==> Preparing: SELECT ...` / `==> Parameters: 1(Long), abc(String)`
+//! - native: `Preparing:` / `Parameters:`
 //! - `==>  Executing: ...` (`statementType="STATEMENT"`, no parameters)
 //! - `<==      Total: N` closes a parameterless statement and records the count
 //! - multi-line SQL: bare rows after `Preparing:` are appended
+//! - iBatis 2.x (E-02): `{pstm-N} Executing Statement:` / `Parameters:` / `Types:`
+//!   three-line groups, `{stmt-N} Statement:` direct output, `{conn-N}` consumed
+//!   without emitting duplicate entries
 //! - per-thread bucketing via [`ThreadRouter`] so concurrent threads never
 //!   cross-pair `Preparing:` and `Parameters:` lines
 
 use super::model::{Confidence, Family, message_keys};
-use super::params::{Param, parse_mybatis, render_params};
+use super::params::{
+    Param, apply_ibatis_types, parse_ibatis_params, parse_ibatis_types, parse_mybatis,
+    render_params,
+};
 use super::parser::{CloseRow, Emitter, PendingEntry, cap_sql};
 use super::restore::restore;
 use super::router::ThreadRouter;
 use super::text::{after_ci, after_prefix, classify, find_ci, is_log_framework_line};
+
+/// Cap on concurrently buffered iBatis `{pstm-N}` pending groups so malformed
+/// logs cannot grow memory without bound.
+const MAX_IBATIS_PENDING: usize = 64;
 
 #[derive(Default)]
 struct MyBatisBucket {
@@ -38,6 +48,18 @@ impl MyBatisBucket {
 
     fn is_idle(&self) -> bool {
         self.pending_sql.is_none() && !self.wait_sql && !self.wait_params
+    }
+
+    /// Settle-eligible (E-06): complete pending SQL that is NOT waiting for
+    /// missing `Parameters:` or a bare `Preparing:` SQL body.
+    ///
+    /// A single-line `Preparing: SELECT ... WHERE id = ?` carries a `placeholder`
+    /// and is incomplete until `Parameters:` arrives; a parameterless statement
+    /// (no `?`) is complete and may settle once its bucket is silent.
+    fn has_settleable_complete(&self) -> bool {
+        self.pending_sql
+            .as_deref()
+            .is_some_and(|sql| !self.wait_params && !self.wait_sql && !has_placeholders(sql))
     }
 
     fn append_continuation(&mut self, line: &str) -> bool {
@@ -127,6 +149,7 @@ impl MyBatisBucket {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| self.pending_raw_line.clone()),
             message_keys,
+            error_text: None,
             thread,
         });
         self.pending_line_no = 0;
@@ -136,9 +159,27 @@ impl MyBatisBucket {
     }
 }
 
+/// One iBatis 2.x `{pstm-N}` statement waiting for its `Types:` companion row.
+struct IbatisPending {
+    sql: String,
+    line_no: usize,
+    raw_line: String,
+    timestamp: Option<i64>,
+    duration: Option<f64>,
+    thread: Option<String>,
+    /// `None` until `{pstm-N} Parameters:` arrives; `Some` once parameters are
+    /// captured and the group is waiting for `{pstm-N} Types:`.
+    params: Option<Vec<Param>>,
+    last_activity_ms: Option<i64>,
+}
+
 #[derive(Default)]
 pub(crate) struct MyBatisState {
     router: ThreadRouter<MyBatisBucket>,
+    /// iBatis 2.x pending groups keyed by `{pstm-N}` numeric id, in insertion
+    /// order (`Vec` keeps deterministic flush order without pulling in extra
+    /// dependencies; capped at [`MAX_IBATIS_PENDING`]).
+    ibatis_pending: Vec<(String, IbatisPending)>,
     /// Configured prefixes, already trimmed and lower-cased (computed once so
     /// the per-line path stays allocation-light).
     sql_prefix: String,
@@ -150,6 +191,7 @@ impl MyBatisState {
     pub(crate) fn with_options(opts: &super::model::ParseOptions) -> Self {
         Self {
             router: ThreadRouter::new(false),
+            ibatis_pending: Vec::new(),
             sql_prefix: opts.sql_prefix.trim().to_ascii_lowercase(),
             param_prefix: opts.param_prefix.trim().to_ascii_lowercase(),
         }
@@ -174,7 +216,7 @@ impl MyBatisState {
         opts: &super::model::ParseOptions,
     ) -> bool {
         let token = emitter.current_thread();
-        let now_ms = emitter.current_timestamp();
+        let now_ms = emitter.effective_timestamp();
         let key = self.router.route(
             token.as_deref(),
             now_ms,
@@ -183,7 +225,15 @@ impl MyBatisState {
             |evicted| evicted.close(emitter, None),
         );
 
+        // Branch 0 (E-02): iBatis 2.x `{pstm-N}` / `{conn-N}` / `{stmt-N}` rows.
+        // Consumed unconditionally so they never fall through to configurable
+        // MyBatis prefixes.
+        if self.feed_ibatis(&key, line_no, line, emitter) {
+            return true;
+        }
+
         if let Some(after) = after_prefix(line, &self.sql_prefix, opts.mixed_prefix) {
+            self.flush_ibatis(emitter);
             self.router.get_mut(&key).close(emitter, None);
             let rest = line[after..].trim();
             let bucket = self.router.get_mut(&key);
@@ -208,6 +258,7 @@ impl MyBatisState {
             let rest = line[after..].trim();
             if rest.is_empty() {
                 bucket.wait_params = true;
+                bucket.continuing = false;
                 return true;
             }
             bucket.params.extend(parse_mybatis(rest));
@@ -217,6 +268,7 @@ impl MyBatisState {
 
         // `SimpleStatementHandler`: `==>  Executing: <sql>` — already complete.
         if let Some(after) = after_ci(line, "executing:") {
+            self.flush_ibatis(emitter);
             self.router.get_mut(&key).close(emitter, None);
             let sql = line[after..].trim();
             if sql.is_empty() {
@@ -245,6 +297,7 @@ impl MyBatisState {
                 } else {
                     Vec::new()
                 },
+                error_text: None,
                 thread: emitter.current_thread(),
             });
             return true;
@@ -312,6 +365,175 @@ impl MyBatisState {
         false
     }
 
+    /// Handle iBatis 2.x `{pstm-N}` / `{conn-N}` / `{stmt-N}` rows (E-02).
+    fn feed_ibatis(
+        &mut self,
+        bucket_key: &Option<String>,
+        line_no: usize,
+        line: &str,
+        emitter: &mut Emitter<'_>,
+    ) -> bool {
+        let Some((kind, id, rest)) = parse_ibatis_marker(line) else {
+            return false;
+        };
+        match kind {
+            IbatisKind::Conn => {
+                // `{conn-N} Preparing Statement: <sql>` (and other conn rows):
+                // consume without emitting; flush open iBatis groups when a new
+                // prepare starts.
+                if rest.starts_with("Preparing Statement:") {
+                    self.flush_ibatis(emitter);
+                }
+            }
+            IbatisKind::Stmt => {
+                // `{stmt-N} Statement: <sql>` — plain Statement, already
+                // complete with inline literals, no Parameters/Types rows.
+                if let Some(sql_raw) = rest.strip_prefix("Statement:") {
+                    self.router.get_mut(bucket_key).close(emitter, None);
+                    let sql = sql_raw.trim();
+                    if !sql.is_empty() {
+                        emit_ibatis_sql(
+                            sql,
+                            line_no,
+                            line,
+                            Vec::new(),
+                            emitter.current_timestamp(),
+                            emitter.current_duration(),
+                            emitter.current_thread(),
+                            emitter,
+                        );
+                    }
+                }
+            }
+            IbatisKind::Pstm => {
+                if let Some(sql_raw) = rest.strip_prefix("Executing Statement:") {
+                    // Same pstm id reused: close the prior pending group untyped.
+                    if let Some(prev) = self.remove_ibatis(&id) {
+                        emit_ibatis_pending(prev, emitter);
+                    }
+                    self.router.get_mut(bucket_key).close(emitter, None);
+                    let sql = sql_raw.trim();
+                    if !sql.is_empty() {
+                        self.push_ibatis(
+                            id,
+                            IbatisPending {
+                                sql: sql.to_string(),
+                                line_no,
+                                raw_line: line.to_string(),
+                                timestamp: emitter.current_timestamp(),
+                                duration: emitter.current_duration(),
+                                thread: emitter.current_thread(),
+                                params: None,
+                                last_activity_ms: emitter.current_timestamp(),
+                            },
+                            emitter,
+                        );
+                    }
+                } else if let Some(params_raw) = rest.strip_prefix("Parameters:") {
+                    let parsed = parse_ibatis_params(params_raw.trim());
+                    if let Some(pos) = self.ibatis_pending.iter().position(|(k, _)| k == &id) {
+                        if self.ibatis_pending[pos].1.params.is_some() {
+                            // Batch / repeated execution on same pstm id: close
+                            // prior untyped, start a fresh group for this batch.
+                            let prev = self.ibatis_pending.remove(pos).1;
+                            let sql = prev.sql.clone();
+                            let prev_line_no = prev.line_no;
+                            let prev_raw_line = prev.raw_line.clone();
+                            let prev_ts = prev.timestamp;
+                            let prev_dur = prev.duration;
+                            let prev_thread = prev.thread.clone();
+                            emit_ibatis_pending(prev, emitter);
+                            self.push_ibatis(
+                                id,
+                                IbatisPending {
+                                    sql,
+                                    line_no: prev_line_no,
+                                    raw_line: prev_raw_line,
+                                    timestamp: prev_ts,
+                                    duration: prev_dur,
+                                    thread: prev_thread,
+                                    params: Some(parsed),
+                                    last_activity_ms: emitter.current_timestamp(),
+                                },
+                                emitter,
+                            );
+                        } else {
+                            let entry = &mut self.ibatis_pending[pos].1;
+                            entry.params = Some(parsed);
+                            if emitter.current_timestamp().is_some() {
+                                entry.last_activity_ms = emitter.current_timestamp();
+                            }
+                        }
+                    }
+                } else if let Some(types_raw) = rest.strip_prefix("Types:") {
+                    if let Some(pos) = self.ibatis_pending.iter().position(|(k, _)| k == &id) {
+                        let has_params = self.ibatis_pending[pos].1.params.is_some();
+                        if has_params {
+                            let pending = self.ibatis_pending.remove(pos).1;
+                            let params = pending.params.as_deref().unwrap_or(&[]);
+                            let types = parse_ibatis_types(types_raw.trim());
+                            let merged = apply_ibatis_types(params, &types);
+                            emit_ibatis_sql(
+                                &pending.sql,
+                                pending.line_no,
+                                &pending.raw_line,
+                                merged,
+                                pending.timestamp,
+                                pending.duration,
+                                pending.thread,
+                                emitter,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn push_ibatis(&mut self, id: String, pending: IbatisPending, emitter: &mut Emitter<'_>) {
+        while self.ibatis_pending.len() >= MAX_IBATIS_PENDING {
+            let (_, oldest) = self.ibatis_pending.remove(0);
+            emit_ibatis_pending(oldest, emitter);
+        }
+        self.ibatis_pending.push((id, pending));
+    }
+
+    fn remove_ibatis(&mut self, id: &str) -> Option<IbatisPending> {
+        let pos = self.ibatis_pending.iter().position(|(k, _)| k == id)?;
+        Some(self.ibatis_pending.remove(pos).1)
+    }
+
+    fn flush_ibatis(&mut self, emitter: &mut Emitter<'_>) {
+        if self.ibatis_pending.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.ibatis_pending);
+        for (_, pending) in items {
+            emit_ibatis_pending(pending, emitter);
+        }
+    }
+
+    fn flush_ibatis_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        let mut remaining = Vec::with_capacity(self.ibatis_pending.len());
+        let items = std::mem::take(&mut self.ibatis_pending);
+        for (id, pending) in items {
+            let settled = pending
+                .last_activity_ms
+                .is_some_and(|last| now_ms.saturating_sub(last) >= settle_ms);
+            if settled {
+                emit_ibatis_pending(pending, emitter);
+            } else {
+                remaining.push((id, pending));
+            }
+        }
+        self.ibatis_pending = remaining;
+    }
+
+    fn ibatis_has_settleable(&self) -> bool {
+        !self.ibatis_pending.is_empty()
+    }
+
     pub(crate) fn close_key(
         &mut self,
         key: &Option<String>,
@@ -323,11 +545,33 @@ impl MyBatisState {
         }
     }
 
-    /// Flush every open bucket (deterministic order).
+    /// Flush every open bucket and iBatis group (deterministic order).
     pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>, extra_key: Option<&str>) {
+        self.flush_ibatis(emitter);
         for key in self.router.all_keys_ordered() {
             self.close_key(&key, emitter, extra_key);
         }
+    }
+
+    /// Flush only settle-eligible buckets whose last activity is at least
+    /// `settle_ms` before `now_ms` (E-06).
+    pub(crate) fn close_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        self.flush_ibatis_settled(now_ms, settle_ms, emitter);
+        for key in self.router.settled_keys(now_ms, settle_ms) {
+            if self
+                .router
+                .get_mut_opt(&key)
+                .is_some_and(|b| b.has_settleable_complete())
+            {
+                self.router.get_mut(&key).close(emitter, None);
+            }
+        }
+    }
+
+    /// True when any settle-eligible complete statement exists (independent of
+    /// wall-clock elapsed time).
+    pub(crate) fn has_settleable_complete(&self) -> bool {
+        self.ibatis_has_settleable() || self.router.any(MyBatisBucket::has_settleable_complete)
     }
 
     /// Flush open buckets belonging to `thread` (when `Some`), or all buckets
@@ -346,6 +590,114 @@ impl MyBatisState {
             None => self.close_all(emitter, extra_key),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IbatisKind {
+    Pstm,
+    Conn,
+    Stmt,
+}
+
+/// Parse `{pstm-N}` / `{conn-N}` / `{stmt-N}` from a console line, returning
+/// `(kind, numeric_id, trimmed_remainder_after_marker)`.
+fn parse_ibatis_marker(line: &str) -> Option<(IbatisKind, String, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let rest = &line[i + 1..];
+            let (kind, prefix_len) = if rest.starts_with("pstm-") {
+                (IbatisKind::Pstm, 5)
+            } else if rest.starts_with("conn-") {
+                (IbatisKind::Conn, 5)
+            } else if rest.starts_with("stmt-") {
+                (IbatisKind::Stmt, 5)
+            } else {
+                i += 1;
+                continue;
+            };
+            let id_start = i + 1 + prefix_len;
+            let mut j = id_start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > id_start && j < bytes.len() && bytes[j] == b'}' {
+                let id = line[id_start..j].to_string();
+                let tail = line[j + 1..].trim();
+                return Some((kind, id, tail));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn emit_ibatis_pending(pending: IbatisPending, emitter: &mut Emitter<'_>) {
+    let params = pending.params.unwrap_or_default();
+    emit_ibatis_sql(
+        &pending.sql,
+        pending.line_no,
+        &pending.raw_line,
+        params,
+        pending.timestamp,
+        pending.duration,
+        pending.thread,
+        emitter,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ibatis_sql(
+    sql: &str,
+    line_no: usize,
+    raw_line: &str,
+    params: Vec<Param>,
+    timestamp_ms: Option<i64>,
+    duration_ms: Option<f64>,
+    thread: Option<String>,
+    emitter: &mut Emitter<'_>,
+) {
+    let (raw_sql, cut) = cap_sql(sql, emitter.opts.max_sql_len);
+    let restored = restore(&raw_sql, &params);
+    let mut message_keys = Vec::new();
+    let mut confidence = Confidence::Exact;
+    if cut {
+        confidence = Confidence::Partial;
+        message_keys.push(message_keys::ENTRY_SQL_TRUNCATED.to_string());
+    }
+    if restored.placeholders == 0 && !params.is_empty() {
+        confidence = Confidence::Partial;
+        message_keys.push(message_keys::ENTRY_PARAMS_UNUSED.to_string());
+    } else if restored.used < restored.placeholders {
+        confidence = Confidence::Partial;
+        message_keys.push(message_keys::ENTRY_PARAMS_MISSING.to_string());
+    }
+    let (rendered, param_note) = render_params(&params);
+    if let Some(key) = param_note {
+        confidence = Confidence::Partial;
+        message_keys.push(key.to_string());
+    }
+    emitter.emit(PendingEntry {
+        family: Family::Ibatis,
+        line_no,
+        timestamp_ms,
+        duration_ms,
+        raw_sql: raw_sql.clone(),
+        sql: restored.sql,
+        params: rendered,
+        class: classify(&raw_sql),
+        confidence,
+        affected_rows: None,
+        raw_line: (confidence != Confidence::Exact).then(|| raw_line.to_string()),
+        message_keys,
+        error_text: None,
+        thread,
+    });
+}
+
+fn has_placeholders(sql: &str) -> bool {
+    !super::restore::placeholder_positions(sql).is_empty()
 }
 
 fn parse_leading_u64(text: &str) -> Option<u64> {

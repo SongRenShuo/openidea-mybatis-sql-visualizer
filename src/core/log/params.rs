@@ -269,6 +269,83 @@ pub(crate) fn map_class_name(class_name: &str) -> Option<String> {
     Some(s.to_string())
 }
 
+/// Split an iBatis 2.x `List.toString()` payload (`[a, null, b]`) into trimmed
+/// non-empty elements. Returns `None` when the text is not wrapped in `[...]`.
+pub(crate) fn split_list_elements(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.len() < 2 || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let body = trimmed[1..trimmed.len() - 1].trim();
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    Some(
+        body.split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
+}
+
+/// Parse an iBatis 2.x `{pstm-N} Parameters: [v1, null, v2]` payload.
+/// Bare `null` becomes SQL `NULL`; other elements stay untyped until `Types:`.
+pub(crate) fn parse_ibatis_params(text: &str) -> Vec<Param> {
+    let Some(elements) = split_list_elements(text) else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .map(|element| {
+            if element == "null" {
+                Param::null()
+            } else {
+                Param {
+                    value: Some(element),
+                    ty: None,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Parse an iBatis 2.x `{pstm-N} Types: [java.lang.String, null, java.lang.Long]`
+/// payload. Bare `null` maps to `None` (no type guessed).
+pub(crate) fn parse_ibatis_types(text: &str) -> Vec<Option<String>> {
+    let Some(elements) = split_list_elements(text) else {
+        return Vec::new();
+    };
+    elements
+        .into_iter()
+        .map(|element| (element != "null").then_some(element))
+        .collect()
+}
+
+/// Merge iBatis `Types:` into `Parameters:` by position; out-of-range entries
+/// stay untyped and bare `null` values remain SQL `NULL`.
+pub(crate) fn apply_ibatis_types(params: &[Param], types: &[Option<String>]) -> Vec<Param> {
+    if types.is_empty() {
+        return params.to_vec();
+    }
+    params
+        .iter()
+        .enumerate()
+        .map(|(index, param)| {
+            if param.value.is_none() {
+                return param.clone();
+            }
+            match types.get(index).and_then(|ty| ty.as_deref()) {
+                Some(ty) => Param {
+                    value: param.value.clone(),
+                    ty: Some(ty.to_string()),
+                },
+                None => param.clone(),
+            }
+        })
+        .collect()
+}
+
 /// Split a NamedParameterJdbcTemplate map body (`a=1, b=x,y`) on `, key=`
 /// boundaries; values may contain commas and `=`.
 pub(crate) fn parse_named_map(body: &str) -> Vec<(String, String)> {

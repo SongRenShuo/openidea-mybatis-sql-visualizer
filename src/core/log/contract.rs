@@ -53,6 +53,7 @@ use super::source::LineSource;
 pub fn family_of(family: Family) -> &'static str {
     match family {
         Family::MyBatis => "mybatis",
+        Family::Ibatis => "ibatis",
         Family::P6Spy => "p6spy",
         Family::Hibernate => "hibernate",
         Family::JdbcTemplate => "jdbc_template",
@@ -117,6 +118,9 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
         "messageKeys": entry.message_keys,
     });
     let fields = value.as_object_mut().expect("object literal");
+    if let Some(error_text) = &entry.error_text {
+        fields.insert("errorText".to_string(), json!(error_text));
+    }
     if let Some(line) = source {
         if let Some(thread) = &line.thread {
             fields.insert("threadName".to_string(), json!(thread));
@@ -399,6 +403,7 @@ mod tests {
             result_rows: Some(2),
             raw_line: None,
             message_keys: vec!["log.entry.params_unused".to_string()],
+            error_text: None,
         }
     }
 
@@ -413,6 +418,7 @@ mod tests {
     #[test]
     fn family_maps_every_variant_into_the_contract_enum() {
         assert_eq!("mybatis", family_of(Family::MyBatis));
+        assert_eq!("ibatis", family_of(Family::Ibatis));
         assert_eq!("p6spy", family_of(Family::P6Spy));
         assert_eq!("hibernate", family_of(Family::Hibernate));
         assert_eq!("jdbc_template", family_of(Family::JdbcTemplate));
@@ -423,6 +429,7 @@ mod tests {
         let contract: BTreeSet<&str> = CONTRACT_FAMILIES.into_iter().collect();
         for family in [
             Family::MyBatis,
+            Family::Ibatis,
             Family::P6Spy,
             Family::Hibernate,
             Family::JdbcTemplate,
