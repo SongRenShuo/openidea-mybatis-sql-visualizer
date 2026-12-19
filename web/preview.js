@@ -252,6 +252,35 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       </div>
     </div>
   </div>
+  <!-- B-45: 分享对话框（原版 ShareDialog）—— 四档格式（Markdown 代码块 / Markdown
+       表格 / 可执行 SQL / HTML）+ 附诊断信息。文本由宿主生成并一次性推下来；复制
+       走宿主的剪贴板，HTML 走 window.openidea.saveFile 落盘。 -->
+  <div class="pv-share" id="pvShareDlg" hidden>
+    <div class="pv-share-box" id="pvShareBox" role="dialog" aria-modal="true">
+      <div class="pv-share-title" id="pvShareTitle"></div>
+      <div class="pv-share-row">
+        <select id="pvShareFormat" class="pv-select">
+          <option id="pvShareFmtMd" value="markdown"></option>
+          <option id="pvShareFmtTable" value="table"></option>
+          <option id="pvShareFmtSql" value="sql"></option>
+          <option id="pvShareFmtHtml" value="html"></option>
+        </select>
+        <label class="pv-share-diag">
+          <input type="checkbox" id="pvShareDiag">
+          <span id="pvShareDiagLabel"></span>
+        </label>
+      </div>
+      <textarea id="pvShareText" class="pv-share-text" readonly spellcheck="false"></textarea>
+      <div class="pv-share-foot">
+        <span class="pv-share-hint" id="pvShareHint"></span>
+        <span class="pv-share-actions">
+          <button id="pvShareSave" class="pv-mini" type="button" hidden><span data-btnlabel></span></button>
+          <button id="pvShareClose" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvShareCopy" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
+  </div>
 </div>`;
 
 /* ---- Text this module owns ------------------------------------------
@@ -338,6 +367,18 @@ const PV_TEXT = {
     batchTitle: '批量 INSERT 的列',
     batchNote: '取消勾选的列会从列名表与每一条 VALUES 里一起去掉；至少保留一列',
     batchEmpty: '至少保留一列',
+    // B-45: 分享对话框的四档格式与「附诊断信息」。
+    shareTitle: '分享',
+    shareFmtMd: 'Markdown 代码块',
+    shareFmtTable: 'Markdown 表格',
+    shareFmtSql: '可执行 SQL（含参数）',
+    shareFmtHtml: 'HTML（可落盘）',
+    shareDiag: '附诊断信息',
+    shareDiagNote: '把置信度、方言、警示与性能建议一并附上',
+    shareCopy: '复制',
+    shareSave: '保存为 HTML…',
+    shareClose: '关闭',
+    shareHint: '文本由宿主按当前渲染生成；复制走剪贴板，HTML 可落盘',
     conditions: '动态条件',
     paramsSection: '参数',
     selectAll: '全选',
@@ -432,6 +473,17 @@ const PV_TEXT = {
     batchTitle: 'Batch INSERT columns',
     batchNote: 'An unticked column leaves both the column list and every VALUES tuple; keep at least one',
     batchEmpty: 'Keep at least one column',
+    shareTitle: 'Share',
+    shareFmtMd: 'Markdown code block',
+    shareFmtTable: 'Markdown table',
+    shareFmtSql: 'Executable SQL (with parameters)',
+    shareFmtHtml: 'HTML (can be saved)',
+    shareDiag: 'Attach diagnostics',
+    shareDiagNote: 'Adds the confidence, dialect, warnings and performance advice',
+    shareCopy: 'Copy',
+    shareSave: 'Save as HTML…',
+    shareClose: 'Close',
+    shareHint: 'The host builds the text from this render; Copy uses the clipboard, HTML can be saved to a file',
     conditions: 'Dynamic conditions',
     paramsSection: 'Parameters',
     selectAll: 'Select all',
@@ -809,6 +861,8 @@ export function mountPreview(root, deps) {
     // B-41 / B-42: the host's `presets` block — the named schemes, the method
     // key of the render on screen and the parameter history.
     presets: { items: [], history: {}, methodKey: '', max: 0 },
+    // B-45: the share dialog's text, as the host last sent it.
+    share: null,
     // The display state in the host's shape: the mode (`normal` / `formatted`
     // / `keyword_wrap` / `vertical`) and the compact switch. It rides every
     // push so a remount restores what the reader chose.
@@ -1702,6 +1756,107 @@ export function mountPreview(root, deps) {
     closeMultiDialog();
   }
 
+  /* ---- Share dialog (B-45) ------------------------------------------------
+   *
+   * The reference's `ShareDialog`: four formats (a Markdown code block, a
+   * Markdown table, the executable SQL, and an HTML page) plus "attach the
+   * diagnostics". The text is built by the host — only it holds the model's
+   * confidence, warnings and reason — and arrives once on the push that answers
+   * `preview-share-format`. Copy goes through the host's clipboard
+   * (`preview-share-copy`), because a web view's own clipboard may be refused;
+   * the HTML page is the one format the platform can also save to a file.
+   */
+  function shareFormat() {
+    const select = node('pvShareFormat');
+    return select && select.value ? select.value : 'markdown';
+  }
+
+  function shareDiagnostics() {
+    const box = node('pvShareDiag');
+    return !!(box && box.checked);
+  }
+
+  function requestShare() {
+    post({
+      op: 'preview-share-format',
+      format: shareFormat(),
+      diagnostics: shareDiagnostics(),
+    });
+  }
+
+  function applyShareDialogLabels() {
+    setText(node('pvShareTitle'), L('shareTitle'));
+    setText(node('pvShareFmtMd'), L('shareFmtMd'));
+    setText(node('pvShareFmtTable'), L('shareFmtTable'));
+    setText(node('pvShareFmtSql'), L('shareFmtSql'));
+    setText(node('pvShareFmtHtml'), L('shareFmtHtml'));
+    setText(node('pvShareDiagLabel'), L('shareDiag'));
+    const diag = node('pvShareDiag');
+    if (diag) {
+      diag.title = L('shareDiagNote');
+      diag.setAttribute('aria-label', L('shareDiagNote'));
+    }
+    setText(node('pvShareCopy'), L('shareCopy'));
+    setText(node('pvShareSave'), L('shareSave'));
+    setText(node('pvShareClose'), L('shareClose'));
+    setText(node('pvShareHint'), L('shareHint'));
+  }
+
+  function openShareDialog() {
+    applyShareDialogLabels();
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = false; }
+    requestShare();
+  }
+
+  function closeShareDialog() {
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = true; }
+  }
+
+  /** Fills the dialog from the host's `share` block and shows it. */
+  function applyShare(share) {
+    if (!share) { return; }
+    preview.share = share;
+    applyShareDialogLabels();
+    const select = node('pvShareFormat');
+    if (select && share.format) { select.value = share.format; }
+    const diag = node('pvShareDiag');
+    if (diag) { diag.checked = !!share.diagnostics; }
+    const text = node('pvShareText');
+    if (text) { text.value = share.text || ''; }
+    // Only the HTML page can be saved to a file on this platform.
+    const save = node('pvShareSave');
+    if (save) { save.hidden = share.format !== 'html'; }
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = false; }
+  }
+
+  /** Saves the HTML report through the platform's save dialog. */
+  function saveShareHtml() {
+    const text = node('pvShareText');
+    const data = text ? text.value : '';
+    if (!data) { return; }
+    const bridge = window.openidea;
+    if (!bridge || typeof bridge.saveFile !== 'function') {
+      // No save dialog on this host: the clipboard is the only way out, and the
+      // status line says which one happened.
+      post({ op: 'preview-share-copy' });
+      return;
+    }
+    try {
+      Promise.resolve(bridge.saveFile({
+        name: 'mybatis-sql-preview.html',
+        data: data,
+        filters: [{ name: 'HTML', extensions: ['html'] }],
+      })).catch(function () {
+        post({ op: 'preview-share-copy' });
+      });
+    } catch (error) {
+      post({ op: 'preview-share-copy' });
+    }
+  }
+
   function buildParams() {
     const host = node('pvParamsList');
     if (!host) { return; }
@@ -2301,6 +2456,9 @@ export function mountPreview(root, deps) {
     // (the host keeps them in memory, so this costs nothing). Absent (an older
     // host) keeps what the page has.
     if (tab.presets) { preview.presets = tab.presets; }
+    // B-45: the share dialog's text arrives once, on the push that answers the
+    // request; the page keeps it in the textarea from there on.
+    if (tab.share) { applyShare(tab.share); }
     // The display state travels with every push. Absent (an older host, the
     // standalone page's first paint) keeps what the page has, so a missing
     // field never resets a choice the reader made.
@@ -2468,7 +2626,29 @@ export function mountPreview(root, deps) {
   // Diff / Share (lane L44): both close the fold first, so the menu never sits
   // over the diff tab the host opens.
   on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });
-  on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });
+  // B-45: 分享打开对话框（四档格式 + 附诊断信息）；文本由宿主生成。
+  on('pvShare', function () { closeMore(); openShareDialog(); });
+  on('pvShareCopy', function () {
+    // An older host never sent a share text: its quick-copy op is the fallback,
+    // so the button is never dead.
+    if (!preview.share || !preview.share.text) {
+      post({ op: 'preview-share' });
+      return;
+    }
+    post({ op: 'preview-share-copy' });
+  });
+  on('pvShareSave', saveShareHtml);
+  on('pvShareClose', closeShareDialog);
+  const shareFormatBox = node('pvShareFormat');
+  if (shareFormatBox) { shareFormatBox.addEventListener('change', requestShare); }
+  const shareDiagBox = node('pvShareDiag');
+  if (shareDiagBox) { shareDiagBox.addEventListener('change', requestShare); }
+  const shareOverlay = node('pvShareDlg');
+  if (shareOverlay) {
+    shareOverlay.addEventListener('click', function (event) {
+      if (event.target === shareOverlay) { closeShareDialog(); }
+    });
+  }
   // AI context / DML impact (B-01): both are built on the host from what the
   // render already knows; `idents` adds the table/column names to the snippet.
   on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });
@@ -2586,6 +2766,15 @@ export function mountPreview(root, deps) {
       event.preventDefault();
       event.stopPropagation();
       closeMultiDialog();
+      return;
+    }
+    // B-45: the share dialog closes on Escape as well, and takes the key before
+    // the dialog shell (which would close the whole preview dialog).
+    const share = node('pvShareDlg');
+    if (share && !share.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeShareDialog();
     }
   }, true);
   // B-44: ticking a column posts the whole ticked list; the host rebuilds the

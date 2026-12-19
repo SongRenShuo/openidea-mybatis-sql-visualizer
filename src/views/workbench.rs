@@ -346,6 +346,245 @@ impl WorkbenchModel {
         !self.sql.trim().is_empty()
     }
 
+    /// The parameter line a share carries: `name=value` pairs in row order, or
+    /// `-` when the render has none (B-45).
+    ///
+    /// The reference's `MarkdownFormatter` builds the same string out of its
+    /// `sources` + `paramValues`; here the rows already carry both, and a row
+    /// with no name falls back to its ordinal so a bare `?` still shows a value.
+    pub fn share_params_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (index, param) in self.parameters.iter().enumerate() {
+            let name = if param.name.is_empty() {
+                format!("#{}", index + 1)
+            } else {
+                param.name.clone()
+            };
+            let value = if param.value.is_empty() {
+                self.params.get(index).cloned().unwrap_or_default()
+            } else {
+                param.value.clone()
+            };
+            parts.push(if value.is_empty() {
+                format!("{name}=?")
+            } else {
+                format!("{name}={value}")
+            });
+        }
+        if parts.is_empty() {
+            for (index, value) in self.params.iter().enumerate() {
+                if value.is_empty() {
+                    continue;
+                }
+                parts.push(format!("#{}={}", index + 1, value));
+            }
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// The shared text in one of the four formats (B-45).
+    ///
+    /// `format` is one of:
+    /// - `markdown` — a fenced ```sql block, a `参数` line and a meta line (the
+    ///   reference's `MarkdownFormatter.format`);
+    /// - `table` — one row of the reference's `formatAsTable` table, escaped so
+    ///   a newline cannot break the table;
+    /// - `sql` — the executable statement on its own (`copy_text`, so what is
+    ///   shared is what runs);
+    /// - `html` — a self-contained page (the reference's `HtmlReportFormatter`),
+    ///   which is the one format this platform can also save to a file.
+    ///
+    /// `diagnostics` appends what the preview knows about the render — the
+    /// confidence, the dialect, the warnings and the reason — as a comment in
+    /// `sql`, a list in `markdown`, an extra table row in `table` and a section
+    /// in `html`. Nothing here invents a value the render did not produce.
+    pub fn share_text(&self, format: &str, diagnostics: bool) -> String {
+        let sql = self.copy_text();
+        let params = self.share_params_line();
+        let confidence = if self.confidence.is_empty() {
+            "-".to_string()
+        } else {
+            self.confidence.clone()
+        };
+        let dialect = if self.dialect.is_empty() {
+            "-".to_string()
+        } else {
+            self.dialect.clone()
+        };
+        let warnings = self.warning_lines();
+        match format {
+            "sql" => {
+                if !diagnostics {
+                    return sql;
+                }
+                let mut out = format!(
+                    "-- mybatis-sql preview (dialect: {dialect}, confidence: {confidence})\n"
+                );
+                if !self.source.is_empty() {
+                    out.push_str(&format!("-- source: {}\n", self.source));
+                }
+                for warning in &warnings {
+                    out.push_str(&format!("-- warning: {warning}\n"));
+                }
+                if !self.advice.is_empty() {
+                    out.push_str(&format!("-- advice: {}\n", self.advice));
+                }
+                out.push_str(&sql);
+                out
+            }
+            "table" => {
+                // 来源: the render's own source (the reference's `sourceText`),
+                // the log row's provenance when that is all it has, `-` else.
+                let origin = if !self.source.is_empty() {
+                    self.source.clone()
+                } else {
+                    self.location.clone()
+                };
+                let mut cells = vec![
+                    if origin.is_empty() {
+                        "-".to_string()
+                    } else {
+                        origin
+                    },
+                    sql.trim().to_string(),
+                    params,
+                    if self.table.is_empty() {
+                        "-".to_string()
+                    } else {
+                        self.table.clone()
+                    },
+                    dialect,
+                ];
+                if diagnostics {
+                    cells.push(format!("置信度 {confidence}"));
+                    cells.push(if warnings.is_empty() {
+                        "无".to_string()
+                    } else {
+                        warnings.join("; ")
+                    });
+                }
+                let header = if diagnostics {
+                    "| 来源 | SQL | 参数 | 表 | 方言 | 置信度 | 警示 |\n| --- | --- | --- | --- | --- | --- | --- |"
+                } else {
+                    "| 来源 | SQL | 参数 | 表 | 方言 |\n| --- | --- | --- | --- | --- |"
+                };
+                let row: Vec<String> = cells.iter().map(|cell| share_escape_table(cell)).collect();
+                format!("{header}\n| {} |", row.join(" | "))
+            }
+            "html" => {
+                let mut out = String::new();
+                out.push_str("<!doctype html>\n<html lang=\"zh\">\n<head>\n");
+                out.push_str("<meta charset=\"utf-8\">\n");
+                out.push_str(&format!(
+                    "<title>{}</title>\n",
+                    share_text_of("MyBatis SQL 预览", "MyBatis SQL preview")
+                ));
+                out.push_str(
+                    "<style>body{font-family:system-ui,sans-serif;margin:24px;line-height:1.5}\
+pre{background:#f5f5f5;padding:12px;border-radius:6px;overflow:auto}\
+table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
+</style>\n</head>\n<body>\n",
+                );
+                out.push_str(&format!(
+                    "<h1>{}</h1>\n",
+                    share_text_of("MyBatis SQL 预览", "MyBatis SQL preview")
+                ));
+                out.push_str(&format!("<pre>{}</pre>\n", share_escape_html(&sql)));
+                out.push_str(&format!(
+                    "<p>{}: {} &middot; {}: {}</p>\n",
+                    share_text_of("方言", "Dialect"),
+                    share_escape_html(&dialect),
+                    share_text_of("置信度", "Confidence"),
+                    share_escape_html(&confidence)
+                ));
+                if diagnostics {
+                    out.push_str(&format!(
+                        "<h2>{}</h2>\n<ul>\n",
+                        share_text_of("诊断信息", "Diagnostics")
+                    ));
+                    out.push_str(&format!(
+                        "<li>{}: {}</li>\n",
+                        share_text_of("参数", "Parameters"),
+                        share_escape_html(&params)
+                    ));
+                    if !self.advice.is_empty() {
+                        out.push_str(&format!(
+                            "<li>{}: {}</li>\n",
+                            share_text_of("性能建议", "Advice"),
+                            share_escape_html(&self.advice)
+                        ));
+                    }
+                    for warning in &warnings {
+                        out.push_str(&format!("<li>{}</li>\n", share_escape_html(warning)));
+                    }
+                    out.push_str("</ul>\n");
+                }
+                out.push_str("</body>\n</html>\n");
+                out
+            }
+            _ => {
+                let mut out = format!("```sql\n{}\n```", sql.trim_end());
+                if params != "-" {
+                    out.push_str(&format!("\n> 参数：`[{params}]`"));
+                }
+                let meta = self.share_meta_parts();
+                if !meta.is_empty() {
+                    out.push_str(&format!("\n> {}", meta.join(" | ")));
+                }
+                if diagnostics {
+                    out.push_str(&format!(
+                        "\n\n**{}**\n- {}: {}\n- {}: {}\n- {}: {}\n",
+                        share_text_of("诊断信息", "Diagnostics"),
+                        share_text_of("置信度", "Confidence"),
+                        confidence,
+                        share_text_of("方言", "Dialect"),
+                        dialect,
+                        share_text_of("参数", "Parameters"),
+                        params
+                    ));
+                    if !self.advice.is_empty() {
+                        out.push_str(&format!(
+                            "- {}: {}\n",
+                            share_text_of("性能建议", "Advice"),
+                            self.advice
+                        ));
+                    }
+                    for warning in &warnings {
+                        out.push_str(&format!("- {}\n", warning));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// The meta fragments a share carries (the reference's `buildMeta`).
+    fn share_meta_parts(&self) -> Vec<String> {
+        let mut meta: Vec<String> = Vec::new();
+        if !self.source.is_empty() {
+            meta.push(format!(
+                "{}：{}",
+                share_text_of("来源", "Source"),
+                self.source
+            ));
+        }
+        if !self.table.is_empty() {
+            meta.push(format!("{}：{}", share_text_of("表", "Table"), self.table));
+        }
+        if !self.dialect.is_empty() {
+            meta.push(format!(
+                "{}：{}",
+                share_text_of("方言", "Dialect"),
+                self.dialect
+            ));
+        }
+        meta
+    }
+
     /// The reason text as the list the degradation strip counts (B-55).
     ///
     /// `reason` is already one `[key] detail` line per thing the render left
@@ -1499,6 +1738,19 @@ struct PreviewStore {
     /// it), before any column was unticked. Every column selection is rebuilt
     /// from this text, so ticking a column back restores it.
     batch_original: String,
+    /// The share text the dialog asked for (B-45). It rides every push until
+    /// the model is replaced, so Copy and Save keep working on the format the
+    /// dialog shows; `None` before any share was asked for.
+    share_preview: Option<SharePreview>,
+}
+
+/// One generated share text (B-45): the format that produced it, whether the
+/// diagnostics are in it, and the text itself.
+#[derive(Debug, Clone, Default)]
+struct SharePreview {
+    format: String,
+    diagnostics: bool,
+    text: String,
 }
 
 static PREVIEW: OnceLock<Mutex<PreviewStore>> = OnceLock::new();
@@ -1559,6 +1811,9 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
     store.wrapper = None;
     // C07: the switches belong to the document that produced them.
     store.conditions.clear();
+    // B-45: a share text describes the render it was built from, so a new render
+    // drops it.
+    store.share_preview = None;
 }
 
 /// Builds the preview model for one parsed log row.
@@ -1785,6 +2040,8 @@ pub fn clear() {
     store.wrapper = None;
     // C07: and no condition switches either.
     store.conditions.clear();
+    // B-45: no render left, so no share text either.
+    store.share_preview = None;
     // B-44: no statement, so no column list either.
     store.batch_columns.clear();
     store.batch_row_count = 0;
@@ -1886,6 +2143,10 @@ pub fn preview_tab() -> Value {
     let current = store.model.clone();
     let status = store.status.clone();
     let display = store.display;
+    // B-45: the share dialog's text rides every push while it is set, so the
+    // dialog keeps showing what Copy and Save would use. It is cleared when the
+    // model is replaced (`set_model_with_base`) or the preview is cleared.
+    let share = store.share_preview.clone();
     drop(store);
 
     let (configured_name, configured_is_default) = configured_dialect();
@@ -2010,6 +2271,14 @@ pub fn preview_tab() -> Value {
         // B-41 / B-42: 参数命名方案与参数历史。内存缓存（第一次用时从 storage
         // 读一次），所以这次推送不碰 storage；`methodKey` 是当前渲染的方法键，
         // 页面按它决定「有没有方案绑到这一步」。
+        // B-45: 分享对话框的文本（一次性，只有回答了分享请求的那次推送才有）。
+        "share": share.map(|share| {
+            json!({
+                "format": share.format,
+                "diagnostics": share.diagnostics,
+                "text": share.text,
+            })
+        }),
         "presets": {
             "items": presets,
             "methodKey": preset_method_key(&current),
@@ -2454,6 +2723,10 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         // Lane L44: "分享" degrades to a local copy — this plugin never sends
         // anything over the network, and the clipboard is the whole share path.
         "share" => share_sql()?,
+        // B-45: 分享对话框 —— 四档格式（Markdown 代码块 / Markdown 表格 / 可执行
+        // SQL / HTML）与「附诊断信息」，文本一次性推给页面；复制走 `share-copy`。
+        "share-format" => share_format_state(message),
+        "share-copy" => share_copy()?,
         // B-02: "执行计划" — the same report the `explain` command gives,
         // produced by that command (read-only gate → engine probe → what a
         // plan still needs) and written to Output; the status line restates
@@ -3021,6 +3294,59 @@ fn share_sql() -> Result<(), Error> {
         return Ok(());
     }
     host::copy_to_clipboard(&current.copy_text())?;
+    set_status(t("view.workbench.status.shared"), false);
+    Ok(())
+}
+
+/// `preview-share-format`: `{format, diagnostics}` — builds the shared text for
+/// the dialog (B-45) and rides the next push.
+///
+/// The four formats are the reference's `share/format/*` formatters; the text is
+/// built here rather than in the page because only the host has the model's
+/// confidence, warnings and reason.
+fn share_format_state(message: &Value) {
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.share_empty"), false);
+        return;
+    }
+    let format = message
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown")
+        .to_string();
+    let diagnostics = message
+        .get("diagnostics")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = current.share_text(&format, diagnostics);
+    preview_store().share_preview = Some(SharePreview {
+        format,
+        diagnostics,
+        text,
+    });
+}
+
+/// `preview-share-copy`: puts the generated share text on the clipboard. With
+/// no share generated yet it falls back to the default Markdown form, so the op
+/// never copies nothing.
+fn share_copy() -> Result<(), Error> {
+    let current = model();
+    let generated = preview_store()
+        .share_preview
+        .as_ref()
+        .map(|share| share.text.clone());
+    let text = match generated {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            if !current.has_sql() {
+                set_status(t("view.workbench.status.share_empty"), false);
+                return Ok(());
+            }
+            current.share_text("markdown", false)
+        }
+    };
+    host::copy_to_clipboard(&text)?;
     set_status(t("view.workbench.status.shared"), false);
     Ok(())
 }
@@ -3810,6 +4136,31 @@ fn preset_text(chinese: &str, english: &str) -> String {
     } else {
         english.to_string()
     }
+}
+
+/// The same for the share formats (B-45), which are built in the model.
+fn share_text_of(chinese: &str, english: &str) -> String {
+    preset_text(chinese, english)
+}
+
+/// HTML-escapes one text for the share report.
+fn share_escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Escapes one cell of the Markdown share table: a newline becomes `<br>`, a
+/// pipe and a backtick are escaped, and a backslash goes first so the escapes
+/// themselves are not doubled (the reference's `escapeForMdTable`).
+fn share_escape_table(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace('\n', "<br>")
+        .replace('\r', "<br>")
 }
 
 /// The id of a new scheme: the highest `p<n>` in use plus one, so ids stay
@@ -5141,7 +5492,8 @@ public class User {
         for op in [
             "on('pvImportParams', function () { closeMore(); importFromClipboard(); });",
             "on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });",
-            "on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });",
+            // B-45: 分享打开对话框（四档格式 + 附诊断信息），不再直接复制。
+            "on('pvShare', function () { closeMore(); openShareDialog(); });",
             // Export goes through `openidea.saveFile` now and only falls back to
             // the `preview-export` op when the host has no such API.
             "on('pvExport', function () { closeMore(); exportSql(); });",
@@ -8096,6 +8448,173 @@ public class User {
             history["status"].as_array().map(Vec::len),
             Some(1),
             "{history}"
+        );
+    }
+
+    // B-45: 分享的四档格式与诊断信息。
+
+    #[test]
+    fn the_share_dialog_offers_four_formats() {
+        let (_host, _guard) = test_host();
+        let mut sample_model = two_param_model();
+        sample_model.dialect = "MySQL".to_string();
+        sample_model.confidence = "partial".to_string();
+        sample_model.source = "UserMapper.xml".to_string();
+        sample_model.reason = "[wrapper.param_value] name\n[render.advice] no index".to_string();
+        sample_model.advice = "add an index on user(status)".to_string();
+        // The local name must not shadow `model()`: the fourth format is
+        // compared against the stored model's own Copy text.
+        let expected_sql = sample_model.copy_text();
+        set_model(sample_model);
+        // 1) Markdown code block: a fenced block, a parameter line and a meta line.
+        send(json!({ "op": "preview-share-format", "format": "markdown" }));
+        let md = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(md.starts_with("```sql\n"), "{md}");
+        assert!(md.contains("```"), "{md}");
+        assert!(md.contains("> 参数："), "the parameter line: {md}");
+        assert!(md.contains("id=?"), "{md}");
+        assert!(md.contains("UserMapper.xml"), "the meta line: {md}");
+        assert!(
+            !md.contains("诊断信息"),
+            "no diagnostics unless asked: {md}"
+        );
+        // 2) Markdown table: header + one row, the pipe-escaped cells.
+        send(json!({ "op": "preview-share-format", "format": "table" }));
+        let table = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            table.starts_with("| 来源 | SQL | 参数 | 表 | 方言 |"),
+            "{table}"
+        );
+        assert!(table.contains("| --- |"), "{table}");
+        assert!(table.contains("UserMapper.xml"), "{table}");
+        // 3) Executable SQL: the statement itself, comments stripped.
+        send(json!({ "op": "preview-share-format", "format": "sql" }));
+        let sql = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert_eq!(sql, expected_sql);
+        // 4) HTML: a self-contained page with the statement escaped inside <pre>.
+        send(json!({ "op": "preview-share-format", "format": "html" }));
+        let html = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(html.contains("<pre>"), "{html}");
+        assert!(html.contains("select id from user where id = ?"), "{html}");
+        assert!(html.contains("</html>"), "{html}");
+    }
+
+    #[test]
+    fn the_share_carries_the_diagnostics_only_when_asked() {
+        let (_host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.dialect = "MySQL".to_string();
+        model.confidence = "partial".to_string();
+        model.reason = "[wrapper.param_value] name".to_string();
+        model.advice = "add an index on user(status)".to_string();
+        set_model(model);
+        send(json!({
+            "op": "preview-share-format",
+            "format": "markdown",
+            "diagnostics": true,
+        }));
+        let pushed = tab();
+        assert_eq!(pushed["share"]["diagnostics"], true);
+        let md = pushed["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(md.contains("partial"), "the confidence: {md}");
+        assert!(md.contains("MySQL"), "the dialect: {md}");
+        assert!(md.contains("wrapper.param_value"), "the warning: {md}");
+        assert!(md.contains("add an index"), "the advice: {md}");
+        // The HTML page gets the same section.
+        send(json!({
+            "op": "preview-share-format",
+            "format": "html",
+            "diagnostics": true,
+        }));
+        let html = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(html.contains("wrapper.param_value"), "{html}");
+        assert!(html.contains("add an index"), "{html}");
+        // The executable SQL keeps the diagnostics as comments, so it still runs.
+        send(json!({
+            "op": "preview-share-format",
+            "format": "sql",
+            "diagnostics": true,
+        }));
+        let sql = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(sql.starts_with("-- mybatis-sql preview"), "{sql}");
+        assert!(
+            sql.contains("-- warning: [wrapper.param_value] name"),
+            "{sql}"
+        );
+        assert!(sql.contains("select id from user where id = ?"), "{sql}");
+    }
+
+    #[test]
+    fn the_share_text_rides_every_push_and_copy_uses_it() {
+        let (host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.confidence = "exact".to_string();
+        set_model(model);
+        assert!(
+            tab()["share"].is_null(),
+            "no share text before one was asked for"
+        );
+        send(json!({ "op": "preview-share-format", "format": "table" }));
+        let first = tab()["share"].clone();
+        assert!(
+            first["text"].as_str().unwrap_or("").starts_with('|'),
+            "{first}"
+        );
+        // The text stays on the push, so the dialog keeps showing what Copy
+        // would put on the clipboard.
+        assert!(
+            tab()["share"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with('|'),
+            "the share text rides the next push too"
+        );
+        send(json!({ "op": "preview-share-copy" }));
+        let copied = host.clipboard().unwrap_or_default();
+        assert!(
+            copied.starts_with('|'),
+            "copy uses the shown format: {copied}"
+        );
+        assert_eq!(tab()["status"]["text"], t("view.workbench.status.shared"));
+        // A new render drops the text: it described the render it came from.
+        set_model(two_param_model());
+        assert!(tab()["share"].is_null());
+    }
+
+    #[test]
+    fn sharing_without_sql_reports_it_and_generates_nothing() {
+        let (_host, _guard) = test_host();
+        send(json!({ "op": "preview-share-format", "format": "html" }));
+        assert!(tab()["share"].is_null(), "no render, no share text");
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.share_empty")
+        );
+    }
+
+    #[test]
+    fn the_page_draws_the_share_dialog_with_its_four_formats() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-share-format'",
+            "op: 'preview-share-copy'",
+            "id=\"pvShareDlg\"",
+            "id=\"pvShareFormat\"",
+            "value=\"markdown\"",
+            "value=\"table\"",
+            "value=\"sql\"",
+            "value=\"html\"",
+            "id=\"pvShareDiag\"",
+            "function saveShareHtml()",
+            "bridge.saveFile({",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        assert!(
+            css.contains(".pv-root .pv-share-text"),
+            "the share box is styled"
         );
     }
 

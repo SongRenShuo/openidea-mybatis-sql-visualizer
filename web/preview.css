@@ -563,3 +563,42 @@ body.pv-root { margin: 0; }
   display: flex; align-items: center; gap: 4px; cursor: pointer;
 }
 .pv-root .pv-batch-box { flex: 0 0 auto; margin: 0; }
+
+/* ---- B-45: the share dialog ------------------------------------------- */
+.pv-root .pv-share {
+  position: fixed; inset: 0; z-index: 41;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-share[hidden] { display: none; }
+.pv-root .pv-share-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(600px, 92vw); max-height: 82vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-share-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-share-row { display: flex; align-items: center; gap: 10px; }
+.pv-root .pv-share-row .pv-select { flex: 0 1 auto; min-width: 0; }
+.pv-root .pv-share-diag {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-share-diag input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-share-text {
+  flex: 1 1 auto; min-height: 200px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-share-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-share-hint {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--openidea-fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-root .pv-share-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-share-actions [hidden] { display: none; }

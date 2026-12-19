@@ -81,6 +81,22 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 `multiHint` / `multiDedup` / `multiCount` / `batchTitle` / `batchNote` / `batchEmpty`）与
 `workbench.rs` 里 `apply_batch_columns_state()` 的两条 `preset_text(...)` 模块内文本。
 
+### 1.6 B-45（分享四档格式 + 诊断信息）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.share.title` | Share | 分享 |
+| `view.workbench.share.markdown` | Markdown code block | Markdown 代码块 |
+| `view.workbench.share.table` | Markdown table | Markdown 表格 |
+| `view.workbench.share.sql` | Executable SQL (with parameters) | 可执行 SQL（含参数） |
+| `view.workbench.share.html` | HTML (can be saved) | HTML（可落盘） |
+| `view.workbench.share.diagnostics` | Attach diagnostics | 附诊断信息 |
+| `view.workbench.share.diagnostics.note` | Adds the confidence, dialect, warnings and performance advice | 把置信度、方言、警示与性能建议一并附上 |
+
+现状：`web/preview.js` 的 `PV_TEXT`（`shareTitle` / `shareFmt*` / `shareDiag*` / `shareCopy` /
+`shareSave` / `shareClose` / `shareHint`）；四档格式文本里的小标题走 `workbench.rs` 的
+`share_text_of(zh, en)`（模块内文本）。
+
 ## 2 宿主改了什么
 
 ### 2.1 B-55 / B-56（已提交 2dc9b81）
@@ -119,6 +135,20 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 这是原版的行为，不是纯展示开关。改写由宿主按解析出的形状重建，VALUES 段的空白会被规范化；
 预览、复制、导出拿到的都是这同一份文本。形状认不出来时**不改写**（不猜）。
 
+### 2.5 B-45（本节点）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | `WorkbenchModel::share_text(format, diagnostics)` 四档（`markdown` / `table` / `sql` / `html`，对齐原版 `share/format/*` 四个 formatter）+ `share_params_line()` / `share_meta_parts()` / `share_escape_table()` / `share_escape_html()`；`PreviewStore.share_preview` 存最近一次生成的文本（**随每次推送下发**，新渲染 / 清空即丢弃）；op `preview-share-format` / `preview-share-copy`（后者用生成的那份文本，没有就回落到默认 Markdown）。 |
+| `web/preview.js` | 分享浮层（`#pvShareDlg`）：四档下拉 `#pvShareFormat` + 「附诊断信息」`#pvShareDiag` + 只读文本域 `#pvShareText` + 复制 / 保存为 HTML… / 关闭；`pvShare` 改为打开对话框（不再直接复制），`preview.share` 为空时复制回落到旧的 `preview-share` op（老宿主兜底）。 |
+| `web/preview.css` | `.pv-share*` 一节。 |
+
+**对 `docs/LIMITS.md` §14 的更新（请主控合并时改，本车道不改该文件）**：原第 14 条写「分享退化为
+本地复制……不写文件」，现已不再准确 —— 分享是四档格式（Markdown 代码块 / Markdown 表格 / 可执行
+SQL / HTML）加可选诊断信息；**仍然不联网**（没有对外 HTTP 客户端），复制走剪贴板，HTML 那档走
+`window.openidea.saveFile` 由用户选路径落盘（平台的标准保存对话框，不需要 `fs.write:<path>`）。
+建议改为：「分享不联网；四档格式由插件本地生成，复制走剪贴板，HTML 可另存为文件」。
+
 ## 3 新 op（并入 op 全表）
 
 | # | op | 入参 | 出参（`tabs.preview` 内） | 触发点 | Rust 分支 |
@@ -128,7 +158,9 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 | 3 | `preview-preset-rename` | `id: string`、`name: string` | `presets.items` 的名字；同名拒绝 | 「重命名」 | `"preset-rename"` |
 | 4 | `preview-preset-delete` | `id: string` | `presets.items` 少一项 | 「删除」 | `"preset-delete"` |
 | 5 | `preview-preset-bind` | `id: string`、`bind: bool` | `presets.items[i].method_key`；无方法键时拒绝并写 `status` | 「绑定到当前方法」 | `"preset-bind"` |
-| 6 | `preview-batch-columns` | `columns: string[]`（勾选的列名） | `model.sql` 换成按勾选重建的语句、`model.batchInsert.kept` 跟随；空选择 / 非批量 INSERT 时只写 `status` | 批量 INSERT 的列勾选框 | `"batch-columns"` |
+| 6 | `preview-share-format` | `format: markdown\|table\|sql\|html`、`diagnostics?: bool` | `share: {format, diagnostics, text}` 随推送下发；无 SQL 时只写 `status` | 分享对话框的格式 / 诊断开关 | `"share-format"` |
+| 7 | `preview-share-copy` | — | 把 `share.text` 放进剪贴板；没有生成过则回落到默认 Markdown | 「复制」 | `"share-copy"` |
+| 8 | `preview-batch-columns` | `columns: string[]`（勾选的列名） | `model.sql` 换成按勾选重建的语句、`model.batchInsert.kept` 跟随；空选择 / 非批量 INSERT 时只写 `status` | 批量 INSERT 的列勾选框 | `"batch-columns"` |
 
 **没有新增 settings 键**（故 `settings/*.json` 无需改动）。
 
