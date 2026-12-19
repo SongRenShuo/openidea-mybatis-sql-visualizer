@@ -527,6 +527,34 @@ pub fn render(xml: &str, statement_id: &str, params: &Value) -> RenderOutput {
     render_statement(statement, &model, params)
 }
 
+/// Renders the `<selectKey>` sub-statement of `statement_id` on its own (C-09).
+///
+/// iBATIS 2.x runs it as a separate round trip before the insert, so its SQL is
+/// not in [`render`]'s output at all — the reader who wants to see the sequence
+/// read has nowhere to look. See [`render::render_select_key`].
+///
+/// `None` is "this statement has no `<selectKey>`": there is nothing to show.
+/// A document that does not parse, or an id that has no statement, answers
+/// `Some(unresolved(…))` — the same verdict [`render`] gives, so a caller that
+/// draws the sub-statement line draws the same failure.
+pub fn render_select_key(
+    xml: &str,
+    statement_id: &str,
+    params: &Value,
+) -> Option<RenderOutput> {
+    let model = match parse(xml) {
+        Ok(model) => model,
+        Err(e) => return Some(RenderOutput::unresolved(e.message_key, e.detail)),
+    };
+    let Some(statement) = model.statements.get(statement_id) else {
+        return Some(RenderOutput::unresolved(
+            KEY_STATEMENT_NOT_FOUND,
+            statement_id.to_string(),
+        ));
+    };
+    render::render_select_key(statement, &model, params)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::xml::Confidence;
@@ -586,6 +614,61 @@ mod tests {
         assert!(insert.select_key.is_some());
         let body = format!("{:?}", insert.body);
         assert!(!body.contains("MAX(id)"), "body: {body}");
+    }
+
+    // C-09: the `<selectKey>` sub-statement on its own ------------------------
+
+    #[test]
+    fn the_select_key_sub_statement_renders_on_its_own() {
+        // iBATIS runs it as a separate round trip, so it is not in the host's
+        // SQL at all — this is the only place the reader can see it.
+        let host = render(MAP, "insertUser", &serde_json::json!({}));
+        assert!(!host.sql.contains("MAX(id)"), "host: {}", host.sql);
+        let key = render_select_key(MAP, "insertUser", &serde_json::json!({}))
+            .expect("insertUser has a <selectKey>");
+        assert_eq!(key.sql.trim(), "SELECT MAX(id) + 1 FROM users");
+        assert_eq!(key.confidence, Confidence::Exact);
+        assert!(key.notes.is_empty(), "{:?}", key.notes);
+    }
+
+    #[test]
+    fn a_statement_without_a_select_key_answers_none() {
+        // "Nothing to show" is a different answer from "could not render".
+        assert!(render_select_key(MAP, "selectAll", &serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn a_missing_statement_or_broken_document_answers_the_same_verdict_as_render() {
+        let missing = render_select_key(MAP, "nope", &serde_json::json!({})).expect("a verdict");
+        assert_eq!(missing.confidence, Confidence::Unresolved);
+        assert!(missing.message_keys.iter().any(|k| k == KEY_STATEMENT_NOT_FOUND));
+        let broken = render_select_key("<sqlMap>", "any", &serde_json::json!({})).expect("a verdict");
+        assert_eq!(broken.confidence, Confidence::Unresolved);
+        assert!(broken.message_keys.iter().any(|k| k == KEY_PARSE_FAILED));
+    }
+
+    #[test]
+    fn the_select_key_does_not_borrow_the_host_parameter_map() {
+        // `insertUser` declares `parameterMap="userMap"`, which keeps `#` and
+        // names the parameters positionally for the *host*. A `<selectKey>`
+        // declares its own `parameterClass`, so the sub-statement must bind its
+        // placeholders the ordinary way instead of reading `userMap`.
+        let xml = r#"<sqlMap namespace="U">
+            <parameterMap id="userMap" class="User">
+                <parameter property="id" jdbcType="INTEGER"/>
+                <parameter property="name" jdbcType="VARCHAR"/>
+            </parameterMap>
+            <insert id="ins" parameterMap="userMap">
+                INSERT INTO users (id, name) VALUES (#id#, #name#)
+                <selectKey keyProperty="id">SELECT MAX(id) + 1 FROM users WHERE name = #name#</selectKey>
+            </insert>
+        </sqlMap>"#;
+        let params = serde_json::json!({"name": "Ada"});
+        let host = render(xml, "ins", &params);
+        assert!(host.sql.contains("#id#"), "host keeps its parameterMap: {}", host.sql);
+        let key = render_select_key(xml, "ins", &params).expect("has a <selectKey>");
+        assert_eq!(key.sql.trim(), "SELECT MAX(id) + 1 FROM users WHERE name = ?");
+        assert_eq!(key.params, vec![serde_json::json!("Ada")]);
     }
 
     #[test]

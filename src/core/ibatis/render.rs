@@ -140,6 +140,38 @@ pub fn render_statement(
     }
 }
 
+/// Renders a statement's `<selectKey>` sub-statement on its own (C-09).
+///
+/// iBATIS 2.x runs `<selectKey>` as a separate round trip before the insert
+/// (`SqlMapExecutor.insert`), so the sequence read never appears in the host
+/// statement's SQL — which is why the host render drops it. Previewing only the
+/// host leaves that query invisible; this renders it the way the host is
+/// rendered, from the node list [`IbatisStatement::select_key`] kept.
+///
+/// `None` when the statement has no `<selectKey>`.
+///
+/// The sub-statement is rendered as its own statement: the host's
+/// `parameterMap` is **not** borrowed (a `<selectKey>` declares its own
+/// `parameterClass`, which this model does not carry, and reading the host's
+/// parameter names would put the wrong names against the placeholders), and
+/// the host's statement-level issues stay on the host render.
+pub fn render_select_key(
+    statement: &IbatisStatement,
+    model: &IbatisModel,
+    params: &Value,
+) -> Option<RenderOutput> {
+    let nodes = statement.select_key.as_ref()?;
+    let sub = IbatisStatement {
+        id: format!("{}!selectKey", statement.id),
+        kind: statement.kind,
+        body: nodes.clone(),
+        select_key: None,
+        parameter_map: None,
+        issues: Vec::new(),
+    };
+    Some(render_statement(&sub, model, params))
+}
+
 impl Renderer<'_> {
     fn warn(&mut self, key: &str, detail: impl Into<String>) {
         self.warnings.push(IbatisIssue {
