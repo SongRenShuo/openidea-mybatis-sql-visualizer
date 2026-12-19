@@ -714,6 +714,39 @@ pub(super) fn mask_if_enabled(sql: &str) -> String {
     }
 }
 
+/// `copy-line-mode` (E-11 / B-40, T-对齐原版 W3-9): one row's statement copied
+/// in one of the three display shapes — `single` / `keyword_wrap` /
+/// `formatted` — through the very transform the list uses
+/// ([`rows::list_display_sql`]), so what lands on the clipboard is what the row
+/// shows. The reference's `CopySqlAction` (`SqlLogPanelActions.kt:187-190`).
+///
+/// The statement is taken from the store, not from the page: the page's text is
+/// truncated to `render.truncateSql`, and a copy built from it would be a
+/// shortened copy. The masking switch is applied here exactly as in
+/// [`copy_line`], so this is not a new unmasked exit.
+pub(super) fn copy_line_mode(message: &Value) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    let sql = sql_of_line(line).unwrap_or_default();
+    if sql.is_empty() {
+        return Ok(());
+    }
+    let mode = match message.get("mode").and_then(Value::as_str) {
+        Some("keyword_wrap") => "keyword_wrap",
+        Some("formatted") => "formatted",
+        _ => "single",
+    };
+    // The row's own dialect when its captured URL named one, the configured one
+    // otherwise — the same choice the list formatter makes (`mod.rs`), so a
+    // PostgreSQL statement is formatted as PostgreSQL in the copy too.
+    let (configured, _) = crate::views::workbench::configured_dialect();
+    let dialect = super::row_dialect(line).unwrap_or(configured);
+    let (text, _tail) = super::rows::list_display_sql(&sql, mode, &dialect);
+    host::copy_to_clipboard(&mask_if_enabled(&text))?;
+    Ok(())
+}
+
 /// `copy-time`: one row's timestamp.
 pub(super) fn copy_time(message: &Value) -> Result<(), Error> {
     if let Some(line) = message_line(message)
@@ -2739,5 +2772,63 @@ mod tests {
         // An unknown token is still the SQL shape, never a missing file.
         handle_panel_message(&host, "{\"op\":\"export\",\"format\":\"no-such-format\"}").unwrap();
         assert_eq!(state_of(&host)["exportFile"]["format"], "sql");
+    }
+
+    // -----------------------------------------------------------------------
+    // E-11 (T-对齐原版 W3-9): "copy SQL by display mode" — the 14th row action.
+    // -----------------------------------------------------------------------
+
+    /// Each of the three shapes copies exactly what the list would render for
+    /// that mode, from the full statement in the store (never from the page's
+    /// truncated text).
+    #[test]
+    fn copy_line_mode_copies_the_statement_in_the_three_display_shapes() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        let line = snapshot().entries[0].line_no;
+        let sql = snapshot().entries[0].sql.clone();
+        let (configured, _) = crate::views::workbench::configured_dialect();
+        let dialect = super::super::row_dialect(line).unwrap_or(configured);
+        let mut seen: Vec<String> = Vec::new();
+        for mode in ["single", "keyword_wrap", "formatted"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"{mode}\"}}"),
+            )
+            .unwrap();
+            let copied = host.clipboard().expect("the copy reached the clipboard");
+            let (expected, _) = super::super::rows::list_display_sql(&sql, mode, &dialect);
+            assert_eq!(copied, expected, "the {mode} shape");
+            assert!(!copied.is_empty(), "the {mode} shape is not empty");
+            seen.push(copied);
+        }
+        // The three shapes are three different texts: a "mode" that fell back
+        // to one shape would make two of these equal.
+        assert_ne!(seen[0], seen[1], "single and keyword wrap differ");
+        assert_ne!(seen[1], seen[2], "keyword wrap and formatted differ");
+
+        // An unknown mode is the single-line shape, not an error and not the
+        // full multi-line statement.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"nope\"}}"),
+        )
+        .unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(seen[0].as_str()));
+
+        // N-3: with a masking switch on this exit masks too — it is a copy.
+        host.set_setting("log.displayMask", "true");
+        set_log_text(
+            "==>  Preparing: SELECT id FROM user WHERE email = ?\n==> Parameters: zhang.san@corp.example.com(String)\n",
+        );
+        let line = snapshot().entries[0].line_no;
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"copy-line-mode\",\"line\":{line},\"mode\":\"single\"}}"),
+        )
+        .unwrap();
+        let copied = host.clipboard().expect("the copy reached the clipboard");
+        assert!(!copied.contains("zhang.san@corp.example.com"), "{copied}");
+        assert!(copied.contains("'***'"), "{copied}");
     }
 }

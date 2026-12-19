@@ -233,6 +233,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.badge.dedupe_prefix", "⨉", "⨉"),
     ("view.logs.badge.group_prefix", "×", "×"),
     ("view.logs.menu.copy_sql", "Copy SQL", "复制 SQL"),
+    // E-11 (T-对齐原版 W3-9): the 14th row action — copy the statement in one
+    // of the three display shapes the list itself renders.
+    (
+        "view.logs.menu.copy_sql_mode",
+        "Copy SQL (by display mode)",
+        "复制 SQL（按显示模式）",
+    ),
+    ("view.logs.copy_mode.single", "Single line", "单行"),
+    (
+        "view.logs.copy_mode.keyword_wrap",
+        "Keyword wrap",
+        "关键字换行",
+    ),
+    ("view.logs.copy_mode.formatted", "Formatted", "格式化"),
     ("view.logs.menu.copy_time", "Copy timestamp", "复制时间戳"),
     (
         "view.logs.menu.export",
@@ -1176,6 +1190,48 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "选中一条 SQL 在此快速预览。",
     ),
     ("view.logs.tab.history.copy", "Copy SQL", "复制 SQL"),
+    // E-13 (T-对齐原版 W3-9): the four history row actions added on top of
+    // copy / preview / jump, plus the compare pane's own words.
+    (
+        "view.logs.tab.history.copy_time",
+        "Copy timestamp",
+        "复制时间戳",
+    ),
+    (
+        "view.logs.tab.history.compare",
+        "Compare with the previewed row",
+        "与预览行比较",
+    ),
+    (
+        "view.logs.tab.history.export",
+        "Export this history…",
+        "导出这份历史…",
+    ),
+    (
+        "view.logs.tab.history.focus_template",
+        "Focus by template",
+        "按模板聚焦",
+    ),
+    (
+        "view.logs.tab.history.compare_same",
+        "same structure",
+        "结构相同",
+    ),
+    (
+        "view.logs.tab.history.compare_diff",
+        "different structure",
+        "结构不同",
+    ),
+    (
+        "view.logs.tab.history.focus_chip",
+        "template focus: {template}",
+        "模板聚焦：{template}",
+    ),
+    (
+        "view.logs.tab.history.export_empty",
+        "nothing to export",
+        "没有可导出的语句",
+    ),
     ("view.logs.tab.history.jump_java", "Go to Java", "跳转 Java"),
     (
         "view.logs.tab.history.jump_xml",

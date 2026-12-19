@@ -1056,6 +1056,12 @@ fn labels_base() -> Value {
         "dedupeBadgePrefix": t("view.logs.badge.dedupe_prefix"),
         "groupBadgePrefix": t("view.logs.badge.group_prefix"),
         "menuCopySql": t("view.logs.menu.copy_sql"),
+        // E-11: the 14th row action — copy the statement in one of the three
+        // display shapes (single / keyword wrap / formatted).
+        "menuCopySqlMode": t("view.logs.menu.copy_sql_mode"),
+        "copyModeSingle": t("view.logs.copy_mode.single"),
+        "copyModeKeywordWrap": t("view.logs.copy_mode.keyword_wrap"),
+        "copyModeFormatted": t("view.logs.copy_mode.formatted"),
         "menuCopyTime": t("view.logs.menu.copy_time"),
         "menuExport": t("view.logs.menu.export"),
         // B-13: the shapes the export entry offers. The labels live here
@@ -1223,6 +1229,16 @@ fn labels_tabs() -> Value {
         "tabHistoryJumpJava": t("view.logs.tab.history.jump_java"),
         "tabHistoryJumpXml": t("view.logs.tab.history.jump_xml"),
         "tabHistoryOpenPreview": t("view.logs.tab.history.open_preview"),
+        // E-13: the four history row actions added on top (compare / export /
+        // copy time / focus by template), and the compare pane's own words.
+        "tabHistoryCompare": t("view.logs.tab.history.compare"),
+        "tabHistoryExport": t("view.logs.tab.history.export"),
+        "tabHistoryCopyTime": t("view.logs.tab.history.copy_time"),
+        "tabHistoryFocusTemplate": t("view.logs.tab.history.focus_template"),
+        "tabHistoryCompareSame": t("view.logs.tab.history.compare_same"),
+        "tabHistoryCompareDiff": t("view.logs.tab.history.compare_diff"),
+        "tabHistoryFocusChip": t("view.logs.tab.history.focus_chip"),
+        "tabHistoryExportEmpty": t("view.logs.tab.history.export_empty"),
     })
 }
 
@@ -1394,6 +1410,9 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "clear" => logs::clear_op()?,
         "copy-all" => logs::copy_all()?,
         "copy-line" => logs::copy_line(&message)?,
+        // E-11: "copy SQL by display mode" — `single` / `keyword_wrap` /
+        // `formatted`, through the list's own transform.
+        "copy-line-mode" => logs::copy_line_mode(&message)?,
         "copy-time" => logs::copy_time(&message)?,
         // B-18: the empty state's "copy a sample log" entry — the third path
         // into data that costs no permission at all.
@@ -1444,6 +1463,12 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "history" => history::run(&message)?,
         "history-open" => history::open(&message, ctx)?,
         "history-copy" => history::copy(&message)?,
+        // E-13: the four history row actions the reference's history list has
+        // on top of copy / preview / jump (HistorySqlLogPanel.kt:933-1155).
+        "history-copy-time" => history::copy_time(&message)?,
+        "history-compare" => history::compare(&message)?,
+        "history-export" => history::export(&message)?,
+        "history-focus-template" => history::focus_template(&message)?,
         // Both jumps carry `ctx`: a miss in the index is retried from disk
         // (`indexer::locate`), and only a miss that survives that is reported
         // (lane P28).

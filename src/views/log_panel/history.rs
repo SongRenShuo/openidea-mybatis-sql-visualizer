@@ -153,6 +153,13 @@ pub(super) struct HistoryTab {
     /// Quick preview under the list (the reference's docked preview toggle).
     preview: bool,
     preview_line: Option<usize>,
+    /// The two entries `history-compare` is showing side by side, as
+    /// `(left, right)` line numbers. `None` when nothing is being compared.
+    compare: Option<(usize, usize)>,
+    /// `history-focus-template`: show only the statements whose structure
+    /// template equals this one (the reference's "按模板聚焦" on the history
+    /// list). `None` shows every statement of the file.
+    focus_template: Option<String>,
     /// Whether a keyword has been applied at this level.
     ran: bool,
 }
@@ -223,9 +230,14 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
             })
         })
         .collect();
+    // `history-focus-template` (E-13): the list is narrowed to one structure
+    // template here, at push time, so the tab keeps its full entry list and the
+    // focus can be dropped again without re-reading the file.
+    let focus = tab.focus_template.as_deref();
     let entries: Vec<Value> = tab
         .entries
         .iter()
+        .filter(|item| focus.is_none_or(|template| template_of(&item.sql) == template))
         .map(|item| {
             json!({
                 "line": item.line,
@@ -242,6 +254,22 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
             })
         })
         .collect();
+    // `history-compare` (E-13): both statements in full, plus whether their
+    // structure templates agree — the one fact the reader opened the comparison
+    // for. `null` when nothing is being compared or one side left the list.
+    let compare = tab.compare.and_then(|(left, right)| {
+        let left_entry = tab.entries.iter().find(|item| item.line == left)?;
+        let right_entry = tab.entries.iter().find(|item| item.line == right)?;
+        Some(json!({
+            "left": left,
+            "right": right,
+            "leftSql": left_entry.sql,
+            "rightSql": right_entry.sql,
+            "leftTime": left_entry.time,
+            "rightTime": right_entry.time,
+            "sameTemplate": template_of(&left_entry.sql) == template_of(&right_entry.sql),
+        }))
+    });
     json!({
         "level": match tab.level {
             HistoryLevel::Files => "files",
@@ -257,6 +285,8 @@ pub(super) fn history_state(tab: &HistoryTab) -> Value {
         "truncated": tab.truncated,
         "preview": tab.preview,
         "previewLine": tab.preview_line,
+        "compare": compare,
+        "focusTemplate": tab.focus_template,
     })
 }
 /// Saves the current buffer as a history file (the reference's auto-saver).
@@ -543,6 +573,8 @@ fn open_history_file(id: &str, keyword: &str) -> bool {
         truncated,
         preview: state.history.preview,
         preview_line: None,
+        compare: None,
+        focus_template: None,
         ran: !keyword.trim().is_empty(),
     };
     true
@@ -798,6 +830,8 @@ pub(super) fn back() -> Result<(), Error> {
     state.history.ran = false;
     state.history.total = state.history.files.len();
     state.history.preview_line = None;
+    state.history.compare = None;
+    state.history.focus_template = None;
     drop(state);
     let _ = push_state();
     Ok(())
@@ -848,6 +882,245 @@ pub(super) fn copy(message: &Value) -> Result<(), Error> {
         host::copy_to_clipboard(&entry.sql)?;
     }
     Ok(())
+}
+
+/// `history-copy-time` (E-13 / B-66, T-对齐原版 W3-9): copies one entry's
+/// timestamp — the reference's `copyTimeAction` on the history list.
+///
+/// A row with no time carries `-` on screen, which is a word and not a value:
+/// it is not copied.
+pub(super) fn copy_time(message: &Value) -> Result<(), Error> {
+    if let Some(line) = message_line(message)
+        && let Some(entry) = history_entry(line)
+        && !entry.time.trim().is_empty()
+        && entry.time != "-"
+    {
+        host::copy_to_clipboard(&entry.time)?;
+    }
+    Ok(())
+}
+
+/// `history-compare` (E-13 / B-66): compares two statements of the file by
+/// structure — the reference's `compareAction` (`HistorySqlLogPanel.kt:933`).
+///
+/// The comparison needs two rows, so the first click picks the anchor (the
+/// quick-preview row) and the second compares against it. Clicking a row that
+/// is already the anchor drops the comparison instead of comparing it with
+/// itself.
+pub(super) fn compare(message: &Value) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    {
+        let mut state = store();
+        let anchor = state.history.preview_line;
+        match anchor {
+            Some(other) if other != line => state.history.compare = Some((other, line)),
+            Some(_) => state.history.compare = None,
+            None => {
+                state.history.preview = true;
+                state.history.preview_line = Some(line);
+                state.history.compare = None;
+            }
+        }
+    }
+    push_state()?;
+    Ok(())
+}
+
+/// `history-focus-template` (E-13 / B-66): narrows the statement list to the
+/// clicked entry's structure template — the reference's "按模板聚焦".
+///
+/// Clicking a row that is already the focus clears it, like the list's own
+/// focus chips: a filter you cannot switch off is a trap.
+pub(super) fn focus_template(message: &Value) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    let Some(entry) = history_entry(line) else {
+        return Ok(());
+    };
+    let template = template_of(&entry.sql);
+    {
+        let mut state = store();
+        state.history.focus_template = if state.history.focus_template.as_deref() == Some(&template)
+        {
+            None
+        } else {
+            Some(template)
+        };
+    }
+    push_state()?;
+    Ok(())
+}
+
+/// `history-export` (E-13 / B-66): hands the page a file holding the statements
+/// the history tab shows, in one of the four shapes the history list can carry.
+///
+/// The panel's own export (`logs::export`) builds its rows from the live
+/// buffer; these rows are the stored statements, which carry a time *string*
+/// and a `class#method` rather than a `PanelRow`'s fields, so the shapes are
+/// written here — same shape, fewer columns (there is no thread, no target
+/// database and no affected-row count in a snapshot).
+pub(super) fn export(message: &Value) -> Result<(), Error> {
+    let format = match message.get("format").and_then(Value::as_str) {
+        Some("csv") => "csv",
+        Some("tsv") => "tsv",
+        Some("txt") => "txt",
+        _ => "sql",
+    };
+    let entries: Vec<HistoryEntry> = store().history.entries.clone();
+    if entries.is_empty() {
+        return common::emit(&format!("-- {}\n", t("view.logs.status.export_empty")));
+    }
+    let stamp = format_epoch_ms(now_ms() as i64)
+        .replace([' ', ':'], "")
+        .replace('-', "");
+    let file = super::state::ExportFile {
+        format,
+        name: format!("sqlv-history-{stamp}.{format}"),
+        text: history_export_body(format, &entries),
+        rows: entries.len(),
+    };
+    {
+        let mut state = store();
+        state.last_export = Some(file.clone());
+        state.export_file = Some(file);
+    }
+    push_state()?;
+    Ok(())
+}
+
+/// The four shapes `history-export` writes, over the stored statements.
+fn history_export_body(format: &str, entries: &[HistoryEntry]) -> String {
+    match format {
+        "csv" => history_separated(entries, ','),
+        "tsv" => history_separated(entries, '\t'),
+        "txt" => {
+            let mut out = String::new();
+            for (index, entry) in entries.iter().enumerate() {
+                out.push_str(&format!("-- === SQL #{} ===\n", index + 1));
+                let mut meta = format!("-- time: {}", entry.time);
+                if let Some(source) = entry.source.as_ref() {
+                    meta.push_str(&format!(" | source: {}", source.key()));
+                }
+                if let Some(ms) = entry.duration_ms {
+                    meta.push_str(&format!(" | {ms} ms"));
+                }
+                out.push_str(&meta);
+                out.push('\n');
+                out.push_str(entry.sql.trim_end());
+                out.push_str("\n\n");
+            }
+            out
+        }
+        _ => {
+            let mut out = format!("-- mybatis-sql history export: {} row(s)\n", entries.len());
+            for entry in entries {
+                out.push_str(entry.sql.trim_end());
+                out.push_str(";\n");
+            }
+            out
+        }
+    }
+}
+
+/// CSV / TSV over the stored statements: the same columns in both, separated by
+/// `separator`. A CSV field is quoted the way `logs::csv_field` quotes one; a
+/// TSV field has no escape, so its tabs and line breaks become spaces.
+fn history_separated(entries: &[HistoryEntry], separator: char) -> String {
+    let header = ["time", "duration_ms", "source", "sql"].join(&separator.to_string());
+    let mut out = format!("{header}\n");
+    for entry in entries {
+        let cells = [
+            entry.time.clone(),
+            entry
+                .duration_ms
+                .map(|ms| format!("{ms}"))
+                .unwrap_or_default(),
+            entry
+                .source
+                .as_ref()
+                .map(SourceRef::key)
+                .unwrap_or_default(),
+            entry.sql.clone(),
+        ];
+        let line = cells
+            .iter()
+            .map(|cell| {
+                if separator == '\t' {
+                    cell.replace(['\t', '\n', '\r'], " ")
+                } else if cell.contains([',', '"', '\n', '\r']) {
+                    format!("\"{}\"", cell.replace('"', "\"\""))
+                } else {
+                    cell.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(&separator.to_string());
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Literal-parameterised, whitespace-normalised SQL — the same shape the
+/// parser's own `structure_template` produces, for the two history actions
+/// that compare statements by structure.
+///
+/// `core::log::parser::structure_template` (and its two helpers) are private to
+/// that module, which lanes L-A / L-C own, so this is a local copy of the same
+/// idea rather than a second implementation of the parser: collapse whitespace,
+/// drop a trailing `;`, and replace every literal with `?`. See
+/// `docs/registration/L-E-logpanel-settings.md` for the cross-lane ask (export
+/// the parser's own function and this goes away).
+fn template_of(sql: &str) -> String {
+    let mut collapsed = String::with_capacity(sql.len());
+    let mut space = false;
+    for ch in sql.chars() {
+        if ch.is_whitespace() {
+            space = true;
+            continue;
+        }
+        if space && !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        space = false;
+        collapsed.push(ch);
+    }
+    let trimmed = collapsed.trim().trim_end_matches(';').trim();
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\'' => {
+                // A quoted literal: consume through the closing quote, honouring
+                // the doubled `''` escape.
+                out.push('?');
+                while let Some(inner) = chars.next() {
+                    if inner == '\'' {
+                        if chars.peek() == Some(&'\'') {
+                            chars.next();
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+            '0'..='9' => {
+                out.push('?');
+                while let Some(next) = chars.peek() {
+                    if next.is_ascii_digit() || *next == '.' {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 /// `history-jump-java`: opens the entry's Java method and states any miss.
@@ -1721,5 +1994,248 @@ mod tests {
         );
         assert!(out.contains("view.logs.history.jump.not_indexed"), "{out}");
         assert!(host.opened_locations().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // E-13 (T-对齐原版 W3-9): the four history row actions the reference's
+    // history list has on top of copy / preview / jump — compare two
+    // statements, export the list, copy a timestamp, focus by template.
+    // -----------------------------------------------------------------------
+
+    /// Two statements of one template and a third of another, each with a time
+    /// and a logger, so a comparison has something to agree and disagree about.
+    const HISTORY_ACTIONS_LOG: &str = "\
+2026-11-25 21:00:01.001 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?
+2026-11-25 21:00:01.002 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==> Parameters: 1(Long)
+2026-11-25 21:00:02.001 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?
+2026-11-25 21:00:02.002 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==> Parameters: 2(Long)
+2026-11-25 21:00:03.001 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: DELETE FROM users WHERE id = ?
+2026-11-25 21:00:03.002 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==> Parameters: 3(Long)
+";
+
+    /// Opens the snapshot the log above saves and returns its entries, as the
+    /// page reads them.
+    fn history_entries(host: &openidea_plugin::mock::MockHost) -> Vec<Value> {
+        auto_save_on(host);
+        set_log_text(HISTORY_ACTIONS_LOG);
+        handle_panel_message(host, "{\"op\":\"history-list\"}").unwrap();
+        let id = state_of(host)["tabs"]["history"]["files"][0]["id"]
+            .as_str()
+            .expect("the saved snapshot")
+            .to_string();
+        handle_panel_message(
+            host,
+            &format!("{{\"op\":\"history-open-file\",\"id\":\"{id}\"}}"),
+        )
+        .unwrap();
+        state_of(host)["tabs"]["history"]["entries"]
+            .as_array()
+            .expect("entries")
+            .clone()
+    }
+
+    #[test]
+    fn history_copy_time_puts_the_rows_own_time_on_the_clipboard() {
+        let (host, _guard) = test_host();
+        let entries = history_entries(&host);
+        let line = entries[0]["line"].as_u64().expect("a line number");
+        let time = entries[0]["time"].as_str().expect("a time").to_string();
+        assert_ne!(time, "-", "the fixture states its own time");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-copy-time\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(time.as_str()));
+    }
+
+    #[test]
+    fn history_compare_pairs_the_clicked_row_with_the_previewed_one() {
+        let (host, _guard) = test_host();
+        let entries = history_entries(&host);
+        assert_eq!(entries.len(), 3, "{entries:?}");
+        let select = entries
+            .iter()
+            .find(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("SELECT"))
+            })
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("a SELECT");
+        let other_select = entries
+            .iter()
+            .filter(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("SELECT"))
+            })
+            .nth(1)
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("a second SELECT");
+        let delete = entries
+            .iter()
+            .find(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("DELETE"))
+            })
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("a DELETE");
+
+        // The first click picks the anchor: it becomes the previewed row and
+        // nothing is compared yet.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-compare\",\"line\":{select}}}"),
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["previewLine"], json!(select), "{tab}");
+        assert_eq!(tab["compare"], Value::Null, "{tab}");
+
+        // The second click compares: same template, stated as such.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-compare\",\"line\":{other_select}}}"),
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        let compare = tab["compare"].clone();
+        assert_eq!(compare["left"], json!(select), "{compare}");
+        assert_eq!(compare["right"], json!(other_select), "{compare}");
+        assert_eq!(compare["sameTemplate"], json!(true), "{compare}");
+        assert!(
+            compare["leftSql"]
+                .as_str()
+                .is_some_and(|sql| sql.contains("SELECT id FROM users")),
+            "{compare}"
+        );
+
+        // A different statement compares as different — the one fact the
+        // comparison is opened for.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-compare\",\"line\":{delete}}}"),
+        )
+        .unwrap();
+        let compare = state_of(&host)["tabs"]["history"]["compare"].clone();
+        assert_eq!(compare["right"], json!(delete), "{compare}");
+        assert_eq!(compare["sameTemplate"], json!(false), "{compare}");
+    }
+
+    #[test]
+    fn history_focus_template_narrows_the_list_and_clears_on_a_second_click() {
+        let (host, _guard) = test_host();
+        let entries = history_entries(&host);
+        let select = entries
+            .iter()
+            .find(|entry| {
+                entry["sql"]
+                    .as_str()
+                    .is_some_and(|sql| sql.contains("SELECT"))
+            })
+            .and_then(|entry| entry["line"].as_u64())
+            .expect("a SELECT");
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-focus-template\",\"line\":{select}}}"),
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert!(
+            tab["focusTemplate"]
+                .as_str()
+                .is_some_and(|template| template.contains("SELECT id FROM users WHERE id = ?")),
+            "{tab}"
+        );
+        let shown = tab["entries"].as_array().unwrap();
+        assert_eq!(
+            shown.len(),
+            2,
+            "only the two SELECTs share the template: {tab}"
+        );
+        assert!(
+            shown.iter().all(|entry| entry["sql"]
+                .as_str()
+                .is_some_and(|sql| sql.contains("SELECT"))),
+            "{shown:?}"
+        );
+        // The tab keeps every entry: dropping the focus needs no re-read.
+        assert_eq!(tab["total"], json!(3), "{tab}");
+
+        // Clicking the same row again clears the focus, like the list's chips.
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"history-focus-template\",\"line\":{select}}}"),
+        )
+        .unwrap();
+        let tab = state_of(&host)["tabs"]["history"].clone();
+        assert_eq!(tab["focusTemplate"], Value::Null, "{tab}");
+        assert_eq!(tab["entries"].as_array().unwrap().len(), 3, "{tab}");
+    }
+
+    #[test]
+    fn history_export_hands_the_page_a_file_of_the_listed_statements() {
+        let (host, _guard) = test_host();
+        let entries = history_entries(&host);
+        let first_sql = entries[0]["sql"].as_str().expect("a statement").to_string();
+        handle_panel_message(&host, "{\"op\":\"history-export\",\"format\":\"csv\"}").unwrap();
+        let file = state_of(&host)["exportFile"].clone();
+        assert_eq!(file["format"], "csv", "{file}");
+        assert_eq!(file["rows"], json!(3), "{file}");
+        assert!(
+            file["name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("sqlv-history-") && name.ends_with(".csv")),
+            "{file}"
+        );
+        let text = file["text"].as_str().expect("the file text");
+        assert!(text.starts_with("time,duration_ms,source,sql\n"), "{text}");
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.contains(&first_sql), "{text}");
+        assert!(text.contains("2026-11-25 21:00:01.001"), "{text}");
+        assert!(
+            text.contains("c.e.m.mapper.UserMapper#selectById"),
+            "{text}"
+        );
+
+        // TSV and TXT are the other two shapes, and an unknown token is SQL.
+        handle_panel_message(&host, "{\"op\":\"history-export\",\"format\":\"tsv\"}").unwrap();
+        let file = state_of(&host)["exportFile"].clone();
+        assert!(
+            file["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("time\tduration_ms\tsource\tsql\n")),
+            "{file}"
+        );
+        handle_panel_message(&host, "{\"op\":\"history-export\",\"format\":\"txt\"}").unwrap();
+        let file = state_of(&host)["exportFile"].clone();
+        assert!(
+            file["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("-- === SQL #1 ===\n-- time: ")),
+            "{file}"
+        );
+        handle_panel_message(&host, "{\"op\":\"history-export\",\"format\":\"nope\"}").unwrap();
+        assert_eq!(state_of(&host)["exportFile"]["format"], "sql");
+    }
+
+    /// The template is literal-parameterised and whitespace-normalised, so two
+    /// statements that differ only in their parameters compare as one structure.
+    #[test]
+    fn the_structure_template_ignores_literals_and_whitespace() {
+        assert_eq!(
+            template_of("SELECT  id FROM users\n  WHERE id = 42 AND name = 'a'"),
+            template_of("SELECT id FROM users WHERE id = 7 AND name = 'bb'")
+        );
+        assert_ne!(
+            template_of("SELECT id FROM users WHERE id = 1"),
+            template_of("DELETE FROM users WHERE id = 1")
+        );
+        assert_eq!(
+            template_of("SELECT * FROM t WHERE id = 1;"),
+            template_of("SELECT * FROM t WHERE id = 2")
+        );
     }
 }

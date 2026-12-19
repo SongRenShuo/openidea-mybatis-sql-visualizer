@@ -1086,9 +1086,15 @@
     </div>
     <div class="menu histmenu" id="histMenu" hidden>
       <button class="pv-more-item" type="button" data-hact="copy"></button>
+      <button class="pv-more-item" type="button" data-hact="copy-time"></button>
       <button class="pv-more-item" type="button" data-hact="preview"></button>
       <button class="pv-more-item" type="button" data-hact="jump-java"></button>
       <button class="pv-more-item" type="button" data-hact="jump-xml"></button>
+      <!-- E-13: the four actions the reference's history list has on top
+           (HistorySqlLogPanel.kt:933-1155). -->
+      <button class="pv-more-item" type="button" data-hact="compare"></button>
+      <button class="pv-more-item" type="button" data-hact="focus-template"></button>
+      <button class="pv-more-item" type="button" data-hact="export"></button>
     </div>
   </div>
 
@@ -1103,6 +1109,10 @@
          跳转源码 / 跳转 Mapper XML / 按方法聚焦 / 按请求聚焦 / 按模板聚焦 /
          导出可见行集. -->
     <button type="button" data-act="copy-sql"></button>
+    <!-- E-11: the 14th row action — the statement in one of the three display
+         shapes. The three entries live in their own popup (like the export
+         one), so the row menu keeps one line per action. -->
+    <button type="button" data-act="copy-sql-mode"></button>
     <button type="button" data-act="copy-time"></button>
     <button type="button" data-act="delete-line"></button>
     <button type="button" data-act="block-method"></button>
@@ -1121,6 +1131,16 @@
        panel had and the two the reference's menu has on top (TSV / TXT). A
        real popup (not a disabled item): each entry asks the host for that
        format and the host hands the file to the platform's save dialog. -->
+  <!-- E-11: "复制 SQL（按显示模式）" — the three shapes the list itself can
+       render (single / keyword wrap / formatted). Each entry asks the host for
+       that one transform, so the copy is the row as shown, not a fourth
+       formatting of it. -->
+  <div id="copyModeMenu" class="ctxmenu" hidden aria-label="">
+    <button type="button" data-cmode="single"></button>
+    <button type="button" data-cmode="keyword_wrap"></button>
+    <button type="button" data-cmode="formatted"></button>
+  </div>
+
   <div id="exportMenu" class="ctxmenu" hidden aria-label="">
     <button type="button" data-exp="sql"></button>
     <button type="button" data-exp="csv"></button>
@@ -1699,6 +1719,7 @@
         $('regexBtn').title = L.regexTitle || '';
         $('kw').placeholder = L.keywordPlaceholder || '';
         setText($('ctxMenu').querySelector('[data-act="copy-sql"]'), L.menuCopySql);
+        setText($('ctxMenu').querySelector('[data-act="copy-sql-mode"]'), L.menuCopySqlMode);
         setText($('ctxMenu').querySelector('[data-act="copy-time"]'), L.menuCopyTime);
         setText($('ctxMenu').querySelector('[data-act="export"]'), L.menuExport);
         var expItems = $('exportMenu').querySelectorAll('[data-exp]');
@@ -1709,6 +1730,16 @@
         for (var ei = 0; ei < expItems.length; ei++) {
           setText(expItems[ei], expLabels[expItems[ei].getAttribute('data-exp')] || '');
         }
+        // E-11: the three copy-mode entries and their popup's own label.
+        var cmodeItems = $('copyModeMenu').querySelectorAll('[data-cmode]');
+        var cmodeLabels = {
+          single: L.copyModeSingle, keyword_wrap: L.copyModeKeywordWrap,
+          formatted: L.copyModeFormatted
+        };
+        for (var ci = 0; ci < cmodeItems.length; ci++) {
+          setText(cmodeItems[ci], cmodeLabels[cmodeItems[ci].getAttribute('data-cmode')] || '');
+        }
+        $('copyModeMenu').setAttribute('aria-label', L.menuCopySqlMode || '');
         $('exportMenu').setAttribute('aria-label', L.exportTitle || '');
         setText($('ctxMenu').querySelector('[data-act="jump-java"]'), L.menuJumpJava);
         setText($('ctxMenu').querySelector('[data-act="jump-xml"]'), L.menuJumpXml);
@@ -1762,6 +1793,27 @@
       }
 
       function closeExportMenu() { $('exportMenu').hidden = true; }
+
+      // E-13: which list the export popup is exporting — the visible row set
+      // (`logs`) or the statements of the open history file (`history`). The
+      // popup is shared, so the format list cannot drift between the two.
+      var exportSource = 'logs';
+
+      // E-11: the copy-mode popup opens at the row menu's anchor, exactly like
+      // the export popup, and replaces it.
+      function openCopyModeMenu() {
+        var menu = $('copyModeMenu');
+        var ctx = $('ctxMenu');
+        var rect = ctx ? ctx.getBoundingClientRect() : { left: 8, top: 8 };
+        closeCtx();
+        menu.hidden = false;
+        var width = menu.offsetWidth || 180;
+        var height = menu.offsetHeight || 90;
+        menu.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - width - 8)) + 'px';
+        menu.style.top = Math.max(4, Math.min(rect.top, window.innerHeight - height - 8)) + 'px';
+      }
+
+      function closeCopyModeMenu() { $('copyModeMenu').hidden = true; }
 
       // The one-shot file the host parked in the state push.
       function applyExportFile(file) {
@@ -1904,9 +1956,13 @@
         setText($('histPreviewBtn'), L.tabHistoryPreviewToggle);
         var histActs = {
           'copy': L.tabHistoryCopy,
+          'copy-time': L.tabHistoryCopyTime,
           'preview': L.tabHistoryOpenPreview,
           'jump-java': L.tabHistoryJumpJava,
-          'jump-xml': L.tabHistoryJumpXml
+          'jump-xml': L.tabHistoryJumpXml,
+          'compare': L.tabHistoryCompare,
+          'focus-template': L.tabHistoryFocusTemplate,
+          'export': L.tabHistoryExport
         };
         var histItems = $('histMenu').querySelectorAll('[data-hact]');
         for (var hi = 0; hi < histItems.length; hi++) {
@@ -3165,6 +3221,12 @@
         if (tab.truncated) {
           count += (count ? ' · ' : '') + (L.tabHistoryTruncated || '');
         }
+        // E-13: "按模板聚焦" is a filter, so the count has to say it is on —
+        // and how to switch it off (click the same row's action again).
+        if (tab.focusTemplate) {
+          count += (count ? ' · ' : '') +
+            (L.tabHistoryFocusChip || '').replace('{template}', tab.focusTemplate);
+        }
         setText($('histCount'), count.replace(/\s+/g, ' ').trim());
 
         var pane = $('histPreviewPane');
@@ -3176,6 +3238,20 @@
             for (var j = 0; j < items.length; j++) {
               if (items[j].line === line) { body = items[j].sql || ''; break; }
             }
+          }
+          // E-13: a comparison takes the preview pane over — both statements in
+          // full, in the order they were picked, and whether their structure
+          // templates agree (the one fact the reader opened it for).
+          if (tab.compare) {
+            var cmp = tab.compare;
+            var verdict = cmp.sameTemplate
+              ? (L.tabHistoryCompareSame || '')
+              : (L.tabHistoryCompareDiff || '');
+            body = '--- #' + cmp.left + ' (' + (cmp.leftTime || '-') + ')\n' +
+              (cmp.leftSql || '') +
+              '\n\n--- #' + cmp.right + ' (' + (cmp.rightTime || '-') + ')\n' +
+              (cmp.rightSql || '') +
+              (verdict ? ('\n\n' + verdict) : '');
           }
           $('histPreviewBody').textContent = body || (L.tabHistoryPreviewEmpty || '');
         }
@@ -3564,9 +3640,21 @@
         var line = parseInt(histSelected.dataset.line, 10);
         var act = item.getAttribute('data-hact');
         if (act === 'copy') { post({ op: 'history-copy', line: line }); }
+        else if (act === 'copy-time') { post({ op: 'history-copy-time', line: line }); }
         else if (act === 'preview') { post({ op: 'history-open', line: line }); }
         else if (act === 'jump-java') { post({ op: 'history-jump-java', line: line }); }
         else if (act === 'jump-xml') { post({ op: 'history-jump-xml', line: line }); }
+        // E-13: compare / focus-by-template post straight away; export opens the
+        // same format popup the row menu uses, with the history list as source.
+        else if (act === 'compare') { post({ op: 'history-compare', line: line }); }
+        else if (act === 'focus-template') { post({ op: 'history-focus-template', line: line }); }
+        else if (act === 'export') {
+          closeHistoryMenu();
+          event.stopPropagation();
+          exportSource = 'history';
+          openExportMenu();
+          return;
+        }
         closeHistoryMenu();
       });
       document.addEventListener('click', function (event) {
@@ -3765,14 +3853,27 @@
         post({ op: 'n-plus-one-summary', clear: true });
       });
 
+      $('copyModeMenu').addEventListener('click', function (event) {
+        event.stopPropagation();
+        var item = event.target && event.target.closest ? event.target.closest('[data-cmode]') : null;
+        if (!item) { return; }
+        var mode = item.getAttribute('data-cmode');
+        closeCopyModeMenu();
+        post({ op: 'copy-line-mode', line: ctxLine, mode: mode });
+      });
+
       $('exportMenu').addEventListener('click', function (event) {
         event.stopPropagation();
         var item = event.target && event.target.closest ? event.target.closest('[data-exp]') : null;
         if (!item) { return; }
         var format = item.getAttribute('data-exp');
         closeExportMenu();
+        // E-13: the history list exports its own statements; the row menu's
+        // entry exports the visible row set. Both go through the one popup.
+        var exportOp = exportSource === 'history' ? 'history-export' : 'export';
+        exportSource = 'logs';
         if (canSaveFile()) {
-          post({ op: 'export', format: format });
+          post({ op: exportOp, format: format });
         } else {
           // No dialog on this host: the Output-channel form still exports.
           post({ op: 'export-output' });
@@ -3786,6 +3887,13 @@
         if (target.disabled) { return; }
         var row = ctxRow;
         if (act === 'copy-sql') { post({ op: 'copy-line', line: ctxLine }); }
+        else if (act === 'copy-sql-mode') {
+          // E-11: the three display shapes open under this very click; the
+          // document-level "close every layer" handler would shut the popup on
+          // the same bubble (see the export entry below).
+          event.stopPropagation();
+          openCopyModeMenu();
+        }
         else if (act === 'copy-time') { post({ op: 'copy-time', line: ctxLine }); }
         else if (act === 'export') {
           // The format popup opens under this very click; the document-level
@@ -3793,6 +3901,7 @@
           // so the menu died before a format could be picked (2026-12-07
           // acceptance: `#exportMenu.hidden` was true right after the click).
           event.stopPropagation();
+          exportSource = 'logs';
           openExportMenu();
           return;
         }
@@ -3811,6 +3920,7 @@
 
       document.addEventListener('click', function () {
         openTypeMenu(false); openSortMenu(false); closeCtx(); closeExportMenu();
+        closeCopyModeMenu();
         openTabMore(false);
       });
       document.addEventListener('keydown', function (event) {
@@ -3834,6 +3944,7 @@
         if (event.key === 'Escape') {
           if (!$('sheet').hidden) { closeSheet(); return; }
           if (!$('exportMenu').hidden) { closeExportMenu(); return; }
+          if (!$('copyModeMenu').hidden) { closeCopyModeMenu(); return; }
           if (!$('tabMoreMenu').hidden) { openTabMore(false); $('tabMore').focus(); return; }
           if (!$('ctxMenu').hidden) { closeCtx(); return; }
           if (!$('sortMenu').hidden) { openSortMenu(false); return; }
