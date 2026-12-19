@@ -1923,6 +1923,74 @@ mod tests {
         assert_eq!(type_color("#abc"), "#abc");
     }
 
+    // B-24 (T-对齐原版 W1-3): the host computed `typeColors` and the page never
+    // read it — `TYPE_COLORS` was a hard-coded table, so a colour the user set
+    // on the settings page changed nothing, with no hint. This pins the three
+    // links of the chain on the page side: the push is applied, both consumers
+    // read the applied table, and a colour change is part of the list identity.
+    // Deleting any one of them turns this red.
+    #[test]
+    fn the_page_consumes_the_pushed_crud_colours() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        // 1. The push reaches the table, before the first row or swatch is drawn.
+        let applied = page
+            .find("applyTypeColors(state.typeColors);")
+            .expect("the page applies state.typeColors");
+        let list_sig = page
+            .find("rowsSignature(state.rows || [])")
+            .expect("the list identity is taken in applyState");
+        assert!(
+            applied < list_sig,
+            "the colours must be applied before the list identity is taken, or a \
+             colour-only change redraws nothing"
+        );
+        // 2. A blank slot (pushed as `null`) falls back to the theme variable,
+        //    and only the four owned slots are overwritten.
+        assert!(
+            page.contains("var THEME_TYPE_COLORS = {"),
+            "the four theme fallbacks are named once"
+        );
+        assert!(
+            page.contains(
+                "var color = (typeof value === 'string' && value.trim()) ? value.trim() : THEME_TYPE_COLORS[type];"
+            ),
+            "only a non-blank string is a colour; a blank or missing slot keeps the theme"
+        );
+        assert!(
+            page.contains("TYPE_COLORS[type] = color;"),
+            "the applied value overwrites the slot"
+        );
+        // 3. Both consumers read the table — the row's bar and the type popup's
+        //    swatch. A literal colour here would be the old hard-coded table.
+        assert!(
+            page.contains(
+                "el.style.setProperty('--row-type', TYPE_COLORS[row.sql_type] || TYPE_COLORS.other);"
+            ),
+            "the row bar reads the applied table"
+        );
+        assert!(
+            page.contains(
+                "sw.style.background = TYPE_COLORS[token] || 'var(--openidea-fg-muted)';"
+            ),
+            "the type popup's swatch reads the applied table"
+        );
+        // 4. A colour change is part of the list identity, so it redraws even
+        //    when the captured rows did not move.
+        assert!(
+            page.contains("(state.badgeDetail ? '1' : '0') + '/' +")
+                && page.contains("typeColorsKey;"),
+            "typeColorsKey is appended to displayKey"
+        );
+        // And the four configured slots are exactly the ones the page owns.
+        for slot in ["select", "insert", "update", "delete"] {
+            assert!(
+                page.contains(&format!("{slot}: 'var(--openidea-")),
+                "{slot} has a theme fallback"
+            );
+        }
+    }
+
     #[test]
     fn the_page_applies_the_display_mode_and_the_duration_flag() {
         let (_host, _guard) = test_host();

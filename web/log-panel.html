@@ -1156,16 +1156,69 @@
       // the muted `(+N)` tail next to it, so the page only colours and lays
       // out what it is given — there is no second folding implementation here.
       var showDuration = true;
-      var TYPE_COLORS = {
+      // T-对齐原版 W3-12: `log.timestampEnabled` / `log.showMethodName` arrive
+      // as `state.showTimestamp` / `state.showMethodName`. The time is on and
+      // the method segment off unless the state says otherwise, so a host that
+      // predates the keys keeps the page exactly as it was.
+      var showTimestamp = true;
+      var showMethodName = false;
+      // E-07 (T-对齐原版 W2-10): the count a template group needs before the
+      // list prints its amber `同结构 N 条` badge. The reference's
+      // `TEMPLATE_BADGE_MIN_COUNT` is 3; the list used to badge every pair.
+      // The host owns the number (`state.nPlusOneAmberMin`) so the Rust side's
+      // threshold and the page's can never drift; a host that does not send it
+      // gets the reference's 3. A group below it still folds and still expands
+      // through the row menu — only the badge waits.
+      var nPlusOneAmberMin = 3;
+      // The threshold a state frame carries, or the reference's 3.
+      function amberMinOf(state) {
+        var value = Number(state && state.nPlusOneAmberMin);
+        return value > 0 ? value : 3;
+      }
+      // The theme variables are the fallback for the four types the settings
+      // page owns (`logs.crud.select/insert/update/delete`, B-24): the host
+      // pushes the configured ones as `state.typeColors` on every state, and
+      // `applyTypeColors` writes them over these four slots. A slot the user
+      // left blank arrives as `null`, which keeps the theme variable.
+      var THEME_TYPE_COLORS = {
         select: 'var(--openidea-link)',
         insert: 'var(--openidea-success)',
         update: 'var(--openidea-warning)',
-        delete: 'var(--openidea-danger)',
+        delete: 'var(--openidea-danger)'
+      };
+      var TYPE_COLORS = {
         create: 'var(--openidea-info)',
         drop: 'var(--openidea-accent)',
         error: 'var(--openidea-danger)',
         other: 'var(--openidea-fg-muted)'
       };
+      for (var slot in THEME_TYPE_COLORS) { TYPE_COLORS[slot] = THEME_TYPE_COLORS[slot]; }
+      // The colours the list was last drawn with, so a change re-renders the
+      // rows even when no new row was captured.
+      var typeColorsKey = '';
+      // `state.typeColors` → `TYPE_COLORS`. Only a non-blank string is a
+      // colour; anything else (a missing key on an older host, `null` for a
+      // blank row) restores that type's theme variable.
+      function applyTypeColors(colors) {
+        var key = '';
+        for (var type in THEME_TYPE_COLORS) {
+          if (!Object.prototype.hasOwnProperty.call(THEME_TYPE_COLORS, type)) { continue; }
+          var value = colors && colors[type];
+          var color = (typeof value === 'string' && value.trim()) ? value.trim() : THEME_TYPE_COLORS[type];
+          TYPE_COLORS[type] = color;
+          key += type + '=' + color + ';';
+        }
+        typeColorsKey = key;
+        // The type popup's swatches were painted once, from the colours that
+        // were in force then; re-paint them so the menu cannot disagree with
+        // the list.
+        var swatches = $('typeList').querySelectorAll('input[data-token]');
+        for (var i = 0; i < swatches.length; i++) {
+          var token = swatches[i].getAttribute('data-token');
+          var swatch = swatches[i].parentNode.querySelector('.swatch');
+          if (swatch) { swatch.style.background = TYPE_COLORS[token] || 'var(--openidea-fg-muted)'; }
+        }
+      }
 
       var L = {};
       var current = null;
@@ -2768,7 +2821,17 @@
         return (state.displayMode || 'keyword_wrap') + '/' +
           (state.showDuration === false ? '0' : '1') + '/' +
           (state.crudStyle || 'bar') + '/' +
-          (state.badgeDetail ? '1' : '0');
+          (state.badgeDetail ? '1' : '0') + '/' +
+          // T-对齐原版 W3-12: both gates change what every header prints.
+          (state.showTimestamp === false ? '0' : '1') + '/' +
+          (state.showMethodName === true ? '1' : '0') + '/' +
+          // E-07: the badge threshold decides which rows carry a badge. Read
+          // off the state (not the module variable) so the frame that changes
+          // it is the frame that redraws.
+          amberMinOf(state) + '/' +
+          // B-24: the four configured CRUD colours change what every row's bar
+          // and the type popup's swatches print, so a change has to redraw.
+          typeColorsKey;
       }
 
       // "Log → SQL" (L33) ---------------------------------------------------
@@ -3060,6 +3123,10 @@
       function applyState(state) {
         current = state;
         L = state.labels || L;
+        // B-24: the configured CRUD colours go in before the first row and the
+        // first swatch are drawn from them (and before the list identity is
+        // taken, so a colour change alone redraws the list).
+        applyTypeColors(state.typeColors);
         buildTypeMenu();
         updateLabels();
         syncFromState(state);
