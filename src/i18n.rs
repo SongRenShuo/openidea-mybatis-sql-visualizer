@@ -3809,6 +3809,82 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The build number dialog was refused; the rows are in Output",
         "构建号对话框被拒；构建信息已写入 Output",
     ),
+    // B-49 `settings-export` / `settings-import` (lane R-D). The export writes
+    // the JSON document alone into Output, so it has no sentence of its own; the
+    // box below only says where the document went. `settings-import` states the
+    // platform boundary before the list: the host's `settings` interface is
+    // `get` / `open` / `open-permissions` only, so a plugin cannot write a
+    // setting and the list is something the user applies by hand.
+    (
+        "cmd.settings_export.title",
+        "Settings exported",
+        "已导出设置",
+    ),
+    (
+        "cmd.settings_export.done",
+        "{keys} keys written to Output as JSON. Copy them into a file to keep them; the other machine imports that file with the Settings import command.",
+        "已把 {keys} 个键以 JSON 写入 Output，复制到文件即可保存；另一个机器用「导入设置」命令导入该文件。",
+    ),
+    (
+        "cmd.settings_import.summary",
+        "settings-import: {keys} keys read · {changes} to change · {same} unchanged · {unknown} unknown · {type} wrong type · {value} value not allowed",
+        "导入设置：读到 {keys} 个键 · 待改 {changes} · 无差异 {same} · 未知键 {unknown} · 类型不符 {type} · 取值不合法 {value}",
+    ),
+    (
+        "cmd.settings_import.version",
+        "the document says format {version}; this build reads format {supported} and checks its keys one by one",
+        "文档格式版本为 {version}，本版读的是 {supported}，仍逐键校验",
+    ),
+    (
+        "cmd.settings_import.no_write",
+        "nothing was written back: this platform gives a plugin no way to change a setting (its settings interface is read-only)",
+        "没有写回任何设置：本平台不提供由插件写设置的接口（设置接口只读）",
+    ),
+    (
+        "cmd.settings_import.next",
+        "apply them by hand in Settings › Plugins › MyBatis SQL Visualizer, or paste this list to an AI and let it walk you through it",
+        "请在 设置 › 插件 › MyBatis SQL Visualizer 的对应页手工改，或把这份清单贴给 AI 让它带你改",
+    ),
+    (
+        "cmd.settings_import.change",
+        "- {key}: {current} → {imported}",
+        "- {key}：{current} → {imported}",
+    ),
+    (
+        "cmd.settings_import.unknown",
+        "- unknown key {key}: this build declares no such setting",
+        "- 未知键 {key}：本版没有这个设置项",
+    ),
+    (
+        "cmd.settings_import.wrong_type",
+        "- {key}: expected {expected}, got {got}",
+        "- {key}：应为 {expected}，实际 {got}",
+    ),
+    (
+        "cmd.settings_import.bad_value",
+        "- {key}: {got} is not one of {allowed}",
+        "- {key}：{got} 不在 {allowed} 之中",
+    ),
+    (
+        "cmd.settings_import.no_changes",
+        "no change: every key in the document already has that value",
+        "没有差异：文档里的每个键都已是该值",
+    ),
+    (
+        "cmd.settings_import.bad_shape",
+        "the document is neither this plugin's export (an object with a settings map) nor a plain key → value object, so there is nothing to check",
+        "文档既不是本插件的导出（含 settings 映射的对象），也不是纯 键 → 值 对象，因此没有可校验的内容",
+    ),
+    (
+        "cmd.settings_import.clipboard_denied",
+        "reading the clipboard was refused; grant Clipboard read in Settings › Plugins › Permissions, or pass the JSON as the command argument",
+        "读取剪贴板被拒；可在 设置 › 插件 › 权限 里授予「读取剪贴板」，或把 JSON 作为命令参数传入",
+    ),
+    (
+        "cmd.settings_import.clipboard_empty",
+        "the clipboard holds no text; copy an exported settings document first, or pass the JSON as the command argument",
+        "剪贴板里没有文本；请先复制一份导出的设置文档，或把 JSON 作为命令参数传入",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.
