@@ -1,8 +1,8 @@
 //! The performance rule set.
 //!
 //! Rules never return prose: each finding carries a stable `message_key` and a
-//! structured `detail` payload. The 21 canonical rules mirror the IntelliJ
-//! edition (`PerfRulesBatch1..4`) one-for-one so a future parity harness can
+//! structured `detail` payload. The 22 canonical rules mirror the IntelliJ
+//! edition (`PerfRulesBatch1..5`) one-for-one so a future parity harness can
 //! diff them; five extension rules cover anti-patterns required by the lane
 //! card that the IntelliJ set does not contain; seven write-safety rules cover
 //! C-25's unbounded-write classes. `CANONICAL_RULE_IDS`,
@@ -16,8 +16,8 @@ use super::dialect;
 use super::features::{Features, has_row_limit};
 use super::sql::{Analysis, StmtKind, SyntaxProblem, TokenKind};
 
-/// The 21 rule ids mirrored from the IntelliJ edition.
-pub const CANONICAL_RULE_IDS: [&str; 21] = [
+/// The 22 rule ids mirrored from the IntelliJ edition (`PerfRulesBatch1..5`).
+pub const CANONICAL_RULE_IDS: [&str; 22] = [
     "missing_where",
     "leading_wildcard_like",
     "select_star",
@@ -39,6 +39,7 @@ pub const CANONICAL_RULE_IDS: [&str; 21] = [
     "offset_pagination",
     "multiple_group_by_orders",
     "dialect_quote_mismatch",
+    "param_limit_exceeded",
 ];
 
 /// Additional coverage required by the lane card, beyond the IntelliJ set.
@@ -140,6 +141,7 @@ pub(crate) fn evaluate(sa: &Analysis, dialect: &str) -> Vec<Finding> {
     push!(offset_pagination(&f));
     push!(multiple_group_by_orders(&f));
     push!(dialect_quote_mismatch(sa, profile));
+    push!(param_limit_exceeded(&f, dialect));
 
     // Extension rules.
     push!(not_in_predicate(&f));
@@ -777,6 +779,51 @@ fn in_clause_overflow(f: &Features) -> Option<Finding> {
         severity: Severity::Warn,
         range: None,
         detail: json!({ "lists": f.big_in_lists, "threshold": 100 }),
+    })
+}
+
+/// W2-5 / reference `PerfRulesBatch5.ParamLimitRule`: one `IN (...)` list longer
+/// than the dialect's hard parameter ceiling.
+///
+/// This is not a shape warning like [`in_clause_overflow`] — over the ceiling
+/// the server refuses the statement (Oracle `ORA-01795`, SQL Server's 2100
+/// parameters, PostgreSQL's 65535 bind values), so the severity is `Error`.
+/// Two things soften it the way the reference does:
+///
+/// * a dialect whose ceiling nobody measured (`DM（达梦）` / `KingBase（人大金仓）`,
+///   the reference's `UNVERIFIED_LIMIT_DIALECTS`) warns with a key that says the
+///   limit is unverified, instead of claiming the statement will fail;
+/// * the count comes from this crate's own token scan rather than a parser's AST,
+///   so a dialect the reference would call "AST" is not distinguished here. The
+///   scan is the conservative one [`in_clause_overflow`] already uses: only
+///   top-level commas of a non-subquery `IN (...)` list count, so a miscount can
+///   only be a *miss*, never a false alarm on a subquery.
+///
+/// One finding at most, naming the largest list: the reader fixes one place at a
+/// time. The rule never rewrites the SQL — silently splitting a batch would make
+/// the preview diverge from what the real run sends.
+fn param_limit_exceeded(f: &Features, dialect_name: &str) -> Option<Finding> {
+    let limit = dialect::in_list_limit(dialect_name)?;
+    let largest = f.in_list_items.iter().copied().max()?;
+    if largest <= limit.limit {
+        return None;
+    }
+    let (message_key, severity) = if limit.verified {
+        ("perf.param_limit_exceeded", Severity::Error)
+    } else {
+        ("perf.param_limit_exceeded_unverified", Severity::Warn)
+    };
+    Some(Finding {
+        rule_id: "param_limit_exceeded".to_string(),
+        message_key: message_key.to_string(),
+        severity,
+        range: None,
+        detail: json!({
+            "items": largest,
+            "limit": limit.limit,
+            "dialect": limit.dialect,
+            "verified": limit.verified,
+        }),
     })
 }
 

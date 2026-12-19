@@ -1,4 +1,4 @@
-//! Performance rules (21 canonical + 5 coverage extensions), complexity score
+//! Performance rules (22 canonical + 5 coverage extensions), complexity score
 //! and index advice (T1-9).
 //!
 //! Rules return `messageKey`s, never prose: localization belongs to the plugin.
@@ -490,6 +490,118 @@ mod tests {
             "SELECT id FROM t WHERE id IN (1, 2, 3)",
             "in_clause_overflow",
         );
+    }
+
+    #[test]
+    fn param_limit_exceeded_per_dialect() {
+        // W2-5: the ceiling table is per dialect — Oracle 1000, SQL Server
+        // 2100, PostgreSQL 65535. A list the dialect accepts stays silent, and
+        // a dialect the reference's table does not carry (MySQL) never fires
+        // however long its list is.
+        let oracle = in_list(1001);
+        let findings = analyze(
+            &format!("SELECT id FROM t WHERE id IN ({oracle})"),
+            "oracle",
+        );
+        let f = has(&findings, "param_limit_exceeded").expect("Oracle ceiling");
+        assert_eq!(f.message_key, "perf.param_limit_exceeded");
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.detail["limit"], 1000);
+        assert_eq!(f.detail["dialect"], "Oracle");
+        assert_eq!(f.detail["items"], 1001);
+        assert!(!f.message_key.contains(' '), "messageKey must be a key");
+        // The same list is fine on SQL Server and PostgreSQL.
+        for dialect in ["sqlserver", "postgresql"] {
+            let findings = analyze(&format!("SELECT id FROM t WHERE id IN ({oracle})"), dialect);
+            assert!(
+                has(&findings, "param_limit_exceeded").is_none(),
+                "{dialect}: 1001 items are under its ceiling"
+            );
+        }
+        // …and 2101 breaks SQL Server, 65536 breaks PostgreSQL.
+        let sqlserver = in_list(2101);
+        let findings = analyze(
+            &format!("SELECT id FROM t WHERE id IN ({sqlserver})"),
+            "sqlserver",
+        );
+        let f = has(&findings, "param_limit_exceeded").expect("SQL Server ceiling");
+        assert_eq!(f.message_key, "perf.param_limit_exceeded");
+        assert_eq!(f.severity, Severity::Error);
+        assert_eq!(f.detail["limit"], 2100);
+        assert_eq!(f.detail["dialect"], "SQL Server");
+        assert_eq!(f.detail["items"], 2101);
+        let pg = in_list(65536);
+        let findings = analyze(
+            &format!("SELECT id FROM t WHERE id IN ({pg})"),
+            "postgresql",
+        );
+        assert_eq!(
+            has(&findings, "param_limit_exceeded").map(|f| f.severity),
+            Some(Severity::Error)
+        );
+        // Exactly at the ceiling is accepted: Oracle's 1000 is the limit, not
+        // one past it.
+        let exact = in_list(1000);
+        let findings = analyze(&format!("SELECT id FROM t WHERE id IN ({exact})"), "oracle");
+        assert!(has(&findings, "param_limit_exceeded").is_none());
+        // MySQL has no stated ceiling in the reference table: never fires.
+        let huge = in_list(3000);
+        let findings = analyze(&format!("SELECT id FROM t WHERE id IN ({huge})"), "mysql");
+        assert!(has(&findings, "param_limit_exceeded").is_none());
+    }
+
+    #[test]
+    fn param_limit_exceeded_unverified_dialects_warn() {
+        // DM / KingBase are Oracle-compatible and believed to share the 1000,
+        // but the reference marks the number unverified — the rule warns with a
+        // key that says so instead of claiming the statement fails.
+        let list = in_list(1001);
+        for dialect in ["dm", "kingbase", "DM（达梦）", "KingBase（人大金仓）"] {
+            let findings = analyze(&format!("SELECT id FROM t WHERE id IN ({list})"), dialect);
+            let f = has(&findings, "param_limit_exceeded")
+                .unwrap_or_else(|| panic!("{dialect}: expected the unverified ceiling"));
+            assert_eq!(
+                f.message_key, "perf.param_limit_exceeded_unverified",
+                "{dialect}"
+            );
+            assert_eq!(f.severity, Severity::Warn, "{dialect}");
+            assert_eq!(f.detail["verified"], false, "{dialect}");
+            assert_eq!(f.detail["limit"], 1000, "{dialect}");
+        }
+    }
+
+    #[test]
+    fn param_limit_exceeded_ignores_subqueries_and_reports_the_largest_list() {
+        // `IN (SELECT …)` is not a parameter list: no matter how long the
+        // subquery, it is never counted.
+        let findings = analyze(
+            "SELECT id FROM t WHERE id IN (SELECT id FROM u WHERE a = 1 AND b = 2 AND c = 3)",
+            "oracle",
+        );
+        assert!(has(&findings, "param_limit_exceeded").is_none());
+        // Two overflowing lists produce one finding, naming the larger one.
+        let small = in_list(1001);
+        let big = in_list(1200);
+        let findings = analyze(
+            &format!("SELECT id FROM t WHERE a IN ({small}) AND b IN ({big})"),
+            "oracle",
+        );
+        let f = has(&findings, "param_limit_exceeded").expect("the overflow");
+        assert_eq!(f.detail["items"], 1200);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|f| f.rule_id == "param_limit_exceeded")
+                .count(),
+            1,
+            "at most one finding per statement"
+        );
+    }
+
+    /// An `IN` list of `n` bind placeholders — the shape a batched
+    /// `selectBatchIds` sends.
+    fn in_list(n: usize) -> String {
+        vec!["?"; n].join(", ")
     }
 
     #[test]
@@ -1006,7 +1118,7 @@ mod tests {
 
     #[test]
     fn rule_id_sets_are_mutually_exclusive_and_complete() {
-        assert_eq!(CANONICAL_RULE_IDS.len(), 21);
+        assert_eq!(CANONICAL_RULE_IDS.len(), 22);
         assert_eq!(EXTENSION_RULE_IDS.len(), 5);
         assert_eq!(WRITE_SAFETY_RULE_IDS.len(), 7);
         for id in CANONICAL_RULE_IDS {

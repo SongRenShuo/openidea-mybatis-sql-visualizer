@@ -2966,6 +2966,21 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "IN 列表很长，逐值匹配开销大，还可能撞上 SQL 长度上限。考虑改成临时表关联或分批查询。",
     ),
     (
+        "perf.param_limit_exceeded",
+        "The IN list is longer than this database accepts: the statement will fail at run time.",
+        "这个 IN 列表超过了该数据库允许的参数个数上限，真机上这条语句会直接报错，而不是变慢。改成分批查询或临时表关联。",
+    ),
+    (
+        "dialect.oracle_limit_rownum_unprobed",
+        "Oracle pagination shape depends on the Hibernate major version: 5.x always wraps the query in a ROWNUM subquery and only 6.x on 12c+ uses OFFSET…FETCH, which 11g and older do not support. This preview shows the 12c+ FETCH shape because nothing said which one runs.",
+        "Oracle 分页形态取决于 Hibernate 大版本：5.x 一律包成 ROWNUM 子查询，6.x + 12c 才用 OFFSET…FETCH，11g 及以前不支持 FETCH 语法。本次没有探测到版本，预览按 12c+ 的 FETCH 形态渲染。",
+    ),
+    (
+        "perf.param_limit_exceeded_unverified",
+        "The IN list is over the limit this database is believed to accept (the number is unverified).",
+        "这个 IN 列表超过了该数据库推测的参数个数上限（这个数字没有真机验证过）。先按超限处理，分批查询最稳。",
+    ),
+    (
         "perf.or_condition_count",
         "The WHERE clause has more than three OR conditions, which easily defeats index range scans.",
         "WHERE 里的 OR 超过三个，索引范围扫描容易失效。能合并的条件合并，或拆成几个查询用 UNION ALL。",
