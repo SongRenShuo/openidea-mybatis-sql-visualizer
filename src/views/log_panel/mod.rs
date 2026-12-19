@@ -114,7 +114,15 @@ pub(super) fn sql_display_chars() -> usize {
 /// `None` when the focused template has no row in the current view: a rule, a
 /// filter or a cleared buffer can all take them away, and an empty strip would
 /// claim a group that is not on screen.
-fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
+///
+/// `time_text` is the push's own time formatter (the shape and the clock the
+/// three `log.timestamp*` keys select), so the strip's first / last times read
+/// exactly like the row headers it describes.
+fn n_plus_one_summary_json(
+    rows: &[&PanelRow],
+    key: &str,
+    time_text: &dyn Fn(&PanelRow) -> String,
+) -> Option<Value> {
     let members: Vec<&&PanelRow> = rows
         .iter()
         .filter(|row| row.n_plus_one_key == key)
@@ -126,12 +134,9 @@ fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
     // the earliest statement of the group and "last" the newest.
     let first = members
         .first()
-        .map(|row| row.time_text())
+        .map(|row| time_text(row))
         .unwrap_or_default();
-    let last = members
-        .last()
-        .map(|row| row.time_text())
-        .unwrap_or_default();
+    let last = members.last().map(|row| time_text(row)).unwrap_or_default();
     let mut threads: Vec<String> = Vec::new();
     for row in &members {
         let thread = row.thread();
@@ -284,6 +289,30 @@ fn build_state(key: &WaitKey) -> Value {
         .count();
     let n_plus_one = filtered.iter().filter(|row| row.n_plus_one).count();
     let blocked = state.blocked.len();
+    // T-对齐原版 W3-12 (E-22 / B-75): the three time keys and the method gate,
+    // read once per push so a change lands with the next frame.
+    let timestamp_enabled = settings::timestamp_enabled();
+    let timestamp_shape = settings::timestamp_format();
+    let show_method_name = settings::show_method_name();
+    // `log.timestampSource`: `capture` takes the moment the line reached the
+    // plugin from the store's arrival table; `log` keeps the time the log line
+    // states (for an agent event that is the agent's own execution time).
+    let use_arrival = settings::timestamp_source() == settings::TimestampSource::Capture;
+    // The time a row's header prints, or `None` when the chosen clock has no
+    // reading for it (a line with no timestamp under `log`, an empty table
+    // under `capture`).
+    let row_time = |row: &PanelRow| -> Option<i64> {
+        if use_arrival {
+            state::arrival_of(&state.arrivals, row.line_no)
+        } else {
+            row.timestamp_ms
+        }
+    };
+    let time_text = |row: &PanelRow| -> String {
+        row_time(row)
+            .map(|ms| format_epoch_ms_as(ms, timestamp_shape))
+            .unwrap_or_else(|| "-".to_string())
+    };
     // B-15: the summary strip an `⨉N` badge opens. Computed over the filtered
     // rows — the buffer cap below only shortens the list, it does not change
     // what the group is — and `null` when the group has no row left, so a stale
@@ -291,7 +320,7 @@ fn build_state(key: &WaitKey) -> Value {
     let n1_summary = state
         .n1_focus
         .as_deref()
-        .and_then(|key| n_plus_one_summary_json(&filtered, key));
+        .and_then(|key| n_plus_one_summary_json(&filtered, key, &time_text));
 
     // The buffer cap keeps the newest `cap` rows in capture order, then the
     // display order sorts that window. Sorting before the cap would let a
@@ -362,7 +391,9 @@ fn build_state(key: &WaitKey) -> Value {
             json!({
                 "line": row.line_no,
                 "seq": start + index + 1,
-                "time": row.time_text(),
+                // The header's time, in the shape and from the clock the three
+                // `log.timestamp*` keys select (`-` when the clock has none).
+                "time": time_text(row),
                 "duration_ms": row.duration_ms,
                 // T-SqlLogDbTypeBadge: the row's own target-database badge, the
                 // full string from the agent's `url`. Empty means "no URL" —
@@ -648,6 +679,11 @@ fn build_state(key: &WaitKey) -> Value {
         // Lane L34: `logs.displayMode` / `log.showDuration`.
         "displayMode": display,
         "showDuration": show_duration,
+        // T-对齐原版 W3-12: `log.timestampEnabled` drops the header's time
+        // segment; `log.showMethodName` (off by default, like the reference)
+        // gates the `Class#method` segment the page used to print unconditionally.
+        "showTimestamp": timestamp_enabled,
+        "showMethodName": show_method_name,
         // Lane L2: `logs.crud.style` (bar / background / off).
         "crudStyle": crud,
         // Lane W9: `logs.crud.select/insert/update/delete` as the row's type
@@ -1427,6 +1463,36 @@ pub(crate) fn format_epoch_ms(ms: i64) -> String {
     let minute = (seconds_of_day % 3600) / 60;
     let second = seconds_of_day % 60;
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+}
+
+/// An epoch timestamp in one of the shapes `log.timestampFormat` whitelists
+/// (T-对齐原版 W3-12, E-22 / B-75).
+///
+/// The stored format string is never parsed here: [`settings::timestamp_format`]
+/// has already matched it against the whitelist, and this only lays the fields
+/// out. Same UTC clock as [`format_epoch_ms`]; `log.timestampOffsetMinutes`
+/// is applied by the parser to the log's own time, not to this display.
+pub(super) fn format_epoch_ms_as(ms: i64, shape: settings::TimestampFormat) -> String {
+    use settings::TimestampFormat;
+    let seconds = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    match shape {
+        TimestampFormat::DateTime => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+        }
+        TimestampFormat::DateTimeMillis => format_epoch_ms(ms),
+        TimestampFormat::TimeOfDay => format!("{hour:02}:{minute:02}:{second:02}"),
+        TimestampFormat::TimeOfDayMillis => {
+            format!("{hour:02}:{minute:02}:{second:02}.{millis:03}")
+        }
+        TimestampFormat::Date => format!("{year:04}-{month:02}-{day:02}"),
+    }
 }
 
 /// Howard Hinnant's civil-from-days (UTC).
@@ -4125,6 +4191,213 @@ mod tests {
         assert_eq!(
             format_epoch_ms(1_705_314_645_123),
             "2024-01-15 10:30:45.123"
+        );
+    }
+
+    /// The five whitelisted shapes of `log.timestampFormat`, laid out from the
+    /// same UTC clock as [`format_epoch_ms`].
+    #[test]
+    fn the_timestamp_format_shapes_lay_out_the_same_clock() {
+        use crate::settings::TimestampFormat;
+        let ms = 1_705_314_645_123;
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::DateTime),
+            "2024-01-15 10:30:45"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::DateTimeMillis),
+            "2024-01-15 10:30:45.123"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::TimeOfDay),
+            "10:30:45"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::TimeOfDayMillis),
+            "10:30:45.123"
+        );
+        assert_eq!(format_epoch_ms_as(ms, TimestampFormat::Date), "2024-01-15");
+        // Every whitelisted shape round-trips through its own token.
+        for shape in TimestampFormat::ALL {
+            assert_eq!(TimestampFormat::parse(shape.token()), Some(shape));
+        }
+    }
+
+    // T-对齐原版 W3-12 (E-22 / B-75): four keys that sat on the SQL Log page
+    // under 未实现（本版） while the list always printed the time in one shape
+    // and always printed `Class#method`. Each is now read on every push.
+    #[test]
+    fn the_timestamp_switch_hides_the_header_time_segment() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["showTimestamp"], json!(true), "on by default");
+        assert!(
+            row_of_line(&state, 1)["time"]
+                .as_str()
+                .is_some_and(|time| time.starts_with("2026-11-25 21:00:01")),
+            "{}",
+            row_of_line(&state, 1)["time"]
+        );
+        host.set_setting("log.timestampEnabled", "false");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(state_of(&host)["showTimestamp"], json!(false));
+        // The page builds the segment only while the switch is on, so hiding it
+        // cannot leave an empty bracket behind.
+        let page = PAGE;
+        let guard = page
+            .find("if (showTimestamp) {")
+            .expect("the time segment is conditional");
+        assert!(
+            page[guard..]
+                .contains("meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'))"),
+            "the bracketed time sits under the guard"
+        );
+        assert!(
+            page.contains("showTimestamp = state.showTimestamp !== false;"),
+            "the page reads the flag"
+        );
+    }
+
+    #[test]
+    fn the_timestamp_format_changes_what_the_header_prints() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "2026-11-25 21:00:01"
+        );
+
+        // Every whitelisted shape reaches the row.
+        for (stored, expected) in [
+            ("yyyy-MM-dd HH:mm:ss.SSS", "2026-11-25 21:00:01.001"),
+            ("HH:mm:ss", "21:00:01"),
+            ("HH:mm:ss.SSS", "21:00:01.001"),
+            ("yyyy-MM-dd", "2026-11-25"),
+        ] {
+            host.set_setting("log.timestampFormat", &format!("\"{stored}\""));
+            handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+            assert_eq!(
+                row_of_line(&state_of(&host), 1)["time"],
+                expected,
+                "the stored shape {stored}"
+            );
+        }
+        // A format string off the whitelist is not handed to anything: it reads
+        // as the declared default, so a typo cannot blank the column.
+        host.set_setting("log.timestampFormat", "\"dd/MM/yyyy HH:mm 'at' zzz\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "2026-11-25 21:00:01",
+            "an off-whitelist shape falls back to the default"
+        );
+        // The strip above the list reads the same shape as the rows it describes.
+        host.set_setting("log.timestampFormat", "\"HH:mm:ss\"");
+        let mut text = String::new();
+        for id in 0..5 {
+            text.push_str(&format!(
+                "2026-11-25 21:00:0{id}.000 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT * FROM t WHERE id = ?\n2026-11-25 21:00:0{id}.001 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Integer)\n"
+            ));
+        }
+        set_log_text(&text);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let key = state["rows"][0]["n_plus_one_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"n-plus-one-summary\",\"key\":\"{key}\"}}"),
+        )
+        .unwrap();
+        let summary = state_of(&host)["nPlusOne"].clone();
+        assert_eq!(summary["first"], "21:00:00", "{summary}");
+        assert_eq!(summary["last"], "21:00:04", "{summary}");
+    }
+
+    /// `capture`: the moment the line reached the plugin, from the store's
+    /// arrival table — for a log that prints no timestamps of its own.
+    #[test]
+    fn the_capture_clock_takes_the_moment_the_line_arrived() {
+        let (host, _guard) = test_host();
+        // No timestamps in these lines: under `log` the header has none.
+        set_log_text("==>  Preparing: SELECT 1 FROM a\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(row_of_line(&state_of(&host), 1)["time"], "-", "no log time");
+
+        host.set_setting("log.timestampSource", "\"capture\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let captured = row_of_line(&state_of(&host), 1)["time"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(captured, "-", "the capture clock has a reading");
+        assert!(
+            captured.starts_with("20"),
+            "it is a wall clock, not the log's own time: {captured}"
+        );
+        // Each chunk has its own reading: a later append lands later.
+        let before = super::now_ms() as i64;
+        host.set_setting("log.timestampSource", "\"log\"");
+        host.set_setting("log.timestampSource", "\"capture\"");
+        append_text("==>  Preparing: SELECT 2 FROM b\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let second = row_of_line(&state, 3)["time"].as_str().unwrap().to_string();
+        assert!(
+            row_of_line(&state, 1)["time"].as_str().unwrap() <= second.as_str(),
+            "the second chunk did not arrive before the first: {} / {second}",
+            row_of_line(&state, 1)["time"]
+        );
+        assert!(
+            super::now_ms() as i64 >= before,
+            "the clock is monotonic enough for the check"
+        );
+        // An unknown token keeps the default clock instead of inventing a third.
+        host.set_setting("log.timestampSource", "\"weird\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "-",
+            "an unknown source reads as log"
+        );
+    }
+
+    /// `log.showMethodName` gates the `Class#method` segment; off is the
+    /// reference's default. The page used to print it unconditionally, which
+    /// made the page's switch dead.
+    #[test]
+    fn the_method_segment_follows_show_method_name() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            state_of(&host)["showMethodName"],
+            json!(false),
+            "off by default, like the reference"
+        );
+        host.set_setting("log.showMethodName", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(state_of(&host)["showMethodName"], json!(true));
+        // The row still carries the source either way — the gate is on the
+        // page's segment, not on the data (the row menu's focus entry needs it).
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["class_simple"],
+            "UserMapper"
+        );
+
+        let page = PAGE;
+        assert!(
+            page.contains("if (showMethodName && row.class_simple && row.method) {"),
+            "the segment is built only while the switch is on"
+        );
+        assert!(
+            page.contains("showMethodName = state.showMethodName === true;"),
+            "the page reads the flag"
         );
     }
 

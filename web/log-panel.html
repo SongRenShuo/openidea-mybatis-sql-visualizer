@@ -2021,7 +2021,11 @@
         // (L32): the sequence bare, the timestamp bracketed, the duration with
         // its unit, and the database badge right after it.
         meta.appendChild(makePart('seq', '#' + row.seq));
-        meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'));
+        // T-对齐原版 W3-12: `log.timestampEnabled` off drops the whole time
+        // segment — the duration and every other part keep their place.
+        if (showTimestamp) {
+          meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'));
+        }
         // Lane L34: `log.showDuration` off drops the whole segment, and with it
         // the slow tint that lives on it — the row still states its category,
         // so nothing else breaks.
@@ -2090,7 +2094,12 @@
         if (row.jump_file && row.jump_line) {
           meta.appendChild(makePart('part src', '[' + baseName(row.jump_file) + ':' + row.jump_line + ']'));
         }
-        if (row.class_simple && row.method) {
+        // T-对齐原版 W3-12 (E-22): the method segment is gated by
+        // `log.showMethodName`, which ships off like the reference's
+        // `showMethodInLogList` — it used to print unconditionally, so the
+        // page's switch was dead. The row menu's "focus by method" and the
+        // method chip keep working with the segment hidden.
+        if (showMethodName && row.class_simple && row.method) {
           var methodPart = makePart('part method focusable', '[' + row.class_simple + '#' + row.method + ']');
           if (ui.focus && ui.focus.kind === 'method' && ui.focus.value === row.focus_key) {
             methodPart.classList.add('on');
@@ -2354,6 +2363,9 @@
         // here moved to the host (`rows::list_display_sql`), so the page renders
         // the prepared text and the row's own tail.
         showDuration = state.showDuration !== false;
+        showTimestamp = state.showTimestamp !== false;
+        showMethodName = state.showMethodName === true;
+        nPlusOneAmberMin = amberMinOf(state);
         // The cell padding follows the mode (single-line rows are 8px, not 12px);
         // CSS keys off this attribute so no per-row class has to be set.
         list.dataset.mode = state.displayMode || 'keyword_wrap';

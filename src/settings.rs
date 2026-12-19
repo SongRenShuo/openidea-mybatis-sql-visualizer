@@ -612,24 +612,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.timestampEnabled",
-        title: "列表显示捕获时间戳（本版不可用）",
-        group: "未实现（本版）",
+        title: "列表显示捕获时间戳",
+        group: "List display",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampFormat",
-        title: "时间戳格式（本版不可用）",
-        group: "未实现（本版）",
+        title: "时间戳格式",
+        group: "List display",
         kind: Kind::String,
         default: DefaultValue::Str("yyyy-MM-dd HH:mm:ss"),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampSource",
-        title: "时间来源（本版不可用）",
-        group: "未实现（本版）",
+        title: "时间来源",
+        group: "List display",
         kind: Kind::Enum(&["log", "capture"]),
         default: DefaultValue::Str("log"),
         needs_restart: false,
@@ -692,9 +692,10 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.showMethodName",
-        title: "在来源位置后显示类名与方法名（类名#方法名）（本版不可用）",
-        group: "未实现（本版）",
+        title: "在来源位置后显示类名与方法名（类名#方法名）",
+        group: "List display",
         kind: Kind::Bool,
+        // Off, like the reference (`showMethodInLogList`, `PluginSettings.kt:465`).
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
@@ -2021,6 +2022,107 @@ pub fn badge_detail() -> bool {
     bool_setting("log.dataSourceBadgeDetail")
 }
 
+// ---------------------------------------------------------------------------
+// SQL Log: the list header's time column and method segment (T-对齐原版 W3-12)
+// ---------------------------------------------------------------------------
+//
+// These four were "stored, never read": the four rows sat on the SQL Log page
+// under 未实现（本版） while the list always printed the time in one fixed shape
+// and always printed `Class#method`, so the page's switches changed nothing.
+
+/// `log.timestampEnabled`: whether the list header shows a time segment at all.
+///
+/// Read by `views::log_panel` on every push (`state.showTimestamp`), so a flip
+/// lands with the next frame and needs no restart.
+pub fn timestamp_enabled() -> bool {
+    bool_setting("log.timestampEnabled")
+}
+
+/// `log.showMethodName`: whether the header prints `Class#method` after the
+/// source location (the reference's `showMethodInLogList`, off by default).
+pub fn show_method_name() -> bool {
+    bool_setting("log.showMethodName")
+}
+
+/// `log.timestampSource`: which clock a row's time is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampSource {
+    /// The time the log line itself states (the reference default).
+    Log,
+    /// The moment the plugin captured the event.
+    Capture,
+}
+
+/// `log.timestampSource` as one of the two clocks. Anything but the token
+/// `capture` reads as `log`: an unknown stored value keeps the default instead
+/// of inventing a third source.
+pub fn timestamp_source() -> TimestampSource {
+    match string_setting("log.timestampSource").as_str() {
+        "capture" => TimestampSource::Capture,
+        _ => TimestampSource::Log,
+    }
+}
+
+/// The timestamp shapes `log.timestampFormat` may name.
+///
+/// The stored string is **not** handed to a formatter. There is no date
+/// formatter on wasm to hand it to, and a free format string would be a parser
+/// of its own — one that could panic on a bad directive or quietly print
+/// something other than what the user typed. So the row is matched against a
+/// whitelist of the shapes the reference's own panel uses, and anything else
+/// falls back to the declared default. The page is told the same thing: the
+/// settings description lists these tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampFormat {
+    /// `yyyy-MM-dd HH:mm:ss` — the declared default.
+    DateTime,
+    /// `yyyy-MM-dd HH:mm:ss.SSS` — with milliseconds.
+    DateTimeMillis,
+    /// `HH:mm:ss` — time of day only.
+    TimeOfDay,
+    /// `HH:mm:ss.SSS` — time of day with milliseconds.
+    TimeOfDayMillis,
+    /// `yyyy-MM-dd` — the date only.
+    Date,
+}
+
+impl TimestampFormat {
+    /// The token the settings page and [`timestamp_format`] share.
+    pub fn token(self) -> &'static str {
+        match self {
+            TimestampFormat::DateTime => "yyyy-MM-dd HH:mm:ss",
+            TimestampFormat::DateTimeMillis => "yyyy-MM-dd HH:mm:ss.SSS",
+            TimestampFormat::TimeOfDay => "HH:mm:ss",
+            TimestampFormat::TimeOfDayMillis => "HH:mm:ss.SSS",
+            TimestampFormat::Date => "yyyy-MM-dd",
+        }
+    }
+
+    /// Every whitelisted shape, in the order the settings description lists them.
+    pub const ALL: [TimestampFormat; 5] = [
+        TimestampFormat::DateTime,
+        TimestampFormat::DateTimeMillis,
+        TimestampFormat::TimeOfDay,
+        TimestampFormat::TimeOfDayMillis,
+        TimestampFormat::Date,
+    ];
+
+    /// The shape `token` names, or `None` for anything off the whitelist.
+    pub fn parse(token: &str) -> Option<Self> {
+        let token = token.trim();
+        Self::ALL.into_iter().find(|shape| shape.token() == token)
+    }
+}
+
+/// `log.timestampFormat` as one of the [`TimestampFormat`] shapes.
+///
+/// A stored value that names no whitelisted shape reads as the default, never
+/// as an error on the page: the row says which shapes are honoured.
+pub fn timestamp_format() -> TimestampFormat {
+    TimestampFormat::parse(&string_setting("log.timestampFormat"))
+        .unwrap_or(TimestampFormat::DateTime)
+}
+
 /// `table.prefix` as the render's table prefix (`None` when unset or blank).
 pub fn table_prefix() -> Option<String> {
     Some(string_setting("table.prefix"))
@@ -2695,8 +2797,10 @@ mod tests {
     /// pretending to be an unavailable feature. `log.dataSourceBadgeDetail` left
     /// on 2026-12-16 (T-SqlLogDbTypeBadge): the capture decoder now reads the
     /// agent's `url`, so the row badge has a real target-database value for the
-    /// switch to gate.
-    const UNAVAILABLE_COUNT: usize = 54;
+    /// switch to gate. The four header keys left on T-对齐原版 W3-12
+    /// (`log.timestampEnabled` / `timestampFormat` / `timestampSource` /
+    /// `showMethodName`): the list now reads each of them on every push.
+    const UNAVAILABLE_COUNT: usize = 50;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
@@ -3348,10 +3452,9 @@ fontSize = 14
         "log.autoOpenOnCapture",
         "log.autoOpenYield",
         "log.stopOnWindowClose",
-        "log.timestampEnabled",
-        "log.timestampFormat",
-        "log.timestampSource",
-        "log.showMethodName",
+        // `log.timestampEnabled` / `log.timestampFormat` / `log.timestampSource`
+        // / `log.showMethodName` left on T-对齐原版 W3-12: the list reads them
+        // (`views::log_panel::tests::the_timestamp_*`, `…_the_method_segment_*`).
         "log.dataSourceBadgeDetail",
         "log.nPlusOneThreshold",
         "log.ignoreParamsInDedupe",
@@ -3417,8 +3520,9 @@ fontSize = 14
 
         assert_eq!(
             PREVIOUSLY_UNNAMED.len(),
-            80,
-            "the lane measured 80 keys with no test of their own"
+            76,
+            "the lane measured 80 keys with no test of their own; four left on \
+             T-对齐原版 W3-12"
         );
         for key in PREVIOUSLY_UNNAMED {
             assert!(

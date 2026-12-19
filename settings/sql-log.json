@@ -287,35 +287,6 @@
       "default": false,
       "description": "本版不可用：本版未实现：关闭工具窗不会停止捕获，捕获只由 capture-stop 命令结束，改动不生效。此项可保存但不生效。"
     },
-    "log.timestampEnabled": {
-      "type": "boolean",
-      "title": "列表显示捕获时间戳（本版不可用）",
-      "group": "未实现（本版）",
-      "default": true,
-      "description": "本版不可用：本版未实现该开关：列表行首时间恒显示，隐藏需要面板渲染侧改造。此项可保存但不生效。"
-    },
-    "log.timestampFormat": {
-      "type": "string",
-      "title": "时间戳格式（本版不可用）",
-      "group": "未实现（本版）",
-      "default": "yyyy-MM-dd HH:mm:ss",
-      "description": "本版不可用：本版时间格式固定为 yyyy-MM-dd HH:mm:ss（本地时区，可用「时间戳时区偏移」纠正），不读该格式串。此项可保存但不生效。"
-    },
-    "log.timestampSource": {
-      "type": "string",
-      "title": "时间来源（本版不可用）",
-      "group": "未实现（本版）",
-      "enum": ["log", "capture"],
-      "default": "log",
-      "description": "本版不可用：本版恒按 log 口径：取日志行解析出的原始时间，解析不到时回退捕获时刻；capture 档没有实现。此项可保存但不生效。"
-    },
-    "log.showMethodName": {
-      "type": "boolean",
-      "title": "在来源位置后显示类名与方法名（类名#方法名）（本版不可用）",
-      "group": "未实现（本版）",
-      "default": false,
-      "description": "本版不可用：本版未实现：来源位置只显示文件名，类名#方法名由 agent 侧的调用点信息提供，当前捕获通道不采集。此项可保存但不生效。"
-    },
     "log.autoSavePath": {
       "type": "string",
       "title": "保存目录（本版不可用）",
