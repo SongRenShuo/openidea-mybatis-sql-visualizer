@@ -295,3 +295,42 @@
 {"id":"corpus-dialect-goldendb-exists-001","kind":"dialect","input":{"dialect":"GoldenDB","op":"exists"},"expect":{"result":true}}
 {"id":"corpus-dialect-mariadb-exists-001","kind":"dialect","input":{"dialect":"MariaDB","op":"exists"},"expect":{"result":true}}
 {"id":"corpus-dialect-sqlite-exists-001","kind":"dialect","input":{"dialect":"SQLite","op":"exists"},"expect":{"result":true}}
+{"id":"corpus-perf-select-star-join-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT * FROM user u INNER JOIN orders o ON o.user_id = u.id"},"expect":{"rule_ids_contains":["select_star"],"severities":{"select_star":"warn"},"rule_ids_absent":["join_without_on"]}}
+{"id":"corpus-perf-select-star-join-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT u.id, o.id FROM user u INNER JOIN orders o ON o.user_id = u.id"},"expect":{"rule_ids_absent":["select_star"]}}
+{"id":"corpus-perf-select-star-join-004","kind":"perf","input":{"dialect":"mysql","sql":"SELECT * FROM user u INNER JOIN orders o ON o.user_id = u.id"},"expect":{"rule_ids_contains":["select_star"],"severities":{"select_star":"warn"},"rule_ids_absent":["join_without_on"]}}
+{"id":"corpus-perf-select-star-join-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT * FROM user"},"expect":{"rule_ids_contains":["select_star"],"rule_ids_absent":["select_star_with_join"]}}
+{"id":"corpus-perf-order-by-no-limit-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user ORDER BY id"},"expect":{"rule_ids_contains":["order_by_without_limit"]}}
+{"id":"corpus-perf-order-by-no-limit-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user ORDER BY id LIMIT 10"},"expect":{"rule_ids_absent":["order_by_without_limit"]}}
+{"id":"corpus-perf-order-by-no-limit-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user"},"expect":{"rule_ids_absent":["order_by_without_limit"]}}
+{"id":"corpus-perf-join-without-on-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user INNER JOIN orders"},"expect":{"rule_ids_contains":["join_without_on"]}}
+{"id":"corpus-perf-join-without-on-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user INNER JOIN orders ON orders.user_id = user.id"},"expect":{"rule_ids_absent":["join_without_on"]}}
+{"id":"corpus-perf-join-without-on-004","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user INNER JOIN orders ON orders.user_id = user.id"},"expect":{"rule_ids_absent":["join_without_on"]}}
+{"id":"corpus-perf-join-without-on-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user"},"expect":{"rule_ids_absent":["join_without_on"]}}
+{"id":"corpus-perf-function-on-column-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE UPPER(name) = 'ABC'"},"expect":{"rule_ids_contains":["function_on_column"]}}
+{"id":"corpus-perf-function-on-column-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE name = 'ABC'"},"expect":{"rule_ids_absent":["function_on_column"]}}
+{"id":"corpus-perf-or-count-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE a = 1 OR b = 2"},"expect":{"rule_ids_absent":["or_condition_count"]}}
+{"id":"corpus-perf-or-count-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE a = 1 OR b = 2 OR c = 3 OR d = 4 OR e = 5"},"expect":{"rule_ids_contains":["or_condition_count"]}}
+{"id":"corpus-perf-distinct-join-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT DISTINCT u.id FROM user u INNER JOIN orders o ON o.user_id = u.id"},"expect":{"rule_ids_contains":["distinct_with_join"]}}
+{"id":"corpus-perf-distinct-join-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT DISTINCT u.id FROM user u INNER JOIN orders o ON o.user_id = u.id"},"expect":{"rule_ids_contains":["distinct_with_join"]}}
+{"id":"corpus-perf-distinct-join-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT DISTINCT id FROM user"},"expect":{"rule_ids_absent":["distinct_with_join"]}}
+{"id":"corpus-perf-group-no-agg-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id, name FROM user GROUP BY name"},"expect":{"rule_ids_contains":["group_by_without_aggregate"]}}
+{"id":"corpus-perf-group-no-agg-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT name, COUNT(*) FROM user GROUP BY name"},"expect":{"rule_ids_absent":["group_by_without_aggregate"]}}
+{"id":"corpus-perf-no-limit-large-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT u.id FROM user u INNER JOIN orders o ON o.user_id = u.id INNER JOIN product p ON p.id = o.product_id"},"expect":{"rule_ids_contains":["no_limit_large_result"]}}
+{"id":"corpus-perf-no-limit-large-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT u.id FROM user u INNER JOIN orders o ON o.user_id = u.id INNER JOIN product p ON p.id = o.product_id LIMIT 10"},"expect":{"rule_ids_absent":["no_limit_large_result"]}}
+{"id":"corpus-perf-correlated-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user u WHERE EXISTS (SELECT 1 FROM orders o WHERE o.user_id = u.id)"},"expect":{"rule_ids_contains":["correlated_subquery"],"severities":{"correlated_subquery":"warn"}}}
+{"id":"corpus-perf-correlated-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE id IN (SELECT user_id FROM orders WHERE amount > 100)"},"expect":{"rule_ids_absent":["correlated_subquery"]}}
+{"id":"corpus-perf-implicit-type-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE age = '18'"},"expect":{"rule_ids_contains":["implicit_type_conversion"],"severities":{"implicit_type_conversion":"warn"}}}
+{"id":"corpus-perf-implicit-type-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE status = 'A'"},"expect":{"rule_ids_contains":["implicit_type_conversion"]}}
+{"id":"corpus-perf-implicit-type-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE age = 18"},"expect":{"rule_ids_absent":["implicit_type_conversion"]}}
+{"id":"corpus-perf-implicit-type-004","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE name = 'bob'"},"expect":{"rule_ids_absent":["implicit_type_conversion"]}}
+{"id":"corpus-perf-between-dates-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM orders WHERE created_at BETWEEN '2026-01-01' AND '2026-12-31'"},"expect":{"rule_ids_contains":["between_on_dates"],"severities":{"between_on_dates":"info"}}}
+{"id":"corpus-perf-between-dates-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM orders WHERE created_at >= '2026-01-01' AND created_at < '2027-01-01'"},"expect":{"rule_ids_absent":["between_on_dates"]}}
+{"id":"corpus-perf-nested-select-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id, (SELECT COUNT(*) FROM orders o WHERE o.user_id = u.id) FROM user u"},"expect":{"rule_ids_contains":["nested_subquery_in_select"],"severities":{"nested_subquery_in_select":"info"}}}
+{"id":"corpus-perf-nested-select-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id FROM user WHERE id IN (SELECT user_id FROM order)"},"expect":{"rule_ids_absent":["nested_subquery_in_select"]}}
+{"id":"corpus-perf-agg-no-group-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT id, COUNT(*) FROM user"},"expect":{"rule_ids_contains":["aggregate_without_group"],"severities":{"aggregate_without_group":"info"}}}
+{"id":"corpus-perf-agg-no-group-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT name, SUM(amount) FROM orders"},"expect":{"rule_ids_contains":["aggregate_without_group"]}}
+{"id":"corpus-perf-agg-no-group-003","kind":"perf","input":{"dialect":"mysql","sql":"SELECT COUNT(*) FROM user"},"expect":{"rule_ids_absent":["aggregate_without_group"]}}
+{"id":"corpus-perf-agg-no-group-004","kind":"perf","input":{"dialect":"mysql","sql":"SELECT name, COUNT(*) FROM user GROUP BY name"},"expect":{"rule_ids_absent":["aggregate_without_group"]}}
+{"id":"corpus-perf-quote-ansi-001","kind":"perf","input":{"dialect":"mysql","sql":"SELECT t.id FROM \"user\" t LEFT JOIN user_address a ON a.user_id = t.id"},"expect":{"rule_ids_contains":["dialect_quote_mismatch"],"severities":{"dialect_quote_mismatch":"warn"}}}
+{"id":"corpus-perf-quote-ansi-002","kind":"perf","input":{"dialect":"mysql","sql":"SELECT t.id FROM `user` t"},"expect":{"rule_ids_absent":["dialect_quote_mismatch"]}}
+{"id":"corpus-perf-quote-ansi-003","kind":"perf","input":{"dialect":"PostgreSQL","sql":"SELECT t.id FROM \"user\" t"},"expect":{"rule_ids_absent":["dialect_quote_mismatch"]}}
