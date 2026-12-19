@@ -564,7 +564,7 @@ pub fn resolve_java_with(env: &dyn JavaEnv, java_path: Option<&str>) -> String {
 /// The setting key the `java_path` tier reads: a full path to `java` /
 /// `java.exe`. Declared in `settings/engine.json`; read here through the
 /// generic accessor, so no per-setting accessor is needed for it.
-pub const KEY_ENGINE_JAVA_PATH: &str = "engine.javaPath";
+pub const ENGINE_JAVA_PATH_SETTING: &str = "engine.javaPath";
 
 /// The plugin's view: a real filesystem, no environment.
 ///
@@ -591,7 +591,7 @@ impl JavaEnv for HostJavaEnv {
 /// The `engine.javaPath` tier is read here: the plugin cannot see the
 /// environment, so the setting is the only user-facing lever this side has.
 pub fn resolve_java() -> String {
-    let configured = crate::settings::string_setting(KEY_ENGINE_JAVA_PATH);
+    let configured = crate::settings::string_setting(ENGINE_JAVA_PATH_SETTING);
     resolve_java_with(&HostJavaEnv, Some(configured.as_str()))
 }
 

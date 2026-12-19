@@ -2138,6 +2138,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The OGNL expression could not be evaluated against the parameters",
         "OGNL 表达式按给定参数求值失败，依赖它的条件与占位符还原不出来",
     ),
+    // Lane L-A (W1-1): expression nests deeper than the evaluator walks.
+    (
+        "ognl.too_deep",
+        "This expression nests deeper than the preview evaluates (the limit is far above anything a mapper needs), so it was not evaluated. Simplify the expression.",
+        "这个表达式的嵌套层数超过了预览能安全求值的深度（上限远高于正常 mapper 的写法），所以没有求值。请简化这个表达式。",
+    ),
+    // Lane L-A (W1-7 / C-56): the legacy ||expr|| wrapper.
+    (
+        "ognl.or_bar_wrap",
+        "This expression is wrapped in || (as in ||expr||), which is not valid OGNL: the preview reads the inner expression, but MyBatis fails to parse it at runtime. Remove the surrounding ||.",
+        "这个表达式被 || 包住（形如 ||expr||），不是合法的 OGNL：预览按里面的表达式解析了，但 MyBatis 运行时会解析失败。请去掉首尾的 ||。",
+    ),
+    // Lane L-A (W2-4 / C-54): no variant for the requested databaseId.
+    (
+        "xml.database_id.fallback",
+        "This mapper has no statement variant for the dialect asked for; the default (no databaseId) statement was rendered instead, so the SQL below may not be what that database would run.",
+        "这个 mapper 没有所求方言的语句变体，已改用不带 databaseId 的默认版渲染，下面的 SQL 未必是那个数据库会跑的那条。",
+    ),
     (
         "xml.ew.missing_segment",
         "`${ew.…}` has no Wrapper segment: no Wrapper condition was supplied, so this part of the SQL is missing",
@@ -2155,8 +2173,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "xml.bind.failed",
-        "A <bind> variable could not be evaluated; tests and placeholders that use it are unresolved",
-        "<bind> 变量求值失败，后面引用它的 test 与占位符都还原不出来",
+        "A <bind> variable could not be evaluated and was bound as null. Tests and placeholders that use it see null, so the SQL below may lack a clause the running application would add.",
+        "有一个 <bind> 变量求值失败，已按 null 绑定。后面引用它的 test 与占位符拿到的都是 null，下面的 SQL 可能比运行时少一个子句。",
     ),
     // The parser's own rejections (T-D306 §3): these come from
     // `core/xml/script.rs` as `BuildError.message_key`, so the preview pane and
@@ -3097,6 +3115,27 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "This dialect has no EXPLAIN support in this build, so no plan can be produced.",
         "这个方言在当前版本不支持 EXPLAIN，生成不了执行计划。",
     ),
+    // Lane L-D (§3.1): the four read-shape refusals of the read-only gate.
+    (
+        "explain.reject.lockingRead",
+        "EXPLAIN runs plain reads only; FOR UPDATE / FOR SHARE take locks and are refused before they reach the database.",
+        "EXPLAIN 只接受普通读；FOR UPDATE / FOR SHARE 会加锁，还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.selectInto",
+        "EXPLAIN runs plain reads only; SELECT … INTO writes a file, a variable or a table and is refused before it reaches the database.",
+        "EXPLAIN 只接受普通读；SELECT … INTO 会写文件、写变量或建表，还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.executableComment",
+        "The statement contains a MySQL executable comment (/*! … */ or /*M! … */); the server runs its contents, so it is refused rather than explained.",
+        "语句里有 MySQL 可执行注释（/*! … */ 或 /*M! … */）；服务端会把注释内容当 SQL 执行，所以直接拒绝，不做 EXPLAIN。",
+    ),
+    (
+        "explain.reject.hiddenExplain",
+        "An EXPLAIN prefix sits behind a leading comment and cannot be stripped; send the bare query instead.",
+        "EXPLAIN 前缀被前导注释挡住、剥不掉；请直接发不带 EXPLAIN 的查询。",
+    ),
     (
         "mcp.error.invalid_arguments",
         "The tool call's arguments are invalid; the detail names the field that failed.",
@@ -3123,6 +3162,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "xml.select_key.skipped",
         "<selectKey> is not part of this statement: MyBatis sends it as a separate query before or after the insert, so it is left out of the previewed SQL.",
         "`<selectKey>` 不属于这条语句的 SQL：MyBatis 会在 insert 前后单独发一次，所以预览结果里不含它。",
+    ),
+    // Lane L-A (C-57): <selectKey> where the DTD does not allow it.
+    (
+        "xml.select_key.illegal_position",
+        "<selectKey> appears where the mapper DTD does not allow it (only directly inside <insert> / <update>). It was left out of the preview, but MyBatis refuses to load the whole mapper file at runtime. Move it directly under the statement.",
+        "<selectKey> 写在了 mapper DTD 不允许的位置（只能直接写在 <insert> / <update> 下）。预览里已把它摘掉，但 MyBatis 运行时会整份 mapper 加载失败。请把它移到语句的直接子级。",
+    ),
+    // Lane L-A (C-10): iBatis compare value cannot be converted to the declared jdbcType.
+    (
+        "ibatis.compare.unconvertible",
+        "The compare value could not be converted to the declared jdbcType, so the condition was treated as not satisfied.",
+        "比较值无法换算成声明的 jdbcType，这个条件按「不成立」处理。",
     ),
     (
         "xml.too_deep",

@@ -190,7 +190,7 @@ pub fn classify_error(message: &str) -> ExplainError {
 ///
 /// The `explain.reject.*` entries are also this side's own gate keys, so a
 /// refusal means the same thing whether the wasm gate or the engine raised it.
-const MESSAGE_KEYS: [&str; 8] = [
+const MESSAGE_KEYS: [&str; 12] = [
     "explain.error.timeout",
     "explain.error.permission",
     "explain.error.syntax",
@@ -199,34 +199,27 @@ const MESSAGE_KEYS: [&str; 8] = [
     "explain.reject.writeStatement",
     "explain.reject.multiStatement",
     "explain.reject.dialect",
+    "explain.reject.lockingRead",
+    "explain.reject.selectInto",
+    "explain.reject.executableComment",
+    "explain.reject.hiddenExplain",
 ];
 
 pub const REJECT_WRITE_KEY: &str = "explain.reject.writeStatement";
 pub const REJECT_MULTI_KEY: &str = "explain.reject.multiStatement";
 /// A locking read (`FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE` and the
-/// PG lock modes).
-///
-/// **Temporarily an alias of [`REJECT_WRITE_KEY`].** The four read-shape
-/// refusals below each deserve their own key so an MCP caller can tell *why*
-/// it was refused (the original splits `READ_ONLY` from `SQL_BLOCKED` the same
-/// way). The keys and their text are requested in
-/// `docs/registration/L-D-capture-mcp.md`; until the table owns them they
-/// cannot be written here, because `i18n`'s guard fails any `explain.reject.*`
-/// literal that has no text. The merge is four one-line changes, one per
-/// constant, and nothing else moves.
-pub const REJECT_LOCKING_READ_KEY: &str = REJECT_WRITE_KEY;
-/// `INTO OUTFILE` / `INTO DUMPFILE` / `INTO @var` / `INTO <table>`. Alias
-/// until merged (see [`REJECT_LOCKING_READ_KEY`]).
-pub const REJECT_SELECT_INTO_KEY: &str = REJECT_WRITE_KEY;
+/// PG lock modes). Its own key so an MCP caller can tell *why* it was refused
+/// (the original splits `READ_ONLY` from `SQL_BLOCKED` the same way).
+pub const REJECT_LOCKING_READ_KEY: &str = "explain.reject.lockingRead";
+/// `INTO OUTFILE` / `INTO DUMPFILE` / `INTO @var` / `INTO <table>`.
+pub const REJECT_SELECT_INTO_KEY: &str = "explain.reject.selectInto";
 /// A MySQL/MariaDB executable comment (`/*! … */`, `/*M! … */`): the server
-/// runs its contents, so this side cannot reason about what it hides. Alias
-/// until merged (see [`REJECT_LOCKING_READ_KEY`]).
-pub const REJECT_EXECUTABLE_COMMENT_KEY: &str = REJECT_WRITE_KEY;
+/// runs its contents, so this side cannot reason about what it hides.
+pub const REJECT_EXECUTABLE_COMMENT_KEY: &str = "explain.reject.executableComment";
 /// An `EXPLAIN` the prefix stripper did not remove (a leading comment sits in
 /// front of it). Refused rather than wrapped, so a caller's `ANALYZE` can
-/// never ride into the statement this side sends. Alias until merged (see
-/// [`REJECT_LOCKING_READ_KEY`]).
-pub const REJECT_HIDDEN_EXPLAIN_KEY: &str = REJECT_WRITE_KEY;
+/// never ride into the statement this side sends.
+pub const REJECT_HIDDEN_EXPLAIN_KEY: &str = "explain.reject.hiddenExplain";
 
 /// First keywords a live plan may start with (mirrors the engine's
 /// `ExplainGate.ALLOWED_FIRST_KEYWORDS`, which is the single source of truth

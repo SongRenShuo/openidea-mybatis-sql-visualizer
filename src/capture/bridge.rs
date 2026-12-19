@@ -1112,13 +1112,13 @@ impl Stats {
 // ---------------------------------------------------------------------------
 
 /// `log.desensitize` — mask phone/id/e-mail shapes **as the agent captures**.
-pub const KEY_LOG_DESENSITIZE: &str = "log.desensitize";
+pub const LOG_DESENSITIZE_SETTING: &str = "log.desensitize";
 /// `log.stackMaxFrames` — how many call-stack frames the agent keeps (12..=64).
-pub const KEY_LOG_STACK_MAX_FRAMES: &str = "log.stackMaxFrames";
+pub const LOG_STACK_MAX_FRAMES_SETTING: &str = "log.stackMaxFrames";
 /// `log.sourceFrameSkipPrefixes` — prefixes of stack frames to drop.
-pub const KEY_LOG_SKIP_PREFIXES: &str = "log.sourceFrameSkipPrefixes";
+pub const LOG_SKIP_PREFIXES_SETTING: &str = "log.sourceFrameSkipPrefixes";
 /// `log.sourceFrameBizJarPrefixes` — prefixes that mark a JAR's business frame.
-pub const KEY_LOG_BIZ_JAR_PREFIXES: &str = "log.sourceFrameBizJarPrefixes";
+pub const LOG_BIZ_JAR_PREFIXES_SETTING: &str = "log.sourceFrameBizJarPrefixes";
 
 /// The CONFIG body the agent applies.
 ///
@@ -1166,10 +1166,12 @@ impl AgentConfig {
     pub fn from_settings(disabled: bool) -> Self {
         Self {
             disabled,
-            desensitize: settings::bool_setting(KEY_LOG_DESENSITIZE),
-            stack_frames: clamp_stack_frames(settings::integer_setting(KEY_LOG_STACK_MAX_FRAMES)),
-            skip_prefixes: prefix_list(&settings::string_setting(KEY_LOG_SKIP_PREFIXES)),
-            biz_jar_prefixes: prefix_list(&settings::string_setting(KEY_LOG_BIZ_JAR_PREFIXES)),
+            desensitize: settings::bool_setting(LOG_DESENSITIZE_SETTING),
+            stack_frames: clamp_stack_frames(settings::integer_setting(
+                LOG_STACK_MAX_FRAMES_SETTING,
+            )),
+            skip_prefixes: prefix_list(&settings::string_setting(LOG_SKIP_PREFIXES_SETTING)),
+            biz_jar_prefixes: prefix_list(&settings::string_setting(LOG_BIZ_JAR_PREFIXES_SETTING)),
         }
     }
 
@@ -3815,10 +3817,10 @@ mod tests {
     fn the_config_reads_the_log_page_settings() {
         let host = install();
         let _guard = guard();
-        host.set_setting(KEY_LOG_DESENSITIZE, "true");
-        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "40");
-        host.set_setting(KEY_LOG_SKIP_PREFIXES, "\"org.spring.\\njava.\\n\"");
-        host.set_setting(KEY_LOG_BIZ_JAR_PREFIXES, "\"com.acme.,com.other.\"");
+        host.set_setting(LOG_DESENSITIZE_SETTING, "true");
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "40");
+        host.set_setting(LOG_SKIP_PREFIXES_SETTING, "\"org.spring.\\njava.\\n\"");
+        host.set_setting(LOG_BIZ_JAR_PREFIXES_SETTING, "\"com.acme.,com.other.\"");
         let config = AgentConfig::from_settings(false);
         assert!(config.desensitize, "log.desensitize");
         assert_eq!(config.stack_frames, 40, "log.stackMaxFrames");
@@ -3834,9 +3836,9 @@ mod tests {
         );
         // Out of range is clamped to what the agent itself clamps to, so the
         // two sides cannot disagree about the frame count.
-        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "999");
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "999");
         assert_eq!(AgentConfig::from_settings(false).stack_frames, 64);
-        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "1");
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "1");
         assert_eq!(AgentConfig::from_settings(false).stack_frames, 12);
     }
 

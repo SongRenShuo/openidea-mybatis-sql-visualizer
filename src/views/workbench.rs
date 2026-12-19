@@ -6569,7 +6569,7 @@ public class User {
         let mut current = sample();
         current.confidence = "partial".to_string();
         current.reason =
-            "[xml.include.not_found] a\n[xml.param.unbound] b\n[ognl.unresolved] c\n".to_string();
+            "[xml.include.not_found] a\n[xml.bind.failed] b\n[ognl.eval_failed] c\n".to_string();
         set_model(current);
         let warnings = tab()["model"]["warnings"].clone();
         assert_eq!(
@@ -6579,8 +6579,8 @@ public class User {
                 .collect::<Vec<_>>()),
             Some(vec![
                 "[xml.include.not_found] a".to_string(),
-                "[xml.param.unbound] b".to_string(),
-                "[ognl.unresolved] c".to_string(),
+                "[xml.bind.failed] b".to_string(),
+                "[ognl.eval_failed] c".to_string(),
             ]),
             "three reason lines are three warnings"
         );
