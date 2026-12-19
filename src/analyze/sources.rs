@@ -717,22 +717,20 @@ fn helper_calls(text: &str) -> Vec<(String, String)> {
             let callable = bytes.get(index) == Some(&b'(')
                 && (start > 0 && matches!(bytes[start - 1], b'.' | b'(' | b',' | b'=')
                     || is_statement_start(bytes, start));
-            if callable {
-                if let Some(close) = skip_group(bytes, index, b'(', b')') {
-                    let arg = text[index + 1..close - 1].trim();
-                    if !arg.is_empty()
-                        && arg
-                            .chars()
-                            .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
-                    {
-                        out.push((text[start..index].to_string(), arg.to_string()));
-                        index = close;
-                        continue;
-                    }
-                    // Not a bare identifier: the call may still hand the wrapper
-                    // to a helper inside its own arguments
-                    // (`mapper.selectList(buildQuery(w))`), so keep scanning.
+            if callable && let Some(close) = skip_group(bytes, index, b'(', b')') {
+                let arg = text[index + 1..close - 1].trim();
+                if !arg.is_empty()
+                    && arg
+                        .chars()
+                        .all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+                {
+                    out.push((text[start..index].to_string(), arg.to_string()));
+                    index = close;
+                    continue;
                 }
+                // Not a bare identifier: the call may still hand the wrapper
+                // to a helper inside its own arguments
+                // (`mapper.selectList(buildQuery(w))`), so keep scanning.
             }
             continue;
         }

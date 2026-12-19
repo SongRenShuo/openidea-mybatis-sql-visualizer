@@ -194,7 +194,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
         if model.notes.is_empty() {
             model.notes = note;
         } else {
-            model.notes.push_str("\n");
+            model.notes.push('\n');
             model.notes.push_str(&note);
         }
     }

@@ -143,7 +143,7 @@ fn default_value(default: DefaultValue) -> Value {
 /// in the channel, so a refused box changes nothing about the command's result.
 fn announce_export(keys: usize) {
     let body = t("cmd.settings_export.done").replace("{keys}", &keys.to_string());
-    let _ = host::notify(
+    host::notify(
         NotificationLevel::Info,
         &t("cmd.settings_export.title"),
         &body,

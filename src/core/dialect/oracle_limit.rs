@@ -131,7 +131,7 @@ pub fn render(
     }
     let mut params = 0usize;
     let count = render_value(limit, &mut params);
-    let offset_text = offset.map(|value| value_of(value));
+    let offset_text = offset.map(value_of);
     match (offset, offset_text.as_deref()) {
         (None, _) | (Some(_), Some("0")) => Some(RenderedLimit {
             sql: format!("SELECT * FROM ({separator}{sql}{separator}) WHERE ROWNUM <= {count}"),
