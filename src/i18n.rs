@@ -14,7 +14,6 @@ use openidea_plugin::host;
 /// `(key, English, Chinese)` for every key this plugin produces.
 pub const TABLE: &[(&str, &str, &str)] = &[
     // SQL log panel (T2-1).
-    ("view.logs.title", "SQL Logs", "SQL 日志"),
     (
         "view.logs.empty",
         "No SQL statements captured yet.",
@@ -34,16 +33,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "点「开始捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
     ),
     ("view.logs.paused", "Live refresh paused", "实时刷新已暂停"),
-    ("view.logs.category.normal", "Normal", "普通"),
-    ("view.logs.category.duplicate", "Duplicate", "重复"),
-    ("view.logs.category.n_plus_one", "N+1", "N+1"),
-    ("view.logs.category.slow", "Slow", "慢查询"),
-    ("view.logs.category.error", "Error", "错误"),
-    ("view.logs.column.time", "Time", "时间"),
-    ("view.logs.column.duration", "ms", "耗时(ms)"),
-    ("view.logs.column.sql", "SQL", "SQL"),
-    ("view.logs.column.params", "Parameters", "参数"),
-    ("view.logs.column.category", "Category", "类别"),
     ("view.logs.button.pause", "Pause", "暂停"),
     ("view.logs.button.resume", "Resume", "继续"),
     ("view.logs.button.clear", "Clear", "清空"),
@@ -60,9 +49,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Filter statements…",
         "筛选语句…",
     ),
-    ("view.logs.expand", "Expand", "展开"),
-    ("view.logs.collapse", "Collapse", "折叠"),
-    ("view.logs.badge.n_plus_one", "N+1", "N+1"),
     // SQL log panel — L17 filter row / list / status / menu.
     ("view.logs.filter.types_title", "SQL type", "SQL 类型"),
     ("view.logs.filter.none", "None", "无"),
@@ -551,8 +537,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.workbench.action.execute", "Execute SQL", "执行 SQL"),
     (
         "view.workbench.execute.note",
-        "This plugin never executes user SQL; EXPLAIN runs on the engine side.",
-        "本插件不执行用户 SQL；EXPLAIN 走引擎侧。",
+        "This plugin never executes user SQL; use Open in Query Console to fill the statement into a console (still not run)",
+        "本插件从不执行用户 SQL；用「在 Query Console 打开」把当前 SQL 预填进控制台（仍不执行）",
     ),
     ("view.workbench.mode", "Display mode", "显示模式"),
     ("view.workbench.mode.normal", "Normal", "普通"),
@@ -705,15 +691,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Import from Clipboard",
         "从剪贴板导入",
     ),
-    (
-        "view.workbench.action.rollback",
-        "Generate Rollback",
-        "生成回滚",
-    ),
+    ("view.workbench.action.rollback", "Rollback SQL", "回滚 SQL"),
     (
         "view.workbench.rollback.note",
-        "The workbench has no table / primary-key metadata, so a rollback plan cannot be generated here; the rollback-plan command takes a table description (columns + primary key).",
-        "工作台没有表/主键元数据，无法在此生成回滚；回滚计划需要表结构（列 + 主键），请用 rollback-plan 命令并给出表描述。",
+        "Builds the rollback plan from the primary key (read-only, nothing runs); needs an entity wrapper chain",
+        "按主键生成回滚计划（只读，不执行）；需要实体 wrapper 链",
     ),
     // Lane L44: the "更多" menu's two usable entries plus the one the renderer
     // would have to provide.
@@ -1319,46 +1301,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // API to open it.
     ("view.logs.sheet.close", "Close", "关闭"),
     (
-        "view.logs.settings.display_mode",
-        "SQL display mode",
-        "SQL 显示模式",
-    ),
-    (
-        "view.logs.settings.show_duration",
-        "Show execution duration",
-        "显示执行耗时",
-    ),
-    (
-        "view.logs.settings.slow_threshold",
-        "Slow query threshold",
-        "慢查询阈值",
-    ),
-    (
-        "view.logs.settings.crud_style",
-        "Type colour marker",
-        "类型颜色标记",
-    ),
-    (
         "view.logs.settings.path_hint",
         "Change these in Settings \u{203a} Plugins \u{203a} MyBatis SQL Visualizer \u{203a} SQL Logs.",
         "在 IDE 设置 \u{203a} 插件 \u{203a} MyBatis SQL Visualizer \u{203a} SQL 日志 中修改。",
     ),
-    ("view.logs.settings.on", "On", "开"),
-    ("view.logs.settings.off", "Off", "关"),
-    ("view.logs.display_mode.single", "Single line", "单行摘要"),
-    (
-        "view.logs.display_mode.keyword_wrap",
-        "Keyword wrap",
-        "关键字换行",
-    ),
-    (
-        "view.logs.display_mode.formatted",
-        "Formatted",
-        "完整格式化",
-    ),
-    ("view.logs.crud.bar", "Left bar", "左侧色条"),
-    ("view.logs.crud.background", "Row background", "整行淡背景"),
-    ("view.logs.crud.off", "Off", "关闭"),
     // List badges (L2): the reference prints `×N 同结构 N 条` and `疑似 N+1`.
     (
         "view.logs.badge.group",
@@ -2857,7 +2803,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     // Performance rule advice (T-D306 §3). A finding reaches the preview pane
     // and the MCP payload as `[rule_id] message_key detail`, so the text has to
-    // read as advice the user can act on ("the index is not used, do this"),
+    // read as advice the user can act on — `the index is not used, do this` —
     // not as a translation of the rule's name. `perf.index.*` is the reason of
     // an index suggestion and is always `partial`: derived from the SQL text
     // alone, without statistics.
@@ -3583,6 +3529,234 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "view.workbench.status.dml_needs_query",
         "the row count needs a query, which this plugin never runs",
         "行数需要执行查询，本插件从不执行 SQL",
+    ),
+    // R-E: the preview panel's own sentences (lane L-F, requested in
+    // `docs/registration/L-F-preview-panel.md` §1). They used to live in two
+    // places — `workbench.rs`'s `preset_text(zh, en)` for the status lines and
+    // `web/preview.js`'s `PV_TEXT` for the page's labels — so the same sentence
+    // could drift between the host and the page. The table is the one place
+    // now: the host prints these directly and ships the page's share of them in
+    // `tabs.preview.labels` (`t()`).
+    //
+    // B-55 / B-56: the degradation strip's count and its three copy tiers.
+    ("view.workbench.banner.count", "{0} items", "共 {0} 条"),
+    (
+        "view.workbench.copy.diagnostics",
+        "Copy diagnostics",
+        "复制诊断信息",
+    ),
+    ("view.workbench.copy.warnings", "Copy warnings", "复制警示"),
+    ("view.workbench.copy.error", "Copy error", "复制错误信息"),
+    // B-61: the two sides of "compare with the last render".
+    (
+        "view.workbench.diff.previous",
+        "previous render",
+        "上次渲染",
+    ),
+    ("view.workbench.diff.current", "current render", "本次渲染"),
+    (
+        "view.workbench.status.diff_vs_previous",
+        "diff opened: previous render vs current render",
+        "已打开对比：上次渲染 ↔ 本次渲染",
+    ),
+    // B-57: the "incl. fixed" scope and the fixed-condition mark.
+    (
+        "view.workbench.conditions.fixed_scope",
+        "incl. fixed",
+        "含固定",
+    ),
+    (
+        "view.workbench.conditions.fixed_tag",
+        "fixed condition",
+        "固定条件",
+    ),
+    (
+        "view.workbench.conditions.fixed_note",
+        "Fixed condition: it has no switch and always takes part at runtime; Select all / none leaves it alone unless \"incl. fixed\" is ticked",
+        "固定条件：没有判断开关，运行时恒参与；「全选 / 全不选」不动它，勾选「含固定」后才一并处理",
+    ),
+    // B-41 / B-42: named parameter schemes. Every message a scheme op can end
+    // on is here, including the three storage refusals: a reader who just named
+    // a scheme must never lose it silently.
+    (
+        "view.workbench.status.preset_saved",
+        "scheme \"{0}\" saved",
+        "已保存方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_applied",
+        "scheme \"{0}\" applied",
+        "已套用方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_renamed",
+        "renamed to \"{0}\"",
+        "已重命名为「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_deleted",
+        "the scheme was deleted",
+        "已删除方案",
+    ),
+    (
+        "view.workbench.status.preset_name_required",
+        "a scheme needs a name",
+        "方案名不能为空",
+    ),
+    (
+        "view.workbench.status.preset_no_values",
+        "there are no parameter values to save",
+        "当前没有参数值可保存",
+    ),
+    (
+        "view.workbench.status.preset_full",
+        "the scheme list is full ({0}); delete one first",
+        "命名方案已到上限（{0} 个），请先删除一个",
+    ),
+    (
+        "view.workbench.status.preset_too_large",
+        "the scheme is too large (over {0} bytes) and was not saved",
+        "方案太大（超过 {0} 字节），未保存",
+    ),
+    (
+        "view.workbench.status.preset_storage_refused",
+        "the scheme was not saved: the plugin storage refused the write",
+        "命名方案未能保存：插件的 storage 拒绝了这次写入",
+    ),
+    (
+        "view.workbench.status.preset_missing",
+        "no such scheme (it may have been deleted)",
+        "方案不存在（可能已被删除）",
+    ),
+    (
+        "view.workbench.status.preset_duplicate",
+        "a scheme named \"{0}\" already exists",
+        "已有同名方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_no_rows",
+        "this render has no parameter rows to fill",
+        "当前预览没有参数行可套用",
+    ),
+    (
+        "view.workbench.status.preset_no_method",
+        "this render names no method to bind to (open it from a file or a table first)",
+        "当前预览没有可绑定的方法（请从文件或数据表渲染后再绑定）",
+    ),
+    (
+        "view.workbench.status.preset_bound",
+        "bound to this statement",
+        "已绑定到当前方法",
+    ),
+    (
+        "view.workbench.status.preset_unbound",
+        "the binding was cleared",
+        "已取消绑定",
+    ),
+    // B-43 / B-44: the multi-value dialog and the batch INSERT's column ticks.
+    (
+        "view.workbench.multi.paste",
+        "Paste multiple values",
+        "粘贴多个值",
+    ),
+    (
+        "view.workbench.multi.edit",
+        "Edit multiple values",
+        "编辑多个值",
+    ),
+    (
+        "view.workbench.multi.hint",
+        "One value per line, or comma separated; a whole IN ('a','b') loses its wrapper",
+        "一行一个值，或用逗号分隔；整段 IN ('a','b') 会自动剥掉外壳",
+    ),
+    ("view.workbench.multi.dedup", "De-duplicate", "去重"),
+    ("view.workbench.multi.count", "{0} items", "已识别 {0} 项"),
+    (
+        "view.workbench.status.not_batch_insert",
+        "this statement is not a batch INSERT with a column list",
+        "当前语句不是可勾选列的批量 INSERT",
+    ),
+    (
+        "view.workbench.status.batch_keep_one",
+        "keep at least one column",
+        "批量 INSERT 至少保留一列",
+    ),
+    // B-45: the share dialog's four formats and the diagnostics switch.
+    ("view.workbench.share.title", "Share", "分享"),
+    (
+        "view.workbench.share.markdown",
+        "Markdown code block",
+        "Markdown 代码块",
+    ),
+    (
+        "view.workbench.share.table",
+        "Markdown table",
+        "Markdown 表格",
+    ),
+    (
+        "view.workbench.share.sql",
+        "Executable SQL (with parameters)",
+        "可执行 SQL（含参数）",
+    ),
+    (
+        "view.workbench.share.html",
+        "HTML (can be saved)",
+        "HTML（可落盘）",
+    ),
+    (
+        "view.workbench.share.diagnostics",
+        "Attach diagnostics",
+        "附诊断信息",
+    ),
+    (
+        "view.workbench.share.diagnostics.note",
+        "Adds the confidence, dialect, warnings and performance advice",
+        "把置信度、方言、警示与性能建议一并附上",
+    ),
+    // B-60 / B-62 / D-23b: the plan tab, the rollback plan and the Query
+    // Console entry. `action.rollback` and `rollback.note` already existed for
+    // the older rollback entry; both texts are updated here because the panel
+    // now really builds the plan (from the wrapper chain's primary key).
+    ("view.workbench.tab.plan", "Plan", "执行计划"),
+    (
+        "view.workbench.plan.unavailable",
+        "Plan unavailable",
+        "计划不可用",
+    ),
+    (
+        "view.workbench.plan.next_connect",
+        "next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)",
+        "下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）",
+    ),
+    (
+        "view.workbench.status.rollback_planned",
+        "rollback plan built (read-only: this plugin runs no SQL — copy it into a database console)",
+        "已生成回滚计划（只读：本插件不执行 SQL，请复制到数据库控制台执行）",
+    ),
+    (
+        "view.workbench.status.rollback_no_table",
+        "a rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)",
+        "回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）",
+    ),
+    (
+        "view.workbench.status.rollback_copied",
+        "rollback plan copied (read-only: this plugin runs no SQL)",
+        "已复制回滚计划（只读：本插件不执行 SQL）",
+    ),
+    (
+        "view.workbench.action.open_console",
+        "Open in Query Console",
+        "在 Query Console 打开",
+    ),
+    (
+        "view.workbench.open_console.note",
+        "Fills the current SQL into the IDE Query Console without running it (falls back to the clipboard when no data source is bound)",
+        "把当前 SQL 预填进 IDE 的 Query Console，只预填、不执行（没有数据源绑定时改为复制到剪贴板）",
+    ),
+    (
+        "view.workbench.status.console_no_source",
+        "this build holds no data source, so no Query Console can be opened here: the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)",
+        "本构建没有数据源绑定，开不出 Query Console：已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
     ),
     // W16: the log panel's tab strip compresses its five labels and, once a
     // label is cut down, offers this entry to read every title unclipped
@@ -4530,10 +4704,13 @@ mod tests {
         }
 
         let host = MockHost::install();
+        // Any key with two distinct texts will do; `view.logs.button.pause` is
+        // one the log panel's toolbar reads (the table header keys this used to
+        // name were dead and were removed with the rest of lane R-E's cleanup).
         host.set_locale("zh-CN");
-        assert_eq!(t("view.logs.title"), "SQL 日志");
+        assert_eq!(t("view.logs.button.pause"), "暂停");
         host.set_locale("en");
-        assert_eq!(t("view.logs.title"), "SQL Logs");
+        assert_eq!(t("view.logs.button.pause"), "Pause");
     }
 
     #[test]

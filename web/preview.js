@@ -308,12 +308,16 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
 
 /* ---- Text this module owns ------------------------------------------
  *
- * The host localises every label it knows (`tabs.preview.labels`); the labels
- * this page introduces — the reference's nine toolbar entries, the ten "more"
- * actions, the dialog row and the parameter-panel chrome — live here in both
- * languages, so the page reads correctly before the host tables catch up and
- * never hard-codes one language. `pickLang` follows the host: a localised label
- * containing CJK means the IDE is running in Chinese.
+ * The host localises every label it knows (`tabs.preview.labels`). Lane R-E put
+ * the sentences the panel reports in — the degradation strip's count and copy
+ * tiers, the "incl. fixed" scope, the multi-value dialog, the share dialog, the
+ * plan tab and the Query Console entry — into the host's text table too, and
+ * `L(key)` reads them from `labels` first: the host owns the text, this table is
+ * the fallback for a host older than that table. The labels this page still
+ * introduces (the reference's toolbar entries, the "more" actions, the dialog
+ * row and the parameter-panel chrome) stay here in both languages, so the page
+ * reads correctly and never hard-codes one language. `pickLang` follows the
+ * host: a localised label containing CJK means the IDE is running in Chinese.
  */
 const PV_TEXT = {
   zh: {
@@ -335,6 +339,7 @@ const PV_TEXT = {
     copyErrorCopied: '错误信息已复制',
     // B-55 / B-56: the strip's 共 N 条 lead and the advice-tier copy label.
     copyDiagnostics: '复制诊断信息',
+    copyWarnings: '复制警示',
     warningCount: '共 {0} 条',
     explain: '执行计划',
     refresh: '刷新',
@@ -352,7 +357,6 @@ const PV_TEXT = {
     moreAiContext: '复制为 AI 上下文',
     moreAiContextIds: '复制为 AI 上下文（含表列名）',
     moreDmlImpact: '预估影响行数',
-    rollbackNote: '本构建不持有表/主键元数据，无法生成回滚计划',
     switchDataSourceNote: '预览页没有数据源绑定后端，无法切换数据源',
     portableExportNote: '按当前方言导出格式化 SQL 与来源头注释；本构建不做可移植形态标注',
     replayExportNote: '本构建没有执行通道，无法导出回放脚本',
@@ -459,7 +463,8 @@ const PV_TEXT = {
     copyErrorEmpty: 'This render carries no error text',
     copyErrorCopied: 'Error text copied',
     copyDiagnostics: 'Copy diagnostics',
-    warningCount: '{0} issues:',
+    copyWarnings: 'Copy warnings',
+    warningCount: '{0} items',
     explain: 'Explain',
     refresh: 'Refresh',
     compact: 'Compact',
@@ -476,7 +481,6 @@ const PV_TEXT = {
     moreAiContext: 'Copy as AI context',
     moreAiContextIds: 'Copy as AI context (with table and column names)',
     moreDmlImpact: 'Estimate affected rows',
-    rollbackNote: 'This build holds no table/primary-key metadata, so no rollback plan can be built',
     switchDataSourceNote: 'The preview has no data-source backend, so it cannot switch sources',
     portableExportNote: 'Exports the formatted SQL with a source header for the current dialect; this build does not annotate portable shapes',
     replayExportNote: 'This build has no execution channel, so no replay script can be produced',
@@ -951,8 +955,17 @@ export function mountPreview(root, deps) {
   /** One node of this workbench, by id. */
   function node(id) { return root.querySelector('#' + id); }
 
-  /** The module-owned text, in the host's language. */
+  /** The module-owned text, in the host's language.
+   *
+   *  Lane R-E put this page's sentences into the host's text table, and the host
+   *  ships them in `tabs.preview.labels` under the same names this table uses.
+   *  The label wins when it is there — one sentence, one owner — and `PV_TEXT`
+   *  stays the fallback for a host from before that table existed, so the page
+   *  never reads a raw key.
+   */
   function L(key) {
+    const hosted = (preview.labels || {})[key];
+    if (hosted) { return hosted; }
     const table = PV_TEXT[pvLang] || PV_TEXT.zh;
     return table[key] != null ? table[key] : (PV_TEXT.zh[key] || key);
   }
@@ -2458,10 +2471,9 @@ export function mountPreview(root, deps) {
     const button = node('pvCopyError');
     if (!button) { return; }
     const kind = bannerKey();
-    const labels = preview.labels || {};
     const label = kind === 'diagnostics'
-      ? (labels.copyDiagnostics || L('copyDiagnostics'))
-      : (labels.copyError || L('copyError'));
+      ? L('copyDiagnostics')
+      : kind === 'warnings' ? L('copyWarnings') : L('copyError');
     button.hidden = kind === 'none';
     setText(button, label);
     button.setAttribute('aria-label', label);
