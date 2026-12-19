@@ -926,7 +926,12 @@ fn render_inner(
         ctx.notes
             .push("the entity table is unknown; pass EntityColumns.table".to_string());
     }
-    if chain.kind == WrapperKind::Update && !mpj {
+    // A plain update wrapper with at least one usable `set` call names the whole
+    // statement (C-61): `UPDATE <table> SET … WHERE …`, which is what MP's
+    // `Update` injection produces. Without a `set` the wrapper is only the
+    // condition fragment — UPDATE and SET come from the mapper, and the render
+    // says so instead of inventing a SET list.
+    if chain.kind == WrapperKind::Update && !mpj && chain.sets.is_empty() {
         ctx.partial = true;
         push_key(&mut ctx, "wrapper.update_fragment_only");
         ctx.notes.push(
@@ -989,7 +994,12 @@ fn render_inner(
         (_, WrapperKind::Delete) => Some(render_delete(
             &effective, columns, dialect, compact, &injection,
         )),
-        (_, WrapperKind::Update) => render_fragment(&effective, dialect, compact, &injection),
+        // A plain update wrapper with a SET list is a whole statement now
+        // (C-61); one without is still only its condition fragment.
+        (_, WrapperKind::Update) => {
+            render_update_plain(&effective, dialect, compact, &injection, &ctx.main_alias)
+                .or_else(|| render_fragment(&effective, dialect, compact, &injection))
+        }
     };
     // `comment("…")` renders as `/* … */` at the end of the statement: MP's
     // `sqlComment` is appended last by every injected method (`SelectList`,
@@ -1825,11 +1835,12 @@ fn parse_calls(
                 };
                 apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
             }
-            // A join-update's SET family and a join-delete's target list (the
-            // reference's UpdateJoinConverter / DeleteJoinConverter). Only MPJ
-            // chains carry them; a plain update wrapper keeps its mapper-owned
-            // SET and stays fragment-only.
-            name if ctx.mpj
+            // The SET family of an update wrapper — MPJ's join-update and, since
+            // C-61, a plain `LambdaUpdateWrapper` / `UpdateWrapper` too: a
+            // `set` call is what turns the latter from a condition fragment into
+            // the whole `UPDATE … SET … WHERE …`. A `set` on a query wrapper
+            // still falls through to the unsupported report.
+            name if (ctx.mpj || chain.kind == WrapperKind::Update)
                 && matches!(
                     name,
                     "set"
@@ -2621,7 +2632,10 @@ fn join_kind_of(name: &str) -> JoinKind {
 /// reads; an unreadable keyword falls back to `INNER JOIN`, the plain `JOIN`
 /// the SQL standard defaults to.
 fn parse_join_keyword(args: &[String], chain: &mut WrapperChain, ctx: &mut Ctx) {
-    let keyword = args.first().and_then(|a| string_literal(a)).unwrap_or_default();
+    let keyword = args
+        .first()
+        .and_then(|a| string_literal(a))
+        .unwrap_or_default();
     let kind = match keyword.trim().to_ascii_uppercase().as_str() {
         "LEFT" | "LEFT JOIN" | "LEFT OUTER JOIN" => JoinKind::Left,
         "RIGHT" | "RIGHT JOIN" | "RIGHT OUTER JOIN" => JoinKind::Right,
@@ -4802,6 +4816,80 @@ fn render_join(join: &Join, dialect: &Dialect, on_suffix: Option<&str>) -> Strin
     format!("{} {} {}{}", join.kind.sql(), relation, join.alias, on)
 }
 
+/// The plain update wrapper's own statement (C-61):
+/// `UPDATE <table> SET … WHERE …`.
+///
+/// MP's `Update` injection builds exactly this shape from the wrapper's SET
+/// list and its conditions, so a `LambdaUpdateWrapper` that carries at least one
+/// `set` call names the whole statement. The columns take no table alias — the
+/// statement declares none, unlike the join-update — so the `t.` prefix the SET
+/// list holds (every `set(col, …)` is qualified with the main alias) is dropped
+/// here. `None` when there is no SET entry at all: an UPDATE without SET is not
+/// a statement, and the caller falls back to the condition fragment.
+fn render_update_plain(
+    chain: &WrapperChain,
+    dialect: &Dialect,
+    compact: bool,
+    injection: &inject::Injection,
+    main_alias: &str,
+) -> Option<String> {
+    let nl = if compact { " " } else { "\n" };
+    let table = chain.table.as_deref().unwrap_or("");
+    let mut sets: Vec<String> = chain
+        .sets
+        .iter()
+        .map(|item| match item {
+            SetItem::Assign { column, value } => format!(
+                "{} = {}",
+                render_column_name(unqualified(column, Some(main_alias)), dialect),
+                render_value(value, dialect)
+            ),
+            SetItem::Raw(fragment) => fragment.clone(),
+        })
+        .collect();
+    // The optimistic lock's assignment trails every `set(…)` call, as in the
+    // join-update; `set_suffix` renders it unqualified when the statement
+    // declares no alias, which is this one.
+    if let Some(fragment) = &injection.set_fragment {
+        sets.push(fragment.clone());
+    }
+    if sets.is_empty() {
+        return None;
+    }
+    let mut sql = format!("UPDATE {} SET {}", quote(table, dialect), sets.join(", "));
+    if let Some(where_sql) = inject::append_where(
+        render_where(chain, dialect, compact),
+        injection.where_cond.as_deref(),
+    ) {
+        sql.push_str(nl);
+        sql.push_str(&where_sql);
+    }
+    if let Some(tail) = write_limit_tail(chain, dialect) {
+        // `UPDATE … LIMIT` exists only where the dialect has a row-limited
+        // write (the MySQL family). The parse-time gate cannot know yet whether
+        // this chain carries a SET list, so the dialect check is repeated here:
+        // an Oracle `FETCH FIRST n ROWS ONLY` is not a valid UPDATE tail.
+        if dialect.capabilities.supports_delete_limit {
+            sql.push_str(nl);
+            sql.push_str(&tail);
+        }
+    }
+    if let Some(last) = &chain.last {
+        sql.push_str(nl);
+        sql.push_str(last);
+    }
+    Some(sql)
+}
+
+/// `t.name` → `name` when the prefix is the statement's own main alias; anything
+/// else (`t1.tel`, a caller-written qualifier) stays verbatim.
+fn unqualified<'a>(column: &'a str, main_alias: Option<&str>) -> &'a str {
+    match (column.split_once('.'), main_alias) {
+        (Some((alias, rest)), Some(main)) if alias == main => rest,
+        _ => column,
+    }
+}
+
 fn render_fragment(
     chain: &WrapperChain,
     dialect: &Dialect,
@@ -5514,6 +5602,66 @@ mod tests {
         assert!(
             out.message_keys
                 .contains(&"wrapper.update_fragment_only".to_string())
+        );
+    }
+
+    /// C-61: a `set` family makes the plain update wrapper a whole statement.
+    /// Without one the wrapper stays a condition fragment (the test above).
+    #[test]
+    fn an_update_wrapper_with_set_calls_renders_the_whole_statement() {
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().set(User::getName, "x").eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET name = 'x' WHERE id = 1")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.update_fragment_only".to_string()),
+            "the statement is complete: {:?}",
+            out.message_keys
+        );
+
+        // A runtime value in the SET list renders as `?` and its parameter comes
+        // first, the way the statement orders it.
+        let out = render(
+            "new LambdaUpdateWrapper<User>().set(User::getName, nameVar).eq(User::getId, 1)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET name = ? WHERE id = 1")
+        );
+        assert_eq!(out.params, vec!["nameVar"], "{out:?}");
+
+        // `setSql` carries its own fragment; the columns around it stay
+        // unqualified — the statement declares no alias.
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().setSql("age = age + 1").set(User::getStatus, "B").eq(User::getId, 1)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET age = age + 1, status = 'B' WHERE id = 1"),
+            "{out:?}"
+        );
+
+        // `limit` / `last` trail the statement, as they do on the join-update.
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().set(User::getStatus, "B").eq(User::getId, 1).last("LIMIT 1")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET status = 'B' WHERE id = 1 LIMIT 1"),
+            "{out:?}"
         );
     }
 
