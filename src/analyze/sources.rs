@@ -2346,7 +2346,7 @@ public class UserServiceImpl {
     }
 
     #[test]
-    fn the_service_layer_lambdaUpdate_is_a_chain_root_too() {
+    fn the_service_layer_lambda_update_is_a_chain_root_too() {
         let text = "class A { void run() {\n  this.lambdaUpdate().set(User::getName, \"x\").eq(User::getId, 1).update();\n} }";
         let starts = wrapper_chain_starts(text);
         assert_eq!(starts.len(), 1, "{starts:?}");

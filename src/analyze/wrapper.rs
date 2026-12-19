@@ -4885,7 +4885,32 @@ fn render_update_plain(
                 render_column_name(unqualified(column, Some(main_alias)), dialect),
                 render_value(value, dialect)
             ),
-            SetItem::Raw(fragment) => fragment.clone(),
+            // `setIncrBy` / `setDecrBy` / `setUpdateEntity` are rendered against
+            // the main alias (`t.age = t.age + 1`), but this statement declares
+            // no alias — a raw fragment still carrying `t.` is not valid SQL
+            // here. Drop only the statement's own main-alias prefix; a caller's
+            // own qualifier (`t1.tel`) stays verbatim, like `Assign` above.
+            SetItem::Raw(fragment) => {
+                let prefix = format!("{main_alias}.");
+                let mut out = String::with_capacity(fragment.len());
+                let mut rest = fragment.as_str();
+                while let Some(at) = rest.find(&prefix) {
+                    // only at an identifier boundary (start, or after a
+                    // non-identifier char) so `status.` is never touched
+                    let boundary = at == 0
+                        || !rest.as_bytes()[at - 1].is_ascii_alphanumeric()
+                            && rest.as_bytes()[at - 1] != b'_';
+                    out.push_str(&rest[..at]);
+                    if boundary {
+                        rest = &rest[at + prefix.len()..];
+                    } else {
+                        out.push_str(&prefix);
+                        rest = &rest[at + prefix.len()..];
+                    }
+                }
+                out.push_str(rest);
+                out
+            }
         })
         .collect();
     // The optimistic lock's assignment trails every `set(…)` call, as in the
@@ -5690,6 +5715,22 @@ mod tests {
         assert_eq!(
             out.sql.as_deref().map(one_line).as_deref(),
             Some("UPDATE sys_user SET age = age + 1, status = 'B' WHERE id = 1"),
+            "{out:?}"
+        );
+
+        // `setIncrBy` / `setDecrBy` are rendered against the main alias, but
+        // this statement declares none: the `t.` prefix must be dropped with
+        // the rest of the SET list's qualification (`t.age = t.age + 1` would
+        // be invalid SQL here). A qualifier the caller wrote itself (`u.x`)
+        // is kept verbatim.
+        let out = render(
+            r#"new LambdaUpdateWrapper<User>().setIncrBy(User::getAge, 1).setDecrBy(true, User::getId, 1).eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("UPDATE sys_user SET age = age + 1, id = id - 1 WHERE status = 'A'"),
             "{out:?}"
         );
 

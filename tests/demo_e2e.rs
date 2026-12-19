@@ -536,7 +536,14 @@ fn n13_delete_named_method_with_update_chain_is_fragment_only() {
 }
 
 #[test]
-fn n11_wrapper_update_injects_version_and_stays_fragment_only() {
+fn n11_wrapper_update_renders_whole_update_with_version_injected() {
+    // C-61 (lane L-B): a plain LambdaUpdateWrapper carrying `set` calls names
+    // the whole statement — `UPDATE … SET … WHERE …`, the shape MP's `Update`
+    // injection builds — instead of only the condition fragment. The SET list
+    // carries no table alias (the statement declares none), so `setIncrBy` /
+    // `setDecrBy` drop their `t.` qualifier: `age = age + 1`, not
+    // `t.age = t.age + 1`, which would be invalid SQL. The optimistic lock's
+    // `version = version + 1` still trails the SET list.
     let java = read(
         "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/WrapperFullCoverageServiceImpl.java",
     );
@@ -546,7 +553,13 @@ fn n11_wrapper_update_injects_version_and_stays_fragment_only() {
         "User",
     );
     let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
-    for frag in ["dept_id = ?", "version = ?"] {
+    for frag in [
+        "UPDATE `user` SET",
+        "age = age + 1",
+        "dept_id = dept_id - 1",
+        "version = version + 1",
+        "WHERE dept_id = ? AND version = ?",
+    ] {
         assert!(
             out.output.sql.contains(frag),
             "缺片段 {frag:?}\nSQL: {}\nkeys: {:?}",
@@ -554,13 +567,26 @@ fn n11_wrapper_update_injects_version_and_stays_fragment_only() {
             out.output.message_keys
         );
     }
+    assert!(
+        !out.output.sql.contains("t.age = t.age"),
+        "no alias on an aliased-less UPDATE: {}",
+        out.output.sql
+    );
     assert_eq!(out.output.confidence, xml::Confidence::Partial);
     assert!(
         out.output
             .message_keys
             .iter()
-            .any(|k| k == "wrapper.update_fragment_only"),
+            .any(|k| k == "wrapper.param_value"),
         "keys: {:?}",
+        out.output.message_keys
+    );
+    assert!(
+        !out.output
+            .message_keys
+            .iter()
+            .any(|k| k == "wrapper.update_fragment_only"),
+        "the statement is complete now: {:?}",
         out.output.message_keys
     );
 }
@@ -574,14 +600,15 @@ fn n14_mpj_join_kinds_and_aliases_from_real_service() {
     assert_eq!(chains.len(), 2, "方法内应有两条真实链");
     let (columns, derived) = mpj_projection();
 
-    // 第一条链：innerJoin / rightJoin，默认别名 t / addressDO / areaDO。
+    // 第一条链：innerJoin / rightJoin，默认别名 t / t1 / t2（C-47，L-B：
+    // MPJ 的类联表默认别名按序 t1/t2/…，不再是类名首字母小写的 addressDO/areaDO）。
     let out = sources::wrapper_render_detailed(&chains[0], &columns, derived, mysql());
     for frag in [
         "FROM \"user\" t",
-        "INNER JOIN user_address addressDO",
-        "RIGHT JOIN area areaDO",
-        "addressDO.tel",
-        "areaDO.id = addressDO.area_id",
+        "INNER JOIN user_address t1 ON t1.user_id = t.id",
+        "RIGHT JOIN area t2 ON t2.id = t1.area_id",
+        "t1.tel",
+        "t2.id = t1.area_id",
         "WHERE t.sex = 1",
     ] {
         assert!(
@@ -982,9 +1009,15 @@ fn n17_real_log_parses_nine_entries() {
 }
 
 /// Wrapper 补例：`listBySqlFragmentExt` 的 geSql/ltSql 被链提取处的注释截断，
-/// 只稳定出 `status = (1)`；这里选 WHERE 片段完整的 `updateByFullConditions`。
+/// 只稳定出 `status = (1)`；这里选 `updateByFullConditions`，断言它的 WHERE 语。
+///
+/// C-61（lane L-B）：普通 UpdateWrapper 带 `set` 族就出完整 UPDATE 骨架——
+/// `UPDATE … SET … WHERE …`，与 MP 的 `Update` 注入一致；`set` 的常量值内联
+/// （`status = 2` / `remark = 'batch-updated'`），`setSql` 原样（`update_time = now()`），
+/// 乐观锁的 `version = version + 1` 排在 SET 末尾。运行时值仍走 `?` 并
+/// 记 `wrapper.param_value`。
 #[test]
-fn wrapper_extra_update_by_full_conditions_renders_where_only() {
+fn wrapper_extra_update_by_full_conditions_renders_the_whole_update() {
     let java = read(
         "mybatis-plus-demo/src/main/java/cn/song/mybatisplusdemo/service/impl/WrapperFullCoverageServiceImpl.java",
     );
@@ -995,6 +1028,11 @@ fn wrapper_extra_update_by_full_conditions_renders_where_only() {
     );
     let out = sources::wrapper_render_detailed(&chain, &columns, derived, mysql());
     for frag in [
+        "UPDATE `user` SET",
+        "status = 2",
+        "remark = 'batch-updated'",
+        "update_time = now()",
+        "version = version + 1",
         "role_id IN (?)",
         "dept_id NOT IN (99)",
         "age BETWEEN 18 AND 65",
@@ -1003,6 +1041,7 @@ fn wrapper_extra_update_by_full_conditions_renders_where_only() {
         "email LIKE ?",
         "deleted = 0",
         "version = ?",
+        "WHERE role_id IN (?)",
     ] {
         assert!(
             out.output.sql.contains(frag),
@@ -1011,18 +1050,28 @@ fn wrapper_extra_update_by_full_conditions_renders_where_only() {
             out.output.message_keys
         );
     }
+    assert!(
+        !out.output.sql.contains("t.status"),
+        "the plain UPDATE declares no alias, so no t. prefix: {}",
+        out.output.sql
+    );
     assert_eq!(out.output.confidence, xml::Confidence::Partial);
-    for key in [
-        "wrapper.unsupported_method",
-        "wrapper.param_value",
-        "wrapper.update_fragment_only",
-    ] {
-        assert!(
-            out.output.message_keys.iter().any(|k| k == key),
-            "缺 key {key:?}: {:?}",
-            out.output.message_keys
-        );
-    }
+    assert!(
+        out.output
+            .message_keys
+            .iter()
+            .any(|k| k == "wrapper.param_value"),
+        "缺 key wrapper.param_value: {:?}",
+        out.output.message_keys
+    );
+    assert!(
+        !out.output
+            .message_keys
+            .iter()
+            .any(|k| k == "wrapper.update_fragment_only"),
+        "the statement is complete: {:?}",
+        out.output.message_keys
+    );
     for name in ["roleIds", "emailSuffix", "version"] {
         assert!(
             out.params.iter().any(|p| p == name),
@@ -1030,11 +1079,6 @@ fn wrapper_extra_update_by_full_conditions_renders_where_only() {
             out.params
         );
     }
-    assert!(
-        !out.output.sql.contains("SET"),
-        "plain update wrapper 只出 WHERE: {}",
-        out.output.sql
-    );
 }
 
 /// 校准探针（N6/N7/N8）：`cargo test --test demo_e2e probe_annotation_script_foreach_provider -- --nocapture --ignored`
