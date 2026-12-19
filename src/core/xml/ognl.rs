@@ -2019,6 +2019,14 @@ mod tests {
         format!("{}{tail}", unit.repeat(count))
     }
 
+    /// One nesting position: its name, a builder for `n` copies, and how many
+    /// levels those `n` copies reach.
+    type NestingShape = (
+        &'static str,
+        Box<dyn Fn(usize) -> String>,
+        fn(usize) -> usize,
+    );
+
     /// Every nesting position the grammar has, as a function of `n` that
     /// builds `n` copies, plus how many levels the deepest copy sits at.
     ///
@@ -2029,11 +2037,7 @@ mod tests {
     /// they reach `n + 1`. A shape that cost nothing would be the hole this
     /// guard exists to close, so each one is checked at its own exact
     /// boundary.
-    fn nesting_shapes() -> Vec<(
-        &'static str,
-        Box<dyn Fn(usize) -> String>,
-        fn(usize) -> usize,
-    )> {
+    fn nesting_shapes() -> Vec<NestingShape> {
         vec![
             ("not", Box::new(|n| repeated("!", n, "active")), |n| n),
             (
@@ -2225,7 +2229,7 @@ mod tests {
         }
         let chain = Expr::Chain(
             Box::new(chain_base),
-            vec![Step::Index(Box::new(Expr::Literal(json!(0).into())))],
+            vec![Step::Index(Box::new(Expr::Literal(json!(0))))],
         );
         assert_eq!(
             eval(&chain, &bindings()).unwrap_err().message_key,

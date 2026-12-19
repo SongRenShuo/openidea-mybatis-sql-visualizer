@@ -288,10 +288,7 @@ pub fn render_annotated(statement: &AnnotatedStatement, params: &Value) -> Rende
 /// Wrapper fragment for this method — `params.ew = {"customSqlSegment": "WHERE
 /// …"}` — hands it in here and gets the SQL the running application would build
 /// instead of the raw placeholder.
-pub fn render_annotated_with(
-    statement: &AnnotatedStatement,
-    params: &Value,
-) -> DetailedRender {
+pub fn render_annotated_with(statement: &AnnotatedStatement, params: &Value) -> DetailedRender {
     if statement.is_script {
         return match build_script(&statement.sql) {
             Ok(node) => render_nodes_detailed(

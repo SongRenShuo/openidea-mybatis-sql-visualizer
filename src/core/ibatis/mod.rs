@@ -537,11 +537,7 @@ pub fn render(xml: &str, statement_id: &str, params: &Value) -> RenderOutput {
 /// A document that does not parse, or an id that has no statement, answers
 /// `Some(unresolved(…))` — the same verdict [`render`] gives, so a caller that
 /// draws the sub-statement line draws the same failure.
-pub fn render_select_key(
-    xml: &str,
-    statement_id: &str,
-    params: &Value,
-) -> Option<RenderOutput> {
+pub fn render_select_key(xml: &str, statement_id: &str, params: &Value) -> Option<RenderOutput> {
     let model = match parse(xml) {
         Ok(model) => model,
         Err(e) => return Some(RenderOutput::unresolved(e.message_key, e.detail)),
@@ -641,8 +637,14 @@ mod tests {
     fn a_missing_statement_or_broken_document_answers_the_same_verdict_as_render() {
         let missing = render_select_key(MAP, "nope", &serde_json::json!({})).expect("a verdict");
         assert_eq!(missing.confidence, Confidence::Unresolved);
-        assert!(missing.message_keys.iter().any(|k| k == KEY_STATEMENT_NOT_FOUND));
-        let broken = render_select_key("<sqlMap>", "any", &serde_json::json!({})).expect("a verdict");
+        assert!(
+            missing
+                .message_keys
+                .iter()
+                .any(|k| k == KEY_STATEMENT_NOT_FOUND)
+        );
+        let broken =
+            render_select_key("<sqlMap>", "any", &serde_json::json!({})).expect("a verdict");
         assert_eq!(broken.confidence, Confidence::Unresolved);
         assert!(broken.message_keys.iter().any(|k| k == KEY_PARSE_FAILED));
     }
@@ -665,9 +667,16 @@ mod tests {
         </sqlMap>"#;
         let params = serde_json::json!({"name": "Ada"});
         let host = render(xml, "ins", &params);
-        assert!(host.sql.contains("#id#"), "host keeps its parameterMap: {}", host.sql);
+        assert!(
+            host.sql.contains("#id#"),
+            "host keeps its parameterMap: {}",
+            host.sql
+        );
         let key = render_select_key(xml, "ins", &params).expect("has a <selectKey>");
-        assert_eq!(key.sql.trim(), "SELECT MAX(id) + 1 FROM users WHERE name = ?");
+        assert_eq!(
+            key.sql.trim(),
+            "SELECT MAX(id) + 1 FROM users WHERE name = ?"
+        );
         assert_eq!(key.params, vec![serde_json::json!("Ada")]);
     }
 

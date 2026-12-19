@@ -1465,7 +1465,11 @@ mod tests {
     fn an_undeclared_comparison_is_still_textual() {
         // The guard on the change: with no temporal declaration the old
         // reading stays — `2024-01-03` compares below `2024/01/02` as text.
-        assert!(!greater_than_hit("VARCHAR", "2024/01/02", json!("2024-01-03")));
+        assert!(!greater_than_hit(
+            "VARCHAR",
+            "2024/01/02",
+            json!("2024-01-03")
+        ));
         let xml = r#"<sqlMap><select id="s">SELECT * FROM t
             <dynamic prepend="WHERE">
                 <isGreaterThan property="n" compareValue="10" prepend="AND">n &gt; 10</isGreaterThan>

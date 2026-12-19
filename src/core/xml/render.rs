@@ -1743,8 +1743,7 @@ mod tests {
             assert_eq!(sql, "SELECT 1", "{tag}");
             assert!(ctx.partial, "{tag}");
             assert_eq!(
-                ctx.notes[0].message_key,
-                KEY_SELECT_KEY_ILLEGAL_POSITION,
+                ctx.notes[0].message_key, KEY_SELECT_KEY_ILLEGAL_POSITION,
                 "{tag}: {:?}",
                 ctx.notes
             );

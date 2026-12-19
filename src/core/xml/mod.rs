@@ -846,9 +846,7 @@ impl MapperSet {
                         && e.attr("databaseId") == entry.database_id.as_deref()
                 })
                 .cloned();
-            let Some(element) = element else {
-                return None;
-            };
+            let element = element?;
             Some(render_element(
                 &element,
                 &file.fragments,
