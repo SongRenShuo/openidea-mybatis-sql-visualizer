@@ -2286,6 +2286,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "条件首参是运行时表达式，已按「成立」渲染",
     ),
     (
+        "wrapper.if_exists.runtime_value",
+        "An *IfExists condition's value is a runtime expression, so the condition renders as if the value existed",
+        "*IfExists 条件的取值是运行时表达式，已按「取值存在」渲染该条件",
+    ),
+    (
         "wrapper.receiver_mismatch",
         "The chain is called on a different wrapper than the one detected",
         "链路调用的接收者与识别到的包装器不一致",

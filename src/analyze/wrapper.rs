@@ -1099,6 +1099,114 @@ pub(super) struct Ctx<'a> {
     pub(super) unmapped_parents: Vec<String>,
 }
 
+/// `messageKey`: an `…IfExists` / `…IfNotEmpty` condition carries a runtime
+/// value, so whether the condition exists at run time is not known; it renders
+/// as if it did. Not in `src/i18n.rs` yet — registered in
+/// `docs/registration/L-B-engine-wrapper.md`.
+pub const KEY_IF_EXISTS_RUNTIME: &str = "wrapper.if_exists.runtime_value";
+
+/// The method an `…IfExists` / `…IfNotEmpty` call is a variant of (W2-1, C-42).
+///
+/// MPJ appends these conditions only when the value exists — not null, not an
+/// empty string, not an empty collection — and otherwise renders exactly the
+/// base method's condition. The suffix is stripped once, here, so every base
+/// arm (`eq`, `like`, `between`, `in`, … and the negated families) handles its
+/// variants without knowing they exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConditionVariant {
+    /// The base method name (`eqIfExists` → `eq`); the call's own name when it
+    /// is not a variant.
+    base: String,
+    /// `None` for a plain method; `Some(true)` for `…IfNotEmpty` (an empty
+    /// collection counts as absent too), `Some(false)` for `…IfExists`.
+    variant: Option<bool>,
+}
+
+impl ConditionVariant {
+    fn of(name: &str) -> Self {
+        for (suffix, non_empty) in [("IfNotEmpty", true), ("IfExists", false)] {
+            if let Some(base) = name.strip_suffix(suffix)
+                && op_of(base).is_some()
+            {
+                return ConditionVariant {
+                    base: base.to_string(),
+                    variant: Some(non_empty),
+                };
+            }
+        }
+        ConditionVariant {
+            base: name.to_string(),
+            variant: None,
+        }
+    }
+
+    /// Decides whether this call's value is known to be absent.
+    ///
+    /// The value is the last argument — the one after the column, with a
+    /// boolean prefix in front of it, the way [`parse_leaf`] reads it. Only a
+    /// literal can prove absence; anything that is not a literal is
+    /// [`Absence::Runtime`], and the caller says so rather than dropping the
+    /// condition on a guess.
+    fn absence(&self, args: &[String]) -> Absence {
+        if self.variant.is_none() {
+            return Absence::Present;
+        }
+        let Some(raw) = args.last() else {
+            return Absence::Runtime;
+        };
+        match parse_value(raw) {
+            Value::Null => Absence::Proven,
+            Value::Str(text) if text.is_empty() => Absence::Proven,
+            Value::Str(_)
+            | Value::Num(_)
+            | Value::Bool(_)
+            | Value::Column(_)
+            | Value::SubQuery(..) => Absence::Present,
+            // `inIfNotEmpty(col, ids)`: the one collection shape whose emptiness
+            // the text can prove is a factory call with no elements.
+            Value::Param(expression)
+                if self.variant == Some(true) && is_empty_collection(&expression) =>
+            {
+                Absence::Proven
+            }
+            Value::Param(_) => Absence::Runtime,
+        }
+    }
+}
+
+/// Whether an `…IfExists` / `…IfNotEmpty` call's value is known to be absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Absence {
+    /// The value is a literal the runtime would skip: `null`, an empty string,
+    /// or an empty collection literal. The condition is not rendered, and
+    /// that is a fact, not a downgrade.
+    Proven,
+    /// The value is a runtime expression: it may or may not exist at run time.
+    Runtime,
+    /// The value is a non-empty literal: the condition is certainly appended.
+    Present,
+}
+
+/// The empty-collection factories: `Arrays.asList()`, `List.of()`, `Set.of()`,
+/// `Collections.emptyList()`, each with or without its `java.util.` qualifier.
+const EMPTY_COLLECTIONS: [&str; 10] = [
+    "Arrays.asList()",
+    "List.of()",
+    "Set.of()",
+    "Collections.emptyList()",
+    "Collections.emptySet()",
+    "java.util.Arrays.asList()",
+    "java.util.List.of()",
+    "java.util.Set.of()",
+    "java.util.Collections.emptyList()",
+    "java.util.Collections.emptySet()",
+];
+
+fn is_empty_collection(expression: &str) -> bool {
+    let text = expression.trim();
+    EMPTY_COLLECTIONS.iter().any(|known| text.ends_with(known))
+}
+
 /// The methods whose effect cannot be left out of the SQL: dropping them
 /// changes which rows and which columns the statement returns.
 ///
@@ -1334,7 +1442,17 @@ fn parse_calls(
 ) -> Vec<CondNode> {
     let mut nodes = Vec::new();
     for call in calls {
-        match call.name.as_str() {
+        // W2-1 (C-42): MPJ's "append only when the value exists" variants —
+        // `eqIfExists` / `likeIfExists` (12 methods, 1.4.9+),
+        // `betweenIfExists` / `notBetweenIfExists` and `inIfNotEmpty` /
+        // `notInIfNotEmpty` (1.5.6+). Their runtime rule is "skip the condition
+        // when the value is null / an empty string / an empty collection";
+        // otherwise the condition is the base method's. The suffix is stripped
+        // here and the base arm renders it, the reference's own normalisation
+        // (`QueryWrapperParser.parseInternal`).
+        let variant = ConditionVariant::of(&call.name);
+        let name = variant.base.as_str();
+        match name {
             // Factory / meta calls that build the wrapper, not conditions. A
             // non-MPJ chain's `delete` is the mapper's consumption point, a
             // no-op here; the join-delete's `delete(X.class, …)` names the
@@ -1348,6 +1466,30 @@ fn parse_calls(
             // custom method of the reader — recording them as "unsupported"
             // would report a defect that is not there.
             "stringQuery" | "pageByMain" | "fill" => {}
+            // MP 纯开关：`checkSqlInjection`（3.5.3.2+）是运行期的注入校验，
+            // `enableAutoMapping` / `disableAutoMapping`（3.5.18+）只影响结果集
+            // 自动映射。三个都不产出 SQL 片段，报出来是误报（W2-1 / C-18；原版
+            // `QueryWrapperParser.SILENT_METHOD_NAMES_COMMON`）。
+            "checkSqlInjection" | "enableAutoMapping" | "disableAutoMapping" => {}
+            // `clear()`：MP 语义清空全部条件——按源码顺序丢弃此前收集的调用，
+            // 自身不入链（原版 `WrapperLocator` 的 `truncatedCalls`）。在此之后的
+            // 调用照常渲染。语句家族、表、主别名与 MPJ 的逻辑删除开关保留：
+            // `clear()` 清的是 `expression` 与参数名序列，不动 wrapper 的属性
+            // (`AbstractWrapper.clear`)，`disableLogicDel` 那类开关在运行时照样生效。
+            "clear" if call.args.is_empty() => {
+                nodes.clear();
+                let kept = WrapperChain {
+                    kind: chain.kind,
+                    table: chain.table.clone(),
+                    main_alias: chain.main_alias.clone(),
+                    logic_del: chain.logic_del,
+                    ..Default::default()
+                };
+                *chain = kept;
+                ctx.join_aliases.clear();
+                ctx.join_classes.clear();
+                *pending = Connector::And;
+            }
             // The chain-level logic-delete switches (MPJ's official six
             // methods). They decide what `inject::plan` appends; the last call
             // of each pair wins, exactly as the runtime evaluates them.
@@ -1378,7 +1520,7 @@ fn parse_calls(
             "and" | "or" => {
                 // Group form: `.and(w -> w.eq(..).or().eq(..))`, optionally with
                 // a condition prefix: `.and(StringUtils.hasText(x), w -> …)`.
-                let connector = if call.name == "or" {
+                let connector = if name == "or" {
                     Connector::Or
                 } else {
                     Connector::And
@@ -1466,12 +1608,16 @@ fn parse_calls(
             // expansion and `setEntity`'s per-column equalities. They share one
             // text-level judgement — what is a condition prefix, what is SQL —
             // so they live together in `fragment`.
-            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "setEntity") => {
+            // `allEqStr` (W2-1): MPJ's string-column `allEq`, the same six
+            // overloads with the keys as column names — which is what `allEq`
+            // reads here anyway, since the text side has no lambda to resolve.
+            name @ ("inSql" | "notInSql" | "apply" | "applyFunc" | "allEq" | "allEqStr"
+            | "setEntity") => {
                 let outcome = match name {
                     "inSql" | "notInSql" => fragment::in_sql(name, &call.args, *pending, ctx),
                     "apply" => fragment::apply(&call.args, *pending, ctx),
                     "applyFunc" => fragment::apply_func(&call.args, *pending, ctx),
-                    "allEq" => fragment::all_eq(&call.args, *pending, ctx),
+                    "allEq" | "allEqStr" => fragment::all_eq(&call.args, *pending, ctx),
                     _ => fragment::set_entity(&call.args, *pending, ctx),
                 };
                 apply_fragment_outcome(name, outcome, pending, chain, &mut nodes);
@@ -1559,7 +1705,7 @@ fn parse_calls(
             "having" => parse_having(&call.args, ctx, chain),
             "distinct" => chain.distinct = true,
             "orderByAsc" | "orderByDesc" => {
-                let desc = call.name == "orderByDesc";
+                let desc = name == "orderByDesc";
                 for arg in &call.args {
                     match resolve_column(arg, ctx) {
                         Some(column) => chain.order_by.push(OrderBy { column, desc }),
@@ -1729,6 +1875,27 @@ fn parse_calls(
             }
             name => {
                 if let Some(op) = op_of(name) {
+                    // W2-1: an `…IfExists` / `…IfNotEmpty` variant drops the
+                    // condition only when the text *proves* the value is absent.
+                    match variant.absence(&call.args) {
+                        Absence::Proven => continue,
+                        Absence::Runtime => {
+                            // The value is a runtime expression: it may be
+                            // null / empty at run time, so the condition may
+                            // not be there. Rendering it (as `?`, as every
+                            // runtime value already renders) and saying so is
+                            // the honest reading — dropping it would claim the
+                            // condition does not exist, which is a guess too.
+                            ctx.partial = true;
+                            push_key(ctx, KEY_IF_EXISTS_RUNTIME);
+                            ctx.notes.push(format!(
+                                "`.{}` only adds its condition when the value exists; the value `{}` is not known here, so the condition renders as if it did",
+                                call.name,
+                                call.args.last().map(String::as_str).unwrap_or("?")
+                            ));
+                        }
+                        Absence::Present => {}
+                    }
                     match parse_leaf(op, &call.args, *pending, ctx) {
                         LeafOutcome::Node(node) => nodes.push(CondNode::Leaf(node)),
                         LeafOutcome::Failed => {}
@@ -7759,6 +7926,298 @@ public class D254AddressEntity {
         assert_eq!(
             sql,
             "SELECT * FROM d254_user WHERE id = 1 AND deleted = 0 ORDER BY id ASC FOR UPDATE"
+        );
+    }
+
+    // W2-1 (C-42 / C-18): the IfExists family, `allEqStr`, marker methods ------
+
+    /// The twelve `…IfExists` methods and the two `…IfNotEmpty` pairs all
+    /// normalise to their base condition. A literal value renders the base
+    /// condition verbatim and stays `Exact`.
+    #[test]
+    fn the_if_exists_family_renders_its_base_condition() {
+        let cases: [(&str, &str); 12] = [
+            (".eqIfExists(User::getStatus, \"A\")", "status = 'A'"),
+            (".neIfExists(User::getStatus, \"A\")", "status <> 'A'"),
+            (".gtIfExists(User::getAge, 18)", "age > 18"),
+            (".geIfExists(User::getAge, 18)", "age >= 18"),
+            (".ltIfExists(User::getAge, 18)", "age < 18"),
+            (".leIfExists(User::getAge, 18)", "age <= 18"),
+            (".likeIfExists(User::getName, \"ab\")", "name LIKE '%ab%'"),
+            (
+                ".notLikeIfExists(User::getName, \"ab\")",
+                "name NOT LIKE '%ab%'",
+            ),
+            (
+                ".likeLeftIfExists(User::getName, \"ab\")",
+                "name LIKE '%ab'",
+            ),
+            (
+                ".likeRightIfExists(User::getName, \"ab\")",
+                "name LIKE 'ab%'",
+            ),
+            (
+                ".notLikeLeftIfExists(User::getName, \"ab\")",
+                "name NOT LIKE '%ab'",
+            ),
+            (
+                ".notLikeRightIfExists(User::getName, \"ab\")",
+                "name NOT LIKE 'ab%'",
+            ),
+        ];
+        for (call, expected) in cases {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            let sql = one_line(&out.sql.expect("SQL"));
+            assert!(sql.contains(expected), "src={src}\n{sql}");
+            assert!(
+                !out.message_keys
+                    .contains(&"wrapper.unsupported_method".to_string()),
+                "src={src}\n{:?}",
+                out.message_keys
+            );
+            assert!(out.chain.unsupported.is_empty(), "src={src}");
+        }
+    }
+
+    #[test]
+    fn between_and_in_variants_render_their_base_condition() {
+        for (call, expected) in [
+            (
+                ".betweenIfExists(User::getAge, 18, 30)",
+                "age BETWEEN 18 AND 30",
+            ),
+            (
+                ".notBetweenIfExists(User::getAge, 18, 30)",
+                "age NOT BETWEEN 18 AND 30",
+            ),
+            (".inIfNotEmpty(User::getAge, 18, 30)", "age IN (18, 30)"),
+            (
+                ".notInIfNotEmpty(User::getAge, 18, 30)",
+                "age NOT IN (18, 30)",
+            ),
+        ] {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert!(one_line(&out.sql.expect("SQL")).contains(expected), "{src}");
+        }
+    }
+
+    /// A value the text proves absent: the runtime would skip the condition,
+    /// so it is not rendered — and the result stays `Exact`, because nothing
+    /// was guessed.
+    #[test]
+    fn an_if_exists_condition_with_a_proven_absent_value_is_skipped() {
+        for call in [
+            ".eqIfExists(User::getName, null)",
+            ".eqIfExists(User::getName, \"\")",
+            ".likeIfExists(User::getName, \"\")",
+        ] {
+            let src = format!("new LambdaQueryWrapper<User>(){call}");
+            let out = render(&src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user"),
+                "src={src}"
+            );
+            assert!(out.chain.conditions.is_empty(), "src={src}");
+        }
+        // An empty collection literal is the `IfNotEmpty` family's absent value.
+        let out = render(
+            "new LambdaQueryWrapper<User>().inIfNotEmpty(User::getAge, List.of())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+    }
+
+    /// A runtime value: the condition may or may not exist at run time. It
+    /// renders as if it did, with the runtime key and a note naming the
+    /// expression — never dropped on a guess that it was empty.
+    #[test]
+    fn an_if_exists_condition_with_a_runtime_value_renders_and_says_so() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().eqIfExists(User::getStatus, dto.getStatus())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = ?")
+        );
+        assert!(
+            out.message_keys
+                .contains(&KEY_IF_EXISTS_RUNTIME.to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(
+            out.notes.iter().any(|note| note.contains("eqIfExists")),
+            "{:?}",
+            out.notes
+        );
+        // The runtime collection of an `inIfNotEmpty` is the same case.
+        let out = render(
+            "new LambdaQueryWrapper<User>().inIfNotEmpty(User::getAge, ages)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE age IN (?)")
+        );
+    }
+
+    /// The variant keeps the base method's boolean prefix and arity rules.
+    #[test]
+    fn an_if_exists_condition_keeps_the_boolean_prefix() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eqIfExists(false, User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user")
+        );
+        assert_eq!(default_off_ids(&out.chain).len(), 1, "the row stays listed");
+    }
+
+    #[test]
+    fn a_variant_of_an_unknown_method_is_still_unsupported() {
+        // `fooIfExists` is not a variant of anything: stripping the suffix
+        // must not turn an unknown method into a supported one by accident.
+        let out = render(
+            "new LambdaQueryWrapper<User>().statusEqIfExists(\"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert!(
+            out.chain
+                .unsupported
+                .contains(&"statusEqIfExists".to_string())
+        );
+    }
+
+    #[test]
+    fn the_mp_marker_methods_are_not_reported_unsupported() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().checkSqlInjection().enableAutoMapping().disableAutoMapping().eq(User::getStatus, \"A\")",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            out.chain.unsupported.is_empty(),
+            "{:?}",
+            out.chain.unsupported
+        );
+        assert!(out.message_keys.is_empty(), "{:?}", out.message_keys);
+    }
+
+    /// `clear()` drops every condition before it and keeps the ones after; the
+    /// statement family, the table and the MPJ switches survive.
+    #[test]
+    fn clear_drops_the_conditions_before_it() {
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().eq(User::getStatus, "A").gt(User::getAge, 18).clear().eq(User::getName, "bob")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE name = 'bob'")
+        );
+        assert!(out.chain.unsupported.is_empty());
+        assert!(out.message_keys.is_empty(), "{:?}", out.message_keys);
+    }
+
+    #[test]
+    fn clear_also_drops_the_order_by_and_limit_before_it() {
+        // The reference truncates the *whole* collected call list at `clear()`,
+        // not only the conditions — `orderBy` / `limit` are dropped with them.
+        let out = render(
+            "new LambdaQueryWrapper<User>().orderByAsc(User::getAge).limit(5).clear().eq(User::getId, 1).orderByDesc(User::getId)",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE id = 1 ORDER BY id DESC")
+        );
+    }
+
+    #[test]
+    fn clear_keeps_the_mpj_logic_delete_switches() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().disableLogicDel().selectAll(User.class).clear().eq(User::getStatus, "A")"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        // `selectAll` came before `clear()` and is dropped with it: the list
+        // falls back to the main table's columns, still `Exact`.
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some(
+                "SELECT t.id, t.name, t.status, t.age, t.created_at FROM sys_user t WHERE t.status = 'A'"
+            )
+        );
+        assert!(
+            !out.chain.logic_del.main_active,
+            "the switch survives clear()"
+        );
+    }
+
+    /// `allEqStr`: MPJ's string-column `allEq`, the same Map expansion.
+    #[test]
+    fn all_eq_str_expands_a_map_literal_like_all_eq() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().selectAll(User.class).allEqStr(Map.of("status", "A", "age", 18))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert!(
+            sql.contains("WHERE (t.status = 'A' AND t.age = 18)"),
+            "{sql}"
+        );
+        assert!(
+            out.chain.unsupported.is_empty(),
+            "{:?}",
+            out.chain.unsupported
+        );
+    }
+
+    #[test]
+    fn all_eq_str_with_a_map_variable_is_the_readable_raw_condition() {
+        let out = render(
+            r#"new MPJLambdaWrapper<User>().selectAll(User.class).allEqStr(params)"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert!(
+            sql.contains("<Map 等值条件: col = ? AND col = ? ...>"),
+            "{sql}"
         );
     }
 }
