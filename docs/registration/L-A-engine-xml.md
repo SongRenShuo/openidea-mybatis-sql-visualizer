@@ -45,21 +45,28 @@
   "zh": "这个表达式被 || 包住（形如 ||expr||），不是合法的 OGNL：预览按里面的表达式解析了，但 MyBatis 运行时会解析失败。请去掉首尾的 ||。"
 },
 // W2-4（C-54）：请求的 databaseId 变体不存在，已退回默认版语句。
+// note 的 detail 是 `id (databaseId="oracle")`，由 `reason_body` 在句末加括号显示。
 "xml.database_id.fallback": {
-  "en": "No statement with databaseId \"{0}\" exists for this id; the default (no databaseId) statement was rendered instead.",
-  "zh": "这个 id 下没有 databaseId 为 \"{0}\" 的语句，已改用不带 databaseId 的默认版来渲染。"
+  "en": "This mapper has no statement variant for the dialect asked for; the default (no databaseId) statement was rendered instead, so the SQL below may not be what that database would run.",
+  "zh": "这个 mapper 没有所求方言的语句变体，已改用不带 databaseId 的默认版渲染，下面的 SQL 未必是那个数据库会跑的那条。"
 },
 // C-57：<selectKey> 出现在 DTD 不允许的位置。真机整份 mapper 加载失败。
+// note 的 detail 是写它的父元素（`<sql>` / `<select>` / `<if>` …）。
 "xml.select_key.illegal_position": {
-  "en": "<selectKey> appears inside {0}, where the mapper DTD does not allow it (only directly inside <insert> / <update>). It was left out of the preview, but MyBatis refuses to load the whole mapper file at runtime. Move it directly under the statement.",
-  "zh": "<selectKey> 出现在 {0} 里，mapper DTD 不允许这个位置（只能直接写在 <insert> / <update> 下）。预览里已把它摘掉，但 MyBatis 运行时会整份 mapper 加载失败。请把它移到语句的直接子级。"
+  "en": "<selectKey> appears where the mapper DTD does not allow it (only directly inside <insert> / <update>). It was left out of the preview, but MyBatis refuses to load the whole mapper file at runtime. Move it directly under the statement.",
+  "zh": "<selectKey> 写在了 mapper DTD 不允许的位置（只能直接写在 <insert> / <update> 下）。预览里已把它摘掉，但 MyBatis 运行时会整份 mapper 加载失败。请把它移到语句的直接子级。"
 },
 // C-10：iBatis 比较值无法按声明的 jdbcType 换算。
+// note 的 detail 是 `<jdbcType>: <值1> vs <值2>`。
 "ibatis.compare.unconvertible": {
-  "en": "The compare value could not be converted to the declared jdbcType {0}; the condition was treated as not satisfied.",
-  "zh": "比较值无法换算成声明的 jdbcType {0}，这个条件按「不成立」处理。"
+  "en": "The compare value could not be converted to the declared jdbcType, so the condition was treated as not satisfied.",
+  "zh": "比较值无法换算成声明的 jdbcType，这个条件按「不成立」处理。"
 },
 ```
+
+> 文案里**不要写 `{0}`**：这些键走 `i18n::reason_body(key, detail)`，detail 由它加括号
+> 追加（中文 `文案（detail）` / 英文只显示 detail），`t(key)` 本身不做占位替换。
+> 具体值（databaseId、父元素名、jdbcType 与两个值）都在 detail 里。
 
 `xml.bind.failed` 的文案建议同步改口径（既有键，C-55 之后语义变了——不再让语句不出 SQL）：
 
@@ -117,7 +124,50 @@ impl MapperSet {
         -> RenderOutput;
     /// 新：某 id 有哪些变体（None = 默认版），供 gutter / 面板列出并分发。
     pub fn statement_variants(&self, qualified_id: &str) -> Vec<Option<String>>;
+    /// 新（C-58）：所有已加载文件的 `<resultMap>`，按需算。
+    pub fn result_maps(&self) -> Vec<result_map::ResultMap>;
 }
+
+// core::xml::render（W2-3 / C-41）
+pub const WRAPPER_BINDING: &str = "ew";
+/// `@Param` 的原始文本 → 绑定名：`"ew"` / `Constants.WRAPPER` / 任意
+/// `…Constants.WRAPPER` / 裸 `WRAPPER` 都算 `"ew"`，其它名字 `None`。
+pub fn wrapper_binding_name(param: &str) -> Option<&'static str>;
+
+// core::annotation（W2-3 / C-40）
+/// `render_annotated` 的详细版：注解 SQL 走与 XML 链同一个 `render_nodes_detailed`。
+pub fn render_annotated_with(statement: &AnnotatedStatement, params: &Value) -> DetailedRender;
+
+// core::xml::render（C-57）
+pub const KEY_SELECT_KEY_ILLEGAL_POSITION: &str = "xml.select_key.illegal_position";
+
+// core::xml::result_map（C-58，新模块）
+pub struct ResultMapColumn { pub column: String, pub property: String, pub is_id: bool }
+pub struct ResultMap {
+    pub id: String,
+    pub namespace: Option<String>,
+    pub type_name: Option<String>,
+    pub extends: Option<String>,
+    pub columns: Vec<ResultMapColumn>,
+}
+impl ResultMap {
+    pub fn column_for_property(&self, property: &str) -> Option<&str>;
+    pub fn property_for_column(&self, column: &str) -> Option<&str>;
+    pub fn id_columns(&self) -> Vec<&str>;
+}
+/// 一份 mapper 文档的全部 `<resultMap>`，按文档顺序。
+pub fn collect_result_maps(root: &Element) -> Vec<ResultMap>;
+/// 裸 id 在本文件里找；`namespace.id` 只认该 namespace 的 map。
+pub fn find_result_map<'a>(maps: &'a [ResultMap], id: &str) -> Option<&'a ResultMap>;
+
+// core::ibatis（C-09）
+/// 语句的 `<selectKey>` 子语句单独渲染。`None` = 这条语句没有 `<selectKey>`；
+/// 文档解析失败 / 缺该 id → `Some(unresolved(…))`（与 `ibatis::render` 同一判定）。
+pub fn render_select_key(xml: &str, statement_id: &str, params: &Value)
+    -> Option<RenderOutput>;
+
+// core::ibatis::render（C-10，模块私有，仅供 crate 内使用）
+pub const KEY_COMPARE_UNCONVERTIBLE: &str = "ibatis.compare.unconvertible";
 ```
 
 ### 调用方怎么把方言传进来（A-31，**不在本车道目录**）
@@ -138,7 +188,7 @@ impl MapperSet {
 
 | 车道 | 需求 | 本车道已交付的部分 |
 | --- | --- | --- |
-| **L-B（引擎 · Wrapper / `src/analyze/`）** | C-41：`@Param(Constants.WRAPPER)` 实参名归一。`sources.rs` 在读 `@Param(...)` 时，把 `Constants.WRAPPER` / `com.x.Constants.WRAPPER` / 字面量 `"ew"` 三种形态都归一成绑定名 `ew`，再把调用处的 Wrapper 片段（`customSqlSegment` / `sqlSelect` / `sqlSet`）以 `params.ew = {customSqlSegment: "WHERE …"}` 注入 XML / 注解两条渲染链。本车道的 `ew.*` 槽（`render::is_ew_…` → `render_dollar`）已经认 `params.ew`，不需要改。 | 无需改 XML 侧；`render::render_dollar` 的 `ew.*` 槽与 `xml.ew.missing_segment` note 已就位 |
+| **L-B（引擎 · Wrapper / `src/analyze/`）** | C-41：`@Param(Constants.WRAPPER)` 实参名归一。`sources.rs` 在读 `@Param(...)` 时，把 `Constants.WRAPPER` / `com.x.Constants.WRAPPER` / 字面量 `"ew"` 三种形态都归一成绑定名 `ew`，再把调用处的 Wrapper 片段（`customSqlSegment` / `sqlSelect` / `sqlSet`）以 `params.ew = {customSqlSegment: "WHERE …"}` 注入 XML / 注解两条渲染链。**归一规则本车道已交付**：`render::wrapper_binding_name(param)`（`"ew"` / `Constants.WRAPPER` / 任意限定 `…Constants.WRAPPER` / 裸 `WRAPPER` → `Some("ew")`，其它 → `None`），`sources.rs` 直接调它即可。本车道的 `ew.*` 槽（`render::is_ew_…` → `render_dollar`）已经认 `params.ew`，不需要改。 | `render::wrapper_binding_name` + `WRAPPER_BINDING`；`render::render_dollar` 的 `ew.*` 槽与 `xml.ew.missing_segment` note 已就位 |
 | **L-B** | C-40 的 gutter 入口：注解方法带 `${ew.customSqlSegment}` 时，从该方法形参的 `@Param("ew") Wrapper` + 调用处实参取片段，经 `render_annotated_with(statement, params)`（见下）注入 | `annotation::render_annotated_with` 已交付：注解字符串走与 XML 链**同一个** `render_nodes_detailed`，所以 `${ew.*}` 求值、`xml.ew.missing_segment`、fail-closed 三者与 XML 链逐字一致 |
 | **L-B** | N-2：`parse_calls` 嵌套 lambda 深度上限（`src/analyze/wrapper.rs`，不归本车道） | — |
 | 主控（文档） | `docs/ARCHITECTURE.md` §4「`test` 表达式例外」一节仍写「`${…}` 与 `<bind>` 相反，仍然 fail-closed」。C-55 之后 `<bind>` 不再是 fail-closed（绑 null + partial），只有 `${…}` 是。需订正该节。 | — |
@@ -146,5 +196,45 @@ impl MapperSet {
 
 ## 新增对拍语料（`cases/cases.jsonl`，只追加）
 
-见该文件末尾，id 前缀 `xml-ognl-…` / `xml-bind-…` / `xml-dbid-…` / `xml-selectkey-…` /
-`annotation-ew-…` / `ibatis-selectkey-…` / `ibatis-jdbctype-…`。
+文件末尾 11 条（`xml-bind-001/002`、`xml-selectkey-insert`、`xml-ognl-*` 等 id 早已被
+既有用例占用，所以新用例改用了不冲突的名字）：
+
+| id | 钉的缺口 |
+| --- | --- |
+| `xml-ognl-too-deep-001` | 70 个 `!` 的 `test` → fail-open，partial + `ognl.test.unresolved` |
+| `xml-ognl-at-limit-001` | 64 个 `!`（正好在上限）→ exact，无 note |
+| `xml-bind-failed-001` | `<bind>` 求值失败 → 绑 null、仍出 SQL、partial + `xml.bind.failed` |
+| `xml-bind-or-bar-001` | `\|\|…\|\|` 写法可解析 + `ognl.or_bar_wrap` |
+| `xml-dbid-001` / `xml-dbid-002` | 按 `(id, databaseId)` 取变体；缺变体退默认版 + `xml.database_id.fallback` |
+| `xml-selectkey-illegal-position-001` | `<sql>` 里的 `<selectKey>` → `xml.select_key.illegal_position` |
+| `annotation-ew-001` | 注解模版 `${ew.customSqlSegment}` 由 `params.ew` 填上 |
+| `ibatis-selectkey-001` | `<selectKey>` 子语句单独渲染 |
+| `ibatis-jdbctype-001` / `-002` | `<parameterMap>` 声明 DATE 后按日期比（成立 / 不成立） |
+
+`tests/cases_parity.rs` 为此加了两个**可选**入参（缺省走原路径，既有用例一字未改）：
+`xml` 用例的 `input.database_id` → `render_statement_for` / `MapperSet::render_for`；
+`ibatis` 用例的 `input.select_key: true` → `ibatis::render_select_key`。
+该文件不在本车道目录，若与语料车道的改动冲突，取「两边都加」的合并。
+
+## 口径变化与风险（合入前请看一眼）
+
+1. **OGNL 深度上限是 64，左结合链也按项数算**（`MAX_EXPR_DEPTH`）。`a && b && …`
+   折成左倾树，丢树时要逐层递归，所以 65 个 `and` 已经算「一层一个操作数」。
+   实测：`MAX_EXPR_DEPTH` 个运算符仍解析，多一个即 `ognl.too_deep`。正常 mapper 的
+   `test` 不会到 65 项；真遇到会把语句标成 partial 并在 note 里点名表达式。
+   `a.b.c.d…` 这种纯属性链**不受限**（100 000 步仍能求值）。
+2. **`<selectKey>` 的 note 分两档**：`<insert>` / `<update>` 直接子级 → 既有
+   `xml.select_key.skipped`（语义未变）；其余位置 → 新增
+   `xml.select_key.illegal_position`。`<sql>` 片段里的那一档在**展开阶段**判（片段先
+   内联再建树，内联后父元素已变成包含它的语句，建树期判会误判为合法）。
+3. **C-10 的「声明类型」取自 `<parameterMap>`**：iBATIS 2 的条件标签本身没有
+   `jdbcType` 属性，声明在 `<parameterMap><parameter property jdbcType/></parameterMap>`
+   上（`#x:TYPE#` 内联写法不参与判定）。没有声明、或声明成 VARCHAR 之类 → 比较口径与
+   改动前逐字一致。换算读不出来时出 `ibatis.compare.unconvertible`，且六个比较标签
+   **一律不成立**（含 `<isNotEqual>` / `<isLessThan>`——`NOT_COMPARABLE` 是负数会让它们
+   变真，空值那档 quirk 保留不变）。
+4. **本车道没碰的文件**：`src/i18n.rs`（见上）、`src/analyze/sources.rs`（L-B）、
+   `src/providers/gutter.rs`、`src/commands/*`、`src/mcp/*`、`plugin.toml`、`Cargo.toml`。
+5. **未做的**：`<parameterMap>` / `<cache>` / `<cache-ref>` 的渲染层建模、`<resultMap>`
+   的嵌套（`<association>` / `<collection>`）与 `<constructor>` 的 `<idArg>` / `<arg>`
+   ——按计划「先只做」的边界留在文档里，没有半成品代码。
