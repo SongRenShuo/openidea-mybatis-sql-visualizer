@@ -397,17 +397,67 @@ mod tests {
         assert_eq!(pg.format, ExplainFormat::Json);
         // Even if the caller brought an EXPLAIN ANALYZE, the gated query is
         // rewrapped without it — ANALYZE would really execute the statement.
-        for sql in [
-            "EXPLAIN ANALYZE SELECT * FROM t",
-            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t",
+        // Each row is `(input, the query the caller actually wrote)`: the
+        // statement sent must be `EXPLAIN ` plus exactly that query, in the
+        // caller's own case (the gate is not a normaliser).
+        for (sql, bare) in [
+            ("EXPLAIN ANALYZE SELECT * FROM t", "SELECT * FROM t"),
+            (
+                "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t",
+                "SELECT * FROM t",
+            ),
+            (
+                "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM t",
+                "SELECT * FROM t",
+            ),
+            ("explain analyze select * from t", "select * from t"),
+            ("EXPLAIN ANALYSE SELECT * FROM t", "SELECT * FROM t"),
+            (
+                "EXPLAIN (FORMAT JSON) ANALYZE SELECT * FROM t",
+                "SELECT * FROM t",
+            ),
+            ("EXPLAIN (ANALYZE) /*x*/ SELECT * FROM t", "SELECT * FROM t"),
+            ("EXPLAIN /*c*/ ANALYZE SELECT * FROM t", "SELECT * FROM t"),
         ] {
+            for driver in ["mysql", "postgresql"] {
+                let wrapped = wrap_explain(sql, driver).unwrap();
+                let lowered = wrapped.sql.to_ascii_lowercase();
+                assert!(
+                    !lowered.contains("analyze") && !lowered.contains("analyse"),
+                    "{sql} / {driver} -> {wrapped:?}"
+                );
+                assert!(
+                    wrapped.sql.starts_with("EXPLAIN "),
+                    "{sql} / {driver} -> {wrapped:?}"
+                );
+            }
             let wrapped = wrap_explain(sql, "mysql").unwrap();
-            assert_eq!(wrapped.sql, "EXPLAIN SELECT * FROM t", "{sql}");
-            assert!(
-                !wrapped.sql.to_ascii_lowercase().contains("analyze"),
-                "{sql} -> {wrapped:?}"
-            );
+            assert_eq!(wrapped.sql, format!("EXPLAIN {bare}"), "{sql}");
         }
+    }
+
+    #[test]
+    fn an_explain_behind_a_leading_comment_is_refused_not_rewrapped() {
+        // `EXPLAIN /*c*/ EXPLAIN ANALYZE …` must never be what gets sent.
+        for sql in [
+            "/*c*/ EXPLAIN ANALYZE SELECT * FROM t",
+            "-- lead\nEXPLAIN ANALYZE SELECT * FROM t",
+            "# lead\nEXPLAIN ANALYZE SELECT * FROM t",
+        ] {
+            for driver in ["mysql", "postgresql"] {
+                let wrapped = wrap_explain(sql, driver);
+                assert!(
+                    matches!(wrapped, Err(HostPlanError::Refused(_))),
+                    "{sql} / {driver} -> {wrapped:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_parameterised_query_still_goes_through_unchanged() {
+        let wrapped = wrap_explain("SELECT * FROM t WHERE id = ?", "mysql").unwrap();
+        assert_eq!(wrapped.sql, "EXPLAIN SELECT * FROM t WHERE id = ?");
     }
 
     #[test]
