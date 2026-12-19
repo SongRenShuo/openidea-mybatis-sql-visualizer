@@ -359,6 +359,12 @@ pub struct SourceCandidate {
 }
 
 /// What a single frame turned into.
+///
+/// `CaptureEvent` grew with the seven agent keys (lane L-D), so the `Event`
+/// variant dwarfs the rest. The value is decoded and matched per frame — never
+/// stored in a collection — so boxing would only add an allocation to the hot
+/// path for no resident memory win.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum FrameDecode {
     Event(CaptureEvent),

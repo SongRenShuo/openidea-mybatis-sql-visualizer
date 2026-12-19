@@ -155,8 +155,11 @@ struct MemoKey {
 
 const FACTS_CAPACITY: usize = 4;
 
-fn facts_store() -> &'static Mutex<VecDeque<(MemoKey, Arc<Facts>)>> {
-    static FACTS: OnceLock<Mutex<VecDeque<(MemoKey, Arc<Facts>)>>> = OnceLock::new();
+/// LRU cache of document facts keyed by (path, version, len).
+type FactsCache = VecDeque<(MemoKey, Arc<Facts>)>;
+
+fn facts_store() -> &'static Mutex<FactsCache> {
+    static FACTS: OnceLock<Mutex<FactsCache>> = OnceLock::new();
     FACTS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
@@ -167,12 +170,12 @@ fn facts(doc: &Document) -> Arc<Facts> {
         version: doc.version,
         len: doc.text.len(),
     };
-    if let Ok(mut entries) = facts_store().lock() {
-        if let Some(index) = entries.iter().position(|(known, _)| *known == key) {
-            let (_, facts) = entries.remove(index).expect("the index just matched");
-            entries.push_front((key, Arc::clone(&facts)));
-            return facts;
-        }
+    if let Ok(mut entries) = facts_store().lock()
+        && let Some(index) = entries.iter().position(|(known, _)| *known == key)
+    {
+        let (_, facts) = entries.remove(index).expect("the index just matched");
+        entries.push_front((key, Arc::clone(&facts)));
+        return facts;
     }
     let facts = Arc::new(scan(&doc.text));
     if let Ok(mut entries) = facts_store().lock() {
@@ -439,8 +442,11 @@ fn item(label: &str, kind: CompletionKind, detail: &str) -> CompletionItem {
 
 // --- the two sources outside the document ---------------------------------
 
-fn java_params_store() -> &'static Mutex<VecDeque<(String, Vec<String>)>> {
-    static PARAMS: OnceLock<Mutex<VecDeque<(String, Vec<String>)>>> = OnceLock::new();
+/// LRU cache of mapper-method parameter names keyed by "namespace#method".
+type JavaParamsCache = VecDeque<(String, Vec<String>)>;
+
+fn java_params_store() -> &'static Mutex<JavaParamsCache> {
+    static PARAMS: OnceLock<Mutex<JavaParamsCache>> = OnceLock::new();
     PARAMS.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
@@ -457,12 +463,12 @@ fn java_params(namespace: &str, method: &str) -> Vec<String> {
         return Vec::new();
     }
     let key = format!("{namespace}#{method}");
-    if let Ok(mut entries) = java_params_store().lock() {
-        if let Some(index) = entries.iter().position(|(known, _)| *known == key) {
-            let (_, names) = entries.remove(index).expect("the index just matched");
-            entries.push_front((key, names.clone()));
-            return names;
-        }
+    if let Ok(mut entries) = java_params_store().lock()
+        && let Some(index) = entries.iter().position(|(known, _)| *known == key)
+    {
+        let (_, names) = entries.remove(index).expect("the index just matched");
+        entries.push_front((key, names.clone()));
+        return names;
     }
     let names = read_java_params(namespace, method);
     if let Ok(mut entries) = java_params_store().lock() {

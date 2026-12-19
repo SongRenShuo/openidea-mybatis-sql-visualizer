@@ -4472,8 +4472,7 @@ fn share_escape_table(text: &str) -> String {
         .replace('`', "\\`")
         .replace('|', "\\|")
         .replace("\r\n", "<br>")
-        .replace('\n', "<br>")
-        .replace('\r', "<br>")
+        .replace(['\n', '\r'], "<br>")
 }
 
 /// The id of a new scheme: the highest `p<n>` in use plus one, so ids stay

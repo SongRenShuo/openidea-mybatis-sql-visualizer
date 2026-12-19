@@ -232,10 +232,9 @@ fn agent_health_json() -> Value {
 /// were skipped by the version gate" are never collapsed into one sentence.
 fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, String) {
     let mut notes = Vec::new();
-    let hint;
-    if health.gate > 0 {
+    let hint = if health.gate > 0 {
         notes.push(t("view.logs.status.agent_gate"));
-        hint = t("view.logs.diag.hint.gate");
+        t("view.logs.diag.hint.gate")
     } else {
         if health.woven == 0 {
             if health.matched == 0 {
@@ -268,14 +267,14 @@ fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, Strin
                     .replace("{n}", &health.interface_woven.to_string()),
             );
         }
-        hint = if health.matched == 0 {
+        if health.matched == 0 {
             t("view.logs.diag.hint.no_source")
         } else if health.woven > 0 {
             t("view.logs.diag.hint.no_sql")
         } else {
             t("view.logs.diag.hint.no_weave")
-        };
-    }
+        }
+    };
     (notes, hint)
 }
 

@@ -469,25 +469,25 @@ impl MyBatisState {
                             }
                         }
                     }
-                } else if let Some(types_raw) = rest.strip_prefix("Types:") {
-                    if let Some(pos) = self.ibatis_pending.iter().position(|(k, _)| k == &id) {
-                        let has_params = self.ibatis_pending[pos].1.params.is_some();
-                        if has_params {
-                            let pending = self.ibatis_pending.remove(pos).1;
-                            let params = pending.params.as_deref().unwrap_or(&[]);
-                            let types = parse_ibatis_types(types_raw.trim());
-                            let merged = apply_ibatis_types(params, &types);
-                            emit_ibatis_sql(
-                                &pending.sql,
-                                pending.line_no,
-                                &pending.raw_line,
-                                merged,
-                                pending.timestamp,
-                                pending.duration,
-                                pending.thread,
-                                emitter,
-                            );
-                        }
+                } else if let Some(types_raw) = rest.strip_prefix("Types:")
+                    && let Some(pos) = self.ibatis_pending.iter().position(|(k, _)| k == &id)
+                {
+                    let has_params = self.ibatis_pending[pos].1.params.is_some();
+                    if has_params {
+                        let pending = self.ibatis_pending.remove(pos).1;
+                        let params = pending.params.as_deref().unwrap_or(&[]);
+                        let types = parse_ibatis_types(types_raw.trim());
+                        let merged = apply_ibatis_types(params, &types);
+                        emit_ibatis_sql(
+                            &pending.sql,
+                            pending.line_no,
+                            &pending.raw_line,
+                            merged,
+                            pending.timestamp,
+                            pending.duration,
+                            pending.thread,
+                            emitter,
+                        );
                     }
                 }
             }

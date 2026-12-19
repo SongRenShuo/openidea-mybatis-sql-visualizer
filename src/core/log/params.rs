@@ -54,12 +54,9 @@ pub(crate) fn parse_mybatis(text: &str) -> Vec<Param> {
         match find_typed(rest) {
             Some((value, ty, consumed)) => {
                 let ty_str = ty.to_string();
-                if value.eq_ignore_ascii_case("null") {
-                    out.push(Param {
-                        value: None,
-                        ty: Some(ty_str),
-                    });
-                } else if value.is_empty() && is_plain_type(&ty_str) {
+                let is_null_typed = value.eq_ignore_ascii_case("null")
+                    || (value.is_empty() && is_plain_type(&ty_str));
+                if is_null_typed {
                     out.push(Param {
                         value: None,
                         ty: Some(ty_str),
