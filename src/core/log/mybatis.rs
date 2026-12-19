@@ -150,6 +150,7 @@ impl MyBatisBucket {
             raw_line: (confidence != Confidence::Exact).then(|| self.pending_raw_line.clone()),
             message_keys,
             error_text: None,
+            actual_sql: None,
             thread,
         });
         self.pending_line_no = 0;
@@ -298,6 +299,7 @@ impl MyBatisState {
                     Vec::new()
                 },
                 error_text: None,
+                actual_sql: None,
                 thread: emitter.current_thread(),
             });
             return true;
@@ -692,6 +694,7 @@ fn emit_ibatis_sql(
         raw_line: (confidence != Confidence::Exact).then(|| raw_line.to_string()),
         message_keys,
         error_text: None,
+        actual_sql: None,
         thread,
     });
 }

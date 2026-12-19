@@ -391,6 +391,8 @@ fn build_state(key: &WaitKey) -> Value {
                 "sql": sql_text,
                 "sqlTail": sql_tail,
                 "error_text": row.error_text(),
+                // E-05: ShardingSphere `Actual SQL:` note (empty = none).
+                "actual_sql": row.actual_sql,
                 "category": row.category.token(),
                 "sql_type": row.sql_type.token(),
                 // Group expansion (lane L26): the keys the ⨉N / ×N badges
@@ -898,6 +900,8 @@ fn labels_base() -> Value {
         // wording travels ready-made in `nPlusOne.text`.
         "n1Back": t("view.logs.n1.back"),
         "n1Expand": t("view.logs.n1.expand"),
+        // E-05: the ShardingSphere `Actual SQL:` note's own label.
+        "actualSql": t("view.logs.row.actual_sql"),
         "dedupeBadgePrefix": t("view.logs.badge.dedupe_prefix"),
         "groupBadgePrefix": t("view.logs.badge.group_prefix"),
         "menuCopySql": t("view.logs.menu.copy_sql"),
@@ -4246,8 +4250,14 @@ mod tests {
         host.set_setting("log.dedupe", "false");
         host.set_setting("log.dedupeWindowMs", "1");
         let mut log = String::new();
-        for (index, thread) in ["nio-8080-exec-1", "nio-8080-exec-2"].iter().enumerate() {
-            for id in 0..3 {
+        // E-07: the red N+1 badge needs `nPlusOneThreshold` (5) repeats of one
+        // template **on one thread** inside a 60 s window, so exec-1 carries
+        // five runs and exec-2 one — six rows, two threads, one suspect group.
+        for (index, (thread, runs)) in [("nio-8080-exec-1", 5usize), ("nio-8080-exec-2", 1usize)]
+            .iter()
+            .enumerate()
+        {
+            for id in 0..*runs {
                 log.push_str(&format!(
                     "2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n\
                      2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Long)\n"

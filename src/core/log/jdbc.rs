@@ -154,6 +154,7 @@ impl JdbcBucket {
             raw_line: (confidence != Confidence::Exact).then(|| line.to_string()),
             message_keys,
             error_text: None,
+            actual_sql: None,
             thread: emitter.current_thread(),
         });
     }
@@ -228,6 +229,7 @@ impl JdbcBucket {
             raw_line: (confidence != Confidence::Exact).then(|| self.pending_raw_line.clone()),
             message_keys,
             error_text: None,
+            actual_sql: None,
             thread,
         });
         self.pending_line_no = 0;

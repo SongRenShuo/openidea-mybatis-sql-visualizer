@@ -171,6 +171,7 @@ impl HibernateBucket {
             raw_line: (confidence != Confidence::Exact).then(|| self.first_raw_line.clone()),
             message_keys,
             error_text: None,
+            actual_sql: None,
             thread,
         });
         self.first_line_no = 0;

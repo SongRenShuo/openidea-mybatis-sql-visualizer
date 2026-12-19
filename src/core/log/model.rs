@@ -138,6 +138,12 @@ pub struct LogEntry {
     /// entries keep their original text in `raw_line` and leave this `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_text: Option<String>,
+    /// ShardingSphere `Actual SQL:` routing copy, folded line by line (E-05).
+    /// Read-only note: the physical SQL's parameters are pagination-rewritten
+    /// and can never be mapped back onto the Logic SQL, so this text is never
+    /// substituted into `sql`. `None` for every other family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_sql: Option<String>,
 }
 
 impl LogEntry {

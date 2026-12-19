@@ -230,6 +230,10 @@ pub struct PanelRow {
     /// The URL-inferred rendering dialect name; empty when the URL named none,
     /// in which case the formatter falls back to the configured dialect.
     pub dialect: String,
+    /// ShardingSphere `Actual SQL:` routing copy folded under the statement
+    /// (E-05); empty when the row had none. Read-only: never substituted into
+    /// [`Self::sql`].
+    pub actual_sql: String,
 }
 
 impl PanelRow {
@@ -987,6 +991,7 @@ fn row_of(
         raw_line: entry.raw_line.clone(),
         db: badge.badge,
         dialect: badge.dialect,
+        actual_sql: entry.actual_sql.clone().unwrap_or_default(),
     }
 }
 
@@ -1295,6 +1300,7 @@ mod tests {
             raw_line: None,
             message_keys: Vec::new(),
             error_text: None,
+            actual_sql: None,
         };
         sql_type_of(&entry)
     }

@@ -20,13 +20,15 @@
 //! | `affectedRows` / `resultRows` | `affected_rows` / `result_rows` (`<== Updates:` / `<== Total:`) |
 //! | `messageKeys` | `message_keys` (keys only, never text) |
 //! | `threadName` / `mapperStatement` / `requestTag` | `LineSource.thread` / `SourceRef::key()` / `LineSource.request_id`, when the caller passes the row's [`LineSource`] |
+//! | `errorText` | `LogEntry.error_text` (error text bound back from the same thread, E-04) |
+//! | `actualSql` | `LogEntry.actual_sql` (ShardingSphere `Actual SQL:` note, E-05) |
 //!
 //! Deliberately **omitted** (no source on this side; an absent key is the
 //! schema's documented default, a made-up value would be a lie): `durationKind`,
-//! `errorText`, `dedupeKey`, `nPlusOneKey`, `sourceFile`, `sourceLine`,
+//! `dedupeKey`, `nPlusOneKey`, `sourceFile`, `sourceLine`,
 //! `sourceCandidates`, `stackDigest`, `sourceFrameFallback`,
-//! `sourceFrameJarOnly`, `databaseName`, `dialectName`, `actualSql`,
-//! `captureProvenance`, `networkEndpoint`. `errorText` / `dedupeKey` /
+//! `sourceFrameJarOnly`, `databaseName`, `dialectName`,
+//! `captureProvenance`, `networkEndpoint`. `dedupeKey` /
 //! `nPlusOneKey` / `sourceFile` / `sourceLine` live on the panel row or the
 //! analysis (`LogRow` is host-shell, not contract); the rest are facts only the
 //! IntelliJ-side capture produces.
@@ -120,6 +122,9 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
     let fields = value.as_object_mut().expect("object literal");
     if let Some(error_text) = &entry.error_text {
         fields.insert("errorText".to_string(), json!(error_text));
+    }
+    if let Some(actual_sql) = &entry.actual_sql {
+        fields.insert("actualSql".to_string(), json!(actual_sql));
     }
     if let Some(line) = source {
         if let Some(thread) = &line.thread {
@@ -404,6 +409,7 @@ mod tests {
             raw_line: None,
             message_keys: vec!["log.entry.params_unused".to_string()],
             error_text: None,
+            actual_sql: None,
         }
     }
 
@@ -569,6 +575,21 @@ mod tests {
             2,
             params[1].as_object().expect("obj").len(),
             "只有 value/type 两键"
+        );
+    }
+
+    #[test]
+    fn actual_sql_is_projected_only_when_the_row_folded_one() {
+        let mut entry = entry();
+        assert!(
+            value_of(&entry).get("actualSql").is_none(),
+            "无 Actual 段时不出键（schema 缺省 = null）"
+        );
+        entry.actual_sql = Some("ds_0 ::: SELECT * FROM t_0 WHERE a = 1 ::: []".to_string());
+        let value = value_of(&entry);
+        assert_eq!(
+            "ds_0 ::: SELECT * FROM t_0 WHERE a = 1 ::: []",
+            value["actualSql"]
         );
     }
 

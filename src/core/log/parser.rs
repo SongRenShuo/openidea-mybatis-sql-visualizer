@@ -46,6 +46,8 @@ pub(crate) struct PendingEntry {
     pub message_keys: Vec<String>,
     /// Error text bound back onto a SQL entry (always `None` on initial emit).
     pub error_text: Option<String>,
+    /// ShardingSphere `Actual SQL:` routing copy, when the family folded one.
+    pub actual_sql: Option<String>,
     /// Console thread that started the statement, when the line carried one.
     /// Kept on the pending state (not the closing line) so a late `Total:` row
     /// from another thread cannot claim this statement.
@@ -174,6 +176,7 @@ impl<'a> Emitter<'a> {
             raw_line: pending.raw_line,
             message_keys: pending.message_keys,
             error_text: pending.error_text,
+            actual_sql: pending.actual_sql,
         };
         self.entries.push(entry);
         let index = self.entries.len() - 1;
@@ -206,6 +209,7 @@ impl<'a> Emitter<'a> {
             raw_line: Some(text.to_string()),
             message_keys: vec![message_keys::ENTRY_SQL_MISSING.to_string()],
             error_text: None,
+            actual_sql: None,
         };
         self.entries.push(entry);
         self.last_entry = Some(self.entries.len() - 1);

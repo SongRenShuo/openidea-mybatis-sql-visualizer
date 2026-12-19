@@ -24,15 +24,11 @@
 //!   them, so they can never be mapped back to the Logic SQL. The Logic SQL
 //!   keeps its own text and its own placeholders; the `Actual SQL:` text is a
 //!   separate, read-only note in the reference (`LogSqlEntry.actualSql`), never
-//!   substituted into the statement.
+//!   substituted into the statement. This port folds the segments into
+//!   [`super::model::LogEntry::actual_sql`] (E-05), one `\n`-joined note per
+//!   statement, capped like the reference (`MAX_ACTUAL_LINES`, `max_sql_len`).
 //! * Per-thread bucketing via [`ThreadRouter`] keeps concurrent ShardingSphere
 //!   `Logic SQL:` / `Actual SQL:` pairs isolated across threads.
-//!
-//! ## Known gap against the reference
-//!
-//! [`super::model::LogEntry`] has no `actual_sql` field yet (scheduled for
-//! W2-13 / E-05), so `Actual SQL:` segments are consumed without creating a
-//! second entry and without overwriting the Logic SQL.
 
 use super::model::{Confidence, Family, message_keys};
 use super::parser::{Emitter, PendingEntry, cap_sql};
@@ -43,6 +39,9 @@ use super::text::classify;
 const LOGIC_SQL_PREFIX: &str = "Logic SQL:";
 /// `Actual SQL:` — the routing copy printed under a `Logic SQL:` row.
 const ACTUAL_SQL_PREFIX: &str = "Actual SQL:";
+/// Cap on folded `Actual SQL:` segments per statement (reference
+/// `MAX_ACTUAL_LINES = 64`).
+const MAX_ACTUAL_LINES: usize = 64;
 
 /// One open `Logic SQL:` statement inside a thread bucket, waiting for its
 /// successor row.
@@ -56,6 +55,11 @@ struct ShardingBucket {
     timestamp: Option<i64>,
     duration: Option<f64>,
     thread: Option<String>,
+    /// `Actual SQL:` segments folded under this statement, in print order.
+    actual_lines: Vec<String>,
+    /// Joined length of `actual_lines` (separators included), so the cap check
+    /// does not rebuild the string on every row.
+    actual_joined_len: usize,
 }
 
 impl ShardingBucket {
@@ -69,6 +73,38 @@ impl ShardingBucket {
 
     fn has_settleable_complete(&self) -> bool {
         self.sql.is_some()
+    }
+
+    /// Fold one `Actual SQL:` segment under the open statement (E-05).
+    ///
+    /// Same guards as the reference: only a statement already open accepts an
+    /// actual row, at most [`MAX_ACTUAL_LINES`] segments, and the joined text
+    /// stops growing once it reaches `max_sql_len`.
+    fn push_actual(&mut self, segment: &str, max_len: usize) {
+        if self.sql.is_none()
+            || self.actual_lines.len() >= MAX_ACTUAL_LINES
+            || self.actual_joined_len >= max_len
+        {
+            return;
+        }
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return;
+        }
+        let capped = super::text::truncate_chars(segment, max_len).0;
+        if !self.actual_lines.is_empty() {
+            self.actual_joined_len += 1;
+        }
+        self.actual_joined_len += capped.len();
+        self.actual_lines.push(capped);
+    }
+
+    /// The folded `Actual SQL:` note, or `None` when the statement had none.
+    fn take_actual(&mut self) -> Option<String> {
+        let joined = self.actual_lines.join("\n");
+        self.actual_lines.clear();
+        self.actual_joined_len = 0;
+        (!joined.is_empty()).then_some(joined)
     }
 
     fn close(&mut self, emitter: &mut Emitter<'_>) {
@@ -85,6 +121,7 @@ impl ShardingBucket {
             Confidence::Exact
         };
         let thread = self.thread.take().or_else(|| emitter.current_thread());
+        let actual_sql = self.take_actual();
         emitter.emit(PendingEntry {
             family: Family::ShardingSphere,
             line_no: self.line_no,
@@ -103,6 +140,7 @@ impl ShardingBucket {
                 Vec::new()
             },
             error_text: None,
+            actual_sql,
             thread,
         });
         self.line_no = 0;
@@ -129,9 +167,13 @@ impl ShardingSphereState {
             |evicted| evicted.close(emitter),
         );
 
-        // 1. `Actual SQL:` → consumed. Unpaired rows are dropped (waiting-state
-        // pairing, same convention as JdbcTemplate's parameter rows).
-        if after_keyword(line, ACTUAL_SQL_PREFIX).is_some() {
+        // 1. `Actual SQL:` → folded onto the open Logic SQL as a read-only note
+        // (E-05). An unpaired row (nothing open in this bucket) is dropped, the
+        // same waiting-state convention as JdbcTemplate's parameter rows.
+        if let Some(segment) = after_keyword(line, ACTUAL_SQL_PREFIX) {
+            self.router
+                .get_mut(&key)
+                .push_actual(segment, emitter.opts.max_sql_len);
             return true;
         }
         // 2. `Logic SQL:` → close the previous statement in this bucket, open this one.
@@ -242,6 +284,37 @@ mod tests {
             "the physical SQL and its parameters must not replace the Logic SQL"
         );
         assert!(entries[0].params.is_empty());
+        assert_eq!(
+            entries[0].actual_sql.as_deref(),
+            Some("ds_0 ::: SELECT id FROM book_0 WHERE type = ? ::: [BOOK]"),
+            "E-05: the routing copy is kept as a read-only note"
+        );
+    }
+
+    #[test]
+    fn actual_sql_rows_fold_into_one_note_and_unpaired_rows_are_dropped() {
+        let entries = run(&[
+            "Actual SQL: ds_9 ::: SELECT 0 ::: []",
+            "Logic SQL: SELECT id FROM book WHERE type = ?",
+            "Actual SQL: ds_0 ::: SELECT id FROM book_0 WHERE type = ? ::: [BOOK]",
+            "Actual SQL: ds_1 ::: SELECT id FROM book_1 WHERE type = ? ::: [BOOK]",
+        ]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].actual_sql.as_deref(),
+            Some(
+                "ds_0 ::: SELECT id FROM book_0 WHERE type = ? ::: [BOOK]\n\
+                 ds_1 ::: SELECT id FROM book_1 WHERE type = ? ::: [BOOK]"
+            ),
+            "sharded routes fold into one \\n-joined note; the unpaired row before \
+             the Logic SQL is dropped"
+        );
+    }
+
+    #[test]
+    fn a_logic_sql_without_actual_rows_keeps_actual_sql_empty() {
+        let entries = run(&["Logic SQL: SELECT 1"]);
+        assert_eq!(entries[0].actual_sql, None);
     }
 
     #[test]
@@ -257,6 +330,14 @@ mod tests {
         assert_eq!(entries[0].line_no, 1, "the Logic row owns the entry");
         assert_eq!(entries[1].sql, "SELECT 2");
         assert_eq!(entries[1].line_no, 3);
+        assert_eq!(
+            entries[0].actual_sql.as_deref(),
+            Some("ds_0 ::: SELECT 1 ::: []")
+        );
+        assert_eq!(
+            entries[1].actual_sql.as_deref(),
+            Some("ds_1 ::: SELECT 2 ::: []")
+        );
     }
 
     #[test]
