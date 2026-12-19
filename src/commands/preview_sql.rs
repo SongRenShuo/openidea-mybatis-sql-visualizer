@@ -2113,7 +2113,7 @@ public class Car extends CarBase {
             // `CarBase`.
             assert!(sql.contains("FROM `user` t"), "{model}");
             assert!(
-                sql.contains("LEFT JOIN car car ON car.user_id = t.id"),
+                sql.contains("LEFT JOIN car t1 ON t1.user_id = t.id"),
                 "{model}"
             );
             assert!(sql.contains("t.device_id = 1"), "{model}");

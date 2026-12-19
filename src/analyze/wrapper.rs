@@ -826,6 +826,7 @@ fn render_inner(
         mpj,
         main_alias: alias.unwrap_or("t").to_string(),
         join_aliases: Vec::new(),
+        join_seq: 0,
         join_classes: Vec::new(),
         on_mode: false,
         sub_column_values,
@@ -865,20 +866,32 @@ fn render_inner(
         };
     }
 
-    // Pre-scan the explicit join aliases: a condition may name a joined entity
-    // before the join call appears in the chain, and the alias has to be known
-    // by then. The default (class decapitalised) is computed on demand.
+    // Pre-scan the join aliases: a condition may name a joined entity before
+    // the join call appears in the chain, and the alias has to be known by then.
+    // A class join's default is the join's ordinal (`t1`, `t2`, …, C-47), so the
+    // scan counts every join — a raw-fragment join occupies its ordinal even
+    // though it names no class.
     if mpj {
+        let mut seq = 0usize;
         for call in &calls {
-            if !is_join_method(&call.name) {
+            if !is_join_method(&call.name) && call.name != "join" {
                 continue;
             }
-            if let (Some(class), Some(alias)) = (
-                call.args.first().and_then(|a| class_literal(a)),
-                call.args.get(1).and_then(|a| string_literal(a)),
-            ) {
-                ctx.join_aliases.push((class, alias));
-            }
+            let class_args = if call.name == "join" {
+                // The string form puts the keyword first (C-48).
+                &call.args[1.min(call.args.len())..]
+            } else {
+                &call.args[..]
+            };
+            seq += 1;
+            let Some(class) = class_args.first().and_then(|a| class_literal(a)) else {
+                continue;
+            };
+            let alias = class_args
+                .get(1)
+                .and_then(|a| string_literal(a))
+                .unwrap_or_else(|| format!("t{seq}"));
+            ctx.join_aliases.push((class, alias));
         }
     }
 
@@ -1096,6 +1109,10 @@ pub(super) struct Ctx<'a> {
     /// Explicit join aliases the chain declared, `(class, alias)`, collected by
     /// the pre-scan so a condition before the join call still resolves.
     pub(super) join_aliases: Vec<(String, String)>,
+    /// How many joins the parser has read. MPJ's default alias for a class join
+    /// is `t<ordinal>` (C-47), so the ordinal is the join's position in the
+    /// statement, not a property of the class.
+    pub(super) join_seq: usize,
     /// The entity class each parsed join belongs to, parallel to
     /// `chain.joins` — `None` for raw fragments and collection joins. The
     /// `selectCollection` post-pass matches a collection to the same-child-class
@@ -1394,7 +1411,7 @@ fn is_empty_collection(expression: &str) -> bool {
 ///
 /// So this set is "loses structure", not "unsupported": such a chain is
 /// [`Confidence::Unresolved`] and ships no SQL, exactly like an unmapped field.
-const STRUCTURAL_METHODS: [&str; 11] = [
+const STRUCTURAL_METHODS: [&str; 10] = [
     "selectFunc",
     "selectSub",
     "selectCollection",
@@ -1405,7 +1422,6 @@ const STRUCTURAL_METHODS: [&str; 11] = [
     "selectAvg",
     "from",
     "around",
-    "join",
 ];
 
 /// Whether a call builds a FROM-side join clause.
@@ -1662,6 +1678,10 @@ fn parse_calls(
                 *chain = kept;
                 ctx.join_aliases.clear();
                 ctx.join_classes.clear();
+                // The join ordinal restarts with the call list: the first join
+                // after `clear()` is `t1` again, as the runtime's own alias
+                // counter starts over with the truncated expression.
+                ctx.join_seq = 0;
                 *pending = Connector::And;
             }
             // The chain-level logic-delete switches (MPJ's official six
@@ -1825,6 +1845,8 @@ fn parse_calls(
                 parse_set_call(name, &call.args, ctx, chain)
             }
             name if is_join_method(name) => parse_join(name, &call.args, chain, ctx),
+            // MPJ's string version: the clause is the first argument (C-48).
+            "join" => parse_join_keyword(&call.args, chain, ctx),
             name @ ("selectAll" | "select" | "selectAs" | "selectIgnore" | "selectCount"
             | "selectSum" | "selectMax" | "selectMin" | "selectAvg" | "selectLen") => {
                 parse_select(name, &call.args, ctx, chain)
@@ -2580,12 +2602,46 @@ fn resolve_qualified(raw: &str, ctx: &mut Ctx) -> Option<(String, String)> {
 }
 
 fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut Ctx) {
-    let kind = match name {
+    parse_join_kind(join_kind_of(name), name, args, chain, ctx);
+}
+
+/// The clause a class-join method name spells: `leftJoin` → `LEFT JOIN`.
+fn join_kind_of(name: &str) -> JoinKind {
+    match name {
         "leftJoin" => JoinKind::Left,
         "innerJoin" => JoinKind::Inner,
         "rightJoin" => JoinKind::Right,
         _ => JoinKind::Full,
+    }
+}
+
+/// MPJ's string version writes the clause as the first argument:
+/// `join("LEFT JOIN", Address.class, …)` (C-48). The keyword names the clause
+/// and the rest of the arguments are the class-join form [`parse_join`] already
+/// reads; an unreadable keyword falls back to `INNER JOIN`, the plain `JOIN`
+/// the SQL standard defaults to.
+fn parse_join_keyword(args: &[String], chain: &mut WrapperChain, ctx: &mut Ctx) {
+    let keyword = args.first().and_then(|a| string_literal(a)).unwrap_or_default();
+    let kind = match keyword.trim().to_ascii_uppercase().as_str() {
+        "LEFT" | "LEFT JOIN" | "LEFT OUTER JOIN" => JoinKind::Left,
+        "RIGHT" | "RIGHT JOIN" | "RIGHT OUTER JOIN" => JoinKind::Right,
+        "FULL" | "FULL JOIN" | "FULL OUTER JOIN" => JoinKind::Full,
+        _ => JoinKind::Inner,
     };
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    parse_join_kind(kind, "join", rest, chain, ctx);
+}
+
+fn parse_join_kind(
+    kind: JoinKind,
+    name: &str,
+    args: &[String],
+    chain: &mut WrapperChain,
+    ctx: &mut Ctx,
+) {
+    // Every join occupies an ordinal, including a raw fragment: the default
+    // alias of the joins after it counts this one (C-47).
+    ctx.join_seq += 1;
     // A raw fragment (`leftJoin("user_address addr on t.id = addr.user_id")`)
     // is rendered verbatim after the join keyword — the caller wrote the whole
     // clause, and nothing here can improve on it.
@@ -2621,14 +2677,18 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
         chain.unsupported.push(name.to_string());
         return;
     };
-    // The alias: MPJ derives it from the entity class; the four/five-argument
-    // forms may override it with a string.
+    // The alias: MPJ's default for a class join is `t<ordinal>` — `t1`, `t2`, …
+    // in call order — not the decapitalised class name (C-47). The four/five-
+    // argument forms may override it with a string. `class_alias` keeps the
+    // class-derived name for the one place that still needs it: a sub-table
+    // join's own alias, which the reference decapitalises too.
     let mut index = 1usize;
-    let mut alias = ctx.columns.alias_of(&class);
+    let mut alias = format!("t{}", ctx.join_seq);
     if let Some(explicit) = args.get(1).and_then(|a| string_literal(a)) {
         alias = explicit;
         index = 2;
     }
+    let class_alias = ctx.columns.alias_of(&class);
     ctx.join_aliases.push((class.clone(), alias.clone()));
 
     let rest = &args[index..];
@@ -2643,8 +2703,14 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
     // (the class decapitalised when it names none).
     if rest.len() == 3 && is_lambda(rest.first().map(String::as_str).unwrap_or("")) {
         let body = strip_lambda_prefix(&rest[0]);
-        // The sub-alias: `setAlias("tt")` inside the lambda, else the default.
-        let sub_alias = extract_string_call(&body, "setAlias").unwrap_or(alias.clone());
+        // The sub-alias: `setAlias("tt")` inside the lambda, else the default —
+        // the class decapitalised, not the join ordinal: the sub-select declares
+        // its own alias.
+        let sub_alias = extract_string_call(&body, "setAlias").unwrap_or(class_alias);
+        // The class→alias map must carry the alias that reaches the SQL.
+        if let Some(entry) = ctx.join_aliases.last_mut() {
+            entry.1 = sub_alias.clone();
+        }
         // The sub-select's own text: the lambda body with `setAlias(…)` removed
         // (the alias moves into the FROM clause the sub-select declares).
         let inner = remove_call(&body, "setAlias");
@@ -4868,7 +4934,20 @@ fn render_delete(
                 {
                     alias.to_string()
                 } else {
-                    columns.alias_of(class)
+                    // A joined class is deleted through the alias the statement
+                    // actually declares for it (`t1`, `t2`, … or the explicit
+                    // one) — naming the class-derived default would delete from
+                    // an alias no join in the statement carries (C-47).
+                    columns
+                        .find(class)
+                        .and_then(|entity| {
+                            chain
+                                .joins
+                                .iter()
+                                .find(|join| join.table == entity.table)
+                                .map(|join| join.alias.clone())
+                        })
+                        .unwrap_or_else(|| columns.alias_of(class))
                 };
                 push_target(&mut targets, name);
             }
@@ -5554,8 +5633,8 @@ mod tests {
             one_line(sql),
             "SELECT t.id, t.station_id, t.device_name \
              FROM car_device_info t \
-             LEFT JOIN station_info stationInfoEntity ON stationInfoEntity.station_id = t.station_id \
-             LEFT JOIN driver_info driverInfoEntity ON driverInfoEntity.car_id = t.id \
+             LEFT JOIN station_info t1 ON t1.station_id = t.station_id \
+             LEFT JOIN driver_info t2 ON t2.car_id = t.id \
              WHERE t.id = 1"
         );
     }
@@ -5575,11 +5654,11 @@ mod tests {
         );
         let sql = out.sql.expect("the chain renders");
         assert!(
-            sql.contains("ON areaDO.id = addressDO.area_id"),
+            sql.contains("ON t2.id = t1.area_id"),
             "right side follows its own entity: {sql}"
         );
         assert!(
-            sql.contains("ON addressDO.user_id = t.id"),
+            sql.contains("ON t1.user_id = t.id"),
             "the main side keeps the main alias: {sql}"
         );
         assert!(!sql.contains("t.area_id"), "A47 regression: {sql}");
@@ -5622,13 +5701,11 @@ mod tests {
         );
         let sql = out.sql.expect("the chain renders");
         assert!(
-            sql.contains(
-                "LEFT JOIN user_address addressDO ON addressDO.user_id = t.id AND addressDO.status = 1"
-            ),
+            sql.contains("LEFT JOIN user_address t1 ON t1.user_id = t.id AND t1.status = 1"),
             "{sql}"
         );
         assert!(
-            sql.contains("LEFT JOIN area areaDO ON areaDO.id = addressDO.area_id AND areaDO.province = '浙江省'"),
+            sql.contains("LEFT JOIN area t2 ON t2.id = t1.area_id AND t2.province = '浙江省'"),
             "{sql}"
         );
     }
@@ -5761,7 +5838,7 @@ mod tests {
         );
         // `user` is a reserved word — the reference quotes the table name too.
         assert!(sql.contains("FROM `user` t"), "{sql}");
-        assert!(sql.contains("LEFT JOIN user_address addressDO"), "{sql}");
+        assert!(sql.contains("LEFT JOIN user_address t1"), "{sql}");
     }
 
     #[test]
@@ -5992,7 +6069,7 @@ mod tests {
             "{sql}"
         );
         assert!(
-            sql.contains("LEFT JOIN station_info stationInfoEntity ON stationInfoEntity.station_id = t.station_id"),
+            sql.contains("LEFT JOIN station_info t1 ON t1.station_id = t.station_id"),
             "{sql}"
         );
     }
@@ -6078,7 +6155,7 @@ mod tests {
             sql.starts_with("SELECT t.id, t.name, t.sex, t.age, t.head_img, "),
             "{sql}"
         );
-        assert!(sql.contains("addressDO.tel, "), "{sql}");
+        assert!(sql.contains("t1.tel, "), "{sql}");
         assert!(sql.contains(" AS deviceName"), "{sql}");
         assert!(sql.contains("COUNT(t.id) AS total"), "{sql}");
     }
@@ -6570,7 +6647,7 @@ mod tests {
         assert_eq!(
             one_line(sql),
             "UPDATE `user` t \
-             INNER JOIN user_address addressDO ON addressDO.user_id = t.id \
+             INNER JOIN user_address t1 ON t1.user_id = t.id \
              SET t.name = ?, t.sex = ?, t.age = ?, t.head_img = ?, \
              t.tel = '13800000000', t.age = t.age + 1, t.sex = t.sex - 1, \
              t.name = concat(t.name, '_u') \
@@ -6607,7 +6684,7 @@ mod tests {
                 .as_deref()
                 .expect("the chain renders"),
             "UPDATE `user` u \
-             LEFT JOIN user_address addressDO ON addressDO.user_id = u.id \
+             LEFT JOIN user_address t1 ON t1.user_id = u.id \
              SET u.name = 'x' \
              WHERE u.id = 1"
         );
@@ -6682,7 +6759,7 @@ mod tests {
                 .as_deref()
                 .expect("the chain renders"),
             "DELETE t FROM `user` t \
-             INNER JOIN user_address addressDO ON addressDO.user_id = t.id \
+             INNER JOIN user_address t1 ON t1.user_id = t.id \
              WHERE t.status = 0"
         );
 
@@ -6701,7 +6778,7 @@ mod tests {
                 .map(one_line)
                 .as_deref()
                 .expect("the chain renders"),
-            "DELETE t, addressDO FROM `user` t \
+            "DELETE t, addr FROM `user` t \
              INNER JOIN user_address addr ON addr.user_id = t.id \
              WHERE t.head_img IS NULL"
         );
@@ -6720,8 +6797,8 @@ mod tests {
                 .map(one_line)
                 .as_deref()
                 .expect("the chain renders"),
-            "DELETE t, addressDO FROM `user` t \
-             LEFT JOIN user_address addressDO ON addressDO.user_id = t.id \
+            "DELETE t, t1 FROM `user` t \
+             LEFT JOIN user_address t1 ON t1.user_id = t.id \
              WHERE t.id = 1001"
         );
     }
@@ -6857,7 +6934,7 @@ mod tests {
         assert!(sql.contains("WHERE t.status = 1"), "{sql}");
         assert!(sql.contains("ORDER BY t.tel ASC"), "{sql}");
         // The ON sides still follow their own entities.
-        assert!(sql.contains("ON addressDO.user_id = t.id"), "{sql}");
+        assert!(sql.contains("ON t1.user_id = t.id"), "{sql}");
     }
 
     #[test]
@@ -6893,20 +6970,51 @@ mod tests {
     }
 
     #[test]
-    fn a_custom_keyword_join_is_structural_not_partial() {
-        // `join("FULL JOIN", …)` cannot be dropped from the FROM clause: a
-        // single-table statement would answer a different question, so the
-        // chain stays unresolved rather than partial-with-SQL.
+    fn a_custom_keyword_join_renders_its_clause() {
+        // C-48: MPJ's string version puts the clause in the first argument, so
+        // `join("FULL JOIN", …)` is a join the renderer reads — the keyword is
+        // the clause and the rest is the class-join shape `leftJoin` already
+        // takes. The raw fragment goes out verbatim after the keyword.
+        for (keyword, clause) in [
+            ("LEFT JOIN", "LEFT JOIN"),
+            ("FULL JOIN", "FULL JOIN"),
+            ("left join", "LEFT JOIN"),
+        ] {
+            let out = render(
+                &format!(
+                    r#"JoinWrappers.lambda(UserDO.class)
+                .selectAll(UserDO.class)
+                .join("{keyword}", "user_address addr on t.id = addr.user_id")
+                .eq(UserDO::getId, 1)"#
+                ),
+                &user_cols(),
+                mysql(),
+            );
+            assert_eq!(out.confidence, Confidence::Exact, "{keyword}: {out:?}");
+            let sql = out.sql.expect("the chain renders");
+            assert!(
+                sql.contains(&format!(
+                    "{clause} user_address addr on t.id = addr.user_id"
+                )),
+                "{keyword}: {sql}"
+            );
+        }
+        // The class form reads the same: the keyword picks the clause and the
+        // join takes its ordinal alias like every other class join.
         let out = render(
             r#"JoinWrappers.lambda(UserDO.class)
                 .selectAll(UserDO.class)
-                .join("FULL JOIN", "user_address addr on t.id = addr.user_id")
+                .join("INNER JOIN", AddressDO.class, AddressDO::getUserId, UserDO::getId)
                 .eq(UserDO::getId, 1)"#,
             &user_cols(),
             mysql(),
         );
-        assert_eq!(out.confidence, Confidence::Unresolved);
-        assert_eq!(out.sql, None);
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        let sql = out.sql.expect("the chain renders");
+        assert!(
+            sql.contains("INNER JOIN user_address t1 ON t1.user_id = t.id"),
+            "{sql}"
+        );
     }
 
     #[test]
@@ -8265,8 +8373,8 @@ public class D254AddressEntity {
         let sql = one_line(out.sql.as_deref().expect("SQL"));
         assert!(
             sql.contains(
-                "LEFT JOIN d254_address d254AddressEntity \
-                 ON d254AddressEntity.user_id = t.id AND d254AddressEntity.deleted = 0"
+                "LEFT JOIN d254_address t1 \
+                 ON t1.user_id = t.id AND t1.deleted = 0"
             ),
             "{sql}"
         );

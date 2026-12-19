@@ -31,9 +31,12 @@ use crate::core::ibatis;
 use crate::core::xml::{Confidence, Note, RenderOutput, xmltree};
 
 /// The wrapper classes whose generic argument names the entity.
-const WRAPPER_TOKENS: [&str; 4] = [
+const WRAPPER_TOKENS: [&str; 7] = [
     "LambdaUpdateWrapper",
     "LambdaQueryWrapper",
+    "MPJLambdaQueryWrapper",
+    "MPJLambdaWrapper",
+    "MPJQueryWrapper",
     "UpdateWrapper",
     "QueryWrapper",
 ];
@@ -46,9 +49,12 @@ const WRAPPERS_FACTORY: &str = "Wrappers";
 const WRAPPERS_FACTORY_DOT: &str = "Wrappers.";
 
 /// The constructor forms as literals, for the same reason.
-const WRAPPER_NEW_TOKENS: [&str; 4] = [
+const WRAPPER_NEW_TOKENS: [&str; 7] = [
     "new LambdaUpdateWrapper",
     "new LambdaQueryWrapper",
+    "new MPJLambdaQueryWrapper",
+    "new MPJLambdaWrapper",
+    "new MPJQueryWrapper",
     "new UpdateWrapper",
     "new QueryWrapper",
 ];
@@ -622,9 +628,12 @@ pub fn method_chain_at(java: &str, caret: usize) -> Option<String> {
 
 /// The wrapper constructions and factories a statement may hold. Longest-first
 /// inside a family so `new LambdaQueryWrapper` is not cut down to a prefix.
-const CHAIN_TOKENS: [&str; 8] = [
+const CHAIN_TOKENS: [&str; 11] = [
     "new LambdaUpdateWrapper",
     "new LambdaQueryWrapper",
+    "new MPJLambdaQueryWrapper",
+    "new MPJLambdaWrapper",
+    "new MPJQueryWrapper",
     "new UpdateWrapper",
     "new QueryWrapper",
     "ChainWrappers.",
@@ -638,9 +647,12 @@ const CHAIN_TOKENS: [&str; 8] = [
 /// the constructor is often a diamond. Starting the chain at the constructor
 /// would drop the only mention of the entity class, so the type counts as an
 /// entry point too.
-const TYPE_TOKENS: [&str; 4] = [
+const TYPE_TOKENS: [&str; 7] = [
     "LambdaUpdateWrapper<",
     "LambdaQueryWrapper<",
+    "MPJLambdaQueryWrapper<",
+    "MPJLambdaWrapper<",
+    "MPJQueryWrapper<",
     "UpdateWrapper<",
     "QueryWrapper<",
 ];
@@ -1853,6 +1865,21 @@ public interface UserMapper {
         let inline = "class A { void run() {\n  mapper.selectList(new LambdaQueryWrapper<User>().eq(User::getId, 1));\n} }";
         let starts = wrapper_chain_starts(inline);
         assert_eq!(starts.len(), 1, "the inline construction is the root");
+    }
+
+    #[test]
+    fn the_mpj_constructors_are_chain_roots_c48() {
+        // C-48: MPJ's own constructors are entry points too. A `new
+        // MPJQueryWrapper<User>()` chain used to have no root at all, so the
+        // gutter icon never appeared on it (the MCP path rendered it fine).
+        for source in [
+            "class A { void run() {\n  mapper.selectList(new MPJLambdaWrapper<User>().selectAll(User.class).eq(User::getId, 1));\n} }",
+            "class A { void run() {\n  q(new MPJQueryWrapper<User>().selectAll().eq(\"id\", 1));\n} }",
+            "class A { void run() {\n  q(new MPJLambdaQueryWrapper<User>().selectAll().eq(User::getId, 1));\n} }",
+        ] {
+            let starts = wrapper_chain_starts(source);
+            assert_eq!(starts.len(), 1, "{source}\n{starts:?}");
+        }
     }
 
     #[test]
