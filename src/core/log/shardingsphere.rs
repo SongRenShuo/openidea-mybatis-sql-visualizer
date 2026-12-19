@@ -141,6 +141,7 @@ impl ShardingBucket {
             },
             error_text: None,
             actual_sql,
+            param_types: Vec::new(),
             thread,
         });
         self.line_no = 0;

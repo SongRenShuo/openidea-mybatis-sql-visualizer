@@ -144,6 +144,12 @@ pub struct LogEntry {
     /// substituted into `sql`. `None` for every other family.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_sql: Option<String>,
+    /// Declared Java type of each parameter, parallel to [`Self::params`]
+    /// (E-20): `Some("Long")` for `1(Long)`, `None` when the row stated no type
+    /// or the family never carries one. The type is kept verbatim as the log
+    /// printed it — it is never guessed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_types: Vec<Option<String>>,
 }
 
 impl LogEntry {

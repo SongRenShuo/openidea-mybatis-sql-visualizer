@@ -29,7 +29,7 @@
 //!   (unprefixed) line: only the bare-row rule sees that SQL.
 
 use super::model::{Confidence, Family, ParseOptions, message_keys};
-use super::params::{Param, parse_binding_with, render_params};
+use super::params::{Param, param_types, parse_binding_with, render_params};
 use super::parser::{Emitter, PendingEntry, cap_sql, is_continuation_candidate};
 use super::restore::restore;
 use super::router::ThreadRouter;
@@ -172,6 +172,7 @@ impl HibernateBucket {
             message_keys,
             error_text: None,
             actual_sql: None,
+            param_types: param_types(&params),
             thread,
         });
         self.first_line_no = 0;

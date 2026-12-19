@@ -14,7 +14,7 @@
 
 use super::model::{Confidence, Family, message_keys};
 use super::params::{
-    Param, apply_ibatis_types, parse_ibatis_params, parse_ibatis_types, parse_mybatis,
+    Param, apply_ibatis_types, param_types, parse_ibatis_params, parse_ibatis_types, parse_mybatis,
     render_params,
 };
 use super::parser::{CloseRow, Emitter, PendingEntry, cap_sql};
@@ -151,6 +151,7 @@ impl MyBatisBucket {
             message_keys,
             error_text: None,
             actual_sql: None,
+            param_types: param_types(&params),
             thread,
         });
         self.pending_line_no = 0;
@@ -300,6 +301,7 @@ impl MyBatisState {
                 },
                 error_text: None,
                 actual_sql: None,
+                param_types: Vec::new(),
                 thread: emitter.current_thread(),
             });
             return true;
@@ -695,6 +697,7 @@ fn emit_ibatis_sql(
         message_keys,
         error_text: None,
         actual_sql: None,
+        param_types: param_types(&params),
         thread,
     });
 }

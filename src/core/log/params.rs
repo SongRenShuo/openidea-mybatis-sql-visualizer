@@ -429,6 +429,15 @@ pub(crate) fn render_param_with_note(param: &Param) -> (String, Option<&'static 
     }
 }
 
+/// Declared Java types of `params`, in placeholder order (E-20).
+///
+/// `None` means the row stated no type (or the family never carries one);
+/// nothing is guessed from the rendered literal. The contract's `param.type`
+/// is `null` for those, which is "unknown", not "no such key".
+pub(crate) fn param_types(params: &[Param]) -> Vec<Option<String>> {
+    params.iter().map(|param| param.ty.clone()).collect()
+}
+
 /// Render every parameter, also reporting the first degradation key (if any).
 pub(crate) fn render_params(params: &[Param]) -> (Vec<String>, Option<&'static str>) {
     let mut rendered = Vec::with_capacity(params.len());

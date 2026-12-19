@@ -12,7 +12,9 @@
 //!   statements never cross-pair parameters
 
 use super::model::{Confidence, Family, message_keys};
-use super::params::{Param, parse_jdbc_setting, parse_named_map, render_params, render_untyped};
+use super::params::{
+    Param, param_types, parse_jdbc_setting, parse_named_map, render_params, render_untyped,
+};
 use super::parser::{Emitter, PendingEntry, cap_sql};
 use super::restore::restore;
 use super::router::ThreadRouter;
@@ -155,6 +157,7 @@ impl JdbcBucket {
             message_keys,
             error_text: None,
             actual_sql: None,
+            param_types: Vec::new(),
             thread: emitter.current_thread(),
         });
     }
@@ -230,6 +233,7 @@ impl JdbcBucket {
             message_keys,
             error_text: None,
             actual_sql: None,
+            param_types: param_types(&params),
             thread,
         });
         self.pending_line_no = 0;

@@ -48,6 +48,8 @@ pub(crate) struct PendingEntry {
     pub error_text: Option<String>,
     /// ShardingSphere `Actual SQL:` routing copy, when the family folded one.
     pub actual_sql: Option<String>,
+    /// Declared Java type of each parameter, parallel to `params`.
+    pub param_types: Vec<Option<String>>,
     /// Console thread that started the statement, when the line carried one.
     /// Kept on the pending state (not the closing line) so a late `Total:` row
     /// from another thread cannot claim this statement.
@@ -177,6 +179,7 @@ impl<'a> Emitter<'a> {
             message_keys: pending.message_keys,
             error_text: pending.error_text,
             actual_sql: pending.actual_sql,
+            param_types: pending.param_types,
         };
         self.entries.push(entry);
         let index = self.entries.len() - 1;
@@ -210,6 +213,7 @@ impl<'a> Emitter<'a> {
             message_keys: vec![message_keys::ENTRY_SQL_MISSING.to_string()],
             error_text: None,
             actual_sql: None,
+            param_types: Vec::new(),
         };
         self.entries.push(entry);
         self.last_entry = Some(self.entries.len() - 1);

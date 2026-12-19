@@ -1301,6 +1301,7 @@ mod tests {
             message_keys: Vec::new(),
             error_text: None,
             actual_sql: None,
+            param_types: Vec::new(),
         };
         sql_type_of(&entry)
     }

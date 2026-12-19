@@ -14,7 +14,7 @@
 //! | `lineNo` | `LogEntry.line_no` (1-based line in the analysed text) |
 //! | `timestampMs` / `durationMs` | `timestamp_ms` / `duration_ms` (`null` = 未知) |
 //! | `sql` / `rawSql` | `sql` / `raw_sql` |
-//! | `params` | `params: Vec<String>` → `[{value, type: null}]` (no type on this side — never guessed) |
+//! | `params` | `params: Vec<String>` + `param_types` → `[{value, type}]` (`type: null` when the row stated no type — never guessed) |
 //! | `class` | `class: EntryClass` via [`class_of`] |
 //! | `confidence` | `confidence: Confidence` via [`confidence_of`] |
 //! | `affectedRows` / `resultRows` | `affected_rows` / `result_rows` (`<== Updates:` / `<== Total:`) |
@@ -111,7 +111,17 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
         "params": entry
             .params
             .iter()
-            .map(|param| json!({ "value": param, "type": Value::Null }))
+            .enumerate()
+            .map(|(index, param)| {
+                let ty = entry
+                    .param_types
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+                json!({ "value": param, "type": ty })
+            })
             .collect::<Vec<_>>(),
         "class": class_of(entry.class),
         "confidence": confidence_of(entry.confidence),
@@ -410,6 +420,7 @@ mod tests {
             message_keys: vec!["log.entry.params_unused".to_string()],
             error_text: None,
             actual_sql: None,
+            param_types: Vec::new(),
         }
     }
 
@@ -576,6 +587,23 @@ mod tests {
             params[1].as_object().expect("obj").len(),
             "只有 value/type 两键"
         );
+    }
+
+    #[test]
+    fn params_carry_the_declared_type_when_the_row_stated_one() {
+        let analysis = super::super::parse(
+            "==>  Preparing: SELECT * FROM t WHERE a = ? AND b = ?\n==> Parameters: 1(Long), x(String)",
+            &super::super::ParseOptions::default(),
+        );
+        let value = value_of(&analysis.entries[0]);
+        let params = value["params"].as_array().expect("params array");
+        assert_eq!("1", params[0]["value"]);
+        assert_eq!(
+            "Long", params[0]["type"],
+            "E-20: 原版 LogSqlParam(value, type) 的类型原样带出，不猜"
+        );
+        assert_eq!("'x'", params[1]["value"]);
+        assert_eq!("String", params[1]["type"]);
     }
 
     #[test]
