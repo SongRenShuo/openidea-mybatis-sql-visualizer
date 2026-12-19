@@ -19,6 +19,10 @@ pub(crate) struct Features {
     pub cte_count: usize,
     pub or_count: usize,
     pub big_in_lists: usize,
+    /// Item count of every `IN (...)` value list, in statement order. The
+    /// `param_limit_exceeded` rule reads the largest one; `big_in_lists` keeps
+    /// counting the 100-item threshold `in_clause_overflow` reports.
+    pub in_list_items: Vec<usize>,
     pub select_star: bool,
     pub select_star_with_join: bool,
     pub leading_wildcard: bool,
@@ -79,7 +83,8 @@ impl Features {
             f.or_count = (w + 1..end).filter(|&i| sa.is_word_at(i, "OR")).count();
         }
 
-        f.big_in_lists = count_big_in_lists(sa);
+        f.in_list_items = in_list_sizes(sa);
+        f.big_in_lists = f.in_list_items.iter().filter(|&&n| n > 100).count();
         (f.select_star, f.select_star_with_join) = select_star(sa);
         f.leading_wildcard = leading_wildcard(sa);
         f.missing_where = matches!(sa.stmt, StmtKind::Update | StmtKind::Delete)
@@ -506,9 +511,16 @@ fn temporary_table(sa: &Analysis) -> bool {
         .any(|t| t.kind == TokenKind::Word && t.text.starts_with('#') && t.text.len() > 1)
 }
 
-/// Count `IN (...)` lists with more than 100 literal items.
-fn count_big_in_lists(sa: &Analysis) -> usize {
-    let mut count = 0;
+/// The item count of every value list an `IN (...)` carries, in statement
+/// order.
+///
+/// `IN (SELECT …)` is a subquery, not a parameter list — it has no item count
+/// and is skipped, the way the reference's AST path never passes a
+/// `ParenthesedSelect` to `inListSize`. Bind placeholders count as items
+/// (`IN (?, ?, ?)` is three), which is the number the server's parameter
+/// ceiling is measured in.
+fn in_list_sizes(sa: &Analysis) -> Vec<usize> {
+    let mut out = Vec::new();
     let mut i = 0;
     while i < sa.len() {
         if !sa.is_word_at(i, "IN") {
@@ -526,6 +538,7 @@ fn count_big_in_lists(sa: &Analysis) -> usize {
         let mut j = open + 1;
         let mut items = 1usize;
         let mut has_select = false;
+        let mut saw_any = false;
         while j < sa.len() && level > 0 {
             if sa.tokens[j].is_punct('(') {
                 level += 1;
@@ -542,12 +555,13 @@ fn count_big_in_lists(sa: &Analysis) -> usize {
                     has_select = true;
                 }
             }
+            saw_any = true;
             j += 1;
         }
-        if !has_select && items > 100 {
-            count += 1;
+        if saw_any && !has_select {
+            out.push(items);
         }
         i = open + 1;
     }
-    count
+    out
 }

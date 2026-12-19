@@ -3020,6 +3020,16 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "IN 列表很长，逐值匹配开销大，还可能撞上 SQL 长度上限。考虑改成临时表关联或分批查询。",
     ),
     (
+        "perf.param_limit_exceeded",
+        "The IN list is longer than this database accepts: the statement will fail at run time.",
+        "这个 IN 列表超过了该数据库允许的参数个数上限，真机上这条语句会直接报错，而不是变慢。改成分批查询或临时表关联。",
+    ),
+    (
+        "perf.param_limit_exceeded_unverified",
+        "The IN list is over the limit this database is believed to accept (the number is unverified).",
+        "这个 IN 列表超过了该数据库推测的参数个数上限（这个数字没有真机验证过）。先按超限处理，分批查询最稳。",
+    ),
+    (
         "perf.or_condition_count",
         "The WHERE clause has more than three OR conditions, which easily defeats index range scans.",
         "WHERE 里的 OR 超过三个，索引范围扫描容易失效。能合并的条件合并，或拆成几个查询用 UNION ALL。",
