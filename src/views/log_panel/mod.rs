@@ -833,10 +833,10 @@ fn build_state(key: &WaitKey) -> Value {
     out
 }
 
-/// The `(rows, counts)` pair a paused list is frozen at (D-21).
-///
-/// One thread-local rather than a store field: it is a projection of the last
-/// push, not captured state — a restart rebuilds it, and nothing else reads it.
+// The `(rows, counts)` pair a paused list is frozen at (D-21).
+//
+// One thread-local rather than a store field: it is a projection of the last
+// push, not captured state — a restart rebuilds it, and nothing else reads it.
 thread_local! {
     static FROZEN_LIST: std::cell::RefCell<Option<(Value, Value)>> =
         const { std::cell::RefCell::new(None) };
