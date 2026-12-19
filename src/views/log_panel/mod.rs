@@ -445,6 +445,13 @@ fn build_state(key: &WaitKey) -> Value {
     // per push. It is applied after the display mode has prepared the text, so
     // the cap is the same in every mode.
     let display_budget = sql_display_chars();
+    // N-3 / D-11 (T-对齐原版 W1-2): with a masking switch on, the text the page
+    // is handed for each row goes through `settings::mask_text` — the statement
+    // (and therefore its display form and the docked preview that reads it), the
+    // raw line under an error row and the parameters the search runs over. The
+    // store keeps the original, so this is a projection and not a rewrite; the
+    // read is one host call per push, never per row.
+    let mask_display = settings::mask_enabled();
 
     let rows_json: Vec<Value> = shown
         .iter()
@@ -452,6 +459,11 @@ fn build_state(key: &WaitKey) -> Value {
         .map(|(index, row)| {
             let jump = java_targets.get(index).and_then(Option::as_ref);
             let xml = xml_targets.get(index).and_then(Option::as_ref);
+            // N-3: the masked projection, only while a masking switch is on.
+            // The formatted text is then derived from the masked statement, so
+            // neither the display cache nor the frame ever holds the original.
+            let masked = mask_display.then(|| self::logs::mask_row((*row).clone()));
+            let row = masked.as_ref().unwrap_or(*row);
             // `logs.displayMode`: the display text for this row and the muted
             // `(+N)` tail (empty outside the folded keyword-wrap mode). The full
             // statement stays in the store — copy, export and the row actions

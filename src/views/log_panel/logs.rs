@@ -266,11 +266,20 @@ pub(super) fn all_sql() -> String {
     // Suppressed statements were never meant to be seen again; "Copy all" and
     // the export keep them out, like the rows themselves (lane E).
     let suppression = suppress::matcher();
+    // N-3: the host-toolbar "copy all" is a copy exit like the row menu's, so a
+    // masking switch on masks it the same way.
+    let mask = settings::mask_enabled();
     snapshot()
         .entries
         .iter()
         .filter(|entry| entry.has_sql() && !suppression.hidden(&entry.sql, &entry.raw_sql))
-        .map(|entry| entry.sql.as_str())
+        .map(|entry| {
+            if mask {
+                settings::mask_text(&entry.sql)
+            } else {
+                entry.sql.clone()
+            }
+        })
         .collect::<Vec<_>>()
         .join(";\n")
 }
@@ -291,9 +300,25 @@ pub fn visible_sql() -> String {
 /// The visible rows themselves: filtered, capped, sorted, suppression applied,
 /// statement present — exactly what the list shows (B-13).
 ///
-/// The four export formats all read this one list, so `.sql`, `.csv`, `.md` and
-/// `.json` can never disagree about which rows are in the file.
+/// The export formats all read this one list, so `.sql`, `.csv`, `.md`, `.json`,
+/// `.tsv` and `.txt` can never disagree about which rows are in the file.
+///
+/// N-3 / D-11 (T-对齐原版 W1-2): with a masking switch on
+/// ([`crate::settings::mask_enabled`]) the copy-ready text of every row is
+/// passed through [`crate::settings::mask_text`] here — once, at the last exit
+/// before a row leaves the plugin. The store keeps the original: masking is a
+/// projection for the reader, not a rewrite of what was captured (that half is
+/// the agent's CONFIG, lane L-D), so turning the switch off needs no re-parse.
 fn export_rows() -> Vec<PanelRow> {
+    let rows = visible_rows();
+    if !settings::mask_enabled() {
+        return rows;
+    }
+    rows.into_iter().map(mask_row).collect()
+}
+
+/// [`export_rows`] without the masking projection.
+fn visible_rows() -> Vec<PanelRow> {
     let mut state = store();
     ensure_parsed(&mut state);
     let slow_threshold_ms = slow_threshold();
@@ -330,6 +355,27 @@ fn export_rows() -> Vec<PanelRow> {
         .filter(|row| !row.sql.is_empty())
         .cloned()
         .collect()
+}
+
+/// One row with its sensitive shapes masked (N-3): the statement, its
+/// placeholder form, its parameters and the original line an error row shows.
+///
+/// The identity of a row — line number, times, counts, the logger it came from
+/// — is untouched: the reader still has to be able to tell *which* statement
+/// ran. [`crate::settings::mask_text`] is the one implementation; this only
+/// decides which fields of a row go through it.
+pub(super) fn mask_row(row: PanelRow) -> PanelRow {
+    PanelRow {
+        sql: settings::mask_text(&row.sql),
+        raw_sql: settings::mask_text(&row.raw_sql),
+        params: row
+            .params
+            .iter()
+            .map(|param| settings::mask_text(param))
+            .collect(),
+        raw_line: row.raw_line.as_deref().map(settings::mask_text),
+        ..row
+    }
 }
 
 /// One export format of the visible rows (B-13).
@@ -642,14 +688,30 @@ pub(super) fn copy_all() -> Result<(), Error> {
 }
 
 /// `copy-line`: one row's full statement.
+///
+/// N-3: a masking switch on masks what goes to the clipboard — the row on
+/// screen is masked, so a copy that restored the original would be the one
+/// unmasked exit left in the panel.
 pub(super) fn copy_line(message: &Value) -> Result<(), Error> {
     if let Some(line) = message_line(message) {
         let sql = sql_of_line(line).unwrap_or_default();
+        let sql = mask_if_enabled(&sql);
         if !sql.is_empty() {
             host::copy_to_clipboard(&sql)?;
         }
     }
     Ok(())
+}
+
+/// `sql` through [`settings::mask_text`] when a masking switch is on, unchanged
+/// otherwise. The one place a copy asks; the row projection and the exports
+/// go through [`mask_row`].
+pub(super) fn mask_if_enabled(sql: &str) -> String {
+    if settings::mask_enabled() {
+        settings::mask_text(sql)
+    } else {
+        sql.to_string()
+    }
 }
 
 /// `copy-time`: one row's timestamp.
@@ -2333,6 +2395,220 @@ mod tests {
         assert!(state["filter"]["blocked"].as_array().unwrap().is_empty());
         assert_eq!(state["counts"]["blocked"], 0);
     }
+
+    // -----------------------------------------------------------------------
+    // N-3 / D-11 (T-对齐原版 W1-2): masking at the panel's exits
+    // -----------------------------------------------------------------------
+    //
+    // `settings::mask_text` existed and only `src/mcp` called it, while the SQL
+    // Log page promised that the panel rows and `render-log` would mask too.
+    // These pin every exit a row has out of this panel: the pushed row text,
+    // the row menu's copy, "copy all", and every export format.
+
+    /// One statement with the three sensitive shapes and one ordinary literal.
+    const SENSITIVE_SQL: &str = "SELECT id FROM user WHERE phone = '13812345678' OR id_no = '11010519900307123X' OR email = 'zhang.san@corp.example.com' OR age = 42";
+
+    /// The log that produces [`SENSITIVE_SQL`].
+    const SENSITIVE_LOG: &str = "\
+==>  Preparing: SELECT id FROM user WHERE phone = ? OR id_no = ? OR email = ? OR age = ?
+==> Parameters: 13812345678(String), 11010519900307123X(String), zhang.san@corp.example.com(String), 42(Integer)
+";
+
+    const SENSITIVE_ORIGINALS: [&str; 3] = [
+        "13812345678",
+        "11010519900307123X",
+        "zhang.san@corp.example.com",
+    ];
+
+    /// The statement with its three sensitive values masked and the ordinary
+    /// literal kept.
+    const SENSITIVE_MASKED: &str =
+        "SELECT id FROM user WHERE phone = '***' OR id_no = '***' OR email = '***' OR age = 42";
+
+    fn assert_no_original(text: &str, context: &str) {
+        for original in SENSITIVE_ORIGINALS {
+            assert!(
+                !text.contains(original),
+                "{context} leaks {original}: {text}"
+            );
+        }
+    }
+
+    /// The pushed row: the list's text, the docked preview's source and the
+    /// keyword filter's haystack all read this one field. On → masked, off →
+    /// the original, on again → masked: the store was never rewritten.
+    ///
+    /// The default `keyword_wrap` mode folds the statement onto clause lines,
+    /// so the assertion is "the originals are there / are gone", not the exact
+    /// text; the exact masked line is pinned by [`SENSITIVE_MASKED`] against
+    /// the single-line mode.
+    #[test]
+    fn the_pushed_row_text_follows_the_masking_switch() {
+        let (host, _guard) = test_host();
+        host.set_setting("logs.displayMode", "\"single\"");
+        set_log_text(SENSITIVE_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let row = row_of_line(&state_of(&host), 1).clone();
+        assert_eq!(
+            row["sql"], SENSITIVE_SQL,
+            "off (the default) shows the original"
+        );
+
+        host.set_setting("log.displayMask", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let row = row_of_line(&state_of(&host), 1).clone();
+        assert_eq!(row["sql"], SENSITIVE_MASKED, "on masks the three shapes");
+        assert_eq!(row["sqlTail"], "", "a short statement has no folded tail");
+        // The row's identity is untouched: it is still the same statement at
+        // the same line, with the same type and logger.
+        assert_eq!(row["line"], json!(1));
+        assert_eq!(row["sql_type"], "select");
+        let whole = state_of(&host).to_string();
+        assert_no_original(&whole, "the whole state frame");
+
+        host.set_setting("log.displayMask", "false");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["sql"],
+            SENSITIVE_SQL,
+            "off again: the original was never rewritten in the store"
+        );
+    }
+
+    /// The display modes derive their text from the masked statement too, so
+    /// switching the mode cannot bring the original back through the formatter.
+    #[test]
+    fn every_display_mode_derives_its_text_from_the_masked_statement() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        host.set_setting("log.displayMask", "true");
+        for mode in ["single", "keyword_wrap", "formatted"] {
+            host.set_setting("logs.displayMode", &format!("\"{mode}\""));
+            handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+            let row = row_of_line(&state_of(&host), 1).clone();
+            assert_no_original(&row.to_string(), &format!("{mode} row"));
+            assert!(
+                row["sql"].as_str().unwrap().contains("phone = '***'"),
+                "{mode} keeps the masked literal: {row}"
+            );
+            assert!(
+                row["sql"].as_str().unwrap().contains("age = 42"),
+                "{mode} keeps the ordinary literal: {row}"
+            );
+        }
+    }
+
+    /// An error row's original line and the parameters the search runs over are
+    /// masked in the frame as well — both are row text the page prints or
+    /// searches.
+    #[test]
+    fn an_error_rows_original_line_is_masked_in_the_frame() {
+        let (host, _guard) = test_host();
+        set_log_text(
+            "java.sql.SQLException: duplicate entry 'zhang.san@corp.example.com' for key 'uq_user_email'\n",
+        );
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert!(
+            row_of_line(&state_of(&host), 1)["error_text"]
+                .as_str()
+                .unwrap()
+                .contains("zhang.san@corp.example.com"),
+            "off shows the original line"
+        );
+        host.set_setting("log.displayMask", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let error_text = row_of_line(&state_of(&host), 1)["error_text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            error_text.contains("duplicate entry '***'"),
+            "the e-mail in the error is masked: {error_text}"
+        );
+        assert_no_original(&error_text, "the error row");
+    }
+
+    /// The row menu's "copy SQL" and "copy all": the row on screen is masked, so
+    /// a copy that restored the original would be the one unmasked exit left.
+    #[test]
+    fn copy_line_and_copy_all_follow_the_masking_switch() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        let line = snapshot().entries[0].line_no;
+
+        handle_panel_message(&host, &format!("{{\"op\":\"copy-line\",\"line\":{line}}}")).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(SENSITIVE_SQL));
+
+        host.set_setting("mcp.mask", "true");
+        handle_panel_message(&host, &format!("{{\"op\":\"copy-line\",\"line\":{line}}}")).unwrap();
+        assert_eq!(host.clipboard().as_deref(), Some(SENSITIVE_MASKED));
+
+        handle_panel_message(&host, "{\"op\":\"copy-all\"}").unwrap();
+        let copied = host.clipboard().expect("copy all wrote the clipboard");
+        assert_no_original(&copied, "copy-all");
+        assert!(copied.contains("phone = '***'"), "{copied}");
+
+        host.set_setting("mcp.mask", "false");
+        handle_panel_message(&host, "{\"op\":\"copy-all\"}").unwrap();
+        assert!(
+            host.clipboard()
+                .is_some_and(|text| text.contains(SENSITIVE_SQL)),
+            "off again shows the original: {:?}",
+            host.clipboard()
+        );
+    }
+
+    /// Every export format — the four this panel had and the two E-17 added —
+    /// reads the one masked row set, so no format can be the one that leaks.
+    #[test]
+    fn every_export_format_follows_the_masking_switch() {
+        let (host, _guard) = test_host();
+        set_log_text(SENSITIVE_LOG);
+        host.set_setting("log.displayMask", "true");
+        let rows = export_rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            let body = export_body(format, &rows);
+            assert_no_original(&body, &format!("the {format} export"));
+            assert!(
+                body.contains("age = 42") || body.contains("age = 42;"),
+                "the {format} export keeps the ordinary literal: {body}"
+            );
+            assert!(
+                body.contains("***"),
+                "the {format} export carries the mask: {body}"
+            );
+        }
+        // And through the op the page posts, not only the formatter: the payload
+        // the page hands to the save dialog is built from the masked rows.
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            handle_panel_message(
+                &host,
+                &format!("{{\"op\":\"export\",\"format\":\"{format}\"}}"),
+            )
+            .unwrap();
+            let file = &state_of(&host)["exportFile"];
+            assert_eq!(file["format"], format, "{file}");
+            assert_no_original(file["text"].as_str().expect("the file text"), format);
+        }
+        // `export-output`, the fallback for a host without `saveFile`.
+        handle_panel_message(&host, "{\"op\":\"export-output\"}").unwrap();
+        let out = &host.output()[common::CHANNEL];
+        assert_no_original(out, "export-output");
+        assert!(out.contains("phone = '***'"), "{out}");
+
+        // Off: every format carries the original again.
+        host.set_setting("log.displayMask", "false");
+        let rows = export_rows();
+        for format in ["sql", "csv", "md", "json", "tsv", "txt"] {
+            let body = export_body(format, &rows);
+            assert!(
+                body.contains(SENSITIVE_SQL) || body.contains("13812345678"),
+                "off: the {format} export shows the original: {body}"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // E-17 (T-对齐原版 W3-9): TSV and TXT exports
     // -----------------------------------------------------------------------
