@@ -266,6 +266,29 @@
       "default": false,
       "description": "开启后 SQL 日志面板的行文本、「复制 SQL」「复制全部」、六种导出（SQL / CSV / TSV / TXT / MD / JSON）与 render-log 输出里的手机号、身份证号、邮箱一律打码为 ***；缓冲与历史快照里仍是原值，关掉后下一次刷新即恢复。与「采集时脱敏」「MCP 输出脱敏」共用一个开关口径。"
     },
+    "log.stackMaxFrames": {
+      "type": "integer",
+      "title": "调用栈快照帧数（12~64）",
+      "group": "Source capture",
+      "default": 24,
+      "minimum": 12,
+      "maximum": 64,
+      "description": "增强捕获（agent 通道）下每条事件附带的调用栈帧数上限（范围 12–64，越界钳到边界）。每次拨通 agent 时随 CONFIG 帧下发（stackFrames）；只影响带调用栈的事件，日志文件通道不采集调用栈。下次 CONFIG 帧生效。"
+    },
+    "log.sourceFrameSkipPrefixes": {
+      "type": "string",
+      "title": "源码捕获帧过滤前缀（一行一个）",
+      "group": "Source capture",
+      "default": "",
+      "description": "按包名前缀丢弃调用栈帧（一行一个，也认逗号分隔）；空项忽略。随 CONFIG 帧下发（skipPrefixes）给增强捕获的 agent，命中任一前缀的帧不进事件的调用栈。日志文件通道不采集调用栈。下次 CONFIG 帧生效。"
+    },
+    "log.sourceFrameBizJarPrefixes": {
+      "type": "string",
+      "title": "JAR 业务帧包名前缀（一行一个）",
+      "group": "Source capture",
+      "default": "",
+      "description": "标出 JAR 里的业务代码帧（一行一个，也认逗号分隔）；空项忽略。随 CONFIG 帧下发（bizJarPrefixes）给增强捕获的 agent，命中这些前缀的帧按业务帧对待而不是当库帧跳过。日志文件通道不采集调用栈。下次 CONFIG 帧生效。"
+    },
     "log.timestampEnabled": {
       "type": "boolean",
       "title": "列表显示捕获时间戳",
@@ -329,29 +352,6 @@
       "group": "未实现（本版）",
       "default": false,
       "description": "本版不可用：本版不改写工程源码（原版亦已删掉该功能并留了防回归测试）：没有拦截器注入链，来源位置由导航索引与日志解析提供。此项可保存但不生效。"
-    },
-    "log.stackMaxFrames": {
-      "type": "integer",
-      "title": "调用栈快照帧数（12~64）（本版不可用）",
-      "group": "未实现（本版）",
-      "default": 24,
-      "minimum": 12,
-      "maximum": 64,
-      "description": "本版不可用：本版捕获通道不采集调用栈：帧数由 agent 的 stackFrames 参数（plugin.toml contributes.javaAgents）决定，插件侧不读该项。此项可保存但不生效。"
-    },
-    "log.sourceFrameSkipPrefixes": {
-      "type": "string",
-      "title": "源码捕获帧过滤前缀（一行一个）（本版不可用）",
-      "group": "未实现（本版）",
-      "default": "",
-      "description": "本版不可用：本版捕获通道不采集调用栈，没有帧可过滤；改动不生效。此项可保存但不生效。"
-    },
-    "log.sourceFrameBizJarPrefixes": {
-      "type": "string",
-      "title": "JAR 业务帧包名前缀（一行一个）（本版不可用）",
-      "group": "未实现（本版）",
-      "default": "",
-      "description": "本版不可用：本版捕获通道不采集调用栈，没有帧可分类；改动不生效。此项可保存但不生效。"
     }
   }
 }

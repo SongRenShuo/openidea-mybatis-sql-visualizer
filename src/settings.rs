@@ -920,24 +920,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.stackMaxFrames",
-        title: "调用栈快照帧数（12~64）（本版不可用）",
-        group: "未实现（本版）",
+        title: "调用栈快照帧数（12~64）",
+        group: "Source capture",
         kind: Kind::Integer,
         default: DefaultValue::Int(24),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameSkipPrefixes",
-        title: "源码捕获帧过滤前缀（一行一个）（本版不可用）",
-        group: "未实现（本版）",
+        title: "源码捕获帧过滤前缀（一行一个）",
+        group: "Source capture",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameBizJarPrefixes",
-        title: "JAR 业务帧包名前缀（一行一个）（本版不可用）",
-        group: "未实现（本版）",
+        title: "JAR 业务帧包名前缀（一行一个）",
+        group: "Source capture",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -1363,8 +1363,8 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "engine.javaPath",
-        title: "Java 可执行文件（本版不可用）",
-        group: "未实现（本版）",
+        title: "Java 可执行文件",
+        group: "Engine",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -2836,7 +2836,10 @@ mod tests {
     /// switch to gate. The four header keys left on T-对齐原版 W3-12
     /// (`log.timestampEnabled` / `timestampFormat` / `timestampSource` /
     /// `showMethodName`): the list now reads each of them on every push.
-    const UNAVAILABLE_COUNT: usize = 50;
+    // 50 when lane L-E handed over; lane L-D then gave four of them a real
+    // consumer (log.stackMaxFrames, log.sourceFrameSkipPrefixes,
+    // log.sourceFrameBizJarPrefixes, engine.javaPath), so they left the group.
+    const UNAVAILABLE_COUNT: usize = 46;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
