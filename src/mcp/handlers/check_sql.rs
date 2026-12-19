@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use crate::core::log::EntryClass;
 use crate::core::perf::dialect::profile;
 use crate::core::perf::{SqlCheck, check};
-use crate::mcp::contract::{invalid, parse_args, success};
+use crate::mcp::contract::{invalid, max_findings, parse_args, success, truncate_findings};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +33,12 @@ struct Args {
     sql: String,
     #[serde(default = "default_dialect")]
     dialect: String,
+    /// How many findings the answer may carry (D-15; default 30, clamped to
+    /// `1..=200` — see `contract::max_findings`). Read leniently: the runtime
+    /// schema does not declare it yet (`docs/registration/L-D-capture-mcp.md`
+    /// §5.2).
+    #[serde(default)]
+    max_findings: Option<usize>,
 }
 
 fn default_dialect() -> String {
@@ -53,8 +59,13 @@ pub fn run(arguments: &str) -> String {
 
     let report = check(&args.sql, &args.dialect);
     let checks = check_entries(&report);
-    let findings = findings_payload(&report);
+    let mut findings = findings_payload(&report);
+    let total_findings = findings.len();
+    let truncated = truncate_findings(&mut findings, max_findings(args.max_findings));
     success(
+        // Always `partial` (a text-level classifier, never `exact`), so a
+        // truncated list cannot be reported as `exact` here either; `truncated`
+        // is what tells the caller the list is short (D-15).
         "partial",
         json!({
             "class": class_name(report.class),
@@ -64,6 +75,8 @@ pub fn run(arguments: &str) -> String {
             "destructive": report.destructive,
             "checks": checks,
             "findings": findings,
+            "total_findings": total_findings,
+            "truncated": truncated,
             "statements": report
                 .statements
                 .iter()

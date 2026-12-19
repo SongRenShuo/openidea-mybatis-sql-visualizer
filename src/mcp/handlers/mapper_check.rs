@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::core::xml::include::KEY_INCLUDE_NOT_FOUND;
 use crate::core::xml::xmltree::{Element, parse_document};
 use crate::core::xml::{MapperSet, STATEMENT_TAGS};
-use crate::mcp::contract::{invalid, parse_args, success};
+use crate::mcp::contract::{invalid, max_findings, parse_args, success, truncate_findings};
 
 const KEY_RESULT_MAP_NOT_FOUND: &str = "mapper.result_map.not_found";
 
@@ -32,6 +32,12 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Args {
     documents: Vec<Document>,
+    /// How many issues the answer may carry (D-15; default 30, clamped to
+    /// `1..=200` — see `contract::max_findings`). Read leniently: the runtime
+    /// schema does not declare it yet (`docs/registration/L-D-capture-mcp.md`
+    /// §5.2).
+    #[serde(default)]
+    max_findings: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,13 +186,22 @@ pub fn run(arguments: &str) -> String {
     } else {
         "partial"
     };
+    let total_issues = issues.len();
+    // D-15: a mapper with hundreds of dangling `<include>`s is one answer, not
+    // hundreds of rows. `total_issues` says how many there were, `truncated`
+    // that the list the caller got is short.
+    let truncated = truncate_findings(&mut issues, max_findings(args.max_findings));
     success(
+        // Any issue already downgrades to `partial`, so a truncated list cannot
+        // be reported as `exact` here either.
         confidence,
         json!({
             "documents": args.documents.len(),
             "statements": statement_count,
             "result_maps": result_map_count,
             "issues": issues,
+            "total_issues": total_issues,
+            "truncated": truncated,
         }),
     )
 }
