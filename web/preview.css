@@ -303,6 +303,15 @@ body.pv-root { margin: 0; }
   border: 1px solid var(--openidea-border); border-radius: 3px; padding: 1px 4px;
 }
 .pv-root .pv-select[disabled] { opacity: 0.6; }
+/* B-41: the "bind to this method" switch under the scheme rows — a checkbox
+   row, aligned with the rows above it. */
+.pv-root .pv-preset-bind {
+  display: flex; align-items: center; gap: 4px;
+  padding: 0 0 4px 14px;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-preset-bind input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-preset-bind[hidden] { display: none; }
 
 /* Section title: a rule above it and the text, with the batch buttons on the
    right (the reference's TitledSeparator row). */
@@ -338,6 +347,21 @@ body.pv-root { margin: 0; }
 .pv-root .pv-cond-row[data-cond-kind="when"] .pv-cond-label {
   color: var(--openidea-fg);
 }
+/* B-57: a fixed condition has no switch and always takes part; the row is
+   marked so the reader can tell why 全不选 leaves it on. */
+.pv-root .pv-cond-row[data-cond-fixed="1"] .pv-cond-box {
+  accent-color: var(--openidea-fg-muted);
+}
+/* The 含固定 batch-scope checkbox (the reference's `fixedScopeCheckBox`):
+   sits between the section title and the batch buttons, built only when the
+   list has both a fixed and a switchable row. */
+.pv-root .pv-cond-scope {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px;
+  font-size: 10px; color: var(--openidea-fg-muted); cursor: pointer;
+  white-space: nowrap;
+}
+.pv-root .pv-cond-scope[hidden] { display: none; }
+.pv-root .pv-cond-scope .pv-cond-box { margin: 0; }
 /* W6: the wrapper row's boolean prefix. It sits after the label so the label
    keeps the ellipsis budget; the flag itself never wraps or shrinks. */
 .pv-root .pv-cond-flag {
@@ -428,6 +452,15 @@ body.pv-root { margin: 0; }
   font-size: var(--openidea-font-size, 13px); line-height: 20px;
   white-space: pre; tab-size: 4;
 }
+/* B-53: the SQL tab soft-wraps to the viewport (the reference's
+   `settings.isUseSoftWraps = true`, D335) — a view change only: the text,
+   Copy and Export are untouched. `min-width` goes with `pre`, because a
+   max-content minimum would keep the pane as wide as its longest line and
+   the wrap would never have a viewport to wrap to. 原文 / 列信息 stay verbatim
+   (`pre`), so a mapper source keeps its own layout. */
+.pv-root #pvTabBody[data-pvpane="sql"] {
+  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+}
 .pv-root #pvTabBody.pv-placeholder {
   white-space: pre-wrap; word-break: break-word;
   color: var(--openidea-fg-muted);
@@ -465,3 +498,140 @@ body.pv-root { margin: 0; }
    panel is narrow. This rule has to come after the `.btn [data-btnlabel]`
    default, which hides every label it is not told to show. */
 .pv-root .pv-input-toolbar .btn [data-btnlabel] { display: inline; }
+/* ---- B-43: the multi-value paste dialog -------------------------------
+   An in-page overlay rather than a platform dialog: the reference's
+   MultiValuePasteDialog is an explicit command (not paste interception), and
+   the platform's dialog contribution list is owned by the host, not by this
+   page. `position: fixed` so it covers the whole view, whatever the shell. */
+.pv-root .pv-multi {
+  position: fixed; inset: 0; z-index: 40;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-multi[hidden] { display: none; }
+.pv-root .pv-multi-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(520px, 90vw); max-height: 80vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-multi-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-multi-hint { font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-multi-text {
+  flex: 1 1 auto; min-height: 140px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-multi-dedup {
+  display: flex; align-items: center; gap: 4px;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-multi-dedup input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-multi-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-multi-count { flex: 1 1 auto; font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-multi-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-mini[disabled] { opacity: 0.5; cursor: default; }
+
+/* ---- B-43: the list icon at the tail of a value box -------------------- */
+.pv-root .pv-param-multi {
+  flex: 0 0 auto; cursor: pointer; line-height: 1;
+  font-size: 11px; padding: 1px 3px;
+  background: transparent; color: var(--openidea-fg-muted);
+  border: 1px solid transparent; border-radius: 3px;
+}
+.pv-root .pv-param-multi:hover {
+  color: var(--openidea-fg); border-color: var(--openidea-border);
+}
+
+/* ---- B-44: the batch INSERT's column checkboxes ----------------------- */
+.pv-root .pv-batch { margin: 0 0 6px; }
+.pv-root .pv-batch[hidden] { display: none; }
+.pv-root .pv-batch-title {
+  font-size: 11px; font-weight: 600; color: var(--openidea-fg-muted);
+  padding: 0 0 3px;
+}
+.pv-root .pv-batch-list {
+  display: flex; flex-wrap: wrap; gap: 2px 10px;
+  font-size: 11px;
+}
+.pv-root .pv-batch-item {
+  display: flex; align-items: center; gap: 4px; cursor: pointer;
+}
+.pv-root .pv-batch-box { flex: 0 0 auto; margin: 0; }
+
+/* ---- B-45: the share dialog ------------------------------------------- */
+.pv-root .pv-share {
+  position: fixed; inset: 0; z-index: 41;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-share[hidden] { display: none; }
+.pv-root .pv-share-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(600px, 92vw); max-height: 82vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-share-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-share-row { display: flex; align-items: center; gap: 10px; }
+.pv-root .pv-share-row .pv-select { flex: 0 1 auto; min-width: 0; }
+.pv-root .pv-share-diag {
+  display: flex; align-items: center; gap: 4px; flex: 0 0 auto;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-share-diag input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-share-text {
+  flex: 1 1 auto; min-height: 200px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-share-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-share-hint {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--openidea-fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-root .pv-share-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-share-actions [hidden] { display: none; }
+
+/* ---- B-60: the rollback plan dialog ----------------------------------- */
+.pv-root .pv-rollback {
+  position: fixed; inset: 0; z-index: 42;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-rollback[hidden] { display: none; }
+.pv-root .pv-rollback-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(560px, 92vw); max-height: 80vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-rollback-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-rollback-note { font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-rollback-text {
+  flex: 1 1 auto; min-height: 160px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-rollback-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-rollback-hint {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--openidea-fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-root .pv-rollback-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-rollback-actions [hidden] { display: none; }
