@@ -77,6 +77,8 @@ const USER_COMMANDS: &[&str] = &[
     "render-log",
     "render-xml",
     "rollback-plan",
+    "settings-export",
+    "settings-import",
     "sql-to-java",
 ];
 

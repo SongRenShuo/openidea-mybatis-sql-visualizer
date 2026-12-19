@@ -406,3 +406,8 @@
      `[Vastbase]`。想纠正请显式改设置里的方言（角标不变），或另行立项（见
      `docs/开发计划/20261216-2145-T-SqlLogDbTypeBadge-…-开发计划.md` §1.7/T6）。
    - 不展示连接名（agent 协议里没有）；Oracle TNS 长描述形态不猜。
+42. **插件改不了自己的设置（2026-12-19，B-49）**：平台的 `settings` 接口只有 `get` / `open` /
+   `open-permissions`（`sdk/rust/openidea-plugin/wit/views.wit`），没有写入 API；`project.write`
+   写的是工程文件，不是全局设置存储。所以 `settings-import` 只校验一份 JSON 并输出
+   「键: 当前值 → 导入值」的待改清单（`settings-export` 可全量导出 143 个声明键），改值必须
+   在 设置 › 插件 › MyBatis SQL Visualizer 的对应页手工进行——不要在别处找「一键导入」。

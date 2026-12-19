@@ -50,9 +50,6 @@ pub mod preview_sql_diff;
 pub mod render_log;
 pub mod render_xml;
 pub mod rollback_plan;
-// Registered in `plugin.toml` / `src/lib.rs` at merge time
-// (`docs/registration/R-D-settings-io.md`); nothing in-crate calls it yet.
-#[allow(dead_code)]
 pub mod settings_io;
 pub mod sql_to_java;
 pub mod view_table_data;

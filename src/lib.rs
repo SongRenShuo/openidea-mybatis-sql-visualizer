@@ -192,6 +192,9 @@ impl Plugin for Main {
             commands::open_preview_in_console::ID => {
                 commands::open_preview_in_console::run(ctx, arg)
             }
+            // Lane R-D (B-49): settings export / import.
+            commands::settings_io::ID_EXPORT => commands::settings_io::run_export(ctx, arg),
+            commands::settings_io::ID_IMPORT => commands::settings_io::run_import(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
