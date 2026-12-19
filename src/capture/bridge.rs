@@ -1107,6 +1107,117 @@ impl Stats {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The CONFIG body the agent applies (D-07)
+// ---------------------------------------------------------------------------
+
+/// `log.desensitize` — mask phone/id/e-mail shapes **as the agent captures**.
+pub const KEY_LOG_DESENSITIZE: &str = "log.desensitize";
+/// `log.stackMaxFrames` — how many call-stack frames the agent keeps (12..=64).
+pub const KEY_LOG_STACK_MAX_FRAMES: &str = "log.stackMaxFrames";
+/// `log.sourceFrameSkipPrefixes` — prefixes of stack frames to drop.
+pub const KEY_LOG_SKIP_PREFIXES: &str = "log.sourceFrameSkipPrefixes";
+/// `log.sourceFrameBizJarPrefixes` — prefixes that mark a JAR's business frame.
+pub const KEY_LOG_BIZ_JAR_PREFIXES: &str = "log.sourceFrameBizJarPrefixes";
+
+/// The CONFIG body the agent applies.
+///
+/// The frame used to carry `{"disabled":…}` and nothing else, so three of the
+/// four Log-page settings did nothing at all and the fourth (`log.desensitize`)
+/// only masked on this side, after the parameters had already travelled. The
+/// original sends the whole set (`AgentProtocol.configBody`), and the agent
+/// reads them in `SenderLoop.handleInbound`.
+///
+/// **Which keys are sent, and why.** The agent's CONFIG parse is a hand-written
+/// scan that only looks for the keys it knows (`payload.contains("\\"desensitize\\"")`
+/// and friends): an unknown key is ignored, it can never make the agent reject
+/// the frame. So all five go out on every CONFIG, whatever the jar's version —
+/// an older agent ignores what it does not know and keeps its own default.
+///
+/// - `disabled` — always (the pause/stop switch, §3.9).
+/// - `desensitize` — always. Note the agent's own default is `true` while this
+///   side's setting defaults to `false`, so sending it is what makes the
+///   setting mean anything in both directions.
+/// - `stackFrames` — always, clamped to the 12..=64 the agent clamps to
+///   (`AgentState.setStackMaxFrames`), so a stored out-of-range value cannot
+///   disagree with the agent's own reading.
+/// - `skipPrefixes` / `bizJarPrefixes` — always, as a JSON array. The agent
+///   treats an **absent** key as "clear the list", so an empty list must be
+///   sent as `[]` rather than omitted: omitting it and sending `[]` mean the
+///   same thing to the agent, and sending it keeps the frame one shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// `disabled` — the agent stops capturing while true.
+    pub disabled: bool,
+    /// `desensitize` — mask sensitive shapes in the parameters before they
+    /// leave the target JVM.
+    pub desensitize: bool,
+    /// `stackFrames` — call-stack frames per event, 12..=64.
+    pub stack_frames: u32,
+    /// `skipPrefixes` — frame prefixes the agent drops.
+    pub skip_prefixes: Vec<String>,
+    /// `bizJarPrefixes` — prefixes that mark a JAR's business frame.
+    pub biz_jar_prefixes: Vec<String>,
+}
+
+impl AgentConfig {
+    /// The four values come from the Log page; `disabled` is the caller's
+    /// (the CONFIG sent on connect is `false`, the one sent on stop is `true`).
+    pub fn from_settings(disabled: bool) -> Self {
+        Self {
+            disabled,
+            desensitize: settings::bool_setting(KEY_LOG_DESENSITIZE),
+            stack_frames: clamp_stack_frames(settings::integer_setting(KEY_LOG_STACK_MAX_FRAMES)),
+            skip_prefixes: prefix_list(&settings::string_setting(KEY_LOG_SKIP_PREFIXES)),
+            biz_jar_prefixes: prefix_list(&settings::string_setting(KEY_LOG_BIZ_JAR_PREFIXES)),
+        }
+    }
+
+    /// The body as the agent's hand-written scan reads it: **no space after a
+    /// colon**, lowercase booleans, `disabled` first.
+    pub fn body(&self) -> String {
+        format!(
+            "{{\"disabled\":{},\"desensitize\":{},\"stackFrames\":{},\"skipPrefixes\":{},\"bizJarPrefixes\":{}}}",
+            self.disabled,
+            self.desensitize,
+            self.stack_frames,
+            string_array(&self.skip_prefixes),
+            string_array(&self.biz_jar_prefixes)
+        )
+    }
+}
+
+/// The agent's own clamp (`AgentState.setStackMaxFrames`): 12..=64. Applied
+/// here too so a stored out-of-range value cannot make this side's idea of the
+/// frame count disagree with the agent's.
+fn clamp_stack_frames(value: i64) -> u32 {
+    value.clamp(12, 64) as u32
+}
+
+/// A "one per line" setting as a prefix list.
+///
+/// The two settings say 「一行一个」, so newlines split; commas split too,
+/// because a one-line entry (`a.,b.`) is the other way people write a list. A
+/// blank entry is dropped — an empty prefix would match every frame and drop
+/// them all.
+fn prefix_list(text: &str) -> Vec<String> {
+    text.split(['\n', '\r', ','])
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A JSON array of strings, escaped by `serde_json` — the agent's extractor
+/// understands `\"` and `\\` inside an item.
+fn string_array(items: &[String]) -> String {
+    let encoded: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap_or_else(|_| "\"\"".to_owned()))
+        .collect();
+    format!("[{}]", encoded.join(","))
+}
+
 /// Opens the one capture WebSocket and sends the initial `CONFIG` frame the
 /// agent watchdog expects. Returns the host socket id.
 ///
@@ -1172,10 +1283,11 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
         consumer,
     };
     // The agent stops capture when no CONFIG arrives, so a ws connection that
-    // never sends one would look connected while capturing nothing.
+    // never sends one would look connected while capturing nothing. The body
+    // carries the Log page's capture settings too (D-07).
     session
         .consumer
-        .send_control(CMD_CONFIG, "{\"disabled\":false}")?;
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(false).body())?;
     // Logged because the agent stops capture when no CONFIG arrives, and the
     // symptom (an empty panel, a healthy socket) reads identically whether the
     // CONFIG went out or not. This line lets a reader rule it in or out.
@@ -1189,6 +1301,10 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
     // over (D-04). Here, not at the scan's success arm, because this is the one
     // place a session becomes live — the direct dial and the scan both end here.
     note_connected();
+    // A new socket is never a paused one: the CONFIG just sent says
+    // `disabled:false`, so a flag left over from a session that died while
+    // paused would have this side discarding events the agent is producing.
+    *paused_slot() = false;
     Ok(id)
 }
 
@@ -1629,6 +1745,75 @@ pub fn note_connected() {
     *given_up_slot() = None;
 }
 
+// ---------------------------------------------------------------------------
+// Pausing capture without closing the socket (D-21)
+// ---------------------------------------------------------------------------
+//
+// There was only "stop": it sends `disabled:true`, closes the socket and forgets
+// the wait, so resuming meant dialling again (and, with the ladder, waiting for
+// the next beat). The original separates the two (`SqlLogManager` /
+// `AgentManager`: pause = keep the socket, send CONFIG `disabled:true`; resume =
+// `disabled:false`). Pause is therefore a CONFIG frame plus a flag on this side:
+//
+// - the **agent** stops producing events (it is told to),
+// - this side **also** discards whatever is already in flight, so the panel
+//   does not fill up with statements that were captured before the click,
+// - the **heartbeat** still updates [`AgentHealth`]: a paused session is not a
+//   dead one, and the status bar must not say 「未连接」 while it is paused.
+
+static PAUSED: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn paused_slot() -> MutexGuard<'static, bool> {
+    let mutex = PAUSED.get_or_init(|| Mutex::new(false));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether capture is paused (the socket stays open, no events reach the panel).
+pub fn paused() -> bool {
+    *paused_slot()
+}
+
+/// Pauses capture: the agent is told to stop, the socket stays open.
+///
+/// `Err(NotConnected)` when nothing is open — pausing a capture that is not
+/// running is a readable no-op at the command layer, not a state to invent.
+pub fn pause_capture() -> Result<(), BridgeError> {
+    let mut guard = slot();
+    let Some(session) = guard.as_mut() else {
+        return Err(BridgeError::NotConnected);
+    };
+    // The agent stops producing: the same CONFIG the stop sends, without the
+    // `close` that would end the session.
+    session
+        .consumer
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(true).body())?;
+    // The flag is set while the session lock is still held, so a drain that
+    // races the click cannot slip one more batch into the panel.
+    *paused_slot() = true;
+    Ok(())
+}
+
+/// Resumes a paused capture: `disabled:false` on the **same** socket.
+///
+/// No dial, no wait, no ladder: the connection never went away.
+pub fn resume_capture() -> Result<(), BridgeError> {
+    let mut guard = slot();
+    let Some(session) = guard.as_mut() else {
+        // Nothing to resume; the flag must not stay set, or the next capture
+        // would start paused.
+        drop(guard);
+        *paused_slot() = false;
+        return Err(BridgeError::NotConnected);
+    };
+    session
+        .consumer
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(false).body())?;
+    *paused_slot() = false;
+    Ok(())
+}
+
 /// Stops dialling: the wait goes, the give-up is recorded and said out loud.
 ///
 /// The wait going is what stops the ladder — every dial path is gated on a
@@ -1857,6 +2042,7 @@ pub fn clear_all_waiting() {
     // with it (and a test cannot inherit another test's spent budget).
     reconnect_slot().on_connected();
     *given_up_slot() = None;
+    *paused_slot() = false;
     retry::note_wait_ended();
 }
 
@@ -2084,9 +2270,11 @@ pub fn disconnect(key: &WaitKey) -> Result<Stats, BridgeError> {
         return Err(BridgeError::NotConnected);
     };
     let mut stats = Stats::of(&session);
+    // A stop ends a pause too: the next capture must not start paused (D-21).
+    *paused_slot() = false;
     if let Err(error) = session
         .consumer
-        .send_control(CMD_CONFIG, "{\"disabled\":true}")
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(true).body())
     {
         session.last_error = Some(error.to_string());
         stats.last_error = session.last_error.clone();
@@ -2216,6 +2404,27 @@ fn poll_inner(
     let health = outcome.health;
     if let Some(health) = &health {
         session.health = Some(health.clone());
+    }
+
+    // Paused (D-21): the frames are discarded, and the heartbeat above has
+    // already updated `session.health` — which is the whole point of keeping
+    // the socket open. Nothing reaches the panel while paused, so a batch that
+    // was already in flight when the user clicked does not appear after it.
+    if paused() {
+        return Ok(PollReport {
+            fetched: outcome.events.len() + outcome.controls.len() + bad_delta as usize,
+            events: outcome.events.len(),
+            entries: 0,
+            controls: outcome.controls.len(),
+            bad_frames: outcome.bad_frames,
+            dropped: outcome.rejected,
+            queued: outcome.queued,
+            closed: outcome.closed,
+            appended: 0,
+            refresh: false,
+            health,
+            agent_pid: session.agent_pid,
+        });
     }
 
     let options = parse_options();
@@ -3557,6 +3766,214 @@ mod tests {
         );
         // The wait is still there — the target application has not come back.
         assert!(waiting_in(&key(&host)).is_some());
+    }
+
+    // -- pausing without closing the socket (D-21) --------------------------
+
+    /// The frame the agent reads: the CONFIG body, with the settings it carries
+    /// (D-07). The agent parses this by hand, so the literal form matters —
+    /// no space after a colon, lowercase booleans, `disabled` first.
+    #[test]
+    fn the_config_body_carries_the_capture_settings() {
+        let config = AgentConfig {
+            disabled: false,
+            desensitize: true,
+            stack_frames: 24,
+            skip_prefixes: vec!["org.springframework.".to_string(), "java.".to_string()],
+            biz_jar_prefixes: vec!["com.acme.".to_string()],
+        };
+        assert_eq!(
+            config.body(),
+            "{\"disabled\":false,\"desensitize\":true,\"stackFrames\":24,\
+             \"skipPrefixes\":[\"org.springframework.\",\"java.\"],\
+             \"bizJarPrefixes\":[\"com.acme.\"]}"
+        );
+        // The paused/stopped frame is the same body with `disabled:true`.
+        let stopped = AgentConfig {
+            disabled: true,
+            ..config
+        };
+        assert!(stopped.body().starts_with("{\"disabled\":true,"));
+        // An empty list is sent as `[]`, never omitted: the agent treats an
+        // absent key as "clear the list" and an empty array the same way, so
+        // the frame keeps one shape either way.
+        let empty = AgentConfig {
+            disabled: false,
+            desensitize: false,
+            stack_frames: 12,
+            skip_prefixes: Vec::new(),
+            biz_jar_prefixes: Vec::new(),
+        };
+        assert_eq!(
+            empty.body(),
+            "{\"disabled\":false,\"desensitize\":false,\"stackFrames\":12,\"skipPrefixes\":[],\"bizJarPrefixes\":[]}"
+        );
+    }
+
+    /// The Log page's four values, as the CONFIG body reads them.
+    #[test]
+    fn the_config_reads_the_log_page_settings() {
+        let host = install();
+        let _guard = guard();
+        host.set_setting(KEY_LOG_DESENSITIZE, "true");
+        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "40");
+        host.set_setting(KEY_LOG_SKIP_PREFIXES, "\"org.spring.\\njava.\\n\"");
+        host.set_setting(KEY_LOG_BIZ_JAR_PREFIXES, "\"com.acme.,com.other.\"");
+        let config = AgentConfig::from_settings(false);
+        assert!(config.desensitize, "log.desensitize");
+        assert_eq!(config.stack_frames, 40, "log.stackMaxFrames");
+        assert_eq!(
+            config.skip_prefixes,
+            vec!["org.spring.".to_string(), "java.".to_string()],
+            "one per line, blanks dropped"
+        );
+        assert_eq!(
+            config.biz_jar_prefixes,
+            vec!["com.acme.".to_string(), "com.other.".to_string()],
+            "a comma-separated line is the other way people write a list"
+        );
+        // Out of range is clamped to what the agent itself clamps to, so the
+        // two sides cannot disagree about the frame count.
+        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "999");
+        assert_eq!(AgentConfig::from_settings(false).stack_frames, 64);
+        host.set_setting(KEY_LOG_STACK_MAX_FRAMES, "1");
+        assert_eq!(AgentConfig::from_settings(false).stack_frames, 12);
+    }
+
+    /// Pausing keeps the socket: the agent is told `disabled:true` on the same
+    /// connection, and resuming is `disabled:false` on that connection — no
+    /// dial, no wait, no ladder.
+    #[test]
+    fn a_pause_keeps_the_socket_and_resume_reuses_it() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        let sockets = host.websockets().len();
+        assert_eq!(sockets, 1, "one socket to begin with");
+
+        pause_capture().expect("pause");
+        assert!(paused(), "the flag is set");
+        assert!(
+            Stats::current().connected,
+            "the socket is still open — that is what makes this a pause"
+        );
+        let sent = host.websockets();
+        let last = sent.last().expect("a socket").sent.last().expect("a frame");
+        let text = String::from_utf8_lossy(last).to_string();
+        let (cmd, body) = crate::capture::ws::decode_envelope(&text).expect("an envelope");
+        assert_eq!(cmd, crate::capture::ws::CMD_CONFIG);
+        assert!(
+            body.contains("\"disabled\":true"),
+            "the agent is told: {body}"
+        );
+        assert_eq!(host.websockets().len(), sockets, "pausing dialled again");
+
+        resume_capture().expect("resume");
+        assert!(!paused());
+        assert_eq!(
+            host.websockets().len(),
+            sockets,
+            "resuming dialled again instead of reusing the socket"
+        );
+        let sent = host.websockets();
+        let last = sent.last().expect("a socket").sent.last().expect("a frame");
+        let text = String::from_utf8_lossy(last).to_string();
+        let (cmd, body) = crate::capture::ws::decode_envelope(&text).expect("an envelope");
+        assert_eq!(cmd, crate::capture::ws::CMD_CONFIG);
+        assert!(
+            body.contains("\"disabled\":false"),
+            "the agent is told to go on: {body}"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "resuming armed the retry ladder: {:?}",
+            host.timers()
+        );
+    }
+
+    /// While paused nothing reaches the panel, but the heartbeat still lands:
+    /// a paused capture must not look like a dead agent.
+    #[test]
+    fn a_paused_capture_drops_events_but_keeps_the_heartbeat() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+
+        // A statement and a heartbeat arrive on the open socket.
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_EVENT,
+                "{\"sql\":\"select * from paused\",\"ts\":1,\"dn\":1}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_HEARTBEAT,
+                "{\"woven\":11,\"gate\":0}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        let report = poll(2_000).expect("the drain answers");
+        assert_eq!(
+            report.appended, 0,
+            "a paused capture put rows in the panel: {}",
+            report.appended
+        );
+        let health = agent_health().expect("the heartbeat still updates the health");
+        assert_eq!(health.woven, 11, "a paused capture lost its heartbeat");
+
+        // And the rows are gone for good: resuming does not replay them.
+        resume_capture().expect("resume");
+        let report = poll(3_000).expect("the drain answers");
+        assert_eq!(report.appended, 0, "the discarded rows came back");
+
+        // A statement after the resume does reach the panel again.
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_EVENT,
+                "{\"sql\":\"select * from resumed\",\"ts\":2,\"dn\":1}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        let report = poll(4_000).expect("the drain answers");
+        assert!(report.appended > 0, "resuming did not put the rows back");
+    }
+
+    /// A stop ends a pause, and a new socket is never a paused one: otherwise a
+    /// session that died while paused would leave this side discarding events
+    /// the agent is producing.
+    #[test]
+    fn a_stop_and_a_new_socket_both_clear_the_pause() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+        assert!(paused());
+        let _ = disconnect(&key(&host));
+        assert!(!paused(), "a stop left the pause behind");
+
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+        assert!(paused());
+        // A second connect (the first one is still open, so this is refused,
+        // but the socket that answers is never paused).
+        let _ = disconnect(&key(&host));
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        assert!(!paused(), "a new socket inherited the pause");
     }
 
     // -- giving up on the target application (D-04) -------------------------

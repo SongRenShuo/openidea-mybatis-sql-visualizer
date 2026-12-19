@@ -11,6 +11,7 @@
 pub mod build_info;
 pub mod cache_clear;
 pub mod capture_open_log;
+pub mod capture_pause;
 pub mod capture_poll;
 pub mod capture_start;
 pub mod capture_status;
