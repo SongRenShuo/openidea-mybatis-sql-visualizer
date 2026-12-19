@@ -83,6 +83,18 @@ pub const VIEW_ID: &str = "sqlv-logs";
 
 /// Default refresh interval for pushed rows (also the parse throttle window).
 pub const DEFAULT_REFRESH_MS: u64 = 250;
+
+/// E-07 (T-对齐原版 W2-10): how many statements a template group needs before
+/// the list prints its amber `同结构 N 条` badge — the reference's
+/// `TEMPLATE_BADGE_MIN_COUNT` (`LogSqlModels.kt:477`). The page used to badge
+/// every pair (`group_count > 1`), so two identical statements read as a
+/// pattern.
+///
+/// Pushed as `state.nPlusOneAmberMin` so the page and this side cannot drift.
+/// Lane L-C is constantising the same number on the parser side; when it
+/// lands, this re-export becomes a re-export of that constant and the value is
+/// named once (see `docs/registration/L-E-logpanel-settings.md`).
+pub const N_PLUS_ONE_AMBER_MIN: u64 = 3;
 /// The default SQL characters shown before truncation — the value the settings
 /// schema declares for `render.truncateSql` (the full statement is kept in the
 /// store and copied/exported in full). The value actually in force is
@@ -183,11 +195,78 @@ fn agent_health_json() -> Value {
             "unmodifiable": health.unmodifiable,
             "skippedByVersion": health.skipped_by_version,
             "catchAll": health.catch_all,
+            // E-16: the targets woven through the interface fallback. It was in
+            // the heartbeat and never reached the page, so the one *positive*
+            // attach fact (the reference's `log.diag.attachInterface`) could not
+            // be stated.
+            "interfaceWoven": health.interface_woven,
             "gate": health.gate,
             "dropped": health.dropped,
         }),
         None => Value::Null,
     }
+}
+
+/// Why the enhanced channel produced nothing while its socket was up: every
+/// fact the agent's heartbeat counters prove, as already-localised notes, plus
+/// the one next step that fits (E-16 / D-06b, T-对齐原版 W2-10).
+///
+/// This is the reference's `attachCoverageNotes` (`CaptureDiagnostics.kt:78-107`)
+/// with its `log.diag.*` wording, decided here rather than in the page so that
+/// each cause has a unit test and the page only concatenates. A note is stated
+/// only when its counter proves it — the common case states nothing.
+///
+/// Order is the reference's: the lead names the first cause that holds
+/// (`gate`, then "matched nothing", then "matched but wove nothing"), and every
+/// other fact that still holds follows, so "nothing wove" and "three classes
+/// were skipped by the version gate" are never collapsed into one sentence.
+fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, String) {
+    let mut notes = Vec::new();
+    let hint;
+    if health.gate > 0 {
+        notes.push(t("view.logs.status.agent_gate"));
+        hint = t("view.logs.diag.hint.gate");
+    } else {
+        if health.woven == 0 {
+            if health.matched == 0 {
+                notes.push(t("view.logs.diag.attach_zero"));
+            } else {
+                notes.push(
+                    t("view.logs.diag.attach_no_weave")
+                        .replace("{matched}", &health.matched.to_string())
+                        .replace("{weavable}", &health.weavable.to_string())
+                        .replace("{woven}", &health.woven.to_string()),
+                );
+            }
+        }
+        if health.skipped_by_version > 0 {
+            notes.push(
+                t("view.logs.diag.attach_skipped_version")
+                    .replace("{n}", &health.skipped_by_version.to_string()),
+            );
+        }
+        if health.failed > 0 {
+            notes
+                .push(t("view.logs.diag.attach_failed").replace("{n}", &health.failed.to_string()));
+        }
+        if health.catch_all > 0 {
+            notes.push(t("view.logs.diag.attach_catch_all_killed"));
+        }
+        if health.interface_woven > 0 {
+            notes.push(
+                t("view.logs.diag.attach_interface")
+                    .replace("{n}", &health.interface_woven.to_string()),
+            );
+        }
+        hint = if health.matched == 0 {
+            t("view.logs.diag.hint.no_source")
+        } else if health.woven > 0 {
+            t("view.logs.diag.hint.no_sql")
+        } else {
+            t("view.logs.diag.hint.no_weave")
+        };
+    }
+    (notes, hint)
 }
 
 /// The Run-console source, as the page reads it (API 1.21 `run.output`).
@@ -505,6 +584,12 @@ fn build_state(key: &WaitKey) -> Value {
     // effective value, so a switch that is on without the grant reads as
     // `denied` here and the status bar never claims the enhanced channel is up.
     let capture_channel = crate::capture::bridge::channel().token();
+    // E-16: the cause notes and the next step the heartbeat counters prove,
+    // already localised (see [`health_notes`]). `null` before a heartbeat.
+    let agent_diag = crate::capture::bridge::agent_health().map(|health| {
+        let (notes, hint) = health_notes(&health);
+        json!({ "notes": notes, "hint": hint })
+    });
     // `key`'s own entry, not the calling window's: the wait a frame describes is
     // the one of the project the frame is about (lane multiwindow-isolation —
     // the table is already keyed, so this is the read that matches the write).
@@ -673,7 +758,20 @@ fn build_state(key: &WaitKey) -> Value {
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
             "agent_health": agent_health_json(),
+            // E-16: `{notes: [...], hint: "..."}` — the cause notes and the
+            // next step for the heartbeat above, decided and localised here.
+            "agent_diag": agent_diag,
+            // E-16: how many rows the project's own suppression rules took so
+            // far (the reference's `log.diag.suppressed`). "Connected, events
+            // arrived, list still empty" has exactly one cause the heartbeat
+            // cannot see, and it used to take a trip to the rule list to find.
+            "suppressedCount": suppress::rules().iter().map(|rule| rule.hits).sum::<u64>(),
         },
+        // E-07: the count a template group needs before the list prints its
+        // amber badge (the reference's `TEMPLATE_BADGE_MIN_COUNT = 3`). Lane
+        // L-C owns the Rust-side constant; until it lands the page reads the
+        // reference's 3 from its own default, so the two agree either way.
+        "nPlusOneAmberMin": N_PLUS_ONE_AMBER_MIN,
         "sort": sort.token(),
         "slow_threshold_ms": slow_threshold_ms,
         // Lane L34: `logs.displayMode` / `log.showDuration`.
@@ -915,6 +1013,15 @@ fn labels_base() -> Value {
         "statusAgentGate": t("view.logs.status.agent_gate"),
         "statusAgentNoHooks": t("view.logs.status.agent_no_hooks"),
         "statusAgentIdle": t("view.logs.status.agent_idle"),
+        // E-16: the notes the page appends itself — the suppression count and
+        // lane L-D's optional heartbeat counters, which the host's verdict
+        // cannot see until those keys reach `AgentHealth`. The causes the
+        // counters already prove are localised in `health_notes` instead.
+        "diagAttachUnregistered": t("view.logs.diag.attach_unregistered"),
+        "diagBlind": t("view.logs.diag.blind"),
+        "diagNestStale": t("view.logs.diag.nest_stale"),
+        "diagAssembleFailed": t("view.logs.diag.assemble_failed"),
+        "diagSuppressed": t("view.logs.diag.suppressed"),
         // B-14: the diagnosis segment's counter template. `{weavable}`,
         // `{woven}`, `{failed}`, `{matched}`, `{unmodifiable}`, `{gate}` and
         // `{dropped}` are filled by the page from `status.agent_health`.
@@ -4572,6 +4679,258 @@ mod tests {
         let raw = serde_json::to_value(health).unwrap();
         assert_eq!(raw["weavable"], 7);
         assert_eq!(raw["woven"], 3);
+    }
+
+    // E-16 / D-06b (T-对齐原版 W2-10): the diagnosis segment's causes. The
+    // three leads it had (gate / no hooks / idle) could not tell "matched but
+    // stopped by the version gate" from "the JVM refused the retransform" from
+    // "the interface fallback tripped" — all of which read as "no hooks
+    // woven". Each cause the heartbeat can prove is one note, in the
+    // reference's order, and the next step follows the cause.
+    #[test]
+    fn each_attach_cause_is_its_own_note() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        // Owned strings, so no borrow has to outlive the call; the expected
+        // side is built with `Vec::from` for the same reason.
+        fn note(health: &crate::capture::ws::AgentHealth) -> Vec<String> {
+            health_notes(health).0
+        }
+        use crate::capture::ws::AgentHealth;
+        // The reference's `log.diag.attachZero`: not one driver matched.
+        assert_eq!(
+            note(&AgentHealth::default()),
+            Vec::from([t("view.logs.diag.attach_zero")]),
+            "a heartbeat with nothing matched names that"
+        );
+        assert_eq!(
+            t("view.logs.diag.attach_zero"),
+            "attach 未命中任何驱动——增强捕获本次会话没有事件来源"
+        );
+        // `attachNoWeave`: matched, nothing woven.
+        let no_weave = AgentHealth {
+            matched: 4,
+            weavable: 9,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&no_weave),
+            Vec::from(["attach 命中 4 个驱动但未织入（可织 9 / 已织 0）"])
+        );
+        // `attachSkippedVersion` + `attachFailed` + `attachCatchAllKilled`:
+        // three hard reasons for "matched but not woven", each its own note.
+        let gated = AgentHealth {
+            matched: 4,
+            weavable: 9,
+            skipped_by_version: 3,
+            failed: 2,
+            catch_all: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&gated),
+            Vec::from([
+                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "3 个类因类文件版本过高被跳过",
+                "attach 失败 2 个类（JVM 拒绝重转换）",
+                "接口兜底已熔断（连续失败后整体退回白名单）",
+            ]),
+            "no cause is collapsed into another"
+        );
+        // `attachInterface`: the positive fact, stated only when it happened.
+        let via_interface = AgentHealth {
+            woven: 2,
+            matched: 2,
+            interface_woven: 2,
+            ..Default::default()
+        };
+        assert_eq!(note(&via_interface), Vec::from(["接口兜底匹配 2 个驱动"]));
+        // A healthy attach states nothing: the common case must not add noise.
+        let healthy = AgentHealth {
+            woven: 5,
+            matched: 5,
+            ..Default::default()
+        };
+        assert!(note(&healthy).is_empty(), "{:?}", note(&healthy));
+        // `gate`: the agent stopped itself, and that is the whole lead.
+        let stopped = AgentHealth {
+            gate: 1,
+            woven: 5,
+            ..Default::default()
+        };
+        assert_eq!(note(&stopped), Vec::from(["agent 已自停：未收到 CONFIG"]));
+    }
+
+    /// The next step follows the cause: the reference's three hints
+    /// (`waiting` / `noOutput` / `noSql`), mapped onto what this plugin's
+    /// channel can actually tell.
+    #[test]
+    fn the_diagnosis_hint_follows_the_cause() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        use crate::capture::ws::AgentHealth;
+        let hint = |health: &AgentHealth| health_notes(health).1;
+        assert_eq!(
+            hint(&AgentHealth::default()),
+            "下一步：agent 一个驱动都没命中——确认 JDBC 驱动在 agent 白名单里，再带 agent 重启应用"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                matched: 3,
+                ..Default::default()
+            }),
+            "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                matched: 3,
+                woven: 3,
+                ..Default::default()
+            }),
+            "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                gate: 1,
+                ..Default::default()
+            }),
+            "下一步：重新开始捕获——agent 没收到 CONFIG 才自停的"
+        );
+    }
+
+    /// E-16: `interfaceWoven` was in the heartbeat and never reached the page,
+    /// and the suppression count — the one cause of "connected, rows arrived,
+    /// list empty" the heartbeat cannot see — was not stated at all.
+    #[test]
+    fn the_status_carries_the_interface_count_and_the_suppression_count() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let status = &state_of(&host)["status"];
+        assert_eq!(
+            status["agent_diag"],
+            Value::Null,
+            "no heartbeat, no verdict"
+        );
+        assert_eq!(
+            status["suppressedCount"],
+            json!(0),
+            "nothing suppressed yet"
+        );
+
+        // A suppression rule that catches one of the fixture's statements. The
+        // rules count only rows parsed *after* they exist (`note_new_entries`
+        // advances past the buffer's old rows, so a rule never claims an
+        // interception it did not make): `set_log_text` replaces the buffer and
+        // resets that cursor, so feeding the text again makes every row new.
+        assert_eq!(
+            suppress::add_rule("DELETE FROM users WHERE id = ?"),
+            suppress::AddOutcome::Added
+        );
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            state_of(&host)["status"]["suppressedCount"],
+            json!(1),
+            "the row the rule took is counted on the status"
+        );
+        assert!(suppress::clear_rules());
+
+        // The heartbeat's own counters, `interfaceWoven` included, reach the
+        // page once a heartbeat exists. The push reads the session's stored
+        // health, which needs a live socket: dial one and feed a heartbeat.
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let project = host.invocation().project().expect("project");
+        let socket = crate::capture::bridge::connect(&project, "wss://127.0.0.1:17903/mpsv")
+            .expect("connect");
+        let beat = crate::capture::ws::encode_envelope(
+            crate::capture::ws::CMD_HEARTBEAT,
+            r#"{"weavable":9,"woven":0,"matched":4,"skippedByVersion":3,"interfaceWoven":0}"#,
+        );
+        host.push_websocket_message(socket, beat.as_bytes())
+            .expect("push the heartbeat frame");
+        crate::capture::bridge::poll(1_000).expect("poll");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let status = state_of(&host)["status"].clone();
+        assert_eq!(status["agent_health"]["interfaceWoven"], json!(0));
+        assert_eq!(status["agent_health"]["skippedByVersion"], json!(3));
+        let diag = &status["agent_diag"];
+        assert_eq!(
+            diag["notes"],
+            json!([
+                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "3 个类因类文件版本过高被跳过",
+            ]),
+            "{diag}"
+        );
+        assert_eq!(
+            diag["hint"],
+            "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数"
+        );
+    }
+
+    /// E-07 (page half): the amber badge waits for the reference's count, which
+    /// the host owns; the page no longer badges every pair. L-D's optional
+    /// counters are absent on this host, and the page must neither throw nor
+    /// print an empty note for them.
+    #[test]
+    fn the_amber_badge_threshold_is_pushed_and_the_page_tolerates_the_missing_counters() {
+        let (_host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        let state = build_state(&WaitKey::here());
+        assert_eq!(state["nPlusOneAmberMin"], json!(N_PLUS_ONE_AMBER_MIN));
+        assert_eq!(
+            N_PLUS_ONE_AMBER_MIN, 3,
+            "the reference's TEMPLATE_BADGE_MIN_COUNT"
+        );
+        let page = PAGE;
+        assert!(
+            page.contains("if (row.group_count >= nPlusOneAmberMin) {"),
+            "the badge waits for the threshold, not for the second row"
+        );
+        assert!(
+            !page.contains("row.group_count > 1"),
+            "the old pair rule is gone"
+        );
+        assert!(
+            page.contains("nPlusOneAmberMin = amberMinOf(state);"),
+            "the threshold comes from the state"
+        );
+        assert!(
+            page.contains("amberMinOf(state) + '/' +"),
+            "it is part of the list identity, so a change redraws"
+        );
+        assert!(
+            page.contains("var value = Number(state && state.nPlusOneAmberMin);"),
+            "and a host without the key keeps the reference's default"
+        );
+        // The optional counters are read only behind a presence/positivity
+        // test, and every note is filtered before it is joined: a missing key
+        // adds no note and no stray separator.
+        for guard in [
+            "if (h.unreg && h.unreg.length) {",
+            "if (h.blind && h.blind.length) {",
+            "if (Number(h.nestStale) > 0) {",
+            "if (h.assembleFailures && h.assembleFailures.length) {",
+        ] {
+            assert!(
+                page.contains(guard),
+                "the optional counter is guarded: {guard}"
+            );
+        }
+        assert!(
+            page.contains("return { notes: notes.filter(Boolean), hint: diag.hint || '' };"),
+            "empty notes never reach the status bar"
+        );
+        // The verdict itself is the host's; the page keeps the three leads it
+        // could always name only as the fallback for a host without it.
+        assert!(page.contains("function healthVerdict(s) {"));
+        assert!(
+            page.contains("var diag = (s && s.agent_diag) || {};"),
+            "a missing verdict is tolerated"
+        );
+        assert!(page.contains("if (!notes.length) {"));
     }
 
     // Lane W10 / B-15: the `N+1` capsule opens a summary of its group instead of

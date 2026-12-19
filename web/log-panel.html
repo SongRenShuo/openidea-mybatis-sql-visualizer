@@ -2057,7 +2057,7 @@
             meta.appendChild(makePart('badge dedupe', dedupeText));
           }
         }
-        if (row.group_count > 1) {
+        if (row.group_count >= nPlusOneAmberMin) {
           // The reference's phrase form (`同结构 N 条`); the old `×N` prefix
           // stays as the fallback for a label set that predates the key.
           var groupText = L.groupBadge
@@ -2462,13 +2462,56 @@
         $('filterBar').hidden = !hasChips;
       }
 
-      // B-14: the diagnosis segment. A healthy socket with an empty list has
-      // three very different causes — the hooks never wove, they wove but never
-      // fired, or the agent stopped itself — and only the agent's own heartbeat
-      // counters can tell them apart. The lead clause names the cause and the
-      // rest of the segment is the counter template the host localises
-      // (`labels.statusHealthWhy`); without a template or a health body the
-      // segment stays empty rather than inventing numbers.
+      // B-14 + E-16 (T-对齐原版 W2-10): the diagnosis segment. A healthy socket
+      // with an empty list has many different causes — the hooks never wove,
+      // they wove but were stopped by the class-file version gate, the user's
+      // own suppression rule caught every row — and only the agent's own
+      // heartbeat counters (plus the plugin's own suppression count) can tell
+      // them apart.
+      //
+      // The host decides which causes the counters prove and localises them
+      // (`status.agent_diag` = `{notes, hint}`, see `health_notes` in
+      // `mod.rs`), so each cause is unit-tested there and this only
+      // concatenates. What is appended here is what that decision cannot see
+      // yet: the suppression count, and lane L-D's optional heartbeat counters
+      // (`unreg` / `blind` / `nestStale` / `assembleFailures`) — absent on a
+      // host that does not send them, so a missing key adds nothing.
+      function healthVerdict(s) {
+        var h = (s && s.agent_health) || {};
+        var diag = (s && s.agent_diag) || {};
+        var notes = Array.isArray(diag.notes) ? diag.notes.slice() : [];
+        // Without a verdict from the host (a host that predates the key) the
+        // three causes the page could always name still stand.
+        if (!notes.length) {
+          notes.push(Number(h.gate) > 0
+            ? (L.statusAgentGate || 'agent stopped itself (no CONFIG)')
+            : (!Number(h.woven)
+              ? (L.statusAgentNoHooks || 'no hooks woven')
+              : (!Number(h.matched) ? (L.statusAgentIdle || 'hooks woven, nothing fired') : '')));
+        }
+        if (h.unreg && h.unreg.length) {
+          notes.push((L.diagAttachUnregistered || '').replace('{names}', h.unreg.slice(0, 8).join(', ')));
+        }
+        if (h.blind && h.blind.length) {
+          notes.push((L.diagBlind || '').replace('{names}', h.blind.slice(0, 8).join(', ')));
+        }
+        if (Number(h.nestStale) > 0) {
+          notes.push((L.diagNestStale || '').replace('{n}', String(h.nestStale)));
+        }
+        if (h.assembleFailures && h.assembleFailures.length) {
+          notes.push((L.diagAssembleFailed || '').replace('{n}', String(h.assembleFailures.length)));
+        }
+        // "Connected, rows arrived, and the list is still empty" has one cause
+        // the heartbeat cannot see: the plugin's own suppression rules. The
+        // host counts the hits (`status.suppressedCount`, lane E), so the note
+        // is stated instead of leaving the reader to find it in the rule list.
+        var suppressed = Number(s && s.suppressedCount);
+        if (suppressed > 0) {
+          notes.push((L.diagSuppressed || '').replace('{n}', String(suppressed)));
+        }
+        return { notes: notes.filter(Boolean), hint: diag.hint || '' };
+      }
+
       function renderHealthSegment(s) {
         var node = $('statusWhy');
         if (!node) { return; }
@@ -2479,11 +2522,8 @@
           node.title = '';
           return;
         }
-        var lead = h.gate
-          ? (L.statusAgentGate || 'agent stopped itself (no CONFIG)')
-          : (!h.woven
-            ? (L.statusAgentNoHooks || 'no hooks woven')
-            : (!h.matched ? (L.statusAgentIdle || 'hooks woven, nothing fired') : ''));
+        var verdict = healthVerdict(s);
+        var lead = verdict.notes.join(' · ');
         var counters = L.statusHealthWhy || '';
         counters = counters
           .replace('{weavable}', String(h.weavable || 0))
@@ -2491,9 +2531,15 @@
           .replace('{failed}', String(h.failed || 0))
           .replace('{matched}', String(h.matched || 0))
           .replace('{unmodifiable}', String(h.unmodifiable || 0))
+          .replace('{skipped}', String(h.skippedByVersion || 0))
+          .replace('{interface}', String(h.interfaceWoven || 0))
           .replace('{gate}', String(h.gate || 0))
           .replace('{dropped}', String(h.dropped || 0));
         var text = lead && counters ? (lead + ' · ' + counters) : (lead || counters);
+        // The next step goes last and in full: the status bar clips at its
+        // right edge, and the actionable sentence is the one that used to be
+        // cut (the reference folds its empty-state text for the same reason).
+        if (verdict.hint) { text = text ? (text + ' · ' + verdict.hint) : verdict.hint; }
         setText(node, text);
         node.title = text;
       }
