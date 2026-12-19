@@ -20,7 +20,7 @@ use crate::core::log::{LogAnalysis, LogSources, ParseOptions, parse_with_sources
 use crate::settings;
 
 use super::history::HistoryTab;
-use super::rows::{PanelRow, RowBadge, RowDb, SqlType};
+use super::rows::{PanelRow, RowBadge, RowDb, RowFacts, SqlType};
 use super::suppress;
 use super::tabs::{LogToSqlTab, SendToTab, SqlToJavaTab};
 
@@ -529,6 +529,22 @@ pub fn append_text_in(key: &WaitKey, text: &str) {
 /// A console log or a pasted text appends with no metas and keeps whatever
 /// badges the earlier capture rows already had.
 pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)]) {
+    append_text_meta_facts_in(key, text, metas, &[]);
+}
+
+/// [`append_text_meta_in`] plus the capture event's seven-key facts per row
+/// (E-08 / E-19 / E-21): the call stack, the source candidates, `mk`, `th`,
+/// `rt` and the aggregation count.
+///
+/// `facts` uses the same 0-based line offsets as `metas` — both name the first
+/// line of the event's own chunk — so the two side channels always land on the
+/// same row.
+pub fn append_text_meta_facts_in(
+    key: &WaitKey,
+    text: &str,
+    metas: &[(usize, RowBadge)],
+    facts: &[(usize, RowFacts)],
+) {
     if text.is_empty() {
         return;
     }
@@ -543,6 +559,11 @@ pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)
     state.text.push_str(text);
     for (offset, badge) in metas {
         state.row_db.insert(first_line + offset, badge.clone());
+    }
+    for (offset, facts) in facts {
+        state
+            .row_db
+            .insert_facts(first_line + offset, facts.clone());
     }
     // The `capture` clock of `log.timestampSource`: this chunk's lines all
     // reached the plugin now. Recorded before the head trim so the shift below

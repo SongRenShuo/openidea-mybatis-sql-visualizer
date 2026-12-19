@@ -45,16 +45,17 @@ pub use self::logs::visible_sql;
 // resolving it from a row: the store and the `SendToTab` payload live in
 // [`tabs`], and the command is the only caller outside this module.
 pub use self::rows::{
-    PanelRow, RowBadge, RowCategory, RowDb, SqlType, build_rows, build_rows_with, filter_row_refs,
-    filter_rows, regex_is_invalid, row_matches,
+    PanelRow, RowBadge, RowCategory, RowDb, RowFacts, SqlType, StackFrame, build_rows,
+    build_rows_with, filter_row_refs, filter_rows, frame_target, regex_is_invalid, row_matches,
+    stack_frames,
 };
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in,
-    append_text_meta_in, buffer_truncated, buffered_len, clear, display_mode, is_paused,
-    set_filter, set_log_text, set_log_text_in, set_paused, snapshot, text_limit_bytes,
-    toggle_pause,
+    append_text_meta_facts_in, append_text_meta_in, buffer_truncated, buffered_len, clear,
+    display_mode, is_paused, set_filter, set_log_text, set_log_text_in, set_paused, snapshot,
+    text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -449,6 +450,19 @@ fn build_state(key: &WaitKey) -> Value {
         let xml = indexer::xml_statements();
         shown.iter().map(|row| xml_target(row, &xml)).collect()
     };
+    // E-08 / E-08a: the call-stack frames of the rows that carry a stack
+    // digest, resolved against the same in-memory index as the row jump. A frame
+    // that resolves to nothing in this project is a **jar-only** frame: the
+    // page then states「无源码，不可跳转」instead of offering a dead click.
+    // Computed only for rows that have a digest, so a console-only session pays
+    // nothing for it.
+    let stack_targets: Vec<Vec<Value>> = {
+        let java = indexer::java_methods();
+        shown
+            .iter()
+            .map(|row| stack_frames_json(row.stack_digest(), &java))
+            .collect()
+    };
 
     // `render.truncateSql`: one character budget for the whole list, read once
     // per push. It is applied after the display mode has prepared the text, so
@@ -468,6 +482,7 @@ fn build_state(key: &WaitKey) -> Value {
         .map(|(index, row)| {
             let jump = java_targets.get(index).and_then(Option::as_ref);
             let xml = xml_targets.get(index).and_then(Option::as_ref);
+            let stack = stack_targets.get(index).cloned().unwrap_or_default();
             // N-3: the masked projection, only while a masking switch is on.
             // The formatted text is then derived from the masked statement, so
             // neither the display cache nor the frame ever holds the original.
@@ -513,6 +528,29 @@ fn build_state(key: &WaitKey) -> Value {
                 "focus_key": row.focus_key(),
                 "thread": row.thread(),
                 "request_id": row.request_id(),
+                // E-21: the agent's own request tag (`rt`). `request_id` above
+                // is the *display* label (prefix id, else this), so the page can
+                // tell "the line said so" from "the agent said so".
+                "request_tag": row.source.request_tag,
+                // E-21: `mk`, the agent's `{SimpleClass}#{method}`.
+                "method_key": row.method_key(),
+                // E-08: the call stack, as `类#方法:行` lines and as resolved
+                // frames for the hover layer (`file` null = jar-only frame).
+                // Empty for a console log — the page then draws no stack at all.
+                "stack_digest": row.stack_digest(),
+                "stack_frames": stack,
+                // E-21: the agent's source candidates, in its own stack order,
+                // used as the fallback when the index resolves no `jump_file`.
+                "source_candidates": row
+                    .source_candidates
+                    .iter()
+                    .map(|candidate| json!({
+                        "file": candidate.file,
+                        "line": candidate.line,
+                        "class": candidate.class_name,
+                        "method": candidate.method,
+                    }))
+                    .collect::<Vec<_>>(),
                 // Only a unique resolution is offered; a multi-candidate row
                 // states nothing rather than picking one (1-based lines).
                 "jump_file": jump.map(|(file, _)| file.clone()),
@@ -979,6 +1017,47 @@ fn type_color(value: &str) -> Value {
     }
 }
 
+/// One row's call-stack frames, resolved for the hover layer (E-08 / E-08a).
+///
+/// Each entry is `{text, class, method, line, file, jump_line, jar_only}`:
+///
+/// - `text` is the frame as the agent wrote it (`类#方法:行`), so the page can
+///   show the stack verbatim even for a frame this side cannot resolve;
+/// - `file` / `jump_line` are the resolved target (`null` when there is none);
+///   `jump_line` is **1-based** for the page, like the row's own `jump_line`;
+/// - `jar_only` is E-08a's flag: the frame resolved to nothing in this project,
+///   so its source lives in a JAR (or nowhere) and the page states
+///   「无源码，不可跳转」instead of offering a click that does nothing.
+///
+/// An empty digest answers an empty list, so a console row's JSON is unchanged.
+fn stack_frames_json(digest: &str, java: &indexer::JavaMethodIndex) -> Vec<Value> {
+    if digest.trim().is_empty() {
+        return Vec::new();
+    }
+    rows::stack_frames(digest)
+        .into_iter()
+        .map(|frame| {
+            let target = rows::frame_target(&frame, java);
+            // The frame's own 1-based line wins; the index's declaration line is
+            // the fallback when the frame stated none (`0`/absent).
+            let jump_line = if frame.line > 0 {
+                Some(frame.line)
+            } else {
+                target.as_ref().map(|(_, line)| line + 1)
+            };
+            json!({
+                "text": frame.class_method,
+                "class": frame.class_name,
+                "method": frame.method,
+                "line": frame.line,
+                "file": target.as_ref().map(|(file, _)| file.clone()),
+                "jump_line": jump_line,
+                "jar_only": target.is_none(),
+            })
+        })
+        .collect()
+}
+
 /// The label map the page binds (see [`labels_base`] and [`labels_actions`]).
 ///
 /// The two halves are separate `json!` objects because one object literal of
@@ -1008,6 +1087,12 @@ fn labels_base() -> Value {
         // suffix the reference prints as `12ms` and `(3 rows)`.
         "durationUnit": t("view.logs.row.duration_suffix"),
         "rowsSuffix": t("view.logs.row.rows_suffix"),
+        // R-A / E-08 / E-08a / E-21: the call-stack hover layer's five strings.
+        "stackTitle": t("view.logs.stack.title"),
+        "stackHint": t("view.logs.stack.hint"),
+        "stackJarOnly": t("view.logs.stack.jar_only"),
+        "stackCandidates": t("view.logs.stack.candidates"),
+        "stackCandidatesHint": t("view.logs.stack.candidates_hint"),
         // The page draws its own action row: a packaged view gets no host toolbar.
         "pause": t("view.logs.button.pause"),
         "resume": t("view.logs.button.resume"),
@@ -1559,6 +1644,12 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // stated in Output instead of doing nothing.
         "jump-java" => logs::jump_java_op(&message, ctx)?,
         "jump-xml" => logs::jump_xml_op(&message, ctx)?,
+        // E-08 / E-21: one frame of the row's call stack, and one of the
+        // agent's source candidates. Both carry `ctx` (a miss is retried from
+        // disk) and both re-read the target from the row's own facts: the page
+        // never names a file.
+        "jump-frame" => logs::jump_frame_op(&message, ctx)?,
+        "jump-candidate" => logs::jump_candidate_op(&message, ctx)?,
         "delete-line" => logs::delete_line(&message)?,
         "block-method" => logs::block_method(&message)?,
         // The reference's row action of the same name: a rule from the row's
@@ -5251,13 +5342,15 @@ mod tests {
         }
     }
 
-    /// Appends one captured event the way the capture bridge does.
+    /// Appends one captured event the way the capture bridge does — text,
+    /// connection badge and the seven-key facts, through the one entry point.
     fn append_captured(event: &crate::capture::ws::CaptureEvent) {
         let chunk = crate::capture::bridge::events_chunk(std::slice::from_ref(event));
-        append_text_meta_in(
+        append_text_meta_facts_in(
             &crate::capture::bridge::WaitKey::here(),
             &chunk.text,
             &chunk.metas,
+            &chunk.facts,
         );
     }
 
@@ -5448,5 +5541,55 @@ mod tests {
             "the row captured during the pause shows again: {}",
             state["rows"]
         );
+    }
+
+    /// R-A / E-08 / E-08a: the call-stack hover layer's page wiring. The state
+    /// half (the frames, their resolution and the jar-only flag) has its own
+    /// cases in `logs`; this pins that the page really consumes the fields and
+    /// posts the two ops, so a rename on either side cannot pass silently.
+    #[test]
+    fn the_page_draws_the_call_stack_layer_and_posts_the_two_jumps() {
+        assert!(PAGE.contains("id=\"stackHover\""), "the hover card exists");
+        assert!(PAGE.contains("id=\"stackHoverFrames\""));
+        assert!(
+            PAGE.contains("function showStackHover(row, anchor)"),
+            "the layer is built from the row's own frames"
+        );
+        assert!(
+            PAGE.contains("post({ op: 'jump-frame', line: row.line, frame: index })"),
+            "a frame click carries the row line and the frame index, never a path"
+        );
+        assert!(
+            PAGE.contains("post({ op: 'jump-candidate', line: row.line, candidate: index })"),
+            "the candidate fallback has its own op"
+        );
+        // E-08a: a jar-only frame is marked and not clickable.
+        assert!(PAGE.contains("frame.jar_only ? ' jaronly' : ''"));
+        assert!(PAGE.contains("line.title = L.stackJarOnly || ''"));
+        // The row's entry into the layer, and hover on the row itself.
+        assert!(PAGE.contains(
+            "'[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'"
+        ));
+        assert!(PAGE.contains(
+            "el.addEventListener('mouseenter', function () { showStackHover(row, el); })"
+        ));
+        // The labels ride the push, so the page never hard-codes a sentence.
+        let (host, _guard) = test_host();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        for key in [
+            "stackTitle",
+            "stackHint",
+            "stackJarOnly",
+            "stackCandidates",
+            "stackCandidatesHint",
+        ] {
+            assert!(
+                state["labels"][key]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty()),
+                "labels.{key} missing from the push"
+            );
+        }
     }
 }

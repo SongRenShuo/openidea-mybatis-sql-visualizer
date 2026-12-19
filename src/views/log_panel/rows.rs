@@ -128,6 +128,52 @@ pub struct RowBadge {
     pub dialect: String,
 }
 
+/// The rest of the capture event's own facts for one row (E-08 / E-19 / E-21).
+///
+/// Same side channel as [`RowBadge`] and for the same reason: `event → panel
+/// text → parser` throws these keys away, they are not part of the log text,
+/// and embedding them would pollute the raw text, the exports and the
+/// unparsed-line count. They are not facts the parser could ever recover (a
+/// console log carries no call stack, no `cands`, no `mk`), so a row without
+/// them simply has none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowFacts {
+    /// `sd` — the agent's call-stack snapshot (`类#方法:行`, newline separated).
+    pub stack_digest: Option<String>,
+    /// `cands` — the agent's source candidates, in its own order.
+    pub source_candidates: Vec<crate::core::log::SourceCandidate>,
+    /// `mk` — `{SimpleClass}#{method}` the agent attributed the statement to.
+    pub method_key: Option<String>,
+    /// `th` — the thread that ran the statement.
+    pub thread: Option<String>,
+    /// `rt` — the request tag the agent's MDC carried.
+    pub request_tag: Option<String>,
+    /// `c` — how many same-template events the frame stands for (`≥ 1`).
+    pub aggregated: u32,
+}
+
+impl RowFacts {
+    /// Nothing to say: the frame carried none of the seven keys.
+    pub fn is_empty(&self) -> bool {
+        self.stack_digest.is_none()
+            && self.source_candidates.is_empty()
+            && self.method_key.is_none()
+            && self.thread.is_none()
+            && self.request_tag.is_none()
+            && self.aggregated <= 1
+    }
+
+    /// The provenance patch this row's facts contribute: the thread and the
+    /// request tag, as [`LineSource`] carries them.
+    pub fn line_source(&self) -> LineSource {
+        LineSource {
+            thread: self.thread.clone(),
+            request_tag: self.request_tag.clone(),
+            ..LineSource::default()
+        }
+    }
+}
+
 /// Per-statement connection facts, addressable by the entry's `line_no`.
 ///
 /// The capture path is `event → panel text → parser → LogEntry`, and the URL is
@@ -137,12 +183,28 @@ pub struct RowBadge {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RowDb {
     by_line: HashMap<usize, RowBadge>,
+    facts: HashMap<usize, RowFacts>,
 }
 
 impl RowDb {
     /// The connection facts of the statement starting at `line_no`.
     pub fn get(&self, line_no: usize) -> Option<&RowBadge> {
         self.by_line.get(&line_no)
+    }
+
+    /// The capture event's seven-key facts of the row at `line_no`.
+    pub fn facts(&self, line_no: usize) -> Option<&RowFacts> {
+        self.facts.get(&line_no)
+    }
+
+    /// Records the seven-key facts for `line_no` (1-based, the statement's
+    /// first line). A patch that states nothing is dropped, so the map only
+    /// holds rows that really carry something.
+    pub fn insert_facts(&mut self, line_no: usize, facts: RowFacts) {
+        if facts.is_empty() {
+            return;
+        }
+        self.facts.insert(line_no, facts);
     }
 
     /// Records the facts for `line_no` (1-based, the statement's first line).
@@ -166,14 +228,23 @@ impl RowDb {
             .filter(|(line, _)| **line > dropped)
             .map(|(line, badge)| (line - dropped, badge.clone()))
             .collect();
+        // The seven-key facts move with the text for the same reason: they are
+        // keyed by the same absolute line numbers.
+        self.facts = self
+            .facts
+            .iter()
+            .filter(|(line, _)| **line > dropped)
+            .map(|(line, facts)| (line - dropped, facts.clone()))
+            .collect();
     }
 
     pub fn clear(&mut self) {
         self.by_line.clear();
+        self.facts.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_line.is_empty()
+        self.by_line.is_empty() && self.facts.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -183,6 +254,11 @@ impl RowDb {
     /// `(line_no, facts)` pairs, in no particular order.
     pub fn iter(&self) -> impl Iterator<Item = (usize, &RowBadge)> {
         self.by_line.iter().map(|(line, badge)| (*line, badge))
+    }
+
+    /// `(line_no, seven-key facts)` pairs, in no particular order.
+    pub fn facts_iter(&self) -> impl Iterator<Item = (usize, &RowFacts)> {
+        self.facts.iter().map(|(line, facts)| (*line, facts))
     }
 }
 
@@ -234,6 +310,18 @@ pub struct PanelRow {
     /// (E-05); empty when the row had none. Read-only: never substituted into
     /// [`Self::sql`].
     pub actual_sql: String,
+    /// Call-stack snapshot of the execution that ran the statement (E-08), as
+    /// the agent's `sd` wrote it (`类#方法:行`, newline separated, ≤16 frames).
+    /// Empty when the row came from a console log or an older agent.
+    pub stack_digest: String,
+    /// Source-location candidates the agent found (E-21), in its stack order.
+    /// Empty for the console channel; the page falls back to them when the
+    /// index resolves no `jump_file`.
+    pub source_candidates: Vec<crate::core::log::SourceCandidate>,
+    /// `{SimpleClass}#{method}` the agent attributed the statement to (`mk`,
+    /// E-21); empty when the frame carried none. A display key, not a resolved
+    /// location — it is never jumped to by itself.
+    pub method_key: String,
 }
 
 impl PanelRow {
@@ -279,8 +367,20 @@ impl PanelRow {
         self.source.thread.as_deref().unwrap_or("")
     }
 
+    /// The request-level label: the log prefix's correlation id, or the agent's
+    /// `rt` when the prefix stated none ([`LineSource::request_label`]).
     pub fn request_id(&self) -> &str {
-        self.source.request_id.as_deref().unwrap_or("")
+        self.source.request_label().unwrap_or("")
+    }
+
+    /// `sd` — the agent's call-stack snapshot, empty when the row has none.
+    pub fn stack_digest(&self) -> &str {
+        self.stack_digest.as_str()
+    }
+
+    /// `mk` — the agent's `{SimpleClass}#{method}`, empty when it stated none.
+    pub fn method_key(&self) -> &str {
+        self.method_key.as_str()
     }
 
     pub fn time_text(&self) -> String {
@@ -738,6 +838,7 @@ pub fn build_rows_with(
         let category = categorize(entry, n_plus_one, slow_threshold_ms);
         let sql_type = sql_type_of(entry);
         let badge = badge_of(row_db, entry.line_no);
+        let facts = facts_of(row_db, entry.line_no);
 
         if dedupe && let Some(group) = duplicate {
             if !folded_groups.insert(group.key.clone()) {
@@ -756,6 +857,7 @@ pub fn build_rows_with(
                     .map(|group| group.template.clone())
                     .unwrap_or_default(),
                 badge,
+                facts,
             ));
             continue;
         }
@@ -773,6 +875,7 @@ pub fn build_rows_with(
                 .map(|group| group.template.clone())
                 .unwrap_or_default(),
             badge,
+            facts,
         ));
     }
     rows
@@ -787,6 +890,17 @@ pub fn build_rows_with(
 fn badge_of(row_db: Option<&RowDb>, line_no: usize) -> RowBadge {
     row_db
         .and_then(|row_db| row_db.get(line_no))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// The capture event's seven-key facts of the row at `line_no`, or nothing.
+///
+/// Like [`badge_of`]: a folded duplicate group keeps the representative row's
+/// facts, because the row on screen is that statement.
+fn facts_of(row_db: Option<&RowDb>, line_no: usize) -> RowFacts {
+    row_db
+        .and_then(|row_db| row_db.facts(line_no))
         .cloned()
         .unwrap_or_default()
 }
@@ -891,6 +1005,7 @@ pub(super) fn display_rows(
                 row.dedupe_key.clone(),
                 row.n_plus_one_key.clone(),
                 badge_of(Some(row_db), *line),
+                facts_of(Some(row_db), *line),
             );
             out.push(member);
         }
@@ -971,7 +1086,18 @@ fn row_of(
     dedupe_key: String,
     n_plus_one_key: String,
     badge: RowBadge,
+    facts: RowFacts,
 ) -> PanelRow {
+    // E-19: a frame the agent aggregated stands for `c` events, so the ⨉N
+    // badge has to count them — a `c > 1` event must never read as one row of
+    // one execution. `aggregated` is `1` (or `0`, never written) for an
+    // ordinary frame, so this adds nothing there.
+    let dedupe_count = dedupe_count + facts.aggregated.saturating_sub(1) as usize;
+    // The provenance the row shows merges the two channels: the logger-derived
+    // source and what the log text stated, plus the agent's `th` / `rt` for the
+    // fields the line left empty (`LineSource::fill_from`).
+    let mut source = source;
+    source.fill_from(&facts.line_source());
     PanelRow {
         line_no: entry.line_no,
         timestamp_ms: entry.timestamp_ms,
@@ -992,6 +1118,24 @@ fn row_of(
         db: badge.badge,
         dialect: badge.dialect,
         actual_sql: entry.actual_sql.clone().unwrap_or_default(),
+        // E-08 / E-21. The agent's facts come first (`row_db`, the side channel)
+        // and the entry's own fields are the fallback: an entry parsed out of a
+        // log text that already carried a stack keeps it.
+        stack_digest: facts
+            .stack_digest
+            .clone()
+            .or_else(|| entry.stack_digest.clone())
+            .unwrap_or_default(),
+        source_candidates: if facts.source_candidates.is_empty() {
+            entry.source_candidates.clone()
+        } else {
+            facts.source_candidates.clone()
+        },
+        method_key: facts
+            .method_key
+            .clone()
+            .or_else(|| entry.method_key.clone())
+            .unwrap_or_default(),
     }
 }
 
@@ -1126,6 +1270,100 @@ pub(super) fn java_target(
     java: &indexer::JavaMethodIndex,
 ) -> Option<(String, u32)> {
     java_source_location(row.source_ref()?, java)
+}
+
+// ---------------------------------------------------------------------------
+// 调用栈帧（E-08 / E-08a）
+// ---------------------------------------------------------------------------
+
+/// The frame cap the agent applies to `stackDigest` (its `stackMaxFrames`
+/// default, and the shape the wire doc states: at most 16 frames).
+///
+/// A digest longer than this is cut on this side too, so a foreign producer
+/// cannot make the hover layer unbounded.
+pub const STACK_FRAME_LIMIT: usize = 16;
+
+/// One frame of a `stackDigest` (`类#方法:行`).
+///
+/// The parse is deliberately strict: a segment that is not `class#method:line`
+/// is not a frame and yields `None`, so a garbage digest produces an empty list
+/// rather than frames that would jump somewhere invented.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackFrame {
+    /// `类#方法` as written (the class may be a simple name or an FQN).
+    pub class_method: String,
+    /// Class part, before the `#`.
+    pub class_name: String,
+    /// Method part, after the `#` and before the `:`.
+    pub method: String,
+    /// 1-based line, `0` when the frame stated none.
+    pub line: u32,
+}
+
+/// The frames of one `stackDigest`, newest first, at most
+/// [`STACK_FRAME_LIMIT`] of them.
+///
+/// The digest is `类#方法:行` separated by newlines, exactly as the agent's
+/// `sd` writes it. Blank lines and unparsable segments are skipped (a stack
+/// printed with the JVM's own `at ... (...)` decoration degrades to the frames
+/// that do parse), so this never panics on a foreign string.
+pub fn stack_frames(digest: &str) -> Vec<StackFrame> {
+    let mut frames = Vec::new();
+    for line in digest.lines() {
+        if frames.len() >= STACK_FRAME_LIMIT {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((class_method, rest)) = trimmed.rsplit_once(':') else {
+            continue;
+        };
+        // A line number is required: `Foo#bar:` states no position, and a
+        // frame without one cannot be jumped to.
+        let Ok(line_no) = rest.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some((class_name, method)) = class_method.split_once('#') else {
+            continue;
+        };
+        if class_name.trim().is_empty() || method.trim().is_empty() {
+            continue;
+        }
+        frames.push(StackFrame {
+            class_method: class_method.trim().to_string(),
+            class_name: class_name.trim().to_string(),
+            method: method.trim().to_string(),
+            line: line_no,
+        });
+    }
+    frames
+}
+
+/// Where one stack frame's source lives in this project, or `None`.
+///
+/// The frame names a class, not a file, so the answer comes from the same
+/// index the row's logger jump uses: a unique method declaration wins, and
+/// anything ambiguous (an overload set, two classes of the same simple name)
+/// yields nothing rather than picking one.
+///
+/// `None` is also what E-08a calls a **jar-only frame**: the class is not in
+/// this project's index, so there is no source here to open. The page then
+/// states「无源码，不可跳转」instead of offering a click that does nothing.
+pub fn frame_target(frame: &StackFrame, java: &indexer::JavaMethodIndex) -> Option<(String, u32)> {
+    let source = SourceRef {
+        class_name: frame.class_name.clone(),
+        class_simple: frame
+            .class_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(frame.class_name.as_str())
+            .to_string(),
+        method: frame.method.clone(),
+    };
+    java.lookup_source_unique(&source)
+        .map(|location| (location.file.clone(), location.line))
 }
 
 /// Where "Jump to Mapper XML" goes: the one mapper statement with this id.
@@ -1311,6 +1549,9 @@ mod tests {
             error_text: None,
             actual_sql: None,
             param_types: Vec::new(),
+            stack_digest: None,
+            source_candidates: Vec::new(),
+            method_key: None,
             thread: None,
         };
         sql_type_of(&entry)

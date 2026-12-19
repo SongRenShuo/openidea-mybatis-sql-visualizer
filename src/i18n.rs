@@ -3809,6 +3809,33 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The build number dialog was refused; the rows are in Output",
         "构建号对话框被拒；构建信息已写入 Output",
     ),
+    // 调用栈悬停层（R-A / E-08 / E-08a / E-21）。
+    //
+    // `stack.title` 是悬停层的标题；`stack.hint` 是它下面那行提示——「点帧跳
+    // 转」与「候选帧回退」是两件事，各自一句，不含糊成一句。`stack.jar_only`
+    // 是 E-08a 的显式标注：帧的类不在本工程索引里（源码在 JAR 里或根本不在），
+    // 点了跳不过去，就把这件事写出来，而不是留一个静默的点击。
+    ("view.logs.stack.title", "Call stack", "调用栈"),
+    (
+        "view.logs.stack.hint",
+        "Click a frame to open its source in this project",
+        "点任意一帧可跳到它在工程里的源码",
+    ),
+    (
+        "view.logs.stack.jar_only",
+        "No source in this project — cannot jump (the frame is from a JAR, or the file is outside the project)",
+        "无源码，不可跳转（帧来自 JAR，或文件不在本工程内）",
+    ),
+    (
+        "view.logs.stack.candidates",
+        "Source candidates reported by the agent",
+        "agent 上报的源码候选帧",
+    ),
+    (
+        "view.logs.stack.candidates_hint",
+        "Used when the project index cannot place the statement",
+        "工程索引定位不到语句时用这些候选跳转",
+    ),
 ];
 
 /// Localised text for `key` in the IDE's current UI language.

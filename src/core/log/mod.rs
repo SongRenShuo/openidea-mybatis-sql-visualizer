@@ -55,7 +55,7 @@ mod tests;
 
 pub use model::{
     Confidence, DuplicateGroup, EntryClass, Family, LogAnalysis, LogEntry, NPlusOneGroup,
-    ParseOptions, UnparsedLine, message_keys,
+    ParseOptions, SourceCandidate, UnparsedLine, message_keys,
 };
 pub use parser::{
     DEFAULT_SETTLE_MS, ERROR_BIND_WINDOW_MS, N_PLUS_ONE_WINDOW_MS, Parser, classify_sql, parse,

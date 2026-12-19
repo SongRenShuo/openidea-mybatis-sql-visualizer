@@ -19,19 +19,25 @@
 //! | `confidence` | `confidence: Confidence` via [`confidence_of`] |
 //! | `affectedRows` / `resultRows` | `affected_rows` / `result_rows` (`<== Updates:` / `<== Total:`) |
 //! | `messageKeys` | `message_keys` (keys only, never text) |
-//! | `threadName` / `mapperStatement` / `requestTag` | `LineSource.thread` / `SourceRef::key()` / `LineSource.request_id`, when the caller passes the row's [`LineSource`] |
+//! | `threadName` / `mapperStatement` / `requestTag` | `LineSource.thread` / `SourceRef::key()` / [`LineSource::request_label`] (the prefix's correlation id, else the agent's `rt`) |
 //! | `errorText` | `LogEntry.error_text` (error text bound back from the same thread, E-04) |
 //! | `actualSql` | `LogEntry.actual_sql` (ShardingSphere `Actual SQL:` note, E-05) |
+//! | `stackDigest` | `LogEntry.stack_digest` (the agent's `sd`, E-08) |
+//! | `sourceCandidates` | `LogEntry.source_candidates` (the agent's `cands`, E-21) |
+//!
+//! The two stack keys are absent when the row has no stack: a console log
+//! states neither, and `null` / `[]` is the schema's documented default.
+//! `methodKey` is **not** a `log-entry` contract property, so the agent's `mk`
+//! stays a panel-side field.
 //!
 //! Deliberately **omitted** (no source on this side; an absent key is the
 //! schema's documented default, a made-up value would be a lie): `durationKind`,
 //! `dedupeKey`, `nPlusOneKey`, `sourceFile`, `sourceLine`,
-//! `sourceCandidates`, `stackDigest`, `sourceFrameFallback`,
-//! `sourceFrameJarOnly`, `databaseName`, `dialectName`,
+//! `sourceFrameFallback`, `sourceFrameJarOnly`, `databaseName`, `dialectName`,
 //! `captureProvenance`, `networkEndpoint`. `dedupeKey` /
 //! `nPlusOneKey` / `sourceFile` / `sourceLine` live on the panel row or the
 //! analysis (`LogRow` is host-shell, not contract); the rest are facts only the
-//! IntelliJ-side capture produces.
+//! IntelliJ-side capture (or a newer agent) produces.
 //!
 //! `raw_line` stays out too: it is the unparsed original text kept for the
 //! panel, not a `LogEntry` contract field.
@@ -136,11 +142,30 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
     if let Some(actual_sql) = &entry.actual_sql {
         fields.insert("actualSql".to_string(), json!(actual_sql));
     }
+    // E-08 / E-21: the call-stack snapshot and the agent's source candidates.
+    // Both are absent keys when the row has none — a console log states
+    // neither, and the schema's default (`null` / `[]`) is the honest answer.
+    if let Some(stack_digest) = &entry.stack_digest {
+        fields.insert("stackDigest".to_string(), json!(stack_digest));
+    }
+    if !entry.source_candidates.is_empty() {
+        fields.insert(
+            "sourceCandidates".to_string(),
+            entry
+                .source_candidates
+                .iter()
+                .map(candidate_json)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
     if let Some(line) = source {
         if let Some(thread) = &line.thread {
             fields.insert("threadName".to_string(), json!(thread));
         }
-        if let Some(request_id) = &line.request_id {
+        // The prefix's correlation id wins; the agent's `rt` fills the gap
+        // ([`LineSource::request_label`]) so the two channels agree.
+        if let Some(request_id) = line.request_label() {
             fields.insert("requestTag".to_string(), json!(request_id));
         }
         if let Some(reference) = &line.source {
@@ -149,6 +174,17 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
     }
     debug_assert_invariants(&value);
     value
+}
+
+/// One candidate frame as the contract spells it: `{file, line, class, method}`
+/// with `class` / `method` `null` when the agent sent no such column.
+fn candidate_json(candidate: &super::model::SourceCandidate) -> Value {
+    json!({
+        "file": candidate.file,
+        "line": candidate.line,
+        "class": candidate.class_name,
+        "method": candidate.method,
+    })
 }
 
 /// The wire event fields the U2 `log-event` contract projects, borrowed as a
@@ -170,10 +206,15 @@ pub fn log_entry_to_value(entry: &LogEntry, source: Option<&LineSource>) -> Valu
 ///     error: event.error.as_deref(),
 ///     url: event.url.as_deref(),
 ///     source: &event.source,
+///     ..LogEvent::default()
 /// };
 /// log_event_to_contract(&contract);
 /// ```
-#[derive(Debug, Clone, Copy)]
+///
+/// The seven agent keys (E-19 / E-21) are optional fields here, all defaulting
+/// to "the frame said nothing", so a caller holding none of them keeps the
+/// shape it had.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct LogEvent<'a> {
     /// `CaptureEvent.sql` — the placeholder-form SQL (E1 requires non-blank).
     pub sql: &'a str,
@@ -190,6 +231,22 @@ pub struct LogEvent<'a> {
     pub url: Option<&'a str>,
     /// `CaptureEvent.source` (`file:line`).
     pub source: &'a str,
+    /// `u` — rows the statement changed (`updateCount`). `None` = not reported
+    /// (a query, an older agent) — never `0` by guess.
+    pub update_count: Option<i64>,
+    /// `cands` — the agent's source candidates, in its own stack order.
+    pub source_candidates: &'a [super::model::SourceCandidate],
+    /// `sd` — the call-stack snapshot (`类#方法:行`, newline separated).
+    pub stack_digest: Option<&'a str>,
+    /// `th` — the thread that ran the statement.
+    pub thread_name: Option<&'a str>,
+    /// `rt` — the request tag the agent's MDC carried.
+    pub request_tag: Option<&'a str>,
+    /// `mk` — `{SimpleClass}#{method}` the agent attributed the statement to.
+    pub method_key: Option<&'a str>,
+    /// `c` — how many events this frame stands for (at least 1: the agent
+    /// writes the key only when it aggregated).
+    pub aggregated_count: u32,
 }
 
 /// Project one captured event to `log-event.schema.json` JSON text.
@@ -206,12 +263,15 @@ pub fn log_event_to_contract(event: &LogEvent<'_>) -> Option<String> {
 /// Projected: `sql`, `params` (the agent's `[index, value, type]` triples drop
 /// `index` and become `{value, type}` — order is placeholder order),
 /// `timestampMs`, `durationMs`, `errorText`, `url`, and `sourceFile` /
-/// `sourceLine` split out of the `file:line` string.
+/// `sourceLine` split out of the `file:line` string. Plus the seven agent keys
+/// when the frame carried them: `updateCount` (`u`), `sourceCandidates`
+/// (`cands`), `stackDigest` (`sd`), `threadName` (`th`), `requestTag` (`rt`),
+/// `mapperStatement` (`mk`) and `aggregatedCount` (`c`, only when it is really
+/// an aggregate — `1` is the schema default and stays an absent key).
 ///
 /// Omitted (absent key = the schema's default, not guessed): `family` (the
 /// channel decides it, this event carries no family), `durationKind` (same),
-/// `updateCount`, `sourceCandidates`, `sourceFrameFallback`, `stackDigest`,
-/// `threadName`, `requestTag`, `mapperStatement`, `aggregatedCount`.
+/// `sourceFrameFallback` (no agent sends `ff` yet, E-08a).
 ///
 /// **Credential red line**: `url` is the one field the contract allows the raw
 /// connection URL in, and it goes nowhere else — no parsed `databaseName` /
@@ -235,6 +295,37 @@ pub fn log_event_to_value(event: &LogEvent<'_>) -> Option<Value> {
     }
     if let Some(line) = line {
         fields.insert("sourceLine".to_string(), json!(line));
+    }
+    // The seven agent keys. Each one is an absent key when the frame stated
+    // nothing: `null` would claim the agent said "no thread", which is a
+    // different fact from "an older agent sends no `th`".
+    let mut insert_text = |key: &str, text: Option<&str>| {
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            fields.insert(key.to_string(), json!(text));
+        }
+    };
+    insert_text("threadName", event.thread_name);
+    insert_text("requestTag", event.request_tag);
+    insert_text("mapperStatement", event.method_key);
+    insert_text("stackDigest", event.stack_digest);
+    if let Some(count) = event.update_count.filter(|count| *count >= 0) {
+        fields.insert("updateCount".to_string(), json!(count));
+    }
+    if !event.source_candidates.is_empty() {
+        fields.insert(
+            "sourceCandidates".to_string(),
+            event
+                .source_candidates
+                .iter()
+                .map(candidate_json)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    // `c` is written by the agent only when it aggregated, and the schema's
+    // default is 1: `aggregatedCount: 1` would be a claim the frame never made.
+    if event.aggregated_count > 1 {
+        fields.insert("aggregatedCount".to_string(), json!(event.aggregated_count));
     }
     Some(value)
 }
@@ -422,6 +513,9 @@ mod tests {
             actual_sql: None,
             param_types: Vec::new(),
             thread: None,
+            stack_digest: None,
+            source_candidates: Vec::new(),
+            method_key: None,
         }
     }
 
@@ -694,6 +788,7 @@ mod tests {
         let line = LineSource {
             thread: Some("nio-8080-exec-1".to_string()),
             request_id: Some("trace-1".to_string()),
+            request_tag: None,
             source: Some(crate::core::log::SourceRef {
                 class_name: "c.e.m.mapper.UserMapper".to_string(),
                 class_simple: "UserMapper".to_string(),
@@ -864,6 +959,7 @@ mod tests {
             source: "UserMapper.java:88",
             error: None,
             url: Some("jdbc:mysql://localhost:3306/shop"),
+            ..LogEvent::default()
         };
         let text = log_event_to_contract(&event).expect("sql present → contract event");
         let value: Value = serde_json::from_str(&text).expect("JSON");
@@ -899,12 +995,7 @@ mod tests {
     fn log_event_without_sql_is_dropped() {
         let event = LogEvent {
             sql: "   ",
-            params: &[],
-            timestamp_ms: 0,
-            duration_ms: None,
-            error: None,
-            url: None,
-            source: "",
+            ..LogEvent::default()
         };
         assert!(
             log_event_to_contract(&event).is_none(),
@@ -924,12 +1015,9 @@ mod tests {
     fn log_event_keeps_unknowns_unknown() {
         let event = LogEvent {
             sql: "UPDATE t SET a = 1",
-            params: &[],
-            timestamp_ms: 0,
-            duration_ms: None,
             error: Some("java.sql.SQLException: boom"),
-            url: None,
             source: "Bare.java",
+            ..LogEvent::default()
         };
         let value = log_event_to_value(&event).expect("event");
         let obj = value.as_object().expect("object");
@@ -951,5 +1039,236 @@ mod tests {
         };
         let obj = log_event_to_value(&blank_source).expect("event");
         assert!(!obj.as_object().expect("object").contains_key("sourceFile"));
+    }
+
+    #[test]
+    fn log_event_projects_the_seven_agent_keys() {
+        // E-19 / E-21：七键 u / cands / mk / sd / th / rt / c
+        let candidates = vec![super::super::SourceCandidate {
+            file: "src/main/java/com/example/UserMapper.java".to_string(),
+            line: 42,
+            class_name: Some("UserMapper".to_string()),
+            method: Some("selectById".to_string()),
+        }];
+        let event = LogEvent {
+            sql: "UPDATE t SET a = 1",
+            timestamp_ms: 1_700_000_000_000,
+            update_count: Some(3),
+            source_candidates: &candidates,
+            stack_digest: Some("UserMapper#selectById:42\nOrderService#load:88"),
+            thread_name: Some("http-nio-8080-exec-1"),
+            request_tag: Some("req-7"),
+            method_key: Some("UserMapper#selectById"),
+            aggregated_count: 5,
+            ..LogEvent::default()
+        };
+        let value = log_event_to_value(&event).expect("event");
+        let obj = value.as_object().expect("object");
+        assert_eq!(3, obj["updateCount"], "u → updateCount");
+        assert_eq!("http-nio-8080-exec-1", obj["threadName"], "th → threadName");
+        assert_eq!("req-7", obj["requestTag"], "rt → requestTag");
+        assert_eq!(
+            "UserMapper#selectById", obj["mapperStatement"],
+            "mk → mapperStatement"
+        );
+        assert_eq!(
+            "UserMapper#selectById:42\nOrderService#load:88", obj["stackDigest"],
+            "sd → stackDigest（帧原样，不重排）"
+        );
+        assert_eq!(5, obj["aggregatedCount"], "c > 1 才写出");
+        assert_eq!(
+            json!([{
+                "file": "src/main/java/com/example/UserMapper.java",
+                "line": 42,
+                "class": "UserMapper",
+                "method": "selectById",
+            }]),
+            obj["sourceCandidates"]
+        );
+        // N18 之前的 agent 不发 ff：本侧无来源，键必须缺席而不是编 0/false
+        assert!(!obj.contains_key("sourceFrameFallback"));
+    }
+
+    #[test]
+    fn log_event_leaves_the_unstated_keys_absent() {
+        // 「没发」与「发了空」是两件事：旧 agent 的帧一个键都不该多出来
+        let event = LogEvent {
+            sql: "SELECT 1",
+            aggregated_count: 1,
+            ..LogEvent::default()
+        };
+        let obj = log_event_to_value(&event).expect("event");
+        let obj = obj.as_object().expect("object");
+        for omitted in [
+            "updateCount",
+            "sourceCandidates",
+            "stackDigest",
+            "threadName",
+            "requestTag",
+            "mapperStatement",
+            "aggregatedCount",
+        ] {
+            assert!(!obj.contains_key(omitted), "缺键 = schema 缺省: {omitted}");
+        }
+        // 空字符串也不许冒充一个值
+        let empty = LogEvent {
+            sql: "SELECT 1",
+            thread_name: Some(""),
+            request_tag: Some(""),
+            method_key: Some(""),
+            stack_digest: Some(""),
+            ..LogEvent::default()
+        };
+        let value = log_event_to_value(&empty).expect("event");
+        let obj = value.as_object().expect("object");
+        for omitted in ["threadName", "requestTag", "mapperStatement", "stackDigest"] {
+            assert!(!obj.contains_key(omitted), "空串不是值: {omitted}");
+        }
+        // 负数不是行数（schema minimum: 0）
+        let negative = LogEvent {
+            sql: "SELECT 1",
+            update_count: Some(-1),
+            ..LogEvent::default()
+        };
+        let value = log_event_to_value(&negative).expect("event");
+        assert!(
+            !value
+                .as_object()
+                .expect("object")
+                .contains_key("updateCount"),
+            "负数行数不写进契约"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 七帧字段落到 LogEntry 之后：契约投影（E-08 / E-21）
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn stack_digest_and_source_candidates_are_projected_when_present() {
+        let mut entry = entry();
+        assert!(
+            !value_of(&entry)
+                .as_object()
+                .expect("object")
+                .contains_key("stackDigest"),
+            "无栈时不出键（schema 缺省 = null）"
+        );
+        entry.stack_digest = Some("UserMapper#selectById:42\nOrderService#load:88".to_string());
+        entry.source_candidates = vec![
+            super::super::SourceCandidate {
+                file: "src/main/java/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            },
+            // 旧 agent 只发两列：类名/方法列 null，不补齐
+            super::super::SourceCandidate {
+                file: "src/main/java/OrderService.java".to_string(),
+                line: 0,
+                class_name: None,
+                method: None,
+            },
+        ];
+        let value = value_of(&entry);
+        let obj = value.as_object().expect("object");
+        assert_eq!(
+            "UserMapper#selectById:42\nOrderService#load:88",
+            obj["stackDigest"]
+        );
+        assert_eq!(
+            json!([
+                {
+                    "file": "src/main/java/UserMapper.java",
+                    "line": 42,
+                    "class": "UserMapper",
+                    "method": "selectById",
+                },
+                {
+                    "file": "src/main/java/OrderService.java",
+                    "line": 0,
+                    "class": null,
+                    "method": null,
+                },
+            ]),
+            obj["sourceCandidates"],
+            "缺列 → null（不猜、不补齐），且键名是契约的 class/method"
+        );
+    }
+
+    #[test]
+    fn request_tag_falls_back_to_the_agent_tag_when_the_prefix_states_none() {
+        let entry = entry();
+        // 前缀没有相关 id，agent 的 rt 填上 → requestTag 有值
+        let agent_only = LineSource {
+            request_tag: Some("req-7".to_string()),
+            ..LineSource::default()
+        };
+        assert_eq!(
+            "req-7",
+            log_entry_to_value(&entry, Some(&agent_only))["requestTag"]
+        );
+        // 两个都有 → 前缀的 correlation id 赢（一个值，一个顺序）
+        let both = LineSource {
+            request_id: Some("trace-1".to_string()),
+            request_tag: Some("req-7".to_string()),
+            ..LineSource::default()
+        };
+        assert_eq!(
+            "trace-1",
+            log_entry_to_value(&entry, Some(&both))["requestTag"]
+        );
+        // 两个都没有 → 键缺席
+        let none = LineSource::default();
+        assert!(
+            !log_entry_to_value(&entry, Some(&none))
+                .as_object()
+                .expect("object")
+                .contains_key("requestTag")
+        );
+    }
+
+    #[test]
+    fn merged_line_source_keeps_the_text_value_and_fills_the_gaps() {
+        // 文本给了线程，agent 给了 rt：两边的值都留下，且文本的值不被覆盖
+        let mut sources = super::super::LogSources::default();
+        sources.merge(
+            3,
+            &LineSource {
+                thread: Some("text-thread".to_string()),
+                ..LineSource::default()
+            },
+        );
+        sources.merge(
+            3,
+            &LineSource {
+                thread: Some("agent-thread".to_string()),
+                request_tag: Some("req-7".to_string()),
+                ..LineSource::default()
+            },
+        );
+        let merged = sources.get(3).expect("merged line source");
+        assert_eq!(
+            Some("text-thread"),
+            merged.thread.as_deref(),
+            "先写入的值（文本）保留，事件只填空位"
+        );
+        assert_eq!(Some("req-7"), merged.request_tag.as_deref());
+        assert_eq!(
+            Some("req-7"),
+            merged.request_label(),
+            "前缀无 id 时，行标签回落到 agent 的 rt"
+        );
+        // `merge` 必须保持 items 的升序（binary search 依赖它）
+        sources.merge(
+            1,
+            &LineSource {
+                thread: Some("first".to_string()),
+                ..LineSource::default()
+            },
+        );
+        let lines: Vec<usize> = sources.iter().map(|(line, _)| line).collect();
+        assert_eq!(vec![1, 3], lines);
+        assert!(sources.get(2).is_none(), "空 patch 不入表");
     }
 }
