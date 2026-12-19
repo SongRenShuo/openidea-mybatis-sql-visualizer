@@ -184,6 +184,14 @@ impl Plugin for Main {
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
             commands::console_sql::ID => commands::console_sql::run(ctx, arg),
+            // Lane L-D (D-12 / D-21 / D-23b): MCP audit listing, capture pause /
+            // resume, and "open the previewed SQL in the Query Console".
+            commands::mcp_audit::ID => commands::mcp_audit::run(ctx, arg),
+            commands::capture_pause::ID_PAUSE => commands::capture_pause::run_pause(ctx, arg),
+            commands::capture_pause::ID_RESUME => commands::capture_pause::run_resume(ctx, arg),
+            commands::open_preview_in_console::ID => {
+                commands::open_preview_in_console::run(ctx, arg)
+            }
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }

@@ -478,6 +478,13 @@ category = "MyBatis SQL Visualizer"
 command = "sql-to-java"
 key = "Alt+Shift+J"
 
+# A-35: the reference `OpenSqlPreview` keymap (Windows/Linux `Alt+Shift+P`,
+# macOS the same chord); `open-workbench` only had a project-view entry before.
+[[contributes.keymaps]]
+command = "open-workbench"
+key = "Alt+Shift+P"
+mac = "Alt+Shift+P"
+
 # Clickable SQL in the Run/Debug console (API 1.21 `host::set-console-links`).
 # The host matches a MyBatis `Preparing:` / `Parameters:` line and runs this
 # command with the console-link payload `{ text, line, argument }`; the command
@@ -492,6 +499,34 @@ id = "console-sql"
 title = "Preview SQL from Console"
 category = "MyBatis SQL Visualizer"
 hidden = true
+
+# Lane L-D (D-12): list the last MCP calls this plugin answered. Optional
+# numeric argument (clamped 1..=200). A user command: Find Action is the entry.
+[[contributes.commands]]
+id = "mcp-audit"
+title = "MCP Audit: Recent Calls"
+category = "MyBatis SQL Visualizer"
+
+# Lane L-D (D-21): capture-level pause / resume — two commands, so the panel
+# button and Find Action can both bind one; the socket is kept and only the
+# CONFIG frame flips `disabled`. (The panel's own pause button freezes the
+# rendered list; this pair pauses the capture itself.)
+[[contributes.commands]]
+id = "capture-pause"
+title = "Pause SQL Capture"
+category = "MyBatis SQL Visualizer"
+
+[[contributes.commands]]
+id = "capture-resume"
+title = "Resume SQL Capture"
+category = "MyBatis SQL Visualizer"
+
+# Lane L-D (D-23b): fill the previewed SQL into the IDE's Query Console —
+# never runs it.
+[[contributes.commands]]
+id = "open-preview-in-console"
+title = "Open Preview SQL in Query Console"
+category = "MyBatis SQL Visualizer"
 
 # Java agent (L7/L12): captures SQL from Application / Spring Boot / JAR
 # Application run configurations. Declaring it derives the high-risk java.agent
@@ -610,6 +645,30 @@ submenu = "SQL Visualizer"
 [[contributes.menus]]
 menu = "editor.context"
 command = "generate-crud"
+submenu = "SQL Visualizer"
+
+# A-36: SQL → Java in the editor context menu (the command and its Alt+Shift+J
+# keymap existed; the reference also lists it in EditorPopupMenu).
+[[contributes.menus]]
+menu = "editor.context"
+command = "sql-to-java"
+submenu = "SQL Visualizer"
+
+# A-35: open the SQL preview workbench from the editor. No `when`: the host
+# evaluates `when` on editor.context without `resourceExtname`, so a clause
+# would hide the entry everywhere.
+[[contributes.menus]]
+menu = "editor.context"
+command = "open-workbench"
+submenu = "SQL Visualizer"
+
+# A-34: EXPLAIN the statement selected (or under the caret) in the editor.
+# Still no `console-count` / `console-sample` entries here: those commands were
+# never implemented (plan D-24 is open; the reference's triple is
+# SelectedTableSqlTemplateActions).
+[[contributes.menus]]
+menu = "editor.context"
+command = "explain"
 submenu = "SQL Visualizer"
 
 # `database.table.context` is the 1.20 point that only appears on table, view and
@@ -898,6 +957,27 @@ languages = ["xml", "java"]
 [[contributes.providers]]
 kinds = ["rename"]
 languages = ["xml", "java"]
+
+# Completion inside mapper XML (A-30): `#{}`/`${}` parameter names, SQL keywords
+# and the entity columns a statement's resultType/parameterType names. Declared
+# for `xml` only — a Java `@Select("…")` string would need a second declaration
+# and a Java candidate set (plan A-30 lists it; not done).
+[[contributes.providers]]
+kinds = ["completion"]
+languages = ["xml"]
+
+# Fold regions for the statement tags of a mapper XML (A-12). The platform's
+# FoldRange has no placeholder text (WIT `record fold-range` = start/end/kind),
+# so the reference's `select#id` placeholder is a platform gap, not done.
+[[contributes.providers]]
+kinds = ["folding"]
+languages = ["xml"]
+
+# A-13: `cd` (CDATA wrapper) and `co` (foreach skeleton) for mapper XML. The SDK
+# has no template context, so they apply to the whole `xml` language.
+[[contributes.snippets]]
+language = "xml"
+path = "snippets/mapper-xml.json"
 
 # MCP tools (L9). Every tool is pure text/JSON: none reads the project, starts a
 # process, opens a connection or writes a database, so all are readOnly and
