@@ -150,10 +150,16 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
             <button id="pvPresetManage" class="pv-mini" type="button" disabled><span data-btnlabel></span></button>
           </div>
         </details>
-        <!-- Dynamic conditions (C07): one checkbox per "if" / "when" node. -->
+        <!-- Dynamic conditions (C07): one checkbox per "if" / "when" node.
+             B-57: the header carries a 含固定 scope checkbox, built only when
+             the list has both a fixed condition and a switchable one. -->
         <div class="pv-section" id="pvConditions" hidden>
           <div class="pv-section-head">
             <span class="pv-section-title" id="pvConditionsTitle"></span>
+            <label class="pv-cond-scope" id="pvFixedScopeWrap" hidden>
+              <input type="checkbox" class="pv-cond-box" id="pvFixedScope">
+              <span id="pvFixedScopeLabel"></span>
+            </label>
             <span class="pv-section-actions">
               <button id="pvConditionsAll" class="pv-mini" type="button"><span data-btnlabel></span></button>
               <button id="pvConditionsClear" class="pv-mini" type="button"><span data-btnlabel></span></button>
@@ -275,6 +281,10 @@ const PV_TEXT = {
     paramsSection: '参数',
     selectAll: '全选',
     selectNone: '全不选',
+    // B-57: the batch scope and the fixed-condition mark.
+    fixedScope: '含固定',
+    fixedTag: '固定条件',
+    fixedConditionNote: '固定条件：没有判断开关，运行时恒参与；「全选 / 全不选」不动它，勾选「含固定」后才一并处理',
     clear: '清除',
     clearNote: '清空全部参数值（不改变分支勾选）',
     paramNumber: '数字，如 42',
@@ -341,6 +351,9 @@ const PV_TEXT = {
     paramsSection: 'Parameters',
     selectAll: 'Select all',
     selectNone: 'Select none',
+    fixedScope: 'incl. fixed',
+    fixedTag: 'fixed condition',
+    fixedConditionNote: 'Fixed condition: it has no switch and always takes part at runtime; Select all / none leaves it alone unless "incl. fixed" is ticked',
     clear: 'Clear',
     clearNote: 'Clear every parameter value (branch switches unchanged)',
     paramNumber: 'Number, e.g. 42',
@@ -805,8 +818,9 @@ export function mountPreview(root, deps) {
     highlightInto(body, text, PV_HIGHLIGHT_MAX_CHARS);
   }
 
-  /** Line numbers, one per painted line. The code pane never wraps, so the
-   *  counts always agree. */
+  /** Line numbers, one per painted *logical* line. B-53: the SQL pane
+   *  soft-wraps long lines, but the gutter still counts `\n` — a wrapped
+   *  line keeps the one number of the statement line it belongs to. */
   function paintGutter(text) {
     const gutter = node('pvGutter');
     if (!gutter) { return; }
@@ -885,6 +899,10 @@ export function mountPreview(root, deps) {
       }
     }
     body.className = placeholder ? 'pv-tabbody pv-placeholder' : 'pv-tabbody';
+    // B-53: the pane the body paints, so the stylesheet can soft-wrap the SQL
+    // tab alone (原文 / 列信息 stay verbatim). The gutter still numbers
+    // logical lines, so a wrapped line keeps its own number.
+    body.setAttribute('data-pvpane', preview.tab);
     // Only the SQL tab of a real render is coloured: 原文 / 列信息 stay verbatim,
     // and a placeholder or an unresolved reason is plain prose.
     const highlight = preview.tab === 'sql' && !!m.sql && !placeholder;
@@ -1281,11 +1299,13 @@ export function mountPreview(root, deps) {
       const condition = conditions[i] || {};
       // The boolean-prefix annotation is part of the row's shape (W6): a row
       // that gains or loses its flag needs a fresh span, so the signature
-      // carries it too.
+      // carries it too. B-57: so is `fixed` — it decides whether the box is
+      // locked.
       parts.push(
         (condition.id ? condition.id : '')
         + '\u0002' + (condition.flag || '')
         + '\u0002' + (condition.flag_source || '')
+        + '\u0002' + (condition.fixed ? '1' : '0')
       );
     }
     return parts.join('\u0001');
@@ -1324,7 +1344,9 @@ export function mountPreview(root, deps) {
   }
 
   /** The header's single toggle names the action a click performs: with every
-   *  branch on it reads "全不选", otherwise "全选" (the reference's T-SelToggle). */
+   *  branch on it reads "全不选", otherwise "全选" (the reference's T-SelToggle).
+   *  B-57: the state is read off the rows the bulk action reaches — a fixed
+   *  row the action skips must not make the label claim 全不选. */
   function updateConditionsToggle() {
     const button = node('pvConditionsAll');
     if (!button) { return; }
@@ -1333,6 +1355,8 @@ export function mountPreview(root, deps) {
     const boxes = conditionBoxes();
     let all = conditions.length > 0 && boxes.length > 0;
     for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (condition && condition.fixed && !pvIncludeFixed) { continue; }
       if (!boxes[i].checked) { all = false; }
     }
     setText(button, all ? L('selectNone') : L('selectAll'));
@@ -1349,6 +1373,7 @@ export function mountPreview(root, deps) {
     if (conditions.length === 0) {
       block.hidden = true;
       pvConditionsSig = null;
+      updateFixedScope();
       updateConditionsToggle();
       return;
     }
@@ -1363,6 +1388,7 @@ export function mountPreview(root, deps) {
         const condition = conditions[i] || {};
         boxes[i].checked = !!condition.enabled;
       }
+      updateFixedScope();
       updateConditionsToggle();
       return;
     }
@@ -1378,6 +1404,15 @@ export function mountPreview(root, deps) {
       box.className = 'pv-cond-box';
       box.checked = !!condition.enabled;
       box.setAttribute('data-cond-id', condition.id || '');
+      // B-57: a fixed row is marked, not locked. Toggling it by hand is still
+      // the reader's call (the reference keeps the row's own checkbox live);
+      // what the flag buys is that 全选 / 全不选 skip it unless 含固定 is
+      // ticked, so a bulk click cannot silently drop `status = 1`.
+      if (condition.fixed) {
+        row.setAttribute('data-cond-fixed', '1');
+        box.title = L('fixedConditionNote');
+        box.setAttribute('aria-label', (condition.label || condition.id || '') + ' ' + L('fixedTag'));
+      }
       box.addEventListener('change', function () {
         updateConditionsToggle();
         const id = box.getAttribute('data-cond-id');
@@ -1414,6 +1449,9 @@ export function mountPreview(root, deps) {
       host.appendChild(row);
     }
     pvConditionsSig = sig;
+    // B-57: the 含固定 scope entry and the bulk toggle follow the split.
+    setText(node('pvFixedScopeLabel'), L('fixedScope'));
+    updateFixedScope();
     updateConditionsToggle();
   }
 
@@ -2006,28 +2044,89 @@ export function mountPreview(root, deps) {
   }
   // C07: the section header's toggle flips every branch at once; the map is
   // complete, so the host applies exactly what the page shows.
+  //
+  // B-57 (the reference's FR-0049 / `ConditionToggle.fixed`): a fixed
+  // condition always takes part at runtime, so 全选 / 全不选 leave it alone —
+  // switching `eq("status", 1)` off would show a preview the machine never
+  // runs. The header's 含固定 scope checkbox opts the fixed rows back in; it
+  // is page state only and never persisted (the reference keeps it in memory
+  // for the same reason: a persisted "on" would one day turn 全不选 into
+  // "also clear status = 1" without the reader knowing).
+  let pvIncludeFixed = false;
+
+  /** `{ fixed: [...], toggleable: [...] }` by the model's own flag. */
+  function splitConditions() {
+    const conditions = (preview.model || {}).conditions || [];
+    const fixed = [];
+    const toggleable = [];
+    for (let i = 0; i < conditions.length; i++) {
+      (conditions[i].fixed ? fixed : toggleable).push(conditions[i]);
+    }
+    return { fixed: fixed, toggleable: toggleable };
+  }
+
+  function updateFixedScope() {
+    const wrap = node('pvFixedScopeWrap');
+    const box = node('pvFixedScope');
+    if (!wrap || !box) { return; }
+    const split = splitConditions();
+    // Built only when there is something to opt back in and something to
+    // toggle; with only fixed rows the whole batch group is meaningless, so
+    // the bulk toggle is disabled rather than left looking live.
+    const relevant = split.fixed.length > 0 && split.toggleable.length > 0;
+    wrap.hidden = !relevant;
+    if (!relevant) { pvIncludeFixed = false; }
+    box.checked = pvIncludeFixed;
+    box.disabled = !relevant;
+    const bulk = node('pvConditionsAll');
+    if (bulk) { bulk.disabled = split.toggleable.length === 0; }
+  }
+
   function setAllConditions(value) {
     const conditions = (preview.model || {}).conditions || [];
     if (!conditions.length) { return; }
+    // Fixed rows are out of scope unless the reader ticked 含固定.
+    const inScope = function (condition) { return pvIncludeFixed || !condition.fixed; };
     const map = {};
     for (let i = 0; i < conditions.length; i++) {
+      if (!inScope(conditions[i])) { continue; }
       map[conditions[i].id] = value;
     }
     const boxes = conditionBoxes();
-    for (let i = 0; i < boxes.length; i++) { boxes[i].checked = value; }
+    for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (condition && !inScope(condition)) { continue; }
+      boxes[i].checked = value;
+    }
     updateConditionsToggle();
     postConditions(map);
   }
   on('pvConditionsAll', function () {
     const conditions = (preview.model || {}).conditions || [];
     if (!conditions.length) { return; }
+    // The toggle's state is read off the rows the bulk action can reach: a
+    // fixed row that stays on must not make the button say 全不选 when every
+    // switchable row is already off.
     const boxes = conditionBoxes();
-    let all = boxes.length > 0;
+    let all = true;
+    let seen = 0;
     for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (!condition || (condition.fixed && !pvIncludeFixed)) { continue; }
+      seen += 1;
       if (!boxes[i].checked) { all = false; }
     }
+    // No row the bulk action can reach: nothing to flip.
+    if (seen === 0) { return; }
     setAllConditions(!all);
   });
+  const fixedScopeBox = node('pvFixedScope');
+  if (fixedScopeBox) {
+    fixedScopeBox.addEventListener('change', function () {
+      pvIncludeFixed = !!fixedScopeBox.checked;
+      updateConditionsToggle();
+    });
+  }
   // Clear the parameter values; the reference's `panel.param.clear` does the
   // same in its condition header. The branch switches are untouched.
   on('pvConditionsClear', function () {

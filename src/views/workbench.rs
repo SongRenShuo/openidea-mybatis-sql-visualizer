@@ -240,6 +240,19 @@ pub struct ConditionView {
     /// runtime expression the reader wrote. Empty when `flag` is.
     #[serde(default)]
     pub flag_source: String,
+    /// A condition that always takes part, so the batch 全选 / 全不选 leaves it
+    /// alone (B-57, the reference's `ConditionToggle.fixed` / FR-0049): a
+    /// wrapper leaf written in its plain shape (`qw.eq("status", 1)` — no
+    /// boolean prefix to switch). Turning it off would show a preview that
+    /// differs from what the machine really runs.
+    ///
+    /// Decided exactly as the reference decides it: no boolean prefix ⇒ fixed.
+    /// A leaf *with* a prefix (`eq(cond, …)`) is switchable, so not fixed. A
+    /// mapper `<if>` row is never fixed — its switch is the `test` expression
+    /// itself — and anything this build cannot classify is left `false`
+    /// rather than guessed.
+    #[serde(default)]
+    pub fixed: bool,
 }
 
 /// What a wrapper render needs to run again: the chain text plus the
@@ -824,6 +837,9 @@ pub(crate) fn condition_view(view: &crate::core::xml::render::ConditionView) -> 
         group: view.group.clone(),
         flag: String::new(),
         flag_source: String::new(),
+        // A mapper `<if>` / `<when>` is never fixed: its switch is the `test`
+        // expression itself, which is exactly what the checkbox toggles.
+        fixed: false,
     }
 }
 
@@ -998,11 +1014,20 @@ fn collect_wrapper_flags(
                 // `WrapperFlagOutcome`). An `always_false` row is the one the
                 // reference keeps but starts unchecked; the renderer leaves it
                 // out of the SQL (`wrapper::default_off_ids`).
+                //
+                // B-57: a leaf with no prefix is recorded too, with both fields
+                // empty — that is the reference's `fixed` condition, and the
+                // caller tells it apart from "a prefix that happens to be
+                // blank" by the empty `flag` (a real prefix always yields a
+                // kind).
                 let kind = match leaf.flag {
                     Some(crate::analyze::flag::FlagKind::AlwaysTrue) => "always_true",
                     Some(crate::analyze::flag::FlagKind::AlwaysFalse) => "always_false",
                     Some(crate::analyze::flag::FlagKind::Runtime) => "default_true",
-                    None => continue,
+                    None => {
+                        out.insert(id, (String::new(), String::new()));
+                        continue;
+                    }
                 };
                 let source = leaf.flag_source.clone().unwrap_or_default();
                 out.insert(id, (kind.to_string(), source));
@@ -1032,6 +1057,11 @@ fn wrapper_conditions(
         .into_iter()
         .map(|(id, label)| {
             let enabled = !disabled.contains(&id) && !default_off.contains(&id);
+            // B-57: the reference's `fixed = flagSource == null`. A leaf the
+            // walk recorded with no kind is a leaf written in its plain shape,
+            // so it always takes part; a group row (never recorded) and a
+            // leaf with a prefix are switchable.
+            let fixed = flags.get(&id).is_some_and(|(flag, _)| flag.is_empty());
             let (flag, flag_source) = flags.get(&id).cloned().unwrap_or_default();
             ConditionView {
                 id,
@@ -1041,6 +1071,7 @@ fn wrapper_conditions(
                 group: String::new(),
                 flag,
                 flag_source,
+                fixed,
             }
         })
         .collect()
@@ -1444,6 +1475,17 @@ struct PreviewStore {
     /// reference re-renders the statement instead, which the host cannot do
     /// without the whole render context.
     sql_base: String,
+    /// The SQL the *previous* render showed (B-61). 「与上次对比」 compares it
+    /// with the current statement: the reference caches the shown SQL after
+    /// every render (`previousSql`) and diffs that against what is on screen
+    /// now. Empty until a second render happened — the first diff then falls
+    /// back to the source text, which is what this build always did.
+    ///
+    /// A parameter edit is not a render: it re-binds values into the same
+    /// statement, so it must not push the un-bound SQL into this slot (the
+    /// diff would then show every `?` turning into a literal as "the last
+    /// render").
+    previous_sql: String,
 }
 
 static PREVIEW: OnceLock<Mutex<PreviewStore>> = OnceLock::new();
@@ -1479,6 +1521,13 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
     let mut model = model;
     model.warnings = model.warning_lines();
     let mut store = preview_store();
+    // B-61: the statement that was on screen becomes "the last render" when a
+    // different statement replaces it. The same SQL stored again (a refresh,
+    // a condition toggle that changed nothing) keeps the slot, so the diff
+    // still names the render before this one.
+    if store.model.sql != model.sql {
+        store.previous_sql = store.model.sql.clone();
+    }
     store.sql_base = base.to_string();
     store.model = model;
     store.mapper_xml = None;
@@ -1702,6 +1751,8 @@ pub fn clear() {
     let mut store = preview_store();
     store.model = WorkbenchModel::default();
     store.sql_base.clear();
+    // B-61: no render is left, so there is no "last render" to compare with.
+    store.previous_sql.clear();
     // Nothing is left to replace or format once the model is gone.
     store.replace_input = false;
     store.handoff = false;
@@ -2793,25 +2844,63 @@ fn export_sql() -> Result<(), Error> {
     Ok(())
 }
 
-/// Opens the rendered SQL against its own source in the platform diff viewer
-/// (lane L44).
+/// The diff sides' names for the "last render vs this render" comparison
+/// (B-61). Module-local text until the `i18n` keys land (they are requested in
+/// `docs/registration/L-F-preview-panel.md`); the existing
+/// `preview.diff.left` / `right` stay the names of the first-render fallback.
+fn diff_previous_label() -> &'static str {
+    if crate::i18n::is_chinese() {
+        "上次渲染"
+    } else {
+        "previous render"
+    }
+}
+
+fn diff_current_label() -> &'static str {
+    if crate::i18n::is_chinese() {
+        "本次渲染"
+    } else {
+        "current render"
+    }
+}
+
+/// Opens the rendered SQL in the platform diff viewer (lane L44).
 ///
-/// The left side is the model's `raw` — what the user typed, the mapper
-/// fragment a command handed over, or the log row a "quick preview" resolved —
-/// and the right side is the executable SQL. Names follow the model's origin so
-/// the diff header says which statement it is; a statement-only model (one a
-/// command handed over) has no separate source text, so the left side falls back
-/// to the SQL exactly as `preview_tab` does for the "原文" tab.
+/// B-61 — what the two sides are follows the reference's `showSqlDiff`, which
+/// compares **the last render** with the one on screen now:
+///
+/// - a second render (the statement on screen was replaced by a different
+///   one): left = the previous render's SQL, right = this one's. This is the
+///   comparison the menu entry is named for — "what changed since last time";
+/// - the first render: there is no previous render, so the sides fall back to
+///   what this build always showed — the source text (`raw`: what the user
+///   typed, the mapper fragment a command handed over, the log row a "quick
+///   preview" resolved) against the executable SQL.
+///
+/// Names follow the case so the diff header says which comparison it is; a
+/// statement-only model has no separate source text, so the fallback's left
+/// side is the SQL itself, exactly as `preview_tab` does for the 原文 tab.
 fn open_diff_tab() -> Result<(), Error> {
     let current = model();
     if !current.has_sql() {
         set_status(t("view.workbench.status.diff_empty"), false);
         return Ok(());
     }
-    let left = if current.raw.is_empty() {
-        current.sql.clone()
+    let previous = preview_store().previous_sql.clone();
+    let (left, left_label, right_label, against_previous) = if !previous.trim().is_empty() {
+        (
+            previous,
+            diff_previous_label().to_string(),
+            diff_current_label().to_string(),
+            true,
+        )
     } else {
-        current.raw.clone()
+        let left = if current.raw.is_empty() {
+            current.sql.clone()
+        } else {
+            current.raw.clone()
+        };
+        (left, t("preview.diff.left"), t("preview.diff.right"), false)
     };
     let source = if current.source.is_empty() {
         t("view.workbench.diff.inline")
@@ -2821,13 +2910,27 @@ fn open_diff_tab() -> Result<(), Error> {
     let diff = ContentDiff {
         left,
         right: current.sql.clone(),
-        left_label: Some(t("preview.diff.left")),
-        right_label: Some(t("preview.diff.right")),
+        left_label: Some(left_label),
+        right_label: Some(right_label),
         title: Some(format!("{}: {source}", t("view.workbench.diff.title"))),
     };
     host::open_diff(&diff, Some(DIFF_FILE_NAME))
         .map_err(|error| Error::Failed(error.to_string()))?;
-    set_status(t("view.workbench.status.diff_opened"), false);
+    // The status line says which comparison opened, so a reader who expected
+    // the source text is told why the sides are two renders instead.
+    set_status(
+        if against_previous {
+            if crate::i18n::is_chinese() {
+                "已打开对比：上次渲染 ↔ 本次渲染"
+            } else {
+                "diff opened: previous render vs current render"
+            }
+            .to_string()
+        } else {
+            t("view.workbench.status.diff_opened")
+        },
+        false,
+    );
     Ok(())
 }
 
@@ -3150,7 +3253,12 @@ fn rebind_params(values: Vec<String>) {
     let mapper = mapper_source();
     let wrapper = wrapper_context();
     let switches = preview_store().conditions.clone();
+    // B-61: a value edit is the same render, so "the last render" is whatever
+    // it was before the edit — `set_model` would have pushed the un-bound
+    // statement into the slot.
+    let previous = preview_store().previous_sql.clone();
     set_model(next);
+    preview_store().previous_sql = previous;
     // `set_model` keeps the SQL it was given as the new base; put the render's
     // own SQL back so the next edit still finds its placeholders.
     preview_store().sql_base = base;
@@ -5759,6 +5867,242 @@ public class User {
         );
     }
 
+    // B-61: 「与上次对比」 compares the last render with this one.
+
+    #[test]
+    fn the_second_render_diffs_against_the_previous_render() {
+        let (host, _guard) = test_host();
+        let first = WorkbenchModel::new("select id from user where id = 1", Vec::new(), "MySQL");
+        set_model(first);
+        send(json!({ "op": "preview-diff" }));
+        // First render: no previous one, so the source text is the left side.
+        let (first_diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(
+            first_diff.left_label.as_deref(),
+            Some(t("preview.diff.left").as_str()),
+            "the first diff names its sides the old way"
+        );
+
+        let second = WorkbenchModel::new(
+            "select id, name from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        );
+        set_model(second);
+        send(json!({ "op": "preview-diff" }));
+        let diffs = host.opened_diffs();
+        assert_eq!(diffs.len(), 2);
+        let (diff, _) = &diffs[1];
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select id from user where id = 1"),
+            "the left side is the previous render, not the source text"
+        );
+        assert_eq!(
+            diff.right.as_deref(),
+            Some("select id, name from user where id = 1"),
+            "the right side is this render"
+        );
+        assert_eq!(
+            diff.left_label.as_deref(),
+            Some(diff_previous_label()),
+            "the header says which comparison this is"
+        );
+        assert_eq!(
+            tab()["status"]["text"],
+            if crate::i18n::is_chinese() {
+                "已打开对比：上次渲染 ↔ 本次渲染".to_string()
+            } else {
+                "diff opened: previous render vs current render".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn a_parameter_edit_is_not_a_new_render_for_the_diff() {
+        // Rebinding values is the same render: the "last render" slot must
+        // keep the render before it, not the un-bound `?` statement.
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user where name = 'x'",
+            Vec::new(),
+            "MySQL",
+        ));
+        set_model(WorkbenchModel::new(
+            "select id from user where id = ?",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-params", "values": ["42"] }));
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs().last().expect("a diff").clone();
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select id from user where name = 'x'"),
+            "the previous render survives a value edit"
+        );
+        assert_eq!(
+            diff.right.as_deref(),
+            Some("select id from user where id = 42"),
+            "and this render carries the bound value"
+        );
+    }
+
+    #[test]
+    fn storing_the_same_statement_again_keeps_the_previous_render() {
+        // A refresh, or a condition toggle that changed nothing, re-stores the
+        // same SQL: the render before it is still "the last render".
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new("select 1", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(diff.left.as_deref(), Some("select 1"));
+        assert_eq!(diff.right.as_deref(), Some("select 2"));
+    }
+
+    #[test]
+    fn clearing_forgets_the_previous_render() {
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new("select 1", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        clear();
+        let mut again = WorkbenchModel::new("select 3", Vec::new(), "MySQL");
+        again.raw = "select 3 -- typed".to_string();
+        set_model(again);
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select 3 -- typed"),
+            "after a clear there is no last render: the source text is back"
+        );
+    }
+
+    // B-57: a condition with no boolean prefix is fixed; the batch actions
+    // skip it unless 含固定 is ticked.
+
+    #[test]
+    fn a_plain_wrapper_condition_is_fixed_and_a_prefixed_one_is_not() {
+        let (_host, _guard) = test_host();
+        // A two-leaf group: a single-leaf `.and(w -> …)` is flattened by the
+        // parser into the leaf itself, so it would not exercise a group row.
+        let chain = "new LambdaQueryWrapper<User>()\n\
+                     .eq(User::getStatus, 1)\n\
+                     .eq(hasName, User::getUsername, name)\n\
+                     .and(w -> w.eq(User::getId, 1).or().eq(User::getId, 2))";
+        let model = wrapper_model(chain, &entity(), false, "MySQL", &Default::default());
+        let by_label = |needle: &str| {
+            model
+                .conditions
+                .iter()
+                .find(|c| c.label.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!("no condition containing {needle}: {:?}", model.conditions)
+                })
+        };
+        assert!(
+            by_label("status").fixed,
+            "eq(\"status\", 1) has no boolean prefix: fixed (the reference's flagSource == null)"
+        );
+        assert!(
+            !by_label("username").fixed,
+            "eq(hasName, …) carries a runtime prefix: switchable"
+        );
+        // A nested leaf written plain is fixed too (the reference's
+        // `flagSource == null`). Looked up by id, because the group row's label
+        // `(id = 1 OR id = 2)` contains the leaf's text as well.
+        let nested = model
+            .conditions
+            .iter()
+            .find(|c| c.id == "c2.0")
+            .unwrap_or_else(|| panic!("no nested leaf c2.0: {:?}", model.conditions));
+        assert!(
+            nested.fixed,
+            "a nested leaf written plain is fixed too: {:?}",
+            nested
+        );
+        // The group row itself is a row the reader can switch as a whole.
+        assert!(
+            model
+                .conditions
+                .iter()
+                .filter(|c| c.label.starts_with('('))
+                .all(|c| !c.fixed),
+            "a group row is never fixed"
+        );
+        // The flag round-trips through the push.
+        set_model(model);
+        let pushed = tab()["model"]["conditions"].clone();
+        assert_eq!(pushed.as_array().map(Vec::len), Some(5));
+        assert!(
+            pushed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["fixed"] == true),
+            "the page receives the fixed mark"
+        );
+    }
+
+    #[test]
+    fn a_mapper_condition_is_never_fixed() {
+        let (_host, _guard) = test_host();
+        let model = render_input(
+            "<mapper namespace=\"m\"><select id=\"s\">select 1 <if test=\"id != null\">where id = #{id}</if></select></mapper>",
+            KIND_XML,
+            "MySQL",
+        );
+        assert!(!model.conditions.is_empty());
+        assert!(
+            model.conditions.iter().all(|c| !c.fixed),
+            "a `<if>` row's switch is the test expression itself: {:?}",
+            model.conditions
+        );
+    }
+
+    #[test]
+    fn the_page_skips_fixed_rows_in_the_batch_actions_unless_asked() {
+        let module = include_str!("../../web/preview.js");
+        for wiring in [
+            "const inScope = function (condition) { return pvIncludeFixed || !condition.fixed; };",
+            "if (condition && !inScope(condition)) { continue; }",
+            "if (!condition || (condition.fixed && !pvIncludeFixed)) { continue; }",
+            "pvIncludeFixed = !!fixedScopeBox.checked;",
+            "row.setAttribute('data-cond-fixed', '1');",
+            "wrap.hidden = !relevant;",
+        ] {
+            assert!(module.contains(wiring), "missing wiring: {wiring}");
+        }
+        // The scope is page state, never persisted: no storage, no post of
+        // the flag (the reference keeps it in memory for the same reason).
+        assert!(
+            !module.contains("preview-fixed-scope"),
+            "含固定 must not become a message: it is page state only"
+        );
+        for text in ["fixedScope", "fixedTag", "fixedConditionNote"] {
+            assert!(
+                module.contains(&format!("{text}:")),
+                "the page's own text table names {text}"
+            );
+        }
+        let css = include_str!("../../web/preview.css");
+        assert!(
+            css.contains(".pv-root .pv-cond-scope {"),
+            "the scope checkbox has a style"
+        );
+        assert!(
+            css.contains(".pv-root #pvTabBody[data-pvpane=\"sql\"] {"),
+            "the SQL tab soft-wraps (B-53), scoped to the SQL pane alone"
+        );
+        assert!(
+            css.contains("white-space: pre-wrap; overflow-wrap: anywhere;"),
+            "and the wrap is a real wrap, with a break-anywhere fallback for a \
+             single over-long token"
+        );
+    }
+
     #[test]
     fn the_share_op_copies_the_sql_and_stays_offline() {
         let (host, _guard) = test_host();
@@ -6109,6 +6453,7 @@ public class User {
             group: String::new(),
             flag: String::new(),
             flag_source: String::new(),
+            fixed: false,
         }];
         let text = serde_json::to_string(&model).unwrap();
         let back: WorkbenchModel = serde_json::from_str(&text).unwrap();
@@ -6132,6 +6477,8 @@ public class User {
                 group: String::new(),
                 flag: "default_true".to_string(),
                 flag_source: "StringUtils.hasText(query.getUsername())".to_string(),
+                // A prefixed leaf is switchable: not fixed.
+                fixed: false,
             },
             // A mapper `<if>` row has no boolean prefix argument at all.
             ConditionView {
@@ -6142,6 +6489,7 @@ public class User {
                 group: String::new(),
                 flag: String::new(),
                 flag_source: String::new(),
+                fixed: false,
             },
         ];
         let value = serde_json::to_value(&model).unwrap();

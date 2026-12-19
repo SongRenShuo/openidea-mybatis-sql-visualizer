@@ -338,6 +338,21 @@ body.pv-root { margin: 0; }
 .pv-root .pv-cond-row[data-cond-kind="when"] .pv-cond-label {
   color: var(--openidea-fg);
 }
+/* B-57: a fixed condition has no switch and always takes part; the row is
+   marked so the reader can tell why 全不选 leaves it on. */
+.pv-root .pv-cond-row[data-cond-fixed="1"] .pv-cond-box {
+  accent-color: var(--openidea-fg-muted);
+}
+/* The 含固定 batch-scope checkbox (the reference's `fixedScopeCheckBox`):
+   sits between the section title and the batch buttons, built only when the
+   list has both a fixed and a switchable row. */
+.pv-root .pv-cond-scope {
+  flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px;
+  font-size: 10px; color: var(--openidea-fg-muted); cursor: pointer;
+  white-space: nowrap;
+}
+.pv-root .pv-cond-scope[hidden] { display: none; }
+.pv-root .pv-cond-scope .pv-cond-box { margin: 0; }
 /* W6: the wrapper row's boolean prefix. It sits after the label so the label
    keeps the ellipsis budget; the flag itself never wraps or shrinks. */
 .pv-root .pv-cond-flag {
@@ -427,6 +442,15 @@ body.pv-root { margin: 0; }
   font-family: var(--openidea-font-ui, system-ui, sans-serif);
   font-size: var(--openidea-font-size, 13px); line-height: 20px;
   white-space: pre; tab-size: 4;
+}
+/* B-53: the SQL tab soft-wraps to the viewport (the reference's
+   `settings.isUseSoftWraps = true`, D335) — a view change only: the text,
+   Copy and Export are untouched. `min-width` goes with `pre`, because a
+   max-content minimum would keep the pane as wide as its longest line and
+   the wrap would never have a viewport to wrap to. 原文 / 列信息 stay verbatim
+   (`pre`), so a mapper source keeps its own layout. */
+.pv-root #pvTabBody[data-pvpane="sql"] {
+  min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere;
 }
 .pv-root #pvTabBody.pv-placeholder {
   white-space: pre-wrap; word-break: break-word;
