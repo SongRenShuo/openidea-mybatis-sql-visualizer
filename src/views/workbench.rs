@@ -1742,6 +1742,11 @@ struct PreviewStore {
     /// the model is replaced, so Copy and Save keep working on the format the
     /// dialog shows; `None` before any share was asked for.
     share_preview: Option<SharePreview>,
+    /// The EXPLAIN plan view (B-62): the tree when the host branch produced one,
+    /// the unavailable key otherwise. `None` until 执行计划 was pressed.
+    plan: Option<PlanView>,
+    /// The rollback plan the dialog shows (B-60). `None` until it was asked for.
+    rollback: Option<RollbackView>,
 }
 
 /// One generated share text (B-45): the format that produced it, whether the
@@ -1812,8 +1817,10 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
     // C07: the switches belong to the document that produced them.
     store.conditions.clear();
     // B-45: a share text describes the render it was built from, so a new render
-    // drops it.
+    // drops it. B-60 / B-62: so do the plan tree and the rollback plan.
     store.share_preview = None;
+    store.plan = None;
+    store.rollback = None;
 }
 
 /// Builds the preview model for one parsed log row.
@@ -2040,8 +2047,10 @@ pub fn clear() {
     store.wrapper = None;
     // C07: and no condition switches either.
     store.conditions.clear();
-    // B-45: no render left, so no share text either.
+    // B-45: no render left, so no share text either. B-60 / B-62: no plan either.
     store.share_preview = None;
+    store.plan = None;
+    store.rollback = None;
     // B-44: no statement, so no column list either.
     store.batch_columns.clear();
     store.batch_row_count = 0;
@@ -2147,6 +2156,10 @@ pub fn preview_tab() -> Value {
     // dialog keeps showing what Copy and Save would use. It is cleared when the
     // model is replaced (`set_model_with_base`) or the preview is cleared.
     let share = store.share_preview.clone();
+    // B-60 / B-62: the plan tree and the rollback dialog's content ride every
+    // push while they are set, like the share text.
+    let plan = store.plan.clone();
+    let rollback = store.rollback.clone();
     drop(store);
 
     let (configured_name, configured_is_default) = configured_dialect();
@@ -2279,6 +2292,9 @@ pub fn preview_tab() -> Value {
                 "text": share.text,
             })
         }),
+        // B-62: 执行计划（树 / 不可用原因 + 下一步）。B-60: 回滚计划弹框的内容。
+        "plan": plan,
+        "rollback": rollback,
         "presets": {
             "items": presets,
             "methodKey": preset_method_key(&current),
@@ -2752,6 +2768,13 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         "preset-bind" => bind_preset(message),
         // B-44: 批量 INSERT 的列勾选 —— 取消勾选的列从列名表与每一条 VALUES 里一起去掉。
         "batch-columns" => apply_batch_columns_state(message),
+        // B-60: 回滚计划弹框。走 `core::gen::rollback_plan`（与 `rollback-plan`
+        // 命令同一个函数），只出计划、不执行；缺表 / 主键信息时拒绝并说明。
+        "rollback-plan" => rollback_plan_state(),
+        // B-60: 复制回滚计划（只读；执行仍不可行）。
+        "rollback-copy" => rollback_copy()?,
+        // D-23b 的面板侧：把当前预览 SQL 预填进 Query Console（不执行）。
+        "open-console" => open_console_state()?,
         // Rollback (lane L27): the workbench has no table/primary-key
         // metadata, so no plan can be built — the refusal is the designed
         // outcome, never a guessed table.
@@ -3384,7 +3407,291 @@ fn explain_state(ctx: Option<&Invocation>) -> Result<(), Error> {
     // The command is authoritative: it writes the full report (and its usage
     // error, if the statement could not be handed over) to Output.
     crate::commands::explain::run(ctx, Some(&sql))?;
-    set_status(explain_status(&sql), false);
+    let status = explain_status(&sql);
+    // B-62: the plan view for the preview's own tab. `ExplainPlan.tree` on the
+    // host branch is lane L-D's (`src/commands/explain.rs`); this build has no
+    // connection setting, so the preview can only state which of the three
+    // outcomes the command reached — the page shows 计划不可用 plus the key and
+    // the next step, never an invented tree.
+    preview_store().plan = Some(plan_unavailable(&sql));
+    set_status(status, false);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The EXPLAIN plan tree and the rollback plan dialog (B-60 / B-62)
+// ---------------------------------------------------------------------------
+
+/// One node of the plan tree the preview draws (B-62).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PlanNodeView {
+    pub depth: u32,
+    pub label: String,
+    pub detail: String,
+    pub children: Vec<PlanNodeView>,
+}
+
+/// The plan the preview's own tab shows (B-62).
+///
+/// `available` is true only when a normalised tree exists. Otherwise
+/// `message_key` says why (the same key the status line carries) and `next`
+/// names the one step that would help — `connect` when the only thing missing
+/// is a data source, which is the usual outcome here (this plugin configures no
+/// connection, `docs/能力档.md` N19).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PlanView {
+    pub available: bool,
+    pub dialect: String,
+    pub tree: Vec<PlanNodeView>,
+    pub message_key: String,
+    pub next: String,
+}
+
+impl PlanNodeView {
+    fn from_node(node: &crate::execute::explain::ExplainNode) -> Self {
+        Self {
+            depth: node.depth,
+            label: node.label.clone(),
+            detail: node.detail.clone(),
+            children: node.children.iter().map(PlanNodeView::from_node).collect(),
+        }
+    }
+}
+
+/// Converts an engine plan into what the page draws (B-62).
+///
+/// The tree comes from `ExplainPlan.tree`, which lane L-D fills on the host
+/// branch. An empty tree is not a plan: the view then says so with the
+/// unavailable key rather than painting an empty box.
+pub fn plan_view_of(plan: &crate::execute::explain::ExplainPlan) -> PlanView {
+    let tree: Vec<PlanNodeView> = plan.tree.iter().map(PlanNodeView::from_node).collect();
+    let available = !tree.is_empty();
+    PlanView {
+        available,
+        dialect: plan.dialect.clone(),
+        tree,
+        message_key: if available {
+            String::new()
+        } else {
+            crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE.to_string()
+        },
+        next: String::new(),
+    }
+}
+
+/// The "no plan" view, from the same three-way decision [`explain_status`]
+/// takes: a refused statement, an engine that cannot run, or an engine that
+/// could run but has no connection to run against.
+fn plan_unavailable(sql: &str) -> PlanView {
+    let mut view = PlanView::default();
+    if let Err(refusal) = crate::execute::explain::validate_live_sql(sql) {
+        view.message_key = refusal.message_key.to_string();
+        return view;
+    }
+    match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
+        Ok(_) => {
+            view.message_key = crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE.to_string();
+            // The one step that would change this outcome.
+            view.next = "connect".to_string();
+        }
+        Err(reason) => {
+            view.message_key = reason.message_key().to_string();
+        }
+    }
+    view
+}
+
+/// The rollback plan as the page's dialog shows it (B-60).
+///
+/// `available: false` carries the refusal's `message_key` and its localised
+/// text: a statement without a primary key, or one whose WHERE does not pin it,
+/// is refused by design and no reverse SQL is invented.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct RollbackView {
+    pub available: bool,
+    pub kind: String,
+    pub table: String,
+    pub statements: Vec<String>,
+    pub snapshot_sql: String,
+    pub before_image: Vec<String>,
+    pub notes: Vec<String>,
+    pub message_key: String,
+    pub message: String,
+}
+
+/// The table description a wrapper render carries: its entity projection.
+///
+/// A mapper or log render names no entity, so it has no column list and no
+/// primary key — and [`rollback_plan_state`] refuses instead of guessing a
+/// table, exactly as the `rollback-plan` command does.
+fn wrapper_table_spec(context: &WrapperContext, table: &str) -> crate::core::r#gen::TableSpec {
+    let columns: Vec<crate::core::r#gen::ColumnSpec> = context
+        .columns
+        .columns
+        .iter()
+        .map(|(_, column, _)| {
+            let mut spec = crate::core::r#gen::ColumnSpec::new(column);
+            if context.columns.primary_key.as_deref() == Some(column.as_str()) {
+                spec = spec.primary_key();
+            }
+            spec
+        })
+        .collect();
+    let name = if table.is_empty() {
+        context.columns.table.clone()
+    } else {
+        table.to_string()
+    };
+    crate::core::r#gen::TableSpec::new(name, columns)
+}
+
+/// `preview-rollback-copy`: puts the generated rollback statements on the
+/// clipboard (B-60). With no plan yet it refuses with a status line rather than
+/// copying nothing.
+fn rollback_copy() -> Result<(), Error> {
+    let statements = preview_store()
+        .rollback
+        .as_ref()
+        .filter(|view| view.available)
+        .map(|view| view.statements.clone())
+        .unwrap_or_default();
+    if statements.is_empty() {
+        set_status(t("view.workbench.status.rollback_refused"), false);
+        return Ok(());
+    }
+    host::copy_to_clipboard(&statements.join(
+        "
+",
+    ))?;
+    set_status(
+        preset_text(
+            "已复制回滚计划（只读：本插件不执行 SQL）",
+            "rollback plan copied (read-only: this plugin runs no SQL)",
+        ),
+        false,
+    );
+    Ok(())
+}
+
+/// `preview-rollback-plan`: the reverse statement(s) for the statement on screen
+/// (B-60), in a dialog the page draws.
+///
+/// The plan comes from [`crate::core::r#gen::rollback_plan`] — the same
+/// function the `rollback-plan` command uses, so the two cannot disagree. It
+/// needs the table's columns and its primary key: a wrapper render carries both
+/// (its entity projection), every other render carries neither and is refused
+/// with a status line. **Executing** a rollback stays impossible: this plugin
+/// runs no user SQL (N19).
+fn rollback_plan_state() {
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.rollback_refused"), false);
+        return;
+    }
+    let Some(context) = wrapper_context() else {
+        set_status(
+            preset_text(
+                "回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）",
+                "a rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)",
+            ),
+            false,
+        );
+        return;
+    };
+    let spec = wrapper_table_spec(&context, &current.table);
+    let dialect = if current.dialect.is_empty() {
+        configured_dialect().0
+    } else {
+        current.dialect.clone()
+    };
+    match crate::core::r#gen::rollback_plan(&current.sql, &spec, &dialect) {
+        Ok(plan) => {
+            let view = RollbackView {
+                available: true,
+                kind: match plan.kind {
+                    crate::core::r#gen::RollbackKind::Insert => "insert",
+                    crate::core::r#gen::RollbackKind::Update => "update",
+                    crate::core::r#gen::RollbackKind::Delete => "delete",
+                }
+                .to_string(),
+                table: plan.table.clone(),
+                statements: plan.statements.clone(),
+                snapshot_sql: plan.snapshot_sql.clone().unwrap_or_default(),
+                before_image: plan.before_image_columns.clone(),
+                notes: plan
+                    .notes
+                    .iter()
+                    .map(|note| format!("[{}] {}", note.message_key, note.detail))
+                    .collect(),
+                message_key: String::new(),
+                message: String::new(),
+            };
+            preview_store().rollback = Some(view);
+            set_status(
+                preset_text(
+                    "已生成回滚计划（只读：本插件不执行 SQL，请复制到数据库控制台执行）",
+                    "rollback plan built (read-only: this plugin runs no SQL — copy it into a database console)",
+                ),
+                false,
+            );
+        }
+        Err(error) => {
+            let key = error
+                .message_key()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            let message = t(&key);
+            preview_store().rollback = Some(RollbackView {
+                available: false,
+                message_key: key.clone(),
+                message: message.clone(),
+                ..RollbackView::default()
+            });
+            set_status(
+                format!(
+                    "{}: [{key}] {message}",
+                    t("view.workbench.status.rollback_refused")
+                ),
+                false,
+            );
+        }
+    }
+}
+
+/// `preview-open-console`（D-23b 的面板侧）：把当前预览 SQL 交给「在 Query Console
+/// 打开」——**只预填、不执行**。
+///
+/// 为什么这条 op 现在只把 SQL 放进剪贴板：平台开 Query Console 要一个数据源的
+/// `sourceId`（`commands::open_query_console`），而本构建**不持有数据源**（N19），
+/// 页面上也没有数据源选择器；而且现有命令自己拼 `SELECT * FROM <表>`，**不会**用
+/// 预览的 SQL —— 拿它顶替「把当前预览 SQL 预填进控制台」就等于在状态行撒谎。
+/// 所以这里只做能诚实做到的那一步，并说清楚下一步。L-D 的「把当前预览 SQL 在
+/// Query Console 打开」命令合并后，这里换成调用它（见 registration §4）。
+fn open_console_state() -> Result<(), Error> {
+    let current = model();
+    let sql = if current.has_sql() {
+        current.sql.clone()
+    } else {
+        current.raw.clone()
+    };
+    if sql.trim().is_empty() {
+        set_status(
+            preset_text(
+                "当前没有 SQL 可送到 Query Console",
+                "there is no SQL to hand to the Query Console",
+            ),
+            false,
+        );
+        return Ok(());
+    }
+    host::copy_to_clipboard(&sql)?;
+    set_status(
+        preset_text(
+            "本构建没有数据源绑定，开不出 Query Console：已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
+            "this build holds no data source, so no Query Console can be opened here: the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)",
+        ),
+        false,
+    );
     Ok(())
 }
 
@@ -3403,10 +3710,16 @@ fn explain_status(sql: &str) -> String {
     // 2. Can the engine run at all? Resolving verifies the pinned digest and
     //    spawns nothing — the same probe the report describes.
     match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
+        // B-62: the status line names the one step that would change this
+        // outcome — a light hint, not an error: the report itself was written.
         Ok(_) => format!(
-            "{} {}",
+            "{} {} · {}",
             t("view.workbench.status.explain_written"),
-            t("view.workbench.status.explain_no_connection")
+            t("view.workbench.status.explain_no_connection"),
+            preset_text(
+                "下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）",
+                "next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)"
+            )
         ),
         Err(reason) => format!(
             "[{}] {} · [{}] {} · {}",
@@ -5476,14 +5789,14 @@ public class User {
             "id=\"pvAiContext\"",
             "id=\"pvAiContextIds\"",
             "id=\"pvDmlImpact\"",
+            // B-60: 回滚计划入口回来了（只读弹框，走 core::gen::rollback_plan；
+            // 执行仍不可行）。B-01 当年删它是因为「只有命令能出计划」，现在预览
+            // 能给出计划弹框，所以它不再是死入口。
+            "id=\"pvRollback\"",
         ] {
             assert!(module.contains(id), "{id} lives in More");
         }
-        for gone in [
-            "id=\"pvRollback\"",
-            "id=\"pvSwitchDataSource\"",
-            "id=\"pvReplayExport\"",
-        ] {
+        for gone in ["id=\"pvSwitchDataSource\"", "id=\"pvReplayExport\""] {
             assert!(!module.contains(gone), "{gone} must be gone, not disabled");
         }
         assert!(module.contains("role=\"menu\""), "the fold is a menu");
@@ -5501,6 +5814,7 @@ public class User {
             "on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });",
             "on('pvAiContextIds', function () { closeMore(); post({ op: 'ai-context', idents: true }); });",
             "on('pvDmlImpact', function () { closeMore(); post({ op: 'dml-impact' }); });",
+            "on('pvRollback', function () { closeMore(); post({ op: 'preview-rollback-plan' }); });",
         ] {
             assert!(module.contains(op), "missing wiring: {op}");
         }
@@ -8448,6 +8762,226 @@ public class User {
             history["status"].as_array().map(Vec::len),
             Some(1),
             "{history}"
+        );
+    }
+
+    // D-23b 的面板侧：把当前预览 SQL 交给 Query Console（只预填、不执行）。
+
+    #[test]
+    fn the_console_entry_hands_the_sql_over_and_never_claims_it_ran() {
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-open-console" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("select id from user where id = 1"),
+            "the statement is what the reader can paste into the console"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the outcome is stated, never silent");
+        // The model is untouched: handing the SQL over is not an edit.
+        assert_eq!(model().sql, "select id from user where id = 1");
+        // No SQL, nothing to hand over.
+        clear();
+        send(json!({ "op": "preview-open-console" }));
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty());
+    }
+
+    #[test]
+    fn the_page_offers_the_console_entry_and_points_the_execute_hint_at_it() {
+        let module = include_str!("../../web/preview.js");
+        for wiring in [
+            "id=\"pvOpenConsole\"",
+            "op: 'preview-open-console'",
+            "on('pvOpenConsole', function () { closeMore(); post({ op: 'preview-open-console' }); });",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // 「执行 SQL」恒不可行，它的提示现在指向真正的入口。
+        assert!(
+            module.contains("用「在 Query Console 打开」"),
+            "the execute hint names the console entry"
+        );
+        assert!(
+            module.contains("use Open in Query Console"),
+            "and in English too"
+        );
+    }
+
+    // B-60 / B-62: 回滚计划弹框与执行计划页签。
+
+    /// A wrapper render over `entity()` whose entity names `id` as the key, so
+    /// the rollback planner has a primary key to work with.
+    fn keyed_wrapper_context() -> WrapperContext {
+        WrapperContext {
+            text: WRAPPER_CHAIN.to_string(),
+            columns: entity().with_primary_key("id"),
+            derived: false,
+        }
+    }
+
+    #[test]
+    fn the_rollback_dialog_plans_from_the_entity_projection() {
+        let (host, _guard) = test_host();
+        let mut model = WorkbenchModel::new("delete from user where id = 1", Vec::new(), "MySQL");
+        model.kind = KIND_WRAPPER.to_string();
+        model.table = "user".to_string();
+        set_model(model);
+        set_wrapper_context(Some(keyed_wrapper_context()));
+        send(json!({ "op": "preview-rollback-plan" }));
+        let rollback = tab()["rollback"].clone();
+        assert_eq!(rollback["available"], true, "{rollback}");
+        assert_eq!(rollback["kind"], "delete", "{rollback}");
+        assert_eq!(rollback["table"], "user", "{rollback}");
+        let statements = rollback["statements"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!statements.is_empty(), "{rollback}");
+        assert!(
+            statements[0]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("insert"),
+            "a DELETE's reverse is an INSERT: {rollback}"
+        );
+        // 只读：执行仍然不可行，剪贴板是唯一的出口。
+        send(json!({ "op": "preview-rollback-copy" }));
+        let copied = host.clipboard().unwrap_or_default();
+        assert!(copied.to_lowercase().contains("insert"), "{copied}");
+    }
+
+    #[test]
+    fn the_rollback_dialog_refuses_without_a_table_description() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "delete from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-rollback-plan" }));
+        assert!(
+            tab()["rollback"].is_null(),
+            "no table description, no plan dialog"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+        // The old refusal op is unchanged: an older page still gets its line.
+        send(json!({ "op": "preview-rollback" }));
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.rollback_refused")
+        );
+    }
+
+    #[test]
+    fn a_rollback_plan_refuses_a_statement_that_does_not_pin_the_key() {
+        let (_host, _guard) = test_host();
+        let mut model =
+            WorkbenchModel::new("delete from user where name = 'x'", Vec::new(), "MySQL");
+        model.kind = KIND_WRAPPER.to_string();
+        model.table = "user".to_string();
+        set_model(model);
+        set_wrapper_context(Some(keyed_wrapper_context()));
+        send(json!({ "op": "preview-rollback-plan" }));
+        let rollback = tab()["rollback"].clone();
+        assert_eq!(rollback["available"], false, "{rollback}");
+        assert!(
+            !rollback["message_key"].as_str().unwrap_or("").is_empty(),
+            "the refusal carries its key: {rollback}"
+        );
+        assert!(
+            rollback["statements"].as_array().map(Vec::len).unwrap_or(0) == 0,
+            "no reverse SQL is invented: {rollback}"
+        );
+    }
+
+    #[test]
+    fn the_plan_view_draws_a_tree_and_says_when_there_is_none() {
+        use crate::execute::explain::{ExplainFormat, ExplainNode, ExplainPlan};
+        // The no-plan outcome resolves the engine, which asks the host.
+        let (_host, _guard) = test_host();
+        let plan = ExplainPlan {
+            dialect: "PostgreSQL".to_string(),
+            tree: vec![ExplainNode {
+                depth: 0,
+                label: "Nested Loop".to_string(),
+                detail: "cost=0.00..1.00".to_string(),
+                children: vec![ExplainNode {
+                    depth: 1,
+                    label: "Seq Scan on user".to_string(),
+                    detail: "rows=1".to_string(),
+                    children: Vec::new(),
+                }],
+            }],
+            table: Vec::new(),
+            format: ExplainFormat::Json,
+            plan: String::new(),
+        };
+        let view = plan_view_of(&plan);
+        assert!(view.available, "a tree is a plan");
+        assert_eq!(view.dialect, "PostgreSQL");
+        assert_eq!(view.tree[0].label, "Nested Loop");
+        assert_eq!(view.tree[0].children[0].label, "Seq Scan on user");
+        assert_eq!(view.tree[0].children[0].depth, 1);
+        assert!(view.message_key.is_empty());
+        // An empty tree is not a plan: the view says so with the unavailable key.
+        let empty = ExplainPlan {
+            tree: Vec::new(),
+            ..plan
+        };
+        let view = plan_view_of(&empty);
+        assert!(!view.available);
+        assert_eq!(
+            view.message_key,
+            crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE
+        );
+        // The no-plan outcome this build reaches: a refused statement carries
+        // the gate's own key, a live one the unavailable key.
+        let refused = plan_unavailable("delete from user");
+        assert!(!refused.available);
+        assert!(!refused.message_key.is_empty(), "{refused:?}");
+        let live = plan_unavailable("select id from user where id = 1");
+        assert!(!live.available);
+        assert!(!live.message_key.is_empty(), "{live:?}");
+        // With an engine in place the one missing thing is a connection, and
+        // the view names it as the next step.
+        if live.next == "connect" {
+            assert_eq!(
+                live.message_key,
+                crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_draws_the_plan_tab_and_the_rollback_dialog() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "data-pvtab=\"plan\"",
+            "op: 'preview-rollback-plan'",
+            "op: 'preview-rollback-copy'",
+            "function planText()",
+            "function planNodeLines(nodes, out)",
+            "id=\"pvRollbackDlg\"",
+            "function rollbackText(rollback)",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The unavailable branch is the one this build reaches, so its text has
+        // to be on the page.
+        assert!(module.contains("L('planUnavailable')"), "计划不可用");
+        assert!(module.contains("plan.next === 'connect'"), "the next step");
+        assert!(
+            css.contains(".pv-root .pv-rollback-text"),
+            "the dialog is styled"
         );
     }
 

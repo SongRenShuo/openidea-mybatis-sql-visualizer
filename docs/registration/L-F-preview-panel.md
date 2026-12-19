@@ -97,6 +97,29 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 `shareSave` / `shareClose` / `shareHint`）；四档格式文本里的小标题走 `workbench.rs` 的
 `share_text_of(zh, en)`（模块内文本）。
 
+### 1.7 B-60 / B-62 / D-23b（回滚弹框、计划页签、Query Console 入口）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.tab.plan` | Plan | 执行计划 |
+| `view.workbench.plan.unavailable` | Plan unavailable | 计划不可用 |
+| `view.workbench.plan.next_connect` | next: connect a data source (…) | 下一步：连接数据源（…） |
+| `view.workbench.action.rollback` | Rollback SQL | 回滚 SQL |
+| `view.workbench.rollback.note` | Builds the rollback plan from the primary key (read-only, nothing runs); needs an entity wrapper chain | 按主键生成回滚计划（只读，不执行）；需要实体 wrapper 链 |
+| `view.workbench.status.rollback_planned` | rollback plan built (read-only: this plugin runs no SQL — copy it into a database console) | 已生成回滚计划（只读：本插件不执行 SQL，请复制到数据库控制台执行） |
+| `view.workbench.status.rollback_no_table` | a rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed) | 回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名） |
+| `view.workbench.status.rollback_copied` | rollback plan copied (read-only: this plugin runs no SQL) | 已复制回滚计划（只读：本插件不执行 SQL） |
+| `view.workbench.action.open_console` | Open in Query Console | 在 Query Console 打开 |
+| `view.workbench.open_console.note` | Fills the current SQL into the IDE Query Console without running it (falls back to the clipboard when no data source is bound) | 把当前 SQL 预填进 IDE 的 Query Console，只预填、不执行（没有数据源绑定时改为复制到剪贴板） |
+| `view.workbench.status.console_no_source` | this build holds no data source, so no Query Console can be opened here: the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing) | 本构建没有数据源绑定，开不出 Query Console：已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行） |
+
+现状：`web/preview.js` 的 `PV_TEXT`（`tabPlan` / `planUnavailable` / `planNextConnect` /
+`rollback*` / `openConsole*` / 改过的 `executeNote`）与 `workbench.rs` 里的
+`preset_text(...)` 模块内文本。
+
+**`docs/LIMITS.md` 建议补一条**（本车道不改该文件）：执行计划页签只会显示「计划不可用 +
+下一步」，因为预览不持数据源；回滚弹框只出计划、不执行。
+
 ## 2 宿主改了什么
 
 ### 2.1 B-55 / B-56（已提交 2dc9b81）
@@ -149,6 +172,14 @@ SQL / HTML）加可选诊断信息；**仍然不联网**（没有对外 HTTP 客
 `window.openidea.saveFile` 由用户选路径落盘（平台的标准保存对话框，不需要 `fs.write:<path>`）。
 建议改为：「分享不联网；四档格式由插件本地生成，复制走剪贴板，HTML 可另存为文件」。
 
+### 2.6 B-60 / B-62 / D-23b（本节点）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | `PlanView` / `PlanNodeView` + `plan_view_of(&ExplainPlan)`（把 L-D 填的 `ExplainPlan.tree` 转成页面画的树；树空 = 不可用）+ `plan_unavailable(sql)`（复用 `explain_status` 的三档判定）；op `preview-rollback-plan`（走 `core::gen::rollback_plan`，表描述取 wrapper 链的实体投影——列 + 主键；非 wrapper 渲染拒绝并说明）+ `preview-rollback-copy`；op `preview-open-console`（D-23b 面板侧，见 §4 的跨车道说明）；`explain_state` 现在同时下发 `plan`；`explain_status` 在「引擎可用但没有连接」档末尾加「下一步：连接数据源」轻提示；`PreviewStore` 加 `plan` / `rollback`（新渲染 / 清空即丢弃）。 |
+| `web/preview.js` | 结果页签加第 4 个「执行计划」（只在宿主推下 `plan` 时出现；有树画缩进树，无树显示「计划不可用 + messageKey + 下一步」）；「更多」加 `#pvRollback`（回滚计划弹框）与 `#pvOpenConsole`；回滚弹框 `#pvRollbackDlg`（只读文本域 + 复制 + 关闭）；「执行 SQL」的两处提示改为指向 Query Console 入口。 |
+| `web/preview.css` | `.pv-rollback*` 一节。 |
+
 ## 3 新 op（并入 op 全表）
 
 | # | op | 入参 | 出参（`tabs.preview` 内） | 触发点 | Rust 分支 |
@@ -160,7 +191,10 @@ SQL / HTML）加可选诊断信息；**仍然不联网**（没有对外 HTTP 客
 | 5 | `preview-preset-bind` | `id: string`、`bind: bool` | `presets.items[i].method_key`；无方法键时拒绝并写 `status` | 「绑定到当前方法」 | `"preset-bind"` |
 | 6 | `preview-share-format` | `format: markdown\|table\|sql\|html`、`diagnostics?: bool` | `share: {format, diagnostics, text}` 随推送下发；无 SQL 时只写 `status` | 分享对话框的格式 / 诊断开关 | `"share-format"` |
 | 7 | `preview-share-copy` | — | 把 `share.text` 放进剪贴板；没有生成过则回落到默认 Markdown | 「复制」 | `"share-copy"` |
-| 8 | `preview-batch-columns` | `columns: string[]`（勾选的列名） | `model.sql` 换成按勾选重建的语句、`model.batchInsert.kept` 跟随；空选择 / 非批量 INSERT 时只写 `status` | 批量 INSERT 的列勾选框 | `"batch-columns"` |
+| 8 | `preview-rollback-plan` | — | `rollback: {available, kind, table, statements, snapshotSql, beforeImage, notes, messageKey, message}` 随推送下发；缺表 / 主键信息时只写 `status` | 「更多」→「回滚 SQL」 | `"rollback-plan"` |
+| 9 | `preview-rollback-copy` | — | 把回滚语句放进剪贴板；没有计划时只写 `status` | 回滚弹框的「复制回滚 SQL」 | `"rollback-copy"` |
+| 10 | `preview-open-console` | —（D-23b 合并后带 `sourceId` / `schema` / `table`） | 现在：把当前 SQL 放进剪贴板并在 `status` 说明下一步；模型不动 | 「更多」→「在 Query Console 打开」 | `"open-console"` |
+| 11 | `preview-batch-columns` | `columns: string[]`（勾选的列名） | `model.sql` 换成按勾选重建的语句、`model.batchInsert.kept` 跟随；空选择 / 非批量 INSERT 时只写 `status` | 批量 INSERT 的列勾选框 | `"batch-columns"` |
 
 **没有新增 settings 键**（故 `settings/*.json` 无需改动）。
 
@@ -191,3 +225,13 @@ N11：storage **64 MiB / 插件**，与本仓的 SQL 历史快照（≤10 文件
 - **L-B**：B-43 的集合字面量展开在 `src/analyze/wrapper.rs`（本车道只做面板的多值输入与回填）。
 - **L-D**：B-62 的 `ExplainPlan.tree`（host 分支）与不可用分支的结构化原因；D-23b 的
   「在 Query Console 打开」命令 id 以 L-D 的 registration 为准。
+
+  **D-23b 合并时本车道需要改的三行**（`src/views/workbench.rs` 的 `open_console_state`）：
+  现在它只把 SQL 放进剪贴板并说明下一步 —— 因为平台开 Query Console 要一个数据源的
+  `sourceId`（本构建不持有数据源，N19），而现有的 `open-query-console` 自己拼
+  `SELECT * FROM <表>`、**不会**用预览的 SQL，拿它顶替就等于谎报「已预填」。L-D 的
+  命令落地后，把 `open_console_state` 换成调用它（页面此时会带 `sourceId`），并把它
+  的状态行换成「已预填、未执行」。
+
+  **B-62 合并时**：把 `explain_state` 里的 `plan_unavailable(&sql)` 换成
+  `plan_view_of(&plan)`（`plan` 来自 L-D 的 explain 结果），其余渲染与单测不用动。

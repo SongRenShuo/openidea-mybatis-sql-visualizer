@@ -602,3 +602,36 @@ body.pv-root { margin: 0; }
 }
 .pv-root .pv-share-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .pv-root .pv-share-actions [hidden] { display: none; }
+
+/* ---- B-60: the rollback plan dialog ----------------------------------- */
+.pv-root .pv-rollback {
+  position: fixed; inset: 0; z-index: 42;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-rollback[hidden] { display: none; }
+.pv-root .pv-rollback-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(560px, 92vw); max-height: 80vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-rollback-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-rollback-note { font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-rollback-text {
+  flex: 1 1 auto; min-height: 160px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-rollback-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-rollback-hint {
+  flex: 1 1 auto; min-width: 0; font-size: 11px; color: var(--openidea-fg-muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.pv-root .pv-rollback-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-rollback-actions [hidden] { display: none; }

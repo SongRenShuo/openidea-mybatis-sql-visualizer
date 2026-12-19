@@ -123,6 +123,10 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
           <button id="pvAiContext" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvAiContextIds" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvDmlImpact" class="pv-more-item" type="button" role="menuitem"></button>
+          <!-- B-60: 回滚计划（只读弹框，不执行）。 -->
+          <button id="pvRollback" class="pv-more-item" type="button" role="menuitem"></button>
+          <!-- D-23b 面板侧：把当前 SQL 预填进 Query Console（只预填，不执行）。 -->
+          <button id="pvOpenConsole" class="pv-more-item" type="button" role="menuitem"></button>
         </div>
       </span>
     </div>
@@ -205,6 +209,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
         <button class="pv-tab" type="button" role="tab" data-pvtab="sql" aria-selected="true"></button>
         <button class="pv-tab" type="button" role="tab" data-pvtab="raw" aria-selected="false"></button>
         <button class="pv-tab" type="button" role="tab" data-pvtab="columns" aria-selected="false"></button>
+        <!-- B-62: 执行计划页签。只在宿主推下 plan 时出现（有树 → 画树；不可用 → 画
+             原因与下一步）。 -->
+        <button class="pv-tab" type="button" role="tab" data-pvtab="plan" aria-selected="false"></button>
       </div>
       <div class="pv-code" id="pvCode">
         <div class="pv-gutter" id="pvGutter" aria-hidden="true" hidden></div>
@@ -281,6 +288,22 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       </div>
     </div>
   </div>
+  <!-- B-60: 回滚计划弹框。走 core::gen::rollback_plan（与 rollback-plan 命令同一
+       个函数），只出计划、不执行；缺表 / 主键信息时说明为什么不给计划。 -->
+  <div class="pv-rollback" id="pvRollbackDlg" hidden>
+    <div class="pv-rollback-box" id="pvRollbackBox" role="dialog" aria-modal="true">
+      <div class="pv-rollback-title" id="pvRollbackTitle"></div>
+      <div class="pv-rollback-note" id="pvRollbackNote"></div>
+      <textarea id="pvRollbackText" class="pv-rollback-text" readonly spellcheck="false"></textarea>
+      <div class="pv-rollback-foot">
+        <span class="pv-rollback-hint" id="pvRollbackHint"></span>
+        <span class="pv-rollback-actions">
+          <button id="pvRollbackClose" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvRollbackCopy" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
+  </div>
 </div>`;
 
 /* ---- Text this module owns ------------------------------------------
@@ -336,7 +359,10 @@ const PV_TEXT = {
     aiContextNote: '本构建没有脱敏与 AI 上下文通道',
     dmlImpactNote: '预估影响行数需要执行 COUNT 查询；本插件从不执行 SQL',
     explainNote: '把执行计划报告（只读校验、引擎探测、计划还缺什么）写入 Output；本构建未配置连接，因此不会取回计划',
-    executeNote: '本插件从不执行用户 SQL；请复制到数据库控制台执行',
+    // D-23b：执行 SQL 恒不可行；这条提示指向真正的入口（Query Console 预填）。
+    executeNote: '本插件从不执行用户 SQL；用「在 Query Console 打开」把当前 SQL 预填进控制台（仍不执行）',
+    openConsole: '在 Query Console 打开',
+    openConsoleNote: '把当前 SQL 预填进 IDE 的 Query Console，只预填、不执行（没有数据源绑定时改为复制到剪贴板）',
     preset: '预设:',
     presetDefault: '默认预设',
     presetManage: '重命名',
@@ -367,6 +393,19 @@ const PV_TEXT = {
     batchTitle: '批量 INSERT 的列',
     batchNote: '取消勾选的列会从列名表与每一条 VALUES 里一起去掉；至少保留一列',
     batchEmpty: '至少保留一列',
+    // B-60 / B-62: 执行计划页签与回滚计划弹框。
+    tabPlan: '执行计划',
+    planUnavailable: '计划不可用',
+    planNextConnect: '下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）',
+    rollback: '回滚 SQL',
+    rollbackNote: '按主键生成回滚计划（只读，不执行）；需要实体 wrapper 链',
+    rollbackTitle: '回滚计划',
+    rollbackEmpty: '回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）',
+    rollbackSnapshot: '执行前先跑这条，抓取旧值：',
+    rollbackBeforeImage: '回滚前值列：',
+    rollbackReadOnly: '只读：本插件不执行 SQL，请复制到数据库控制台执行',
+    rollbackCopy: '复制回滚 SQL',
+    rollbackClose: '关闭',
     // B-45: 分享对话框的四档格式与「附诊断信息」。
     shareTitle: '分享',
     shareFmtMd: 'Markdown 代码块',
@@ -444,7 +483,9 @@ const PV_TEXT = {
     aiContextNote: 'This build has no redaction or AI-context channel',
     dmlImpactNote: 'Estimating rows needs a COUNT query; this plugin never executes SQL',
     explainNote: 'Runs the explain report (read-only gate, engine probe, what a plan still needs) into the Output channel; this build configures no connection, so no plan is fetched',
-    executeNote: 'This plugin never executes user SQL; copy the statement into a database console',
+    executeNote: 'This plugin never executes user SQL; use Open in Query Console to fill the statement into a console (still not run)',
+    openConsole: 'Open in Query Console',
+    openConsoleNote: 'Fills the current SQL into the IDE Query Console without running it (falls back to the clipboard when no data source is bound)',
     preset: 'Preset:',
     presetDefault: 'Default preset',
     presetManage: 'Rename',
@@ -473,6 +514,18 @@ const PV_TEXT = {
     batchTitle: 'Batch INSERT columns',
     batchNote: 'An unticked column leaves both the column list and every VALUES tuple; keep at least one',
     batchEmpty: 'Keep at least one column',
+    tabPlan: 'Plan',
+    planUnavailable: 'Plan unavailable',
+    planNextConnect: 'next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)',
+    rollback: 'Rollback SQL',
+    rollbackNote: 'Builds the rollback plan from the primary key (read-only, nothing runs); needs an entity wrapper chain',
+    rollbackTitle: 'Rollback plan',
+    rollbackEmpty: 'A rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)',
+    rollbackSnapshot: 'Run this first to capture the before-image:',
+    rollbackBeforeImage: 'Before-image columns:',
+    rollbackReadOnly: 'Read-only: this plugin runs no SQL — copy it into a database console',
+    rollbackCopy: 'Copy rollback SQL',
+    rollbackClose: 'Close',
     shareTitle: 'Share',
     shareFmtMd: 'Markdown code block',
     shareFmtTable: 'Markdown table',
@@ -547,8 +600,8 @@ const PV_LABEL_KEYS = {
   pvFormatPreview: 'format', pvExplain: 'explain',
   pvRefresh: 'refresh', pvMore: 'more',
 };
-const PV_TAB_KEYS = { sql: 'tabSql', raw: 'tabRaw', columns: 'tabColumns' };
-const PV_TAB_ORDER = ['sql', 'raw', 'columns'];
+const PV_TAB_KEYS = { sql: 'tabSql', raw: 'tabRaw', columns: 'tabColumns', plan: 'tabPlan' };
+const PV_TAB_ORDER = ['sql', 'raw', 'columns', 'plan'];
 const PV_MODES = ['normal', 'formatted', 'keyword_wrap', 'vertical'];
 /* Above this length the colouring is skipped: one span per token on a huge
    statement costs more than the colour is worth, and the panel must stay
@@ -863,6 +916,9 @@ export function mountPreview(root, deps) {
     presets: { items: [], history: {}, methodKey: '', max: 0 },
     // B-45: the share dialog's text, as the host last sent it.
     share: null,
+    // B-62 / B-60: the plan view and the rollback plan, as the host sent them.
+    plan: null,
+    rollback: null,
     // The display state in the host's shape: the mode (`normal` / `formatted`
     // / `keyword_wrap` / `vertical`) and the compact switch. It rides every
     // push so a remount restores what the reader chose.
@@ -1030,6 +1086,11 @@ export function mountPreview(root, deps) {
           text += '\n\n' + blocks.join('\n\n');
         }
       }
+    } else if (preview.tab === 'plan') {
+      // B-62: the plan tree, one indented line per node; unavailable says why
+      // and what the next step is, never an empty box.
+      text = planText();
+      placeholder = !text;
     } else if (preview.tab === 'raw') {
       text = tabs().raw || '';
       placeholder = !text;
@@ -1278,6 +1339,9 @@ export function mountPreview(root, deps) {
       ['pvAiContext', labels.aiContext || L('moreAiContext'), labels.aiContextNote || L('aiContextNote')],
       ['pvAiContextIds', labels.aiContextIds || L('moreAiContextIds'), labels.aiContextIdsNote || L('aiContextIdsNote')],
       ['pvDmlImpact', labels.dmlImpact || L('moreDmlImpact'), labels.dmlImpactNote || L('dmlImpactNote')],
+      // B-60: 回滚计划（只读弹框，不执行）。
+      ['pvRollback', labels.rollback || L('rollback'), labels.rollbackNote || L('rollbackNote')],
+      ['pvOpenConsole', labels.openConsole || L('openConsole'), labels.openConsoleNote || L('openConsoleNote')],
     ];
     for (let i = 0; i < moreItems.length; i++) {
       const button = node(moreItems[i][0]);
@@ -1857,6 +1921,93 @@ export function mountPreview(root, deps) {
     }
   }
 
+  /* ---- EXPLAIN plan tree (B-62) ------------------------------------------
+   *
+   * The host sends `plan: {available, dialect, tree, messageKey, next}`. A tree
+   * is drawn as indented lines in the plan tab; without one the tab says
+   * 计划不可用 with the key the status line carries and the one step that would
+   * change it (`next: 'connect'` — this plugin holds no connection, so it is the
+   * usual outcome). Nothing here invents a node.
+   */
+  function planNodeLines(nodes, out) {
+    for (let i = 0; i < (nodes || []).length; i++) {
+      const node = nodes[i] || {};
+      const depth = Math.max(0, Number(node.depth) || 0);
+      let line = '';
+      for (let d = 0; d < depth; d++) { line += '  '; }
+      line += node.label || '';
+      if (node.detail) { line += '  ' + node.detail; }
+      out.push(line);
+      planNodeLines(node.children, out);
+    }
+  }
+
+  function planText() {
+    const plan = preview.plan || {};
+    if (plan.available && Array.isArray(plan.tree) && plan.tree.length) {
+      const lines = [];
+      planNodeLines(plan.tree, lines);
+      return lines.join('\n');
+    }
+    const parts = [L('planUnavailable')];
+    if (plan.message_key) { parts.push('[' + plan.message_key + ']'); }
+    if (plan.next === 'connect') { parts.push(L('planNextConnect')); }
+    return parts.join('\n');
+  }
+
+  /* ---- The rollback plan dialog (B-60) -----------------------------------
+   *
+   * Read-only: the plan comes from the host (the same `core::gen::rollback_plan`
+   * the command uses), and nothing here runs SQL. An unavailable plan shows why
+   * instead of an empty box.
+   */
+  function rollbackText(rollback) {
+    if (!rollback || !rollback.available) {
+      const parts = [L('rollbackEmpty')];
+      if (rollback && rollback.message) { parts.push(rollback.message); }
+      else if (rollback && rollback.message_key) { parts.push('[' + rollback.message_key + ']'); }
+      return parts.join('\n');
+    }
+    const lines = [];
+    if (rollback.snapshot_sql) {
+      lines.push(L('rollbackSnapshot'));
+      lines.push(rollback.snapshot_sql);
+      lines.push('');
+    }
+    for (let i = 0; i < (rollback.statements || []).length; i++) {
+      lines.push(rollback.statements[i]);
+    }
+    if ((rollback.before_image || []).length) {
+      lines.push('');
+      lines.push(L('rollbackBeforeImage') + ' ' + rollback.before_image.join(', '));
+    }
+    for (let n = 0; n < (rollback.notes || []).length; n++) {
+      lines.push(rollback.notes[n]);
+    }
+    return lines.join('\n');
+  }
+
+  function applyRollback(rollback) {
+    if (!rollback) { return; }
+    preview.rollback = rollback;
+    setText(node('pvRollbackTitle'), L('rollbackTitle'));
+    setText(node('pvRollbackNote'), rollback.available ? L('rollbackReadOnly') : '');
+    setText(node('pvRollbackHint'), L('rollbackReadOnly'));
+    setText(node('pvRollbackCopy'), L('rollbackCopy'));
+    setText(node('pvRollbackClose'), L('rollbackClose'));
+    const text = node('pvRollbackText');
+    if (text) { text.value = rollbackText(rollback); }
+    const copy = node('pvRollbackCopy');
+    if (copy) { copy.hidden = !rollback.available; }
+    const overlay = node('pvRollbackDlg');
+    if (overlay) { overlay.hidden = false; }
+  }
+
+  function closeRollbackDialog() {
+    const overlay = node('pvRollbackDlg');
+    if (overlay) { overlay.hidden = true; }
+  }
+
   function buildParams() {
     const host = node('pvParamsList');
     if (!host) { return; }
@@ -2423,8 +2574,11 @@ export function mountPreview(root, deps) {
     let availableCount = 0;
     for (let tabIndex = 0; tabIndex < buttons.length; tabIndex++) {
       const key = buttons[tabIndex].getAttribute('data-pvtab');
+      // B-62: the plan tab appears only once the host sent a plan (a tree or an
+      // unavailable reason), so a preview that never ran 执行计划 has no empty tab.
+      const showPlan = !!preview.plan;
       const show = key === 'sql' || (key === 'raw' && showRaw)
-        || (key === 'columns' && showColumns);
+        || (key === 'columns' && showColumns) || (key === 'plan' && showPlan);
       buttons[tabIndex].hidden = !show;
       if (show) { availableCount += 1; }
       buttons[tabIndex].title = key === 'columns' && !columns
@@ -2459,6 +2613,11 @@ export function mountPreview(root, deps) {
     // B-45: the share dialog's text arrives once, on the push that answers the
     // request; the page keeps it in the textarea from there on.
     if (tab.share) { applyShare(tab.share); }
+    // B-62: the plan view decides whether the 执行计划 tab exists at all.
+    preview.plan = tab.plan || null;
+    // B-60: the rollback dialog opens when the host answers with a plan (or a
+    // refusal) — the op is the only thing that sets it.
+    if (tab.rollback) { applyRollback(tab.rollback); }
     // The display state travels with every push. Absent (an older host, the
     // standalone page's first paint) keeps what the page has, so a missing
     // field never resets a choice the reader made.
@@ -2639,6 +2798,18 @@ export function mountPreview(root, deps) {
   });
   on('pvShareSave', saveShareHtml);
   on('pvShareClose', closeShareDialog);
+  // B-60: the rollback plan dialog (read-only).
+  on('pvRollback', function () { closeMore(); post({ op: 'preview-rollback-plan' }); });
+  on('pvRollbackCopy', function () { post({ op: 'preview-rollback-copy' }); });
+  on('pvRollbackClose', closeRollbackDialog);
+  // D-23b: 只预填不执行；没有数据源时宿主复制到剪贴板并在状态行说明。
+  on('pvOpenConsole', function () { closeMore(); post({ op: 'preview-open-console' }); });
+  const rollbackOverlay = node('pvRollbackDlg');
+  if (rollbackOverlay) {
+    rollbackOverlay.addEventListener('click', function (event) {
+      if (event.target === rollbackOverlay) { closeRollbackDialog(); }
+    });
+  }
   const shareFormatBox = node('pvShareFormat');
   if (shareFormatBox) { shareFormatBox.addEventListener('change', requestShare); }
   const shareDiagBox = node('pvShareDiag');
@@ -2775,6 +2946,13 @@ export function mountPreview(root, deps) {
       event.preventDefault();
       event.stopPropagation();
       closeShareDialog();
+      return;
+    }
+    const rollback = node('pvRollbackDlg');
+    if (rollback && !rollback.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeRollbackDialog();
     }
   }, true);
   // B-44: ticking a column posts the whole ticked list; the host rebuilds the
