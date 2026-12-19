@@ -138,7 +138,9 @@
    要到运行期才知道。字面量 `true`/`false` 分别标「恒真」/「恒假」，`false` 不参与渲染。
 4. **EXPLAIN 可经宿主已连接数据源执行（API 1.21）**：平台 `database` 自 1.21 起有
    `execute-query`（仅作用于已连接源、需高风险 `database.query` 授权、max-rows 钳在 1..=1000），
-   执行面不再只有 sidecar 的 JVM。宿主路径复用 `validate_live_sql` 只读闸，**先 gate 再包装**：
+   执行面不再只有 sidecar 的 JVM。宿主路径复用 `validate_live_sql` 只读闸，**先 gate 再包装**
+   （2026-12-19，L-D：只读闸现在显式拒绝锁读 `FOR UPDATE/SHARE`、`SELECT … INTO`、可写 CTE 与 MySQL
+   可执行注释 `/*! … */`，并修了分句器 `--\r` 与 `--`+非 ASCII 空白两个词法盲区）：
    MySQL/MariaDB 发 `EXPLAIN <sql>`，PostgreSQL 发 `EXPLAIN (FORMAT JSON) <sql>`，
    永不 `EXPLAIN ANALYZE`（会真执行）；Oracle / SQL Server 结构化拒绝——宿主单次
    `execute-query` 拿不到它们的计划（Oracle 要再读 `PLAN_TABLE`，SQL Server 计划在第二结果集），
@@ -297,17 +299,16 @@
    改为 fail-open：出 SQL + `partial` + 告警行）；出现在 `${}` / `<bind>` 值槽时一律不出 SQL，
    因为那两处直接改 SQL 文本，猜错会产出伪 SQL。替代做法：把常量写成字面量，或先用 `<bind>`
    赋一个字面量再引用。
-28. **栈帧数等 3 项设置暂不单独生效；另 3 项已接线**（2026-12-01 登记，计划 D-07；2026-12-19 订正）：
-   旧文把 6 项一并写成「暂不生效」，今天的状态是三类——
+28. **栈帧数等 3 项设置已接线；脱敏四出口已补**（2026-12-01 登记，计划 D-07；2026-12-19 二次订正）：
+   旧文把 6 项一并写成「暂不生效」，今天全部已接线——
    - **已接线且是真开关**：`log.enhancedCapture`（`src/capture/bridge.rs`、`capture-start`：关掉即走
      日志文件回落、不注入 agent）。
-   - **已接线但只管 MCP 出口**：`log.desensitize`、`log.displayMask`（`settings::mask_text`）。
-     面板行、导出、`render-log` 仍**不打码**，而设置页描述承诺了「一律打码」——这是尚开着的承诺缺口
-     （第二节第 13 条、对齐计划 N-3 / W1-2），不是「仅存储」。
-   - **仍不生效（只存储）**：`log.stackMaxFrames`、`log.sourceFrameSkipPrefixes`、
-     `log.sourceFrameBizJarPrefixes`。捕获的栈帧行为由 manifest 的 `javaAgents.args`
-     （`plugin.toml` 里 `args = "port=17890,stackFrames=24"`）直接决定；要改栈帧数就改 agent 参数并
-     重启目标 JVM。这三项在设置页的描述已按「仅存储」口径写明，不承诺行为。
+   - **已接线（四出口统一打码）**：`log.desensitize`、`log.displayMask`（`settings::mask_text`）——
+     面板行、`copy-line` / `copy-all`、六种导出与 `render-log` 均已打码（对齐计划 N-3 / W1-2，L-E 完成）。
+   - **已接线（随 CONFIG 帧下发）**：`log.stackMaxFrames`、`log.sourceFrameSkipPrefixes`、
+     `log.sourceFrameBizJarPrefixes` 由 `capture::bridge::AgentConfig` 读设置并写进 CONFIG 帧
+     （`stackFrames` / `skipPrefixes` / `bizJarPrefixes`）；栈帧数钳在 12–64。这几项只对增强捕获
+     （agent 通道）生效——日志文件通道不采集调用栈。
 29. ~~**ShardingSphere 日志族未实现**~~ → **已支持（2026-12-17，T-PluginMiddleware P1 D-a）**：`core/log/shardingsphere.rs`
    解析 ShardingSphere 双段日志——`Logic SQL:` 起条目、`Actual SQL:` 只消费不作回填（参数/物理 SQL 不回填），
    下一条 `Logic SQL:` 或刷新结束条；开关 `log.shardingSphereEnabled`（默认开）已真实生效（关闭后这两类行按未识别行处理）。
@@ -342,8 +343,9 @@
    「不可用」的结构化说明，不假装拿到计划。Oracle / SQL Server 的宿主路径仍拿不到计划（见第二节第 4 条）。
    ② **在命令内起 JVM 已不需要**：走宿主路径不启进程；只有调用方自带 `connection` 的 MCP
    `sqlv_explain` 才起 sidecar（引擎 jar），而它由 MCP 调用（预算 60 s），不受命令的 5 s 看门狗约束。
-   ③ **`engine.javaPath` 仍零读取**：设置页上填了路径不改变 sidecar 找 JDK 的行为（`resolve_java` 不读它），
-   要指定 JDK 目前只能靠 `JAVA_HOME` / `PATH`（对齐计划 D-03 / W1-9，归 L-D）。
+   ③ ~~**`engine.javaPath` 仍零读取**~~ → **已接线（2026-12-19，L-D）**：`sidecar::lifecycle::resolve_java`
+   读该项，解析顺序为 `MPSV_ENGINE_JAVA`（仅原生测试）→ `engine.javaPath`（按填写内容原样使用，不留白）→
+   `JAVA_HOME` → `PATH`（对齐计划 D-03 / W1-9 已收）。
 35. **inlay 列提示与列级诊断在生产不可达**（2026-12-06 登记）：`src/providers/inlay.rs` 的列提示与
    `src/providers/diag.rs` 的列诊断都要经 `providers::set_column_lookup` 拿到「表 → 列」，
    而该函数**没有任何生产调用方**——全仓只有 `inlay.rs:185` 的测试复位会调 `set_column_lookup(None)`。
