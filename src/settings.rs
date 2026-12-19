@@ -1792,6 +1792,42 @@ pub fn mcp_disabled_tools() -> Vec<String> {
         .collect()
 }
 
+/// The twelve tool names this build declares, read from the contract the MCP
+/// lane publishes (`contracts/mcp/tools.json`) rather than copied into the
+/// plugin: a rename there has to break this list, not a stale constant.
+pub fn mcp_declared_tools() -> Vec<String> {
+    const CONTRACT: &str = include_str!("../contracts/mcp/tools.json");
+    let parsed: serde_json::Value = match serde_json::from_str(CONTRACT) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    parsed["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The names in `mcp.disabledTools` that are **not** one of the declared tools
+/// (B-48).
+///
+/// A hand-typed comma list is easy to get wrong, and a typo used to be silent:
+/// the name matched nothing, the tool stayed enabled, and the page said nothing.
+/// The list is still kept whole by [`mcp_disabled_tools`] (a name a newer build
+/// adds must survive), so this is the answer to "did the user mistype
+/// something", for the consumer that can say so.
+pub fn mcp_unknown_disabled_tools() -> Vec<String> {
+    let declared = mcp_declared_tools();
+    mcp_disabled_tools()
+        .into_iter()
+        .filter(|name| !declared.iter().any(|tool| tool == name))
+        .collect()
+}
+
 /// True when any of the three masking switches is on.
 ///
 /// One intent, three rows on two pages: `mcp.mask` (MCP output),
@@ -2881,6 +2917,62 @@ mod tests {
     // -----------------------------------------------------------------------
     // Lane contracts (plan §11.2)
     // -----------------------------------------------------------------------
+
+    /// B-48 (T-对齐原版 W4-6): `mcp.disabledTools` is a hand-typed comma list,
+    /// so a typo used to be silent — the name matched nothing and the tool
+    /// stayed enabled. The guard reads the twelve names from the contract the
+    /// MCP lane publishes, not from a constant here, so a rename there breaks
+    /// this test instead of the user's settings page.
+    #[test]
+    fn every_disabled_tool_name_is_one_of_the_twelve_declared_tools() {
+        let host = MockHost::install();
+        let declared = mcp_declared_tools();
+        assert_eq!(declared.len(), 12, "{declared:?}");
+        assert!(
+            declared.iter().all(|name| name.starts_with("sqlv_")),
+            "{declared:?}"
+        );
+        assert!(mcp_unknown_disabled_tools().is_empty(), "nothing typed yet");
+
+        // The twelve declared names all pass, and none of them is reported.
+        host.set_setting("mcp.disabledTools", &format!("\"{}\"", declared.join(",")));
+        assert_eq!(mcp_disabled_tools(), declared, "all twelve are kept");
+        assert!(
+            mcp_unknown_disabled_tools().is_empty(),
+            "every declared name is known: {:?}",
+            mcp_unknown_disabled_tools()
+        );
+
+        // A typo is reported rather than silently ignored, and the good names
+        // around it still work.
+        host.set_setting(
+            "mcp.disabledTools",
+            "\"sqlv_explain, sqlv_explian, sqlv_render_logs\"",
+        );
+        assert_eq!(
+            mcp_unknown_disabled_tools(),
+            vec!["sqlv_explian".to_string()],
+            "the mistyped name is the one reported"
+        );
+        assert_eq!(
+            mcp_disabled_tools().len(),
+            3,
+            "the list itself is kept whole"
+        );
+
+        // And the description on the settings page lists exactly the declared
+        // names, so the page cannot tell the user a name the contract dropped.
+        let schema = schema();
+        let description = schema["properties"]["mcp.disabledTools"]["description"]
+            .as_str()
+            .expect("the row is described");
+        for name in &declared {
+            assert!(
+                description.contains(name.as_str()),
+                "the description misses {name}: {description}"
+            );
+        }
+    }
 
     #[test]
     fn the_mcp_gate_reads_its_three_keys() {

@@ -5,7 +5,7 @@
       "title": "启用 SQL Visualizer MCP 工具",
       "group": "MCP",
       "default": true,
-      "description": "关闭后不再向 AI agent 暴露插件的 12 个 sqlv_* 工具。插件侧门控入口是 settings::mcp_enabled()，调用点在 MCP 车道（src/mcp）——该车道接入之前，本开关不改变 tools/list 的输出。"
+      "description": "总开关：关闭后插件的 12 个 sqlv_* 工具一律拒绝被调用，返回 mcp_disabled。状态说明：平台在 API 1.19 的 tools/list 里没法读插件设置，所以这些工具仍会列在清单里（清单来自 plugin.toml 的 [[contributes.mcpTools]]），本开关只决定「调得动还是调不动」；另外这 12 个工具还受平台侧的 MCP 挂载门控——平台没把插件的 MCP 工具挂上，开关开着也没有工具可调。"
     },
     "mcp.mask": {
       "type": "boolean",
@@ -19,7 +19,7 @@
       "title": "禁用的 MCP 工具",
       "group": "MCP",
       "default": "",
-      "description": "逗号分隔的工具名清单，列出的工具不暴露（原版是逐工具复选框，平台 schema 没有复选清单控件，改成一个清单串）。可用名：sqlv_render_sql、sqlv_render_logs、sqlv_check_sql、sqlv_perf_advice、sqlv_crud_sql、sqlv_rollback_plan、sqlv_reverse_sql、sqlv_mapper_check、sqlv_history_search、sqlv_schema_context、sqlv_explain、sqlv_index_stats。解析入口 settings::mcp_disabled_tools()。"
+      "description": "逗号分隔的工具名清单：列出的工具仍在 tools/list 里（平台在 API 1.19 的 tools/list 里读不到插件设置，清单由 plugin.toml 渲染），但每次调用都被拒绝并返回 tool_disabled（原版是逐工具复选框，平台 schema 没有复选清单控件，改成一个清单串）。可用名（12 个全名，写错不生效）：sqlv_render_sql、sqlv_render_logs、sqlv_check_sql、sqlv_perf_advice、sqlv_crud_sql、sqlv_rollback_plan、sqlv_reverse_sql、sqlv_mapper_check、sqlv_history_search、sqlv_schema_context、sqlv_explain、sqlv_index_stats。解析入口 settings::mcp_disabled_tools()；settings::mcp_unknown_disabled_tools() 会把不认识的名字报出来（拼错的名字不是静默忽略）。"
     }
   }
 }
