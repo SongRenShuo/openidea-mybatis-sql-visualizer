@@ -48,9 +48,104 @@ pub const KEY_STATEMENT_NOT_FOUND: &str = "xml.statement.not_found";
 pub const KEY_STATEMENT_AMBIGUOUS: &str = "xml.statement.ambiguous";
 pub const KEY_STATEMENT_DUPLICATE: &str = "xml.statement.duplicate";
 pub const KEY_FILE_UNPARSEABLE: &str = "xml.file.unparseable";
+/// The requested `databaseId` variant does not exist and the default (no
+/// `databaseId`) statement was rendered instead (C-54).
+pub const KEY_DATABASE_ID_FALLBACK: &str = "xml.database_id.fallback";
 
 /// The four statement tags of a MyBatis mapper.
 pub const STATEMENT_TAGS: [&str; 4] = ["select", "insert", "update", "delete"];
+
+/// A statement's key: MyBatis files statements by `(id, databaseId)`, not by
+/// `id` alone — two statements may share an id as long as their `databaseId`
+/// attributes differ (`XMLMapperBuilder.buildStatementFromContext`), and the
+/// one that runs is picked by the `databaseId` the configured
+/// `DatabaseIdProvider` answers for the live connection.
+///
+/// `database_id` is the attribute as written: `None` for no attribute, the
+/// text otherwise. Comparison is by [`statement_matches_database_id`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementKey<'a> {
+    pub id: &'a str,
+    pub database_id: Option<&'a str>,
+}
+
+/// Whether a statement element is the variant a caller asking for `database_id`
+/// gets to see.
+///
+/// `None` (the caller did not name a dialect, or named none) is the default
+/// variant: the statement with no `databaseId` attribute. `Some(db)` matches a
+/// statement whose attribute reads the same, **ignoring case**: the attribute
+/// is habitually lower-case in mappers (`"oracle"`) while the callers hand in
+/// `Dialect::name()` (`Oracle`). MyBatis itself compares the provider's answer
+/// verbatim; to be byte-exact with it, make this function case-sensitive — it
+/// is the one place the rule lives.
+pub fn statement_matches_database_id(element: &Element, database_id: Option<&str>) -> bool {
+    match (element.attr("databaseId"), database_id) {
+        (None, None) => true,
+        (Some(actual), Some(wanted)) => actual.eq_ignore_ascii_case(wanted),
+        _ => false,
+    }
+}
+
+/// The one statement element matching `(id, database_id)`; `None` when there
+/// is no such statement *or* more than one. `statement_id` accepts the bare id
+/// or the namespace-qualified form.
+fn find_statement_for<'a>(
+    root: &'a Element,
+    namespace: Option<&str>,
+    statement_id: &str,
+    database_id: Option<&str>,
+) -> Option<&'a Element> {
+    let mut matches = root
+        .child_elements()
+        .filter(|e| STATEMENT_TAGS.contains(&e.name.as_str()))
+        .filter(|e| {
+            let id = e.attr_or_empty("id");
+            if id == statement_id {
+                return true;
+            }
+            namespace
+                .map(|ns| format!("{ns}.{id}") == statement_id)
+                .unwrap_or(false)
+        })
+        .filter(|e| statement_matches_database_id(e, database_id));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
+}
+
+/// Which variant of `statement_id` exists, for a caller that named a dialect
+/// but may be asking for one this mapper does not have.
+///
+/// Ordered as MyBatis resolves it (`XMLMapperBuilder.buildStatementFromContext`
+/// tries `id + databaseId` first and `id` alone second): the exact variant,
+/// then the default one — and the default one carries
+/// [`KEY_DATABASE_ID_FALLBACK`] so the reader knows the SQL shown is not the
+/// SQL their database would run.
+fn locate_statement<'a>(
+    root: &'a Element,
+    namespace: Option<&str>,
+    statement_id: &str,
+    database_id: Option<&str>,
+) -> (Option<&'a Element>, Option<&'static str>) {
+    match database_id {
+        None => (
+            find_statement_for(root, namespace, statement_id, None),
+            None,
+        ),
+        Some(db) => {
+            if let Some(found) = find_statement_for(root, namespace, statement_id, Some(db)) {
+                return (Some(found), None);
+            }
+            (
+                find_statement_for(root, namespace, statement_id, None),
+                Some(KEY_DATABASE_ID_FALLBACK),
+            )
+        }
+    }
+}
 
 /// Result confidence. `Unresolved` means "could not render"; it never carries
 /// SQL, only the reason (`notes` / `message_keys`).
@@ -286,6 +381,23 @@ pub fn render_statement_detailed_with(
     params: &Value,
     switched: ConditionSwitches<'_>,
 ) -> DetailedRender {
+    render_statement_for_detailed(xml, statement_id, None, params, switched)
+}
+
+/// [`render_statement_detailed`] for one `databaseId` variant (C-54).
+///
+/// `database_id` is the dialect the caller wants the SQL for (`Some("oracle")`),
+/// or `None` for the statement without a `databaseId`. When the exact variant
+/// is missing the default statement is rendered with a
+/// [`KEY_DATABASE_ID_FALLBACK`] note; when there is no default either, the
+/// result is the ordinary `xml.statement.not_found`.
+pub fn render_statement_for_detailed(
+    xml: &str,
+    statement_id: &str,
+    database_id: Option<&str>,
+    params: &Value,
+    switched: ConditionSwitches<'_>,
+) -> DetailedRender {
     let root = match xmltree::parse_document(xml) {
         Ok(root) => root,
         Err(e) => {
@@ -306,41 +418,77 @@ pub fn render_statement_detailed_with(
         ));
     }
     let namespace = root.attr("namespace");
-    let Some(element) = find_statement(&root, namespace, statement_id) else {
+    let (element, fallback) = locate_statement(&root, namespace, statement_id, database_id);
+    let Some(element) = element else {
         return DetailedRender::plain(RenderOutput::unresolved(
             KEY_STATEMENT_NOT_FOUND,
             statement_id.to_string(),
         ));
     };
     let fragments = include::collect_fragments(&root);
-    render_element(
-        &element,
+    let mut detailed = render_element(
+        element,
         &fragments,
         &BTreeMap::new(),
         namespace,
         params,
         switched,
-    )
+    );
+    if let Some(key) = fallback {
+        mark_fallback(&mut detailed, key, statement_id, database_id);
+    }
+    detailed
 }
 
-fn find_statement(root: &Element, namespace: Option<&str>, statement_id: &str) -> Option<Element> {
-    let mut matches = root
-        .child_elements()
-        .filter(|e| STATEMENT_TAGS.contains(&e.name.as_str()))
-        .filter(|e| {
-            let id = e.attr_or_empty("id");
-            if id == statement_id {
-                return true;
-            }
-            namespace
-                .map(|ns| format!("{ns}.{id}") == statement_id)
-                .unwrap_or(false)
-        });
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+/// Attach the "this is the default statement, not the variant you asked for"
+/// note to a rendered fallback (C-54). The render keeps its SQL and its
+/// confidence class, and becomes `partial`.
+fn mark_fallback(
+    detailed: &mut DetailedRender,
+    key: &'static str,
+    statement_id: &str,
+    database_id: Option<&str>,
+) {
+    let output = &mut detailed.output;
+    if output.confidence == Confidence::Unresolved {
+        // Nothing was rendered; the unresolved reason is the whole story.
+        return;
     }
-    Some(first.clone())
+    let note = Note {
+        message_key: key.to_string(),
+        detail: format!(
+            "{}{}",
+            statement_id,
+            database_id
+                .map(|db| format!(" (databaseId=\"{db}\")"))
+                .unwrap_or_default()
+        ),
+    };
+    if !output.notes.contains(&note) {
+        output.notes.push(note);
+    }
+    if !output.message_keys.iter().any(|k| k == key) {
+        output.message_keys.push(key.to_string());
+    }
+    output.confidence = Confidence::Partial;
+}
+
+/// [`render_statement`] for one `databaseId` variant (C-54); see
+/// [`render_statement_for_detailed`].
+pub fn render_statement_for(
+    xml: &str,
+    statement_id: &str,
+    database_id: Option<&str>,
+    params: &Value,
+) -> RenderOutput {
+    render_statement_for_detailed(
+        xml,
+        statement_id,
+        database_id,
+        params,
+        ConditionSwitches::Evaluate,
+    )
+    .output
 }
 
 fn render_element(
@@ -481,6 +629,8 @@ struct MapperFile {
 struct StatementEntry {
     id: String,
     qualified: String,
+    /// The `databaseId` attribute as written; `None` for the default variant.
+    database_id: Option<String>,
     file: usize,
 }
 
@@ -566,17 +716,30 @@ impl MapperSet {
                     Some(ns) => format!("{ns}.{id}"),
                     None => id.clone(),
                 };
-                if statements.iter().any(|entry| entry.qualified == qualified) {
+                // MyBatis files statements by `(id, databaseId)`: the same id
+                // twice with *different* `databaseId` attributes is the
+                // ordinary way to write per-dialect variants, not a duplicate.
+                let database_id = element.attr("databaseId").map(|s| s.to_string());
+                let same_variant = |entry: &StatementEntry| {
+                    entry.qualified == qualified
+                        && entry.database_id.as_deref().map(|d| d.to_ascii_lowercase())
+                            == database_id.as_deref().map(|d| d.to_ascii_lowercase())
+                };
+                if statements.iter().any(same_variant) {
                     issues.push(LoadIssue {
                         path: (*path).to_string(),
                         message_key: KEY_STATEMENT_DUPLICATE.to_string(),
-                        detail: qualified,
+                        detail: match &database_id {
+                            Some(db) => format!("{qualified} (databaseId=\"{db}\")"),
+                            None => qualified.clone(),
+                        },
                     });
                     continue;
                 }
                 statements.push(StatementEntry {
                     id,
                     qualified,
+                    database_id,
                     file: file_index,
                 });
             }
@@ -616,7 +779,7 @@ impl MapperSet {
             .output
     }
 
-    /// [`MapperSet::render`] with the placeholder and condition lists, and an
+    /// [`MapperSet::render`] with the parameter and condition lists, and an
     /// explicit branch policy (C06/C07).
     pub fn render_detailed(
         &self,
@@ -624,12 +787,29 @@ impl MapperSet {
         params: &Value,
         switched: ConditionSwitches<'_>,
     ) -> DetailedRender {
+        self.render_detailed_for(qualified_id, None, params, switched)
+    }
+
+    /// [`MapperSet::render_detailed`] for one `databaseId` variant (C-54);
+    /// the lookup order is that of [`render_statement_for_detailed`].
+    pub fn render_detailed_for(
+        &self,
+        qualified_id: &str,
+        database_id: Option<&str>,
+        params: &Value,
+        switched: ConditionSwitches<'_>,
+    ) -> DetailedRender {
+        // Two variants of one id (a default and an `oracle` one) are two
+        // entries, so the id alone would read as "ambiguous". A caller that
+        // named no dialect gets the default variant; the same-key rule that
+        // decides a duplicate at load time decides the match here.
+        let wanted = database_id.map(|db| db.to_ascii_lowercase());
         let exact: Vec<&StatementEntry> = self
             .statements
             .iter()
             .filter(|e| e.qualified == qualified_id)
             .collect();
-        let matches: Vec<&StatementEntry> = if exact.is_empty() {
+        let by_id: Vec<&StatementEntry> = if exact.is_empty() {
             self.statements
                 .iter()
                 .filter(|e| e.id == qualified_id)
@@ -637,42 +817,111 @@ impl MapperSet {
         } else {
             exact
         };
+        let mut matches: Vec<&StatementEntry> = by_id
+            .iter()
+            .copied()
+            .filter(|e| e.database_id.as_deref().map(|d| d.to_ascii_lowercase()) == wanted)
+            .collect();
+        let fallback = if matches.is_empty() && wanted.is_some() && !by_id.is_empty() {
+            // No variant for the dialect asked for: the default statement is
+            // what MyBatis would run, and what this renders — with a note.
+            matches = by_id
+                .iter()
+                .copied()
+                .filter(|e| e.database_id.is_none())
+                .collect();
+            matches.len() == 1
+        } else {
+            false
+        };
+        let render = |entry: &StatementEntry| -> Option<DetailedRender> {
+            let file = &self.files[entry.file];
+            let element = file
+                .root
+                .child_elements()
+                .find(|e| {
+                    STATEMENT_TAGS.contains(&e.name.as_str())
+                        && e.attr_or_empty("id") == entry.id
+                        && e.attr("databaseId") == entry.database_id.as_deref()
+                })
+                .cloned();
+            let Some(element) = element else {
+                return None;
+            };
+            Some(render_element(
+                &element,
+                &file.fragments,
+                &self.fragments,
+                file.namespace.as_deref(),
+                params,
+                switched,
+            ))
+        };
         match matches.len() {
             0 => DetailedRender::plain(RenderOutput::unresolved(
                 KEY_STATEMENT_NOT_FOUND,
                 qualified_id.to_string(),
             )),
-            1 => {
-                let entry = matches[0];
-                let file = &self.files[entry.file];
-                let element = file
-                    .root
-                    .child_elements()
-                    .find(|e| {
-                        STATEMENT_TAGS.contains(&e.name.as_str())
-                            && e.attr_or_empty("id") == entry.id
-                    })
-                    .cloned();
-                let Some(element) = element else {
-                    return DetailedRender::plain(RenderOutput::unresolved(
-                        KEY_STATEMENT_NOT_FOUND,
-                        qualified_id.to_string(),
-                    ));
-                };
-                render_element(
-                    &element,
-                    &file.fragments,
-                    &self.fragments,
-                    file.namespace.as_deref(),
-                    params,
-                    switched,
-                )
-            }
+            1 => match render(matches[0]) {
+                Some(mut detailed) => {
+                    if fallback {
+                        mark_fallback(
+                            &mut detailed,
+                            KEY_DATABASE_ID_FALLBACK,
+                            qualified_id,
+                            database_id,
+                        );
+                    }
+                    detailed
+                }
+                None => DetailedRender::plain(RenderOutput::unresolved(
+                    KEY_STATEMENT_NOT_FOUND,
+                    qualified_id.to_string(),
+                )),
+            },
             _ => DetailedRender::plain(RenderOutput::unresolved(
                 KEY_STATEMENT_AMBIGUOUS,
                 qualified_id.to_string(),
             )),
         }
+    }
+
+    /// [`MapperSet::render`] for one `databaseId` variant (C-54).
+    pub fn render_for(
+        &self,
+        qualified_id: &str,
+        database_id: Option<&str>,
+        params: &Value,
+    ) -> RenderOutput {
+        self.render_detailed_for(
+            qualified_id,
+            database_id,
+            params,
+            ConditionSwitches::Evaluate,
+        )
+        .output
+    }
+
+    /// Which `databaseId` variants exist for `qualified_id`: `None` once if
+    /// the default statement is there, `Some(db)` for each declared variant,
+    /// in document order. Empty when the id has no statement. Lets a caller
+    /// list and dispatch every variant of a doubly written id instead of
+    /// seeing it as ambiguous (C-54 / A-31).
+    pub fn statement_variants(&self, qualified_id: &str) -> Vec<Option<String>> {
+        let exact: Vec<&StatementEntry> = self
+            .statements
+            .iter()
+            .filter(|e| e.qualified == qualified_id)
+            .collect();
+        let by_id: Vec<&StatementEntry> = if exact.is_empty() {
+            self.statements
+                .iter()
+                .filter(|e| e.id == qualified_id)
+                .collect()
+        } else {
+            exact
+        };
+        by_id.into_iter().map(|e| e.database_id.clone()).collect()
     }
 }
 
@@ -930,5 +1179,189 @@ mod tests {
         assert_eq!(out.confidence, Confidence::Exact);
         assert_eq!(compact(&out.sql), "SELECT * FROM t WHERE id IN (?,?,?)");
         assert_eq!(out.params, vec![json!(1), json!(2), json!(3)]);
+    }
+
+    // C-54: a statement doubly written with different `databaseId` ---------
+
+    /// One id, three variants: a default and two dialect ones.
+    const VARIANTS: &str = r#"<mapper namespace="n">
+        <select id="page">SELECT * FROM t LIMIT #{n}</select>
+        <select id="page" databaseId="oracle">SELECT * FROM t FETCH FIRST #{n} ROWS ONLY</select>
+        <select id="page" databaseId="sqlserver">SELECT TOP #{n} * FROM t</select>
+        <select id="onlyOracle" databaseId="oracle">SELECT 1 FROM dual</select>
+    </mapper>"#;
+
+    #[test]
+    fn without_a_dialect_the_default_variant_is_what_renders() {
+        // The historical meaning of `render_statement(xml, id, params)`: the
+        // statement with no `databaseId`. It must still be the one that
+        // renders now that the other variants are allowed to exist.
+        let out = render_statement(VARIANTS, "page", &json!({"n": 5}));
+        assert_eq!(out.confidence, Confidence::Exact);
+        assert_eq!(compact(&out.sql), "SELECT * FROM t LIMIT ?");
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+    }
+
+    #[test]
+    fn a_dialect_picks_its_own_variant() {
+        for (db, sql) in [
+            ("oracle", "SELECT * FROM t FETCH FIRST ? ROWS ONLY"),
+            ("sqlserver", "SELECT TOP ? * FROM t"),
+        ] {
+            let out = render_statement_for(VARIANTS, "page", Some(db), &json!({"n": 5}));
+            assert_eq!(compact(&out.sql), sql, "databaseId={db}");
+            assert_eq!(out.confidence, Confidence::Exact, "databaseId={db}");
+            assert!(out.notes.is_empty(), "databaseId={db}: {:?}", out.notes);
+        }
+    }
+
+    #[test]
+    fn the_dialect_name_matches_case_insensitively() {
+        // Callers hand in `Dialect::name()` (`Oracle`); the attribute is
+        // habitually lower-case.
+        let out = render_statement_for(VARIANTS, "page", Some("Oracle"), &json!({"n": 5}));
+        assert_eq!(compact(&out.sql), "SELECT * FROM t FETCH FIRST ? ROWS ONLY");
+    }
+
+    #[test]
+    fn a_missing_variant_falls_back_to_the_default_and_says_so() {
+        // Asking for `postgres` on an id that has no such variant: the default
+        // statement is what MyBatis would run. The SQL is rendered and the
+        // note names the dialect that was wanted.
+        let out = render_statement_for(VARIANTS, "page", Some("postgres"), &json!({"n": 5}));
+        assert_eq!(compact(&out.sql), "SELECT * FROM t LIMIT ?");
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert_eq!(out.message_keys, vec![KEY_DATABASE_ID_FALLBACK]);
+        assert!(
+            out.notes[0].detail.contains("postgres"),
+            "{}",
+            out.notes[0].detail
+        );
+    }
+
+    #[test]
+    fn a_dialect_only_statement_without_that_dialect_is_not_found() {
+        // `onlyOracle` has no default: a caller on MySQL gets nothing to
+        // render, and the reason is `not_found` — not a fallback note, and
+        // not somebody else's variant.
+        let out = render_statement_for(VARIANTS, "onlyOracle", Some("mysql"), &json!({}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(out.sql, "");
+        assert_eq!(out.message_keys, vec![KEY_STATEMENT_NOT_FOUND]);
+        // The default lookup (no dialect named) finds nothing either.
+        let out = render_statement(VARIANTS, "onlyOracle", &json!({}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(out.message_keys, vec![KEY_STATEMENT_NOT_FOUND]);
+        // ... and Oracle finds it.
+        let out = render_statement_for(VARIANTS, "onlyOracle", Some("oracle"), &json!({}));
+        assert_eq!(compact(&out.sql), "SELECT 1 FROM dual");
+        assert_eq!(out.confidence, Confidence::Exact);
+    }
+
+    #[test]
+    fn the_same_id_and_no_database_id_twice_is_still_not_found() {
+        // The duplicate rule is unchanged for a real duplicate: two default
+        // statements with one id are not variants.
+        let xml =
+            r#"<mapper><select id="s">SELECT 1</select><select id="s">SELECT 2</select></mapper>"#;
+        let out = render_statement(xml, "s", &json!({}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(out.message_keys, vec![KEY_STATEMENT_NOT_FOUND]);
+        let out = render_statement_for(xml, "s", Some("oracle"), &json!({}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(out.message_keys, vec![KEY_STATEMENT_NOT_FOUND]);
+    }
+
+    #[test]
+    fn a_fallback_note_is_not_added_when_nothing_rendered() {
+        // The fallback statement exists but is itself unrenderable (its
+        // `<include>` is a cycle): the reason is the unresolved one alone.
+        let xml = r#"<mapper namespace="n">
+            <select id="s" databaseId="oracle">SELECT 1 FROM dual</select>
+            <sql id="a"><include refid="b"/></sql>
+            <sql id="b"><include refid="a"/></sql>
+            <select id="s">SELECT <include refid="a"/></select>
+        </mapper>"#;
+        let out = render_statement_for(xml, "s", Some("mysql"), &json!({}));
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert_eq!(
+            out.message_keys,
+            vec![include::KEY_INCLUDE_CYCLE.to_string()]
+        );
+    }
+
+    #[test]
+    fn a_variant_is_found_by_its_qualified_id_too() {
+        let out = render_statement_for(VARIANTS, "n.page", Some("oracle"), &json!({"n": 5}));
+        assert_eq!(compact(&out.sql), "SELECT * FROM t FETCH FIRST ? ROWS ONLY");
+    }
+
+    #[test]
+    fn mapper_set_keeps_variants_and_reports_only_true_duplicates() {
+        let (set, issues) = MapperSet::load(&[("v.xml", VARIANTS)]);
+        assert!(
+            issues.is_empty(),
+            "three variants of one id are not duplicates: {issues:?}"
+        );
+        assert_eq!(
+            compact(&set.render("n.page", &json!({"n": 5})).sql),
+            "SELECT * FROM t LIMIT ?"
+        );
+        assert_eq!(
+            compact(
+                &set.render_for("n.page", Some("oracle"), &json!({"n": 5}))
+                    .sql
+            ),
+            "SELECT * FROM t FETCH FIRST ? ROWS ONLY"
+        );
+        let fallback = set.render_for("n.page", Some("db2"), &json!({"n": 5}));
+        assert_eq!(fallback.confidence, Confidence::Partial);
+        assert_eq!(fallback.message_keys, vec![KEY_DATABASE_ID_FALLBACK]);
+        // A bare id resolves to its variant too.
+        assert_eq!(
+            compact(
+                &set.render_for("page", Some("sqlserver"), &json!({"n": 5}))
+                    .sql
+            ),
+            "SELECT TOP ? * FROM t"
+        );
+    }
+
+    #[test]
+    fn mapper_set_lists_the_variants_of_one_id() {
+        let (set, _) = MapperSet::load(&[("v.xml", VARIANTS)]);
+        assert_eq!(
+            set.statement_variants("n.page"),
+            vec![
+                None,
+                Some("oracle".to_string()),
+                Some("sqlserver".to_string())
+            ]
+        );
+        assert_eq!(
+            set.statement_variants("n.onlyOracle"),
+            vec![Some("oracle".to_string())]
+        );
+        assert!(set.statement_variants("n.nope").is_empty());
+    }
+
+    #[test]
+    fn mapper_set_reports_a_true_duplicate_by_id_and_database_id() {
+        let a = r#"<mapper namespace="a"><select id="s" databaseId="oracle">1</select><select id="s" databaseId="mysql">2</select></mapper>"#;
+        let (set, issues) = MapperSet::load(&[("a.xml", a)]);
+        assert!(issues.is_empty(), "{issues:?}");
+        assert_eq!(set.render_for("a.s", Some("mysql"), &json!({})).sql, "2");
+        // The same `oracle` variant again in a second file is the duplicate.
+        let b = r#"<mapper namespace="a"><select id="s" databaseId="oracle">3</select></mapper>"#;
+        let (set2, issues2) = MapperSet::load(&[("a.xml", a), ("b.xml", b)]);
+        assert_eq!(issues2.len(), 1, "{issues2:?}");
+        assert_eq!(issues2[0].message_key, KEY_STATEMENT_DUPLICATE);
+        assert!(
+            issues2[0].detail.contains("databaseId"),
+            "{}",
+            issues2[0].detail
+        );
+        // The first `oracle` variant stays the one that renders.
+        assert_eq!(set2.render_for("a.s", Some("oracle"), &json!({})).sql, "1");
     }
 }

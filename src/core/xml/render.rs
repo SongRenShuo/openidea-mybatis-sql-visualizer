@@ -27,6 +27,9 @@ pub const KEY_FOREACH_NULL: &str = "xml.foreach.null_collection";
 pub const KEY_FOREACH_NOT_ITERABLE: &str = "xml.foreach.not_iterable";
 pub const KEY_FOREACH_EMPTY: &str = "xml.foreach.empty";
 pub const KEY_BIND_FAILED: &str = "xml.bind.failed";
+/// A `<bind>` (or any expression) written as `||expr||` — accepted, but the
+/// running application rejects it (C-56).
+pub const KEY_BIND_OR_BAR_WRAP: &str = "ognl.or_bar_wrap";
 pub const KEY_SELECT_KEY_SKIPPED: &str = "xml.select_key.skipped";
 pub const KEY_TOO_DEEP: &str = "xml.too_deep";
 pub const KEY_OGNL_TEST_FAILED: &str = "ognl.test.unresolved";
@@ -492,15 +495,7 @@ fn render_node(node: &SqlNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &
                 render_node(default, ctx, sink, &child_path(path, "o"), depth + 1);
             }
         }
-        SqlNode::Bind { name, value } => match ognl::evaluate(value, &ctx.bindings) {
-            Ok(v) => {
-                ctx.bindings.insert(name.clone(), v);
-            }
-            Err(e) => {
-                ctx.note(KEY_BIND_FAILED, format!("{name} = {value}: {}", e.detail));
-                ctx.fail(e.message_key, e.detail);
-            }
-        },
+        SqlNode::Bind { name, value } => bind(name, value, ctx),
         SqlNode::SelectKey => {
             // MyBatis 3.5.19 drops `<selectKey>` while building the statement
             // (`XMLStatementBuilder.removeSelectKeyNodes`): it is a second
@@ -539,23 +534,91 @@ fn condition_truth(id: &str, test: &str, ctx: &mut RenderCtx) -> bool {
     evaluate_test(test, ctx)
 }
 
+/// A `<bind name="x" value="…"/>`: evaluate and bind, or — when the
+/// expression cannot be evaluated — bind `null` and go on (C-55).
+///
+/// MyBatis's `VarDeclSqlNode` throws on a failing `value`, but the reference
+/// implementation (and this renderer, from C-55) binds `null` instead: a bind
+/// is a *named* value, and the statement that follows is still the statement
+/// the user wrote. Refusing the whole statement threw away every clause that
+/// had nothing to do with the one variable, for a reason a reader could not
+/// act on in the preview. So the variable is bound to `null`, the render is
+/// marked `partial`, and the note names the variable and the expression.
+///
+/// What that `null` then does is not a guess, which is why this is not the
+/// `${…}` fail-closed case: `#{x}` binds a null parameter (what a running
+/// application with an unresolvable bind would also send), `<if test="x != null">`
+/// is false, and `${x}` is the empty string — every one of them is the
+/// determined value of `null`, not a stand-in for something unknown. The
+/// note is what keeps it honest: the SQL below may lack a clause the
+/// application would have had. A `${…}` whose *own* expression fails is still
+/// refused by [`render_dollar`]; this function does not touch that door.
+fn bind(name: &str, value: &str, ctx: &mut RenderCtx) {
+    // The wrapper is accepted (the reference does too) but never silent: the
+    // note is what tells the reader their mapper fails outside the preview.
+    if ognl::or_bar_wrap(value).0 {
+        ctx.partial = true;
+        ctx.note(KEY_BIND_OR_BAR_WRAP, name);
+    }
+    let (bound, failure) = match ognl::evaluate(value, &ctx.bindings) {
+        Ok(v) => (v, None),
+        Err(e) => (Value::Null, Some(e)),
+    };
+    ctx.bindings.insert(name.to_string(), bound);
+    if let Some(e) = failure {
+        ctx.partial = true;
+        ctx.note(
+            KEY_BIND_FAILED,
+            format!("{name} = {}: {}", excerpt(value), e.detail),
+        );
+    }
+}
+
 /// A `test` expression, **fail-open** (decision 1, 2026-12-01).
 ///
 /// An expression the subset cannot evaluate expands as `true` and marks the
 /// render `partial` with a note. `test` only decides whether a clause is
 /// spliced in: guessing wrong adds one condition that the note names. Failing
 /// the whole statement instead (`unresolved`, no SQL) would hide the SQL the
-/// user asked for. `${…}` and `<bind>` stay fail-closed — see
-/// [`render_dollar`] — because they rewrite the SQL text itself, where a guess
-/// produces SQL that was never written.
+/// user asked for. `${…}` stays fail-closed — see [`render_dollar`] — because
+/// it rewrites the SQL text itself, where a guess produces SQL that was never
+/// written. `<bind>` binds `null` and goes on (see [`bind`]): the variable has
+/// a determined value, and the note says which clause may be missing.
 fn evaluate_test(test: &str, ctx: &mut RenderCtx) -> bool {
+    if ognl::or_bar_wrap(test).0 {
+        ctx.partial = true;
+        ctx.note(KEY_BIND_OR_BAR_WRAP, excerpt(test));
+    }
     match ognl::evaluate(test, &ctx.bindings) {
         Ok(value) => ognl::is_true(&value),
         Err(e) => {
             ctx.partial = true;
-            ctx.note(KEY_OGNL_TEST_FAILED, format!("{test}: {}", e.detail));
+            ctx.note(
+                KEY_OGNL_TEST_FAILED,
+                format!("{}: {}", excerpt(test), e.detail),
+            );
             true
         }
+    }
+}
+
+/// The leading characters of an expression, for a note.
+///
+/// A `test` attribute can be as long as the document (MCP `sqlv_render_sql`
+/// accepts 1 MiB; the N-1 input is 100 000 `!`), and notes travel: into the
+/// preview payload, the hover card and the MCP envelope. The reader needs
+/// enough to recognise the expression in their file, not all of it, so the note
+/// carries the head plus how much was left out.
+const NOTE_EXCERPT_CHARS: usize = 200;
+
+fn excerpt(expression: &str) -> String {
+    let mut chars = expression.trim().chars();
+    let head: String = chars.by_ref().take(NOTE_EXCERPT_CHARS).collect();
+    let skipped = chars.count();
+    if skipped == 0 {
+        head
+    } else {
+        format!("{head}… (+{skipped} chars)")
     }
 }
 
@@ -569,6 +632,10 @@ fn render_text(text: &str, ctx: &mut RenderCtx, sink: &mut dyn Sink) {
 
 fn render_dollar(content: &str, ctx: &mut RenderCtx) -> String {
     let is_ew = is_ew_placeholder(content);
+    if ognl::or_bar_wrap(content).0 {
+        ctx.partial = true;
+        ctx.note(KEY_BIND_OR_BAR_WRAP, excerpt(content));
+    }
     match ognl::evaluate(content, &ctx.bindings) {
         Ok(Value::Null) => {
             if is_ew {
@@ -1318,14 +1385,223 @@ mod tests {
         );
     }
 
+    // C-55: a failing `<bind>` binds null and the statement goes on ---------
+
     #[test]
-    fn an_unevaluable_bind_stays_fail_closed() {
-        let (_, _, ctx) = render(
-            "<bind name=\"p\" value=\"@c.X@V\"/><if test=\"p != null\">A</if>",
+    fn a_failing_bind_binds_null_and_the_statement_still_renders() {
+        // Used to be `unresolved` with no SQL: one unresolvable variable threw
+        // away the whole statement. The reference (`VarDeclSqlNode`) binds
+        // `null` and continues, and so does this (C-55).
+        let (sql, values, ctx) = render(
+            "<bind name=\"p\" value=\"@c.X@V\"/>SELECT * FROM t WHERE id = #{id} AND p = #{p}",
+            json!({"id": 7}),
+        );
+        assert_eq!(sql, "SELECT * FROM t WHERE id = ? AND p = ?");
+        assert_eq!(values, vec![json!(7), Value::Null]);
+        assert!(
+            ctx.unresolved.is_none(),
+            "the statement must not be refused"
+        );
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_BIND_FAILED);
+        assert_eq!(
+            ctx.notes[0].detail,
+            "p = @c.X@V: static references (@Class@field / @Class@method) are not supported"
+        );
+    }
+
+    #[test]
+    fn a_failing_bind_variable_is_null_for_every_later_use() {
+        // What the bound `null` does downstream is the determined value of
+        // null, not a guess: a null check is false, `#{}` binds null, `${}` is
+        // the empty string.
+        let (sql, values, ctx) = render(
+            "<bind name=\"p\" value=\"name.trim()}\"/>\
+             SELECT * FROM t\
+             <if test=\"p != null\">WHERE p = #{p}</if>\
+             <if test=\"p == null\">WHERE 1 = 1</if>\
+             ORDER BY ${p}id",
+            json!({"name": "Ada"}),
+        );
+        assert_eq!(sql, "SELECT * FROM t WHERE 1 = 1 ORDER BY id");
+        assert_eq!(values, Vec::<Value>::new());
+        assert!(ctx.partial);
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|note| note.message_key == KEY_BIND_FAILED)
+        );
+    }
+
+    #[test]
+    fn the_bind_failure_note_carries_the_parse_reason() {
+        // Both a parse failure and an evaluation failure take the same path,
+        // and the note says which — the reader can tell "typo" from "divide by
+        // zero".
+        let (_, _, ctx) = render("<bind name=\"p\" value=\"1 / 0\"/>SELECT #{p}", json!({}));
+        assert!(ctx.unresolved.is_none());
+        assert!(ctx.notes.iter().any(|note| {
+            note.message_key == KEY_BIND_FAILED && note.detail.contains("division by zero")
+        }));
+    }
+
+    #[test]
+    fn a_failing_bind_inside_a_false_branch_is_never_evaluated() {
+        // The bind is only reached when its branch renders; a false `<if>`
+        // around it leaves the render `exact`.
+        let (sql, _, ctx) = render(
+            "<if test=\"id != null\"><bind name=\"p\" value=\"name.trim()\"/>AND p = #{p}</if>SELECT 1",
             json!({}),
         );
-        let (key, _) = ctx.unresolved.expect("bind keeps fail-closed");
+        assert_eq!(sql, "SELECT 1");
+        assert!(!ctx.partial, "{:?}", ctx.notes);
+    }
+
+    #[test]
+    fn a_dollar_whose_own_expression_fails_is_still_refused_after_the_bind_change() {
+        // The door C-55 did not open: a `${…}` that cannot be evaluated still
+        // refuses the statement, whether or not a bind came before it.
+        let (_, _, ctx) = render(
+            "<bind name=\"p\" value=\"1\"/>SELECT ${name.trim()} FROM t",
+            json!({"name": "Ada"}),
+        );
+        let (key, _) = ctx.unresolved.expect("${} keeps fail-closed");
         assert_eq!(key, ognl::KEY_UNSUPPORTED);
+    }
+
+    #[test]
+    fn a_bind_past_the_depth_limit_is_a_bind_failure_too() {
+        // The depth refusal arrives as an `Err` like any other, so it takes the
+        // same door: bound null, `partial`, no crash.
+        let (sql, values, ctx) = render(
+            &format!(
+                "<bind name=\"p\" value=\"{}1\"/>SELECT x #{{p}}",
+                "-".repeat(100_000)
+            ),
+            json!({}),
+        );
+        assert_eq!(sql, "SELECT x ?");
+        assert_eq!(values, vec![Value::Null]);
+        assert!(ctx.unresolved.is_none());
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_BIND_FAILED);
+    }
+
+    // C-56: the `||expr||` wrapper -----------------------------------------
+
+    #[test]
+    fn a_double_bar_wrapped_bind_is_parsed_and_flagged() {
+        // The historical spelling: real OGNL starts on an operator with no
+        // left operand and fails. The reference strips the wrapper and parses
+        // the inside; the note says the running application will not.
+        let (sql, values, ctx) = render(
+            "<bind name=\"p\" value=\"||'%' + name + '%'||\"/>SELECT * FROM t WHERE name LIKE #{p}",
+            json!({"name": "Ada"}),
+        );
+        assert_eq!(sql, "SELECT * FROM t WHERE name LIKE ?");
+        assert_eq!(values, vec![json!("%Ada%")]);
+        assert!(ctx.unresolved.is_none());
+        assert!(ctx.partial);
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|note| note.message_key == KEY_BIND_OR_BAR_WRAP),
+            "{:?}",
+            ctx.notes
+        );
+        assert!(
+            !ctx.notes
+                .iter()
+                .any(|note| note.message_key == KEY_BIND_FAILED)
+        );
+    }
+
+    #[test]
+    fn a_double_bar_wrapped_test_and_dollar_are_parsed_and_flagged() {
+        let (sql, _, ctx) = render(
+            "<if test=\"||name != null||\">WHERE a = 1</if>",
+            json!({"name": "Ada"}),
+        );
+        assert_eq!(sql, "WHERE a = 1");
+        assert!(ctx.partial);
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|note| note.message_key == KEY_BIND_OR_BAR_WRAP)
+        );
+
+        let (sql, _, ctx) = render("SELECT * FROM t ORDER BY ${||col||}", json!({"col": "id"}));
+        assert_eq!(sql, "SELECT * FROM t ORDER BY id");
+        assert!(ctx.partial);
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|note| note.message_key == KEY_BIND_OR_BAR_WRAP),
+            "{:?}",
+            ctx.notes
+        );
+    }
+
+    // N-1: an expression past the OGNL nesting limit -----------------------
+
+    /// The input N-1 names: one `<if>` whose `test` carries 100 000 `!`. A
+    /// single element, so [`MAX_NEST_DEPTH`] never sees it; only the
+    /// expression guard can.
+    fn over_deep_test(count: usize) -> String {
+        format!("<if test=\"{}a\">AND 1 = 1</if>", "!".repeat(count))
+    }
+
+    #[test]
+    fn an_over_deep_test_takes_the_fail_open_path() {
+        // The same door every unevaluable `test` takes (decision 1): the
+        // branch expands, the render is `partial`, the note carries the
+        // expression. It must not be `unresolved` — the SQL is all there —
+        // and above all it must not overflow the stack.
+        let (sql, _, ctx) = render(
+            &format!("SELECT 1{}", over_deep_test(100_000)),
+            json!({"a": true}),
+        );
+        assert_eq!(sql, "SELECT 1 AND 1 = 1");
+        assert!(ctx.unresolved.is_none(), "test stays fail-open");
+        assert!(ctx.partial);
+        assert_eq!(ctx.notes[0].message_key, KEY_OGNL_TEST_FAILED);
+        assert!(
+            ctx.notes[0].detail.starts_with(&"!".repeat(40)),
+            "the note carries the expression: {}",
+            &ctx.notes[0].detail[..80.min(ctx.notes[0].detail.len())]
+        );
+    }
+
+    #[test]
+    fn an_over_deep_dollar_stays_fail_closed() {
+        // `${…}` rewrites the SQL text, so a refused expression there is still
+        // `unresolved`, never a guess. (An over-deep `<bind>` takes the C-55
+        // door instead — bound null, `partial` — see
+        // `a_bind_past_the_depth_limit_is_a_bind_failure_too`.)
+        let (_, _, ctx) = render(
+            &format!(
+                "SELECT ${{{}0{}}} FROM t",
+                "(".repeat(100_000),
+                ")".repeat(100_000)
+            ),
+            json!({}),
+        );
+        let (key, _) = ctx.unresolved.expect("${} keeps fail-closed");
+        assert_eq!(key, ognl::KEY_TOO_DEEP);
+    }
+
+    #[test]
+    fn a_test_at_the_expression_limit_is_still_evaluated() {
+        // 64 `!` is legal; an even number negates twice, so with `a` set the
+        // branch renders and the render stays `exact` — the limit does not
+        // degrade anything inside it.
+        let (sql, _, ctx) = render(
+            &format!("SELECT 1{}", over_deep_test(ognl::MAX_EXPR_DEPTH)),
+            json!({"a": true}),
+        );
+        assert_eq!(sql, "SELECT 1 AND 1 = 1");
+        assert!(!ctx.partial, "{:?}", ctx.notes);
+        assert!(ctx.unresolved.is_none());
     }
 
     // E-03: nesting guard --------------------------------------------------

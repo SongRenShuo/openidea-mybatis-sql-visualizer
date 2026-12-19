@@ -54,6 +54,13 @@
 //! (`@java.lang.Math@max`), constructors (`new ...`), OGNL variables (`#var`),
 //! ternary `?:`, lambdas, assignments.
 //!
+//! Nesting is bounded ([`MAX_EXPR_DEPTH`], `message_key = ognl.too_deep`):
+//! an expression that nests deeper — a run of `!!!!!…`, of `----…`, of `(((…`,
+//! of `{ { { …`, of nested call arguments or indexes, or a left-associative
+//! chain (`a && b && …`) with more terms than the limit — is refused at parse
+//! time, and a tree handed to the evaluator from outside is refused there.
+//! Only a long property chain (`a.b.c.d…`) is not limited: its steps are flat.
+//!
 //! Values are `serde_json::Value`, the only representation the engine and the
 //! MCP layer share. Property access follows map semantics: a missing key
 //! resolves to `null` (never an error), which is how MyBatis sees a Map-based
@@ -63,6 +70,48 @@ use serde_json::Value;
 
 pub const KEY_UNSUPPORTED: &str = "ognl.unsupported";
 pub const KEY_EVAL_FAILED: &str = "ognl.eval_failed";
+/// An expression whose tree nests deeper than [`MAX_EXPR_DEPTH`] (N-1).
+pub const KEY_TOO_DEEP: &str = "ognl.too_deep";
+
+/// How deep an expression may nest before the parser — and, for a tree built
+/// elsewhere, the evaluator — refuses it.
+///
+/// The parser and the evaluator both recurse, and an expression is external
+/// input (the `test` attribute of a pasted mapper, the `xml` argument of MCP
+/// `sqlv_render_sql`), so the recursion has to be bounded before it starts: a
+/// native stack overflow is not a panic and cannot be caught (`panic = "abort"`
+/// in release), and the host then judges the instance crashed. Each `!` costs
+/// one byte of input and one parser frame (`!!!!!…a`), as does each unary `-`
+/// and each `(` (N-1).
+///
+/// The value equals [`super::render::MAX_NEST_DEPTH`] on purpose. A level of
+/// expression nesting costs about what a level of element nesting costs (one
+/// recursive frame plus one `Box`), the two limits guard the same axis — how
+/// far the renderer will recurse on input it did not write — and one number
+/// is one sentence for the reader. There is no second, looser number as there
+/// is for the XML parser ([`super::xmltree::MAX_ELEMENT_DEPTH`]): an
+/// expression has no "build a tree, then walk it" split, so nothing needs the
+/// headroom. Real mapper expressions nest in single digits (`!(` and a list
+/// literal are the usual outer layers).
+///
+/// What counts as a level is everything that either recurses or deepens the
+/// tree (see [`Parsed`]): unary operators, parentheses, list and call and
+/// index nesting, **and** one per operand of a left-associative chain —
+/// `a && b && c && …` with 65 terms is refused. That last one is deliberate:
+/// the chain folds into a left-leaning `Box` tree, and dropping that tree
+/// recurses one frame per operand. Only a long *property* chain (`a.b.c.d…`)
+/// is free, because its steps are flat.
+pub const MAX_EXPR_DEPTH: usize = 64;
+
+/// How many [`Parser::parse_or`] frames may sit on the stack at once — the
+/// backstop that keeps a deeply nested expression from overflowing the stack
+/// *before* the tree it would build is deep enough to be refused.
+///
+/// One above [`MAX_EXPR_DEPTH`]: the top-level call is a frame of its own, so
+/// an expression at exactly the tree limit (`((…64 pairs…))`, `list[list[…]]`)
+/// still descends `MAX_EXPR_DEPTH + 1` times. Keeping the two in step is what
+/// makes `ognl.too_deep` the answer at the same boundary either way.
+const MAX_PARSE_DESCENT: usize = MAX_EXPR_DEPTH + 1;
 
 /// A parse/evaluation failure carrying a stable message key and a detail
 /// string for diagnostics (never shown as-is to users).
@@ -84,6 +133,13 @@ impl OgnlError {
         Self {
             message_key: KEY_EVAL_FAILED,
             detail: detail.into(),
+        }
+    }
+
+    fn too_deep() -> Self {
+        Self {
+            message_key: KEY_TOO_DEEP,
+            detail: format!("expression nesting deeper than {MAX_EXPR_DEPTH}"),
         }
     }
 }
@@ -354,6 +410,102 @@ struct Parser<'a> {
     /// it: the parser cannot rewind the lexer, and `not` is an operator both as
     /// a prefix (`not a`) and as the head of a binary one (`a not in b`).
     ahead: Option<Tok>,
+    /// How many [`Parser::parse_or`] frames are on the stack right now: the
+    /// *descent* guard.
+    ///
+    /// [`Parsed`] refuses a tree too deep to drop, but it only sees the depth
+    /// on the way *back up* — by then the frames are already on the stack, and
+    /// a 100 000-deep `((((…))))` or `list[list[…]]` overflows it before any
+    /// constructor runs. Every nesting position in the grammar re-enters
+    /// `parse_or` (parentheses, index, call argument, list item), so counting
+    /// these frames bounds the descent too. It sits at
+    /// [`MAX_PARSE_DESCENT`], one above the tree limit, so the two agree on
+    /// where an expression is refused.
+    descent: usize,
+}
+
+/// A parsed subtree together with how deep it nests.
+///
+/// "Deep" counts two things at once, because each of them can overflow the
+/// stack on its own:
+///
+/// - **tree nesting** — the number of `Box` levels on the longest
+///   root-to-leaf path. Dropping, cloning, comparing and evaluating a tree all
+///   recurse over it, so a 100 000-deep chain overflows even though *building*
+///   it was a loop. This is what bounds the left-associative folds
+///   (`a && b && c` becomes `Binary(Binary(a, b), c)`); the first run of this
+///   guard counted only call-stack depth, and the `a && b && …` test crashed
+///   with `STATUS_STACK_OVERFLOW`.
+/// - **parentheses and unary `+`** — these add no node, so the tree stays
+///   flat, but each pair costs a parser frame on the way down, and the *left*
+///   spine of the grammar (`or → and → cmp → add → mul → operand → not →
+///   chain → primary`) is walked again for every pair. They are counted as a
+///   level ([`Parsed::wrap`]) so `((((…x…))))` is refused too.
+///
+/// Every constructor refuses *before* it builds the node, so no tree deeper
+/// than [`MAX_EXPR_DEPTH`] ever exists — there is never a too-deep tree to
+/// drop, and the parser never descends more than that many levels.
+struct Parsed {
+    expr: Expr,
+    depth: usize,
+}
+
+impl Parsed {
+    /// A node with no children of its own: a literal or a root reference.
+    fn leaf(expr: Expr) -> Self {
+        Self { expr, depth: 0 }
+    }
+
+    /// Wraps `inner` in one node built by `wrap`: `!x`, `-x`.
+    fn unary(inner: Parsed, wrap: impl FnOnce(Box<Expr>) -> Expr) -> Result<Self, OgnlError> {
+        let depth = Self::deeper(inner.depth)?;
+        Ok(Self {
+            expr: wrap(Box::new(inner.expr)),
+            depth,
+        })
+    }
+
+    /// `inner` behind one level that adds no node: a pair of parentheses, a
+    /// unary `+`. The tree is the same; the level is counted all the same.
+    fn wrap(inner: Parsed) -> Result<Self, OgnlError> {
+        Ok(Self {
+            depth: Self::deeper(inner.depth)?,
+            expr: inner.expr,
+        })
+    }
+
+    /// `left op right`: one node over two children.
+    fn binary(op: Op, left: Parsed, right: Parsed) -> Result<Self, OgnlError> {
+        let depth = Self::deeper(left.depth.max(right.depth))?;
+        Ok(Self {
+            expr: Expr::Binary(op, Box::new(left.expr), Box::new(right.expr)),
+            depth,
+        })
+    }
+
+    /// A node whose children are each one `Box` deep. `build` runs only after
+    /// the depth check passed.
+    fn join(
+        child_depths: impl IntoIterator<Item = usize>,
+        build: impl FnOnce() -> Expr,
+    ) -> Result<Self, OgnlError> {
+        let deepest = child_depths.into_iter().max().unwrap_or(0);
+        let depth = Self::deeper(deepest)?;
+        Ok(Self {
+            expr: build(),
+            depth,
+        })
+    }
+
+    /// The depth of a node whose deepest child is `child` deep, or the
+    /// refusal when that node would be past the limit.
+    fn deeper(child: usize) -> Result<usize, OgnlError> {
+        if child + 1 > MAX_EXPR_DEPTH {
+            Err(OgnlError::too_deep())
+        } else {
+            Ok(child + 1)
+        }
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -364,6 +516,7 @@ impl<'a> Parser<'a> {
             lexer,
             current,
             ahead: None,
+            descent: 0,
         })
     }
 
@@ -392,17 +545,34 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expression(&mut self) -> Result<Expr, OgnlError> {
-        let expr = self.parse_or()?;
+        let parsed = self.parse_or()?;
         if !matches!(self.current, Tok::Eof) {
             return Err(OgnlError::unsupported(format!(
                 "unexpected trailing token {:?}",
                 self.current
             )));
         }
-        Ok(expr)
+        Ok(parsed.expr)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, OgnlError> {
+    /// `a or b or c` folds left, so each round hangs the previous tree one
+    /// `Box` deeper: the fold is where a long chain would build a tree too
+    /// deep to drop. [`Parsed::binary`] refuses before that round's node is
+    /// built, so `left` never grows past the limit.
+    ///
+    /// This is also where the descent guard sits, because every nesting
+    /// position in the grammar re-enters here (see [`Parser::descent`]).
+    fn parse_or(&mut self) -> Result<Parsed, OgnlError> {
+        if self.descent + 1 > MAX_PARSE_DESCENT {
+            return Err(OgnlError::too_deep());
+        }
+        self.descent += 1;
+        let result = self.parse_or_inner();
+        self.descent -= 1;
+        result
+    }
+
+    fn parse_or_inner(&mut self) -> Result<Parsed, OgnlError> {
         let mut left = self.parse_and()?;
         loop {
             let is_or = self.is_ident("or") || self.is_sym("||");
@@ -411,11 +581,11 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
             let right = self.parse_and()?;
-            left = Expr::Binary(Op::Or, Box::new(left), Box::new(right));
+            left = Parsed::binary(Op::Or, left, right)?;
         }
     }
 
-    fn parse_and(&mut self) -> Result<Expr, OgnlError> {
+    fn parse_and(&mut self) -> Result<Parsed, OgnlError> {
         let mut left = self.parse_cmp()?;
         loop {
             let is_and = self.is_ident("and") || self.is_sym("&&");
@@ -424,22 +594,35 @@ impl<'a> Parser<'a> {
             }
             self.advance()?;
             let right = self.parse_cmp()?;
-            left = Expr::Binary(Op::And, Box::new(left), Box::new(right));
+            left = Parsed::binary(Op::And, left, right)?;
         }
     }
 
     /// Unary `!` / `not` binds tighter than any comparison, as in OGNL:
     /// `!a == b` is `(!a) == b`.
-    fn parse_not(&mut self) -> Result<Expr, OgnlError> {
-        if self.is_ident("not") || self.is_sym("!") {
+    ///
+    /// A run of them is read in a loop rather than by recursing: each `!` used
+    /// to cost one parser frame, so `!!!!…a` (N-1's input) overflowed the stack
+    /// before [`Parsed::unary`] ever got to count the tree.
+    fn parse_not(&mut self) -> Result<Parsed, OgnlError> {
+        let mut negations = 0usize;
+        while self.is_ident("not") || self.is_sym("!") {
             self.advance()?;
-            let inner = self.parse_not()?;
-            return Ok(Expr::Not(Box::new(inner)));
+            negations += 1;
+            // One tree level each, so past the limit there is nothing left to
+            // read: the refusal is the same one `Parsed::unary` gives below.
+            if negations > MAX_EXPR_DEPTH {
+                return Err(OgnlError::too_deep());
+            }
         }
-        self.parse_chain()
+        let mut parsed = self.parse_chain()?;
+        for _ in 0..negations {
+            parsed = Parsed::unary(parsed, Expr::Not)?;
+        }
+        Ok(parsed)
     }
 
-    fn parse_cmp(&mut self) -> Result<Expr, OgnlError> {
+    fn parse_cmp(&mut self) -> Result<Parsed, OgnlError> {
         let left = self.parse_add()?;
         // Copied out so the `not in` arm can peek and advance while matching.
         let current = self.current.clone();
@@ -473,12 +656,12 @@ impl<'a> Parser<'a> {
         };
         self.advance()?;
         let right = self.parse_add()?;
-        Ok(Expr::Binary(op, Box::new(left), Box::new(right)))
+        Parsed::binary(op, left, right)
     }
 
     /// Additive `+` / `-`, binding tighter than any comparison (OGNL
     /// precedence): `id + 1 > 6` is `(id + 1) > 6`.
-    fn parse_add(&mut self) -> Result<Expr, OgnlError> {
+    fn parse_add(&mut self) -> Result<Parsed, OgnlError> {
         let mut left = self.parse_mul()?;
         loop {
             let op = if self.is_sym("+") {
@@ -490,12 +673,12 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             let right = self.parse_mul()?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
+            left = Parsed::binary(op, left, right)?;
         }
     }
 
     /// Multiplicative `*` / `/` / `%`, binding tighter than `+` / `-`.
-    fn parse_mul(&mut self) -> Result<Expr, OgnlError> {
+    fn parse_mul(&mut self) -> Result<Parsed, OgnlError> {
         let mut left = self.parse_operand()?;
         loop {
             let op = if self.is_sym("*") {
@@ -509,26 +692,49 @@ impl<'a> Parser<'a> {
             };
             self.advance()?;
             let right = self.parse_operand()?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
+            left = Parsed::binary(op, left, right)?;
         }
     }
 
-    fn parse_operand(&mut self) -> Result<Expr, OgnlError> {
-        if self.is_sym("-") {
+    fn parse_operand(&mut self) -> Result<Parsed, OgnlError> {
+        // A run of signs is read in a loop, not by recursing: `-----…1` used to
+        // cost one parser frame per sign and overflowed the stack before
+        // [`Parsed::unary`] could count the tree.
+        let mut signs: Vec<bool> = Vec::new();
+        loop {
+            if self.is_sym("-") {
+                signs.push(false);
+            } else if self.is_sym("+") {
+                // A unary `+` adds no node, but it costs one parser frame per
+                // occurrence, so it is counted as a level all the same.
+                signs.push(true);
+            } else {
+                break;
+            }
             self.advance()?;
-            let inner = self.parse_operand()?;
-            return Ok(Expr::Neg(Box::new(inner)));
+            if signs.len() > MAX_EXPR_DEPTH {
+                return Err(OgnlError::too_deep());
+            }
         }
-        if self.is_sym("+") {
-            self.advance()?;
-            return self.parse_operand();
+        let mut parsed = self.parse_not()?;
+        for plus in signs.into_iter().rev() {
+            parsed = if plus {
+                Parsed::wrap(parsed)?
+            } else {
+                Parsed::unary(parsed, Expr::Neg)?
+            };
         }
-        self.parse_not()
+        Ok(parsed)
     }
 
-    fn parse_chain(&mut self) -> Result<Expr, OgnlError> {
-        let mut expr = self.parse_primary()?;
+    fn parse_chain(&mut self) -> Result<Parsed, OgnlError> {
+        let base = self.parse_primary()?;
         let mut steps = Vec::new();
+        // How deep the deepest thing *inside* a step nests: an index or a
+        // call argument is a full expression hanging under the chain. A plain
+        // property step adds nothing — `a.b.c.d…` is one node with flat steps,
+        // a loop in the parser and in the evaluator alike.
+        let mut step_depth = 0usize;
         loop {
             if self.is_sym(".") {
                 self.advance()?;
@@ -542,7 +748,7 @@ impl<'a> Parser<'a> {
                 };
                 self.advance()?;
                 if self.is_sym("(") {
-                    let args = self.parse_args()?;
+                    let (args, args_depth) = self.parse_args()?;
                     if let Some(method) = Method::from_name(&name) {
                         if args.len() != method.arity() {
                             return Err(OgnlError::unsupported(format!(
@@ -552,6 +758,7 @@ impl<'a> Parser<'a> {
                             )));
                         }
                         steps.push(Step::Method(method, args));
+                        step_depth = step_depth.max(args_depth);
                         continue;
                     }
                     // OGNL property form: `obj.getTitle()` ≡ `obj.title`.
@@ -573,70 +780,77 @@ impl<'a> Parser<'a> {
             }
             if self.is_sym("[") {
                 self.advance()?;
+                // The index is a full expression, so `a[b[c[…]]]` nests.
                 let index = self.parse_or()?;
                 if !self.is_sym("]") {
                     return Err(OgnlError::unsupported("missing ']'"));
                 }
                 self.advance()?;
-                steps.push(Step::Index(Box::new(index)));
+                step_depth = step_depth.max(index.depth);
+                steps.push(Step::Index(Box::new(index.expr)));
                 continue;
             }
             break;
         }
         if steps.is_empty() {
-            Ok(expr)
+            Ok(base)
         } else {
-            expr = Expr::Chain(Box::new(expr), steps);
-            Ok(expr)
+            Parsed::join([base.depth, step_depth], || {
+                Expr::Chain(Box::new(base.expr), steps)
+            })
         }
     }
 
-    /// `( expr, expr, … )` — the arguments of a whitelisted call.
-    fn parse_args(&mut self) -> Result<Vec<Expr>, OgnlError> {
+    /// `( expr, expr, … )` — the arguments of a whitelisted call. Returns the
+    /// arguments and how deep the deepest one nests.
+    fn parse_args(&mut self) -> Result<(Vec<Expr>, usize), OgnlError> {
         // The caller stands on "(".
         self.advance()?;
         let mut args = Vec::new();
+        let mut depth = 0usize;
         if self.is_sym(")") {
             self.advance()?;
-            return Ok(args);
+            return Ok((args, depth));
         }
         loop {
-            args.push(self.parse_or()?);
+            let arg = self.parse_or()?;
+            depth = depth.max(arg.depth);
+            args.push(arg.expr);
             if self.is_sym(",") {
                 self.advance()?;
                 continue;
             }
             if self.is_sym(")") {
                 self.advance()?;
-                return Ok(args);
+                return Ok((args, depth));
             }
             return Err(OgnlError::unsupported("missing ')' in the argument list"));
         }
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, OgnlError> {
+    fn parse_primary(&mut self) -> Result<Parsed, OgnlError> {
         match self.current.clone() {
             Tok::Number(raw) => {
                 self.advance()?;
                 let value = parse_number_value(&raw);
-                Ok(Expr::Literal(value))
+                Ok(Parsed::leaf(Expr::Literal(value)))
             }
             Tok::Str(s) => {
                 self.advance()?;
-                Ok(Expr::Literal(Value::String(s)))
+                Ok(Parsed::leaf(Expr::Literal(Value::String(s))))
             }
             Tok::Ident(name) => match name.as_str() {
                 "true" => {
                     self.advance()?;
-                    Ok(Expr::Literal(Value::Bool(true)))
+                    Ok(Parsed::leaf(Expr::Literal(Value::Bool(true))))
                 }
                 "false" => {
                     self.advance()?;
-                    Ok(Expr::Literal(Value::Bool(false)))
+                    Ok(Parsed::leaf(Expr::Literal(Value::Bool(false))))
                 }
                 "null" => {
                     self.advance()?;
-                    Ok(Expr::Literal(Value::Null))
+                    Ok(Parsed::leaf(Expr::Literal(Value::Null)))
                 }
                 "new" => Err(OgnlError::unsupported(
                     "constructor calls are not supported",
@@ -653,7 +867,7 @@ impl<'a> Parser<'a> {
                             "method call {name}() is outside the supported subset"
                         )));
                     }
-                    Ok(Expr::Root(name))
+                    Ok(Parsed::leaf(Expr::Root(name)))
                 }
             },
             Tok::Sym("(") => {
@@ -663,27 +877,34 @@ impl<'a> Parser<'a> {
                     return Err(OgnlError::unsupported("missing ')'"));
                 }
                 self.advance()?;
-                Ok(inner)
+                // Parentheses add no node, but they cost one parser frame per
+                // pair, so a pair is a level all the same — otherwise
+                // `((((…x…))))` would recurse unbounded behind a flat tree.
+                Parsed::wrap(inner)
             }
             Tok::Sym("{") => {
                 self.advance()?;
                 let mut items = Vec::new();
                 if self.is_sym("}") {
                     self.advance()?;
-                    return Ok(Expr::List(items));
+                    return Ok(Parsed::leaf(Expr::List(items)));
                 }
+                let mut depth = 0usize;
                 loop {
-                    items.push(self.parse_or()?);
+                    let item = self.parse_or()?;
+                    depth = depth.max(item.depth);
+                    items.push(item.expr);
                     if self.is_sym(",") {
                         self.advance()?;
                         continue;
                     }
                     if self.is_sym("}") {
                         self.advance()?;
-                        return Ok(Expr::List(items));
+                        break;
                     }
                     return Err(OgnlError::unsupported("missing '}' in the list literal"));
                 }
+                Parsed::join([depth], || Expr::List(items))
             }
             Tok::Sym("@") => Err(OgnlError::unsupported(
                 "static references (@Class@field / @Class@method) are not supported",
@@ -715,13 +936,45 @@ fn parse_number_value(raw: &str) -> Value {
 }
 
 /// Parses `text` into an expression tree.
+///
+/// A `||X||` wrapper is removed first ([`or_bar_wrap`], C-56), so the parse
+/// sees `X`.
 pub fn parse(text: &str) -> Result<Expr, OgnlError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return Err(OgnlError::unsupported("empty expression"));
     }
-    let mut parser = Parser::new(trimmed)?;
+    let mut parser = Parser::new(or_bar_wrap(trimmed).1)?;
     parser.parse_expression()
+}
+
+/// Whether `text` is an expression wrapped in a pair of double vertical bars
+/// (`||someExpr||`), and the expression inside if so.
+///
+/// A historical, non-standard spelling seen in `<bind value="||…||"/>`: real
+/// OGNL rejects it (`||` is the logical-or operator, so the expression starts
+/// with an operator that has no left operand), and MyBatis fails at runtime.
+/// The reference implementation accepts it and parses the inner expression,
+/// with a note that says the running application will not.
+///
+/// Only the *whole* expression being wrapped counts. `a || b` is a logical or
+/// and is returned untouched (`wrapped == false`): the first test is "starts
+/// with `||`", which `a || b` fails. `|| a || b ||` is wrapped — stripped once
+/// it is ` a || b `, a valid or. The wrap is removed repeatedly, so
+/// `||||X||||` yields `X` (each round takes two bars from each end).
+///
+/// `||` alone, `||a` and `a||` are not a wrap: all three need the pair. The
+/// length test (`> 4`) keeps `||||` from unwrapping to the empty string.
+pub fn or_bar_wrap(text: &str) -> (bool, &str) {
+    let mut rest = text.trim();
+    let mut wrapped = false;
+    // Each round removes four characters, so the loop runs at most `len / 4`
+    // times: iterative, and the input is already bounded by the caller.
+    while rest.len() > 4 && rest.starts_with("||") && rest.ends_with("||") {
+        rest = rest[2..rest.len() - 2].trim();
+        wrapped = true;
+    }
+    (wrapped, rest)
 }
 
 /// Parses and evaluates an expression against the binding map.
@@ -737,17 +990,34 @@ fn eval(
     expr: &Expr,
     bindings: &std::collections::BTreeMap<String, Value>,
 ) -> Result<Value, OgnlError> {
+    eval_at(expr, bindings, 0)
+}
+
+/// [`eval`] with the depth carried, so a tree handed in from outside — the
+/// `Expr` type is public — is bounded too, not only what this parser builds.
+/// The parser already refuses past [`MAX_EXPR_DEPTH`], so from [`evaluate`]
+/// this never fires; it is the second lock for every other way an `Expr` can
+/// reach this function.
+fn eval_at(
+    expr: &Expr,
+    bindings: &std::collections::BTreeMap<String, Value>,
+    depth: usize,
+) -> Result<Value, OgnlError> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(OgnlError::too_deep());
+    }
+    let nested = |inner: &Expr| eval_at(inner, bindings, depth + 1);
     match expr {
         Expr::Literal(v) => Ok(v.clone()),
         Expr::List(items) => {
             let mut values = Vec::with_capacity(items.len());
             for item in items {
-                values.push(eval(item, bindings)?);
+                values.push(nested(item)?);
             }
             Ok(Value::Array(values))
         }
         Expr::Root(name) => Ok(bindings.get(name).cloned().unwrap_or(Value::Null)),
-        Expr::Neg(inner) => match eval(inner, bindings)? {
+        Expr::Neg(inner) => match nested(inner)? {
             Value::Number(n) => {
                 let negated = match n.as_i64() {
                     Some(i) => Value::Number((-i).into()),
@@ -764,11 +1034,15 @@ fn eval(
                 "unary minus on a non-number: {other}"
             ))),
         },
-        Expr::Not(inner) => Ok(Value::Bool(!truthy(&eval(inner, bindings)?))),
+        Expr::Not(inner) => Ok(Value::Bool(!truthy(&nested(inner)?))),
         Expr::Chain(base, steps) => {
-            let mut value = eval(base, bindings)?;
+            let mut value = nested(base)?;
+            // The steps are a loop, not recursion: a long property chain
+            // (`a.b.c.d…`) costs one frame whatever its length, so it must not
+            // spend depth budget. Only what a step *contains* nests, and
+            // `eval_step` adds that level itself.
             for step in steps {
-                value = eval_step(step, value, bindings)?;
+                value = eval_step(step, value, bindings, depth)?;
             }
             Ok(value)
         }
@@ -777,41 +1051,35 @@ fn eval(
             // `Boolean` (`'' and true` is `''`). The truth rule is applied by
             // the caller (`is_true`), exactly as MyBatis does.
             Op::And => {
-                let l = eval(left, bindings)?;
+                let l = nested(left)?;
                 if !truthy(&l) {
                     return Ok(l);
                 }
-                eval(right, bindings)
+                nested(right)
             }
             Op::Or => {
-                let l = eval(left, bindings)?;
+                let l = nested(left)?;
                 if truthy(&l) {
                     return Ok(l);
                 }
-                eval(right, bindings)
+                nested(right)
             }
-            Op::Add => Ok(add(&eval(left, bindings)?, &eval(right, bindings)?)),
+            Op::Add => Ok(add(&nested(left)?, &nested(right)?)),
             Op::Sub | Op::Mul | Op::Div | Op::Mod => {
-                arithmetic(*op, &eval(left, bindings)?, &eval(right, bindings)?)
+                arithmetic(*op, &nested(left)?, &nested(right)?)
             }
             Op::In | Op::NotIn => {
-                let contained = contains(&eval(right, bindings)?, &eval(left, bindings)?);
+                let contained = contains(&nested(right)?, &nested(left)?);
                 Ok(Value::Bool(if *op == Op::In {
                     contained
                 } else {
                     !contained
                 }))
             }
-            Op::Eq => Ok(Value::Bool(equals(
-                &eval(left, bindings)?,
-                &eval(right, bindings)?,
-            ))),
-            Op::Ne => Ok(Value::Bool(!equals(
-                &eval(left, bindings)?,
-                &eval(right, bindings)?,
-            ))),
+            Op::Eq => Ok(Value::Bool(equals(&nested(left)?, &nested(right)?))),
+            Op::Ne => Ok(Value::Bool(!equals(&nested(left)?, &nested(right)?))),
             Op::Lt | Op::Le | Op::Gt | Op::Ge => {
-                let ordering = compare(&eval(left, bindings)?, &eval(right, bindings)?)?;
+                let ordering = compare(&nested(left)?, &nested(right)?)?;
                 let ok = match op {
                     Op::Lt => ordering < 0,
                     Op::Le => ordering <= 0,
@@ -829,7 +1097,9 @@ fn eval_step(
     step: &Step,
     value: Value,
     bindings: &std::collections::BTreeMap<String, Value>,
+    depth: usize,
 ) -> Result<Value, OgnlError> {
+    let nested = |inner: &Expr| eval_at(inner, bindings, depth + 1);
     match step {
         Step::Property(name) => read_property(value, name),
         // The OGNL property form reads the same slot (`getTitle()` ≡ `title`).
@@ -837,12 +1107,12 @@ fn eval_step(
         Step::Method(method, arg_exprs) => {
             let mut args = Vec::with_capacity(arg_exprs.len());
             for expr in arg_exprs {
-                args.push(eval(expr, bindings)?);
+                args.push(nested(expr)?);
             }
             eval_method(*method, value, &args)
         }
         Step::Index(index) => {
-            let index_value = eval(index, bindings)?;
+            let index_value = nested(index)?;
             match value {
                 Value::Array(items) => {
                     let idx = index_value
@@ -1740,5 +2010,325 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(truth(text), *expected, "case: {text}");
         }
+    }
+
+    // N-1: the nesting guard -----------------------------------------------
+
+    /// `count` copies of `unit` around `tail`.
+    fn repeated(unit: &str, count: usize, tail: &str) -> String {
+        format!("{}{tail}", unit.repeat(count))
+    }
+
+    /// Every nesting position the grammar has, as a function of `n` that
+    /// builds `n` copies, plus how many levels the deepest copy sits at.
+    ///
+    /// Most shapes cost exactly one level per copy (`levels_for == n`). Two
+    /// exceptions: the list literal, whose innermost `{}` is a leaf, so `n`
+    /// nested braces reach `n - 1` levels; and the `index` / `call argument`
+    /// shapes, whose `n` copies sit inside a leading step of their own, so
+    /// they reach `n + 1`. A shape that cost nothing would be the hole this
+    /// guard exists to close, so each one is checked at its own exact
+    /// boundary.
+    fn nesting_shapes() -> Vec<(
+        &'static str,
+        Box<dyn Fn(usize) -> String>,
+        fn(usize) -> usize,
+    )> {
+        vec![
+            ("not", Box::new(|n| repeated("!", n, "active")), |n| n),
+            (
+                "word not",
+                Box::new(|n| repeated("not ", n, "active")),
+                |n| n,
+            ),
+            ("neg", Box::new(|n| repeated("-", n, "1")), |n| n),
+            ("unary plus", Box::new(|n| repeated("+", n, "1")), |n| n),
+            (
+                "parens",
+                Box::new(|n| format!("{}id{}", "(".repeat(n), ")".repeat(n))),
+                |n| n,
+            ),
+            (
+                "list",
+                Box::new(|n| format!("{}{}", "{".repeat(n), "}".repeat(n))),
+                |n| n.saturating_sub(1),
+            ),
+            (
+                "index",
+                // `n` copies of `list[` plus the leading one, so the shape has
+                // `n + 1` index steps and nests `n + 1` levels.
+                Box::new(|n| format!("list[{}0{}]", "list[".repeat(n), "]".repeat(n))),
+                |n| n + 1,
+            ),
+            (
+                "call argument",
+                // As with `index`: the leading call is not part of the repeat,
+                // so `n` copies of the unit make `n + 1` nested calls.
+                Box::new(|n| {
+                    format!(
+                        "name.contains({}name{})",
+                        "name.contains(".repeat(n),
+                        ")".repeat(n)
+                    )
+                }),
+                |n| n + 1,
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_ten_to_the_fifth_run_of_not_is_refused_not_a_crash() {
+        // The input named by N-1: 100 000 `!` in one `test` attribute. Each
+        // used to be one parser frame, with nothing to stop it.
+        let text = repeated("!", 100_000, "a");
+        let err = parse(&text).unwrap_err();
+        assert_eq!(err.message_key, KEY_TOO_DEEP);
+        assert!(
+            err.detail.contains(&MAX_EXPR_DEPTH.to_string()),
+            "{}",
+            err.detail
+        );
+    }
+
+    #[test]
+    fn a_ten_to_the_fifth_run_of_minus_is_refused_not_a_crash() {
+        let text = repeated("-", 100_000, "1");
+        let err = parse(&text).unwrap_err();
+        assert_eq!(err.message_key, KEY_TOO_DEEP);
+    }
+
+    /// The largest `n` whose shape still sits at or inside the limit — the
+    /// boundary each nesting position is pinned to.
+    fn deepest_legal(levels_for: fn(usize) -> usize) -> usize {
+        let mut n = 0usize;
+        while levels_for(n + 1) <= MAX_EXPR_DEPTH {
+            n += 1;
+        }
+        n
+    }
+
+    #[test]
+    fn every_nesting_position_is_bounded_at_its_exact_boundary() {
+        for (name, shape, levels_for) in nesting_shapes() {
+            let at_limit = deepest_legal(levels_for);
+            let one_past = at_limit + 1;
+            assert!(
+                parse(&shape(at_limit)).is_ok(),
+                "{name}: {at_limit} copies ({}) levels) must still parse: {:?}",
+                levels_for(at_limit),
+                parse(&shape(at_limit)).err()
+            );
+            let err = parse(&shape(one_past)).unwrap_err();
+            assert_eq!(
+                err.message_key,
+                KEY_TOO_DEEP,
+                "{name}: {one_past} copies ({}) levels) must be refused, got {:?}",
+                levels_for(one_past),
+                err
+            );
+            let huge = shape(100_000);
+            assert_eq!(
+                parse(&huge).unwrap_err().message_key,
+                KEY_TOO_DEEP,
+                "{name}: a very long run must be refused, not crash"
+            );
+        }
+    }
+
+    #[test]
+    fn at_the_limit_the_expression_still_evaluates_correctly() {
+        // An even number of `!` is the identity, so the deepest legal run
+        // still answers what its operand answers.
+        let text = repeated("!", MAX_EXPR_DEPTH, "active");
+        assert_eq!(evaluate(&text, &bindings()).unwrap(), json!(true));
+        let text = repeated("not ", MAX_EXPR_DEPTH, "active");
+        assert_eq!(evaluate(&text, &bindings()).unwrap(), json!(true));
+        let text = repeated("-", MAX_EXPR_DEPTH - 1, "5");
+        assert_eq!(evaluate(&text, &bindings()).unwrap(), json!(-5));
+        let parens = format!(
+            "{}id{}",
+            "(".repeat(MAX_EXPR_DEPTH),
+            ")".repeat(MAX_EXPR_DEPTH)
+        );
+        assert_eq!(evaluate(&parens, &bindings()).unwrap(), json!(7));
+    }
+
+    #[test]
+    fn a_left_associative_chain_is_bounded_like_any_other_nesting() {
+        // `a && b && c` folds into `Binary(Binary(a, b), c)`. The fold is a
+        // loop, but the tree it leaves behind leans one `Box` per operand, and
+        // dropping that tree recurses — the first version of this guard
+        // counted only call-stack depth and this exact input crashed with
+        // STATUS_STACK_OVERFLOW. So a chain is bounded by its term count.
+        let terms = |n: usize| repeated("active && ", n - 1, "active");
+        // `n` terms make `n - 1` operators, i.e. `n - 1` levels.
+        let at_limit = terms(MAX_EXPR_DEPTH + 1);
+        assert_eq!(evaluate(&at_limit, &bindings()).unwrap(), json!(true));
+        let err = parse(&terms(MAX_EXPR_DEPTH + 2)).unwrap_err();
+        assert_eq!(err.message_key, KEY_TOO_DEEP);
+        // 100 000 terms: refused, and nothing overflows on the way out.
+        assert_eq!(
+            parse(&terms(100_000)).unwrap_err().message_key,
+            KEY_TOO_DEEP
+        );
+        // The other left-associative operators fold the same way: one level
+        // per operator, so `MAX_EXPR_DEPTH + 1` operators are one past.
+        let over = MAX_EXPR_DEPTH + 1;
+        for op in [" + ", " - ", " * ", " / ", " % ", " or ", " || ", " && "] {
+            let text = repeated(&format!("1{op}"), over, "1");
+            assert_eq!(
+                parse(&text).unwrap_err().message_key,
+                KEY_TOO_DEEP,
+                "operator {op:?}"
+            );
+        }
+        // ... and exactly `MAX_EXPR_DEPTH` operators still parse.
+        for op in [" + ", " - ", " * ", " / ", " % ", " or ", " || ", " && "] {
+            let text = repeated(&format!("1{op}"), MAX_EXPR_DEPTH, "1");
+            assert!(parse(&text).is_ok(), "operator {op:?} at the limit");
+        }
+    }
+
+    #[test]
+    fn a_long_property_chain_is_not_limited() {
+        // The one long shape that is genuinely flat: `a.b.c.d…` is one node
+        // whose steps sit side by side, a loop in the parser and in the
+        // evaluator. 100 000 steps must answer, not be refused as "too deep".
+        let text = format!("absent{}", ".x".repeat(100_000));
+        assert_eq!(evaluate(&text, &bindings()).unwrap(), Value::Null);
+        // A step that lands on `null` keeps answering `null` for the rest of
+        // the chain, so this one runs the whole 100 000 steps.
+        let text = format!("user.missing{}", ".x".repeat(100_000));
+        assert_eq!(evaluate(&text, &bindings()).unwrap(), Value::Null);
+    }
+
+    #[test]
+    fn a_deep_tree_handed_to_the_evaluator_is_refused() {
+        // `Expr` is public, so a caller could build what the parser would
+        // never produce. The evaluator has to bound it on its own.
+        let mut deep = Expr::Literal(Value::Null);
+        for _ in 0..(MAX_EXPR_DEPTH + 2) {
+            deep = Expr::Not(Box::new(deep));
+        }
+        let err = eval(&deep, &bindings()).unwrap_err();
+        assert_eq!(err.message_key, KEY_TOO_DEEP);
+        let mut at_limit = Expr::Literal(Value::Bool(true));
+        for _ in 0..MAX_EXPR_DEPTH {
+            at_limit = Expr::Not(Box::new(at_limit));
+        }
+        assert_eq!(eval(&at_limit, &bindings()).unwrap(), json!(true));
+
+        // The same through the method-argument and index positions.
+        let mut chain_base = Expr::Root("list".into());
+        for _ in 0..(MAX_EXPR_DEPTH + 2) {
+            chain_base = Expr::Neg(Box::new(chain_base));
+        }
+        let chain = Expr::Chain(
+            Box::new(chain_base),
+            vec![Step::Index(Box::new(Expr::Literal(json!(0).into())))],
+        );
+        assert_eq!(
+            eval(&chain, &bindings()).unwrap_err().message_key,
+            KEY_TOO_DEEP
+        );
+    }
+
+    #[test]
+    fn a_deep_left_leaning_tree_handed_to_the_evaluator_is_refused() {
+        // What a long `&&` chain would have produced: each fold nests the
+        // previous tree under a new `Binary`. A few levels past the limit is
+        // small enough to drop safely, and must still be refused.
+        let mut tree = Expr::Literal(Value::Bool(true));
+        for _ in 0..(MAX_EXPR_DEPTH + 2) {
+            tree = Expr::Binary(
+                Op::And,
+                Box::new(tree),
+                Box::new(Expr::Literal(Value::Bool(true))),
+            );
+        }
+        assert_eq!(
+            eval(&tree, &bindings()).unwrap_err().message_key,
+            KEY_TOO_DEEP
+        );
+    }
+
+    #[test]
+    fn the_deepest_tree_the_parser_builds_survives_every_recursive_pass() {
+        // Parse, clone, compare, evaluate and drop the deepest legal trees of
+        // several shapes: every one of those operations recurses over the
+        // tree, and none may overflow at the limit.
+        for (name, shape, levels_for) in nesting_shapes() {
+            let at_limit = deepest_legal(levels_for);
+            let text = shape(at_limit);
+            let expr = parse(&text).unwrap();
+            let copy = expr.clone();
+            assert_eq!(expr, copy, "{name}");
+            let _ = evaluate(&text, &bindings());
+            drop((expr, copy));
+        }
+    }
+
+    // C-56: the `||expr||` wrapper -----------------------------------------
+
+    #[test]
+    fn only_a_whole_expression_wrapped_in_double_bars_is_unwrapped() {
+        // (input, is a wrap, what the parser sees)
+        for (text, wrapped, inner) in [
+            ("||a||", true, "a"),
+            ("|| 'x' ||", true, "'x'"),
+            ("|| a || b ||", true, "a || b"),
+            ("||||a||||", true, "a"),
+            ("||  ||a||  ||", true, "a"),
+            // Not a wrap: a logical or, a dangling pair, too short.
+            ("a || b", false, "a || b"),
+            ("a || b ||", false, "a || b ||"),
+            ("|| a || b", false, "|| a || b"),
+            ("||a", false, "||a"),
+            ("a||", false, "a||"),
+            ("||||", false, "||||"),
+            ("||", false, "||"),
+            ("|a|", false, "|a|"),
+        ] {
+            let (got_wrapped, got_inner) = or_bar_wrap(text);
+            assert_eq!(got_wrapped, wrapped, "wrap flag of {text:?}");
+            assert_eq!(got_inner, inner, "inner of {text:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_expression_parses_and_answers_like_its_inner_one() {
+        let b = bindings();
+        assert_eq!(evaluate("||name||", &b).unwrap(), json!("Ada"));
+        assert_eq!(
+            evaluate("||'%' + name + '%'||", &b).unwrap(),
+            json!("%Ada%")
+        );
+        assert_eq!(evaluate("||id == 7 || id == 8||", &b).unwrap(), json!(true));
+        assert_eq!(evaluate("||!active||", &b).unwrap(), json!(false));
+    }
+
+    #[test]
+    fn a_logical_or_is_not_mistaken_for_a_wrap() {
+        let b = bindings();
+        // The shape that must not regress: `a || b` is an or, answered as one.
+        assert_eq!(evaluate("none || name", &b).unwrap(), json!("Ada"));
+        assert_eq!(evaluate("id == 8 || id == 7", &b).unwrap(), json!(true));
+        assert_eq!(evaluate("id == 8 || id == 9", &b).unwrap(), json!(false));
+        // A wrap around something that is itself invalid still fails.
+        assert_eq!(
+            parse("||name.trim()||").unwrap_err().message_key,
+            KEY_UNSUPPORTED
+        );
+    }
+
+    #[test]
+    fn a_very_long_bar_run_is_not_a_crash() {
+        // 100 000 bars: the unwrap loop takes off four a round and stops as
+        // soon as what is left is not a wrap, and the parser then rejects the
+        // first stray `|`.
+        let text = "|".repeat(100_001);
+        assert_eq!(parse(&text).unwrap_err().message_key, KEY_UNSUPPORTED);
+        let text = format!("||{}||", "!".repeat(100_000));
+        assert_eq!(parse(&text).unwrap_err().message_key, KEY_TOO_DEEP);
     }
 }
