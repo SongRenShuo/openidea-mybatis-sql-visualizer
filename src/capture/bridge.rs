@@ -2816,6 +2816,7 @@ mod tests {
             source: "T.java:1".to_string(),
             error: error.map(str::to_string),
             url: None,
+            ..CaptureEvent::default()
         }
     }
 

@@ -215,6 +215,72 @@ pub struct CaptureEvent {
     /// row then shows no badge at all.
     #[serde(default)]
     pub url: Option<String>,
+
+    // ---- the seven keys the agent writes and this side used to drop (E-19 /
+    // E-21, plan §4.4.6-4.1) ------------------------------------------------
+    //
+    // The agent has always sent these (`Jsons.writeEvent`); `decode_frame` read
+    // eight keys and threw the rest away, so the information reached the plugin
+    // and stopped there. They are all optional: a frame without the key (an
+    // older agent, a console log, a hand-pasted statement) leaves `None`, which
+    // is exactly the behaviour before this existed.
+    /// `u` — rows the statement changed (`SqlEvent.updateCount`, written only
+    /// when the driver reported one). `None` is "not reported", never 0.
+    #[serde(default)]
+    pub affected_rows: Option<i64>,
+    /// `cands` — source candidates the agent found, in its own order: the
+    /// fallback for when `sf`/`sl` cannot be resolved on this side.
+    #[serde(default)]
+    pub source_candidates: Vec<SourceCandidate>,
+    /// `mk` — `{SimpleClass}#{method}` the agent attributed the statement to.
+    #[serde(default)]
+    pub method_key: Option<String>,
+    /// `sd` — call-stack snapshot, at most 16 frames of `类#方法:行` separated by
+    /// newlines (the agent's `stackDigest`).
+    #[serde(default)]
+    pub stack_digest: Option<String>,
+    /// `th` — the thread that ran the statement. Two rows from one thread inside
+    /// a short window is what an N+1 looks like.
+    #[serde(default)]
+    pub thread_name: Option<String>,
+    /// `rt` — the request tag the agent's MDC carried (a trace/request id).
+    #[serde(default)]
+    pub request_tag: Option<String>,
+    /// `c` — how many same-template events this one stands for. The agent writes
+    /// the key only when it aggregated (`aggregatedCount > 1`), so a frame
+    /// without it is **one** event, not zero.
+    #[serde(default)]
+    pub aggregated_count: u32,
+}
+
+impl CaptureEvent {
+    /// How many events this one stands for: at least one.
+    ///
+    /// The agent's `c` is written only when it aggregated, so `0` (absent key)
+    /// means one event. Read through this rather than the field, so a caller
+    /// cannot accidentally count an ordinary event as zero.
+    pub fn event_count(&self) -> u32 {
+        self.aggregated_count.max(1)
+    }
+}
+
+/// One `cands` entry: `[file, line, className, method]` (the agent appends
+/// columns, so an older agent's 2-column entry still parses — `class_name` and
+/// `method` stay `None`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCandidate {
+    /// The file the agent attributed the statement to.
+    #[serde(default)]
+    pub file: String,
+    /// 1-based line, `0` when the agent did not know one.
+    #[serde(default)]
+    pub line: u64,
+    /// Declaring class, when the agent sent the third column.
+    #[serde(default)]
+    pub class_name: Option<String>,
+    /// Method name, when the agent sent the fourth column.
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 /// What a single frame turned into.
@@ -486,7 +552,109 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         source,
         error,
         url,
+        affected_rows: decode_affected_rows(object),
+        source_candidates: decode_source_candidates(object),
+        method_key: decode_text(object, "mk", "method_key"),
+        stack_digest: decode_text(object, "sd", "stack_digest"),
+        thread_name: decode_text(object, "th", "thread_name"),
+        request_tag: decode_text(object, "rt", "request_tag"),
+        aggregated_count: decode_aggregated_count(object),
     })
+}
+
+/// A trimmed, non-empty string under either the agent's short key or the
+/// canonical long one (the canonical name wins, as it does for `ts`/`dn`).
+///
+/// A blank value is "the agent said nothing", not a value: the row would
+/// otherwise carry an empty badge or an empty request tag.
+fn decode_text(object: &serde_json::Map<String, Value>, short: &str, long: &str) -> Option<String> {
+    let value = object.get(long).or_else(|| object.get(short))?;
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// `u` / `affected_rows`: rows the statement changed.
+///
+/// Only a non-negative integer counts. A negative or fractional value is not an
+/// affected-row count, and `null` is "the driver did not report one" — both stay
+/// `None` rather than becoming a 0 the panel would show as a measurement.
+fn decode_affected_rows(object: &serde_json::Map<String, Value>) -> Option<i64> {
+    let value = object.get("affected_rows").or_else(|| object.get("u"))?;
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|rows| *rows >= 0)
+            .or_else(|| number.as_u64().and_then(|rows| i64::try_from(rows).ok())),
+        _ => None,
+    }
+}
+
+/// `cands` / `source_candidates`: `[[file, line, className, method], …]`.
+///
+/// The agent appends columns, so a 2-column entry from an older agent parses
+/// (class and method stay `None`) and an entry this side cannot read at all is
+/// dropped rather than failing the frame — a lost candidate is a lost hint, not
+/// a lost statement.
+fn decode_source_candidates(object: &serde_json::Map<String, Value>) -> Vec<SourceCandidate> {
+    let items = match object
+        .get("source_candidates")
+        .or_else(|| object.get("cands"))
+    {
+        Some(Value::Array(items)) => items,
+        _ => return Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let columns = item.as_array()?;
+            let file = columns.first()?.as_str()?.trim();
+            if file.is_empty() {
+                return None;
+            }
+            let line = columns
+                .get(1)
+                .and_then(|value| match value {
+                    Value::Number(number) => number.as_u64(),
+                    Value::String(text) => text.trim().parse::<u64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let class_name = columns
+                .get(2)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let method = columns
+                .get(3)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            Some(SourceCandidate {
+                file: file.to_owned(),
+                line,
+                class_name,
+                method,
+            })
+        })
+        .collect()
+}
+
+/// `c` / `aggregated_count`: how many same-template events this frame stands for.
+///
+/// The agent writes the key only when it aggregated, so an absent key is one
+/// event — `0` here means "not aggregated", and [`CaptureEvent::event_count`] is
+/// what a counter should add.
+fn decode_aggregated_count(object: &serde_json::Map<String, Value>) -> u32 {
+    let value = object.get("aggregated_count").or_else(|| object.get("c"));
+    match value {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Execution time in milliseconds, or `None` when the producer reported none.
@@ -1207,6 +1375,133 @@ mod tests {
             }
             other => panic!("expected event, got {other:?}"),
         }
+    }
+
+    /// The seven keys the agent writes and this side used to drop (E-19 / E-21,
+    /// plan §4.4.6-4.1). The frame below is the shape `Jsons.writeEvent` emits,
+    /// key for key.
+    #[test]
+    fn the_seven_agent_keys_reach_the_decoded_event() {
+        let body = json!({
+            "sql": "update t set a = ?",
+            "ts": 1_700_000_000_456u64,
+            "dn": 2_500_000,
+            "u": 3,
+            "err": "",
+            "sf": "T.java",
+            "sl": 12,
+            "cands": [
+                ["UserMapper.java", 12, "c.s.UserMapper", "updateById"],
+                ["Other.java", 4],
+            ],
+            "mk": "UserMapper#updateById",
+            "rt": "req-7f3a",
+            "sd": "UserMapper#updateById:12\nUserServiceImpl#save:40",
+            "th": "http-nio-8080-exec-3",
+            "url": "jdbc:mysql://h:3306/app",
+            "c": 5,
+            "p": [[1, "x", "String"]],
+        });
+        let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(event.affected_rows, Some(3), "u");
+        assert_eq!(
+            event.source_candidates,
+            vec![
+                SourceCandidate {
+                    file: "UserMapper.java".to_string(),
+                    line: 12,
+                    class_name: Some("c.s.UserMapper".to_string()),
+                    method: Some("updateById".to_string()),
+                },
+                // An older agent's 2-column entry still parses.
+                SourceCandidate {
+                    file: "Other.java".to_string(),
+                    line: 4,
+                    class_name: None,
+                    method: None,
+                },
+            ],
+            "cands"
+        );
+        assert_eq!(event.method_key.as_deref(), Some("UserMapper#updateById"));
+        assert_eq!(
+            event.stack_digest.as_deref(),
+            Some("UserMapper#updateById:12\nUserServiceImpl#save:40")
+        );
+        assert_eq!(event.thread_name.as_deref(), Some("http-nio-8080-exec-3"));
+        assert_eq!(event.request_tag.as_deref(), Some("req-7f3a"));
+        assert_eq!(event.aggregated_count, 5, "c");
+        assert_eq!(event.event_count(), 5, "an aggregated event counts as five");
+        // The eight keys that were already read are unaffected.
+        assert_eq!(event.source, "T.java:12");
+        assert_eq!(event.duration_ms, Some(2.5));
+    }
+
+    /// A frame without the seven keys is exactly what it was before: `None`
+    /// everywhere, and one event — the agent writes `c` only when it aggregated,
+    /// so an absent `c` must not count as zero.
+    #[test]
+    fn a_frame_without_the_seven_keys_leaves_them_empty() {
+        let FrameDecode::Event(event) = decode_frame(&canonical()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(event.affected_rows, None);
+        assert!(event.source_candidates.is_empty());
+        assert_eq!(event.method_key, None);
+        assert_eq!(event.stack_digest, None);
+        assert_eq!(event.thread_name, None);
+        assert_eq!(event.request_tag, None);
+        assert_eq!(event.aggregated_count, 0);
+        assert_eq!(event.event_count(), 1, "an ordinary event is one event");
+    }
+
+    /// A value this side cannot read is "not reported", not a measurement: a
+    /// negative row count, a string where a number belongs, a blank thread name
+    /// and a `null` all stay empty rather than becoming a 0 the panel would draw.
+    #[test]
+    fn an_unreadable_value_for_a_new_key_is_not_a_measurement() {
+        for body in [
+            json!({"sql": "select 1", "u": -1}),
+            json!({"sql": "select 1", "u": "3"}),
+            json!({"sql": "select 1", "u": null}),
+        ] {
+            let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+                panic!("expected an event: {body}");
+            };
+            assert_eq!(event.affected_rows, None, "{body}");
+        }
+        for body in [
+            json!({"sql": "select 1", "th": "   "}),
+            json!({"sql": "select 1", "th": null}),
+            json!({"sql": "select 1", "th": 7}),
+        ] {
+            let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+                panic!("expected an event: {body}");
+            };
+            assert_eq!(event.thread_name, None, "{body}");
+        }
+        // Candidates this side cannot place are dropped, and the rest of the
+        // frame survives: a lost candidate is a lost hint, not a lost statement.
+        let body = json!({
+            "sql": "select 1",
+            "cands": [["", 1], "not an array", ["Ok.java", "9", "", "m"], 42],
+        });
+        let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(
+            event.source_candidates,
+            vec![SourceCandidate {
+                file: "Ok.java".to_string(),
+                // A line that arrives as a string still counts; a blank class
+                // name is "not sent".
+                line: 9,
+                class_name: None,
+                method: Some("m".to_string()),
+            }]
+        );
     }
 
     #[test]
