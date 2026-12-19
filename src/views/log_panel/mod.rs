@@ -2309,10 +2309,12 @@ mod tests {
         let bar_end = page.find("class=\"filterbar\"").expect("filter row");
         let actionbar = &page[bar_start..bar_end];
 
-        // The reference's `agentPauseAction` sits in the group but its `update()`
-        // hides it unconditionally (方案 B), so the port draws no pause button.
+        // The reference's `agentPauseAction` sits second in the group. It was
+        // left out (its `update()` hides it in the reference, 方案 B) until
+        // D-21 gave the slot a job: freeze the list, keep the status line live.
         let order = [
             "captureBtn",
+            "pauseBtn",
             "clearBtn",
             "settingsBtn",
             "blockedBtn",
@@ -2340,9 +2342,11 @@ mod tests {
             !actionbar.contains("class=\"btn\""),
             "the action row has no text buttons"
         );
+        // D-21: the pause button is there and posts the host's own switch — the
+        // one press that freezes the list without freezing the status line.
         assert!(
-            !page.contains("id=\"pauseBtn\""),
-            "the reference hides its capture-pause action; no pause button"
+            page.contains("post({ op: 'toggle-pause' })"),
+            "the pause button posts the host's pause switch"
         );
         // The ops the entries post. The settings gear opens a popup whose items
         // post the L26 `settings` / `help` ops; "copy SQL" is not a toolbar
@@ -2586,8 +2590,12 @@ mod tests {
         assert!(sql.ends_with('…'), "the clipped text says so: {sql}");
     }
 
+    /// D-21: a paused panel is pushed too. What "paused" freezes is the list
+    /// (`build_state` serves the rows it held), not the frame — skipping the
+    /// push outright froze the status line and the health segment with it, so
+    /// "paused" read exactly like "the channel died".
     #[test]
-    fn render_pushes_state_unless_paused() {
+    fn render_pushes_state_even_while_paused() {
         let (host, _guard) = test_host();
         set_log_text(MIXED_LOG);
         let _ = render_panel();
@@ -2596,8 +2604,8 @@ mod tests {
         let _ = render_panel();
         assert_eq!(
             host.view_messages().len(),
-            1,
-            "render does not push while paused"
+            2,
+            "render pushes while paused as well: the status line keeps updating"
         );
     }
 
@@ -3375,6 +3383,9 @@ mod tests {
         let mut previous = 0;
         for act in [
             "copy-sql",
+            // E-11: the 14th action — the statement in one of the three
+            // display shapes, right under "Copy SQL".
+            "copy-sql-mode",
             "copy-time",
             "delete-line",
             "block-method",
@@ -3396,8 +3407,8 @@ mod tests {
         }
         assert_eq!(
             menu.matches("<button").count(),
-            13,
-            "twelve row actions + mute"
+            14,
+            "thirteen row actions + mute"
         );
         // An item is disabled exactly when the row does not state the dimension.
         // The two jumps ask for the row's source, not for a resolved file: the
