@@ -756,6 +756,19 @@ fn build_state(key: &WaitKey) -> Value {
             // Non-null while a refused capture start waits for the target
             // application; `null` once it connected or capture stopped.
             "capture_waiting": capture_waiting,
+            // Lane L-D §2.2 (D-21): the capture itself is paused (agent told
+            // to stop, socket kept) — NOT the panel list freeze (`paused`).
+            "capture_paused": crate::capture::bridge::paused(),
+            // Lane L-D §2.2 (D-04): `null` normally; `{rounds, key}` once the
+            // reconnect budget ran out. The page says so and offers a restart
+            // (`capture-start`).
+            "capture_given_up": match crate::capture::bridge::given_up() {
+                Some(given_up) => json!({
+                    "rounds": given_up.rounds,
+                    "key": given_up.message_key,
+                }),
+                None => Value::Null,
+            },
             // Lane capture-port-range: the port the session is really on and the
             // window's first port, so the bar can say "moved to 17891 (17890 was
             // taken)" instead of silently showing a number nobody asked for.
@@ -1026,6 +1039,9 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        "statusCapturePaused": t("view.logs.status.capture_paused"),
+        "statusCaptureGivenUp": t("view.logs.status.capture_given_up"),
+        "statusCaptureRestart": t("view.logs.status.capture_restart"),
         // Lane capture-retry-backoff: the tier the retry ladder is on, appended
         // to the sentence above; `{secs}` is filled in by the page.
         "statusCaptureRetryNext": t("view.logs.status.capture_retry_next"),

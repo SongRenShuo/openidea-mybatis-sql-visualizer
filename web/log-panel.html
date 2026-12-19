@@ -2807,6 +2807,22 @@
           setCaptureStopping(false);
         }
         var channel = s.capture_channel || 'log';
+        // Lane L-D §2.2 (D-21 / D-04): the capture itself can be paused (the
+        // agent is told to stop and in-flight events dropped; socket kept) or
+        // have given up after its reconnect budget ran out. Both are distinct
+        // from the panel list freeze (`s.paused`) and are stated first.
+        var captureFlags = [];
+        if (s.capture_paused) {
+          captureFlags.push(L.statusCapturePaused || '');
+        }
+        if (s.capture_given_up) {
+          var givenRounds = Number(s.capture_given_up.rounds || 0);
+          captureFlags.push((L.statusCaptureGivenUp || '')
+            .replace('{rounds}', String(givenRounds)));
+        }
+        if (captureFlags.length) {
+          right = right ? (captureFlags.join(' · ') + ' · ' + right) : captureFlags.join(' · ');
+        }
         var channelLabel = channel === 'agent'
           ? (L.statusChannelAgent || '')
           : (channel === 'run_console'

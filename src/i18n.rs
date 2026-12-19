@@ -127,6 +127,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Waiting for the target application (port {port})",
         "等待目标应用启动（端口 {port}）",
     ),
+    // Lane L-D §2.2 (D-21): the capture itself is paused — distinct from the
+    // panel list freeze (`view.logs.paused`): the socket stays open, the
+    // agent is told to stop and in-flight events are discarded.
+    (
+        "view.logs.status.capture_paused",
+        "Capture paused — press Resume capture to continue",
+        "捕获已暂停——按「恢复捕获」继续",
+    ),
+    // Lane L-D §2.2 (D-04): the reconnect budget ran out after {rounds}
+    // rounds; press Start capture to try again.
+    (
+        "view.logs.status.capture_given_up",
+        "Capture gave up after {rounds} rounds — press Start capture to try again",
+        "捕获已放弃（{rounds} 轮后）——按「开始捕获」重试",
+    ),
+    // The restart button next to the given-up sentence (same op as the
+    // capture button's start: `capture-start`).
+    (
+        "view.logs.status.capture_restart",
+        "Start capture",
+        "开始捕获",
+    ),
     // Lane capture-retry-backoff: the tier the retry ladder is on, appended to
     // the waiting sentence above. `{secs}` is filled in by the page.
     (
