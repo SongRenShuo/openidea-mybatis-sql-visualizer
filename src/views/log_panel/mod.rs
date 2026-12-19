@@ -180,6 +180,16 @@ fn agent_health_json() -> Value {
             "catchAll": health.catch_all,
             "gate": health.gate,
             "dropped": health.dropped,
+            // D-06b: the heartbeat keys that used to be dropped on arrival.
+            // `unreg` non-empty is "the driver is not on the agent's whitelist"
+            // and `nestStale > 0` is "a nested depth leak" — the two shapes of
+            // 「连上了却一条没有」 this bar has to tell apart. The wording for
+            // both is L-E's (see docs/registration/L-D-capture-mcp.md §2.2).
+            "matchedByInterface": health.matched_by_interface,
+            "unreg": health.unreg,
+            "blind": health.blind,
+            "nestStale": health.nest_stale,
+            "assembleFailures": health.assemble_failures,
         }),
         None => Value::Null,
     }

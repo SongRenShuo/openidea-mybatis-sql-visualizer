@@ -92,7 +92,7 @@ pub const KEY_DENIED: &str = "capture.start.denied";
 /// numbers "connected but nothing captured" cannot be attributed: hooks that
 /// never attached, hooks that attached but never fired, and a session the agent
 /// stopped all look alike from the plugin side.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AgentHealth {
     /// Classes whose bytecode the agent could rewrite.
     pub weavable: u64,
@@ -114,6 +114,31 @@ pub struct AgentHealth {
     pub gate: u64,
     /// Events dropped after the agent's own overflow ledger gave up.
     pub dropped: u64,
+
+    // ---- the heartbeat keys this side did not read (D-06b) -----------------
+    //
+    // The agent has always written them (`SenderLoop.heartbeatBody`); they were
+    // dropped on arrival, which is why "connected but not one statement" could
+    // not be told apart: a driver the whitelist does not know (`unreg`) and a
+    // nested-depth leak (`nestStale`) both just looked like an empty panel.
+    /// Targets matched through the interface fallback — the other half of
+    /// `matched`, and the counter to compare `interface_woven` against.
+    pub matched_by_interface: u64,
+    /// Classes whose interface matched but whose driver is not on the agent's
+    /// whitelist (comma-separated, at most 8, always present — empty when there
+    /// are none). This is the "which driver is the next unknown one" answer.
+    pub unreg: Vec<String>,
+    /// Prepared-statement implementation classes the agent could not read a
+    /// statement out of (comma-separated, at most 8). Pairs with the cumulative
+    /// blind count on the agent side.
+    pub blind: Vec<String>,
+    /// Nested entries whose chain age was past the threshold — the direct
+    /// reading of a depth leak (`nestSuppressed` alone is 0 for the "outermost
+    /// frame itself was suppressed" shape).
+    pub nest_stale: u64,
+    /// Event-assembly failures swallowed by the agent's outer catch: the events
+    /// that never became a frame at all.
+    pub assemble_failures: u64,
 }
 
 impl AgentHealth {
@@ -131,6 +156,13 @@ impl AgentHealth {
             "unmodifiable",
             "skippedByVersion",
             "gate",
+            // D-06b: a body that carries only the new keys is still this
+            // agent's heartbeat, so these count as known too.
+            "matchedByInterface",
+            "unreg",
+            "blind",
+            "nestStale",
+            "assembleFailures",
         ];
         if !known.iter().any(|key| object.contains_key(*key)) {
             return None;
@@ -146,13 +178,22 @@ impl AgentHealth {
             catch_all: num("catchAll"),
             gate: num("gate"),
             dropped: num("dropped"),
+            matched_by_interface: num("matchedByInterface"),
+            unreg: name_list(object, "unreg"),
+            blind: name_list(object, "blind"),
+            nest_stale: num("nestStale"),
+            assemble_failures: num("assembleFailures"),
         })
     }
 
     /// One line for the Output channel: the numbers a reader needs first.
+    ///
+    /// The D-06b counters are appended so the existing shape stays greppable;
+    /// `unreg` / `blind` appear only when they name something — "empty" is the
+    /// ordinary case and a trailing `unreg=` on every line is noise.
     pub fn summary(&self) -> String {
-        format!(
-            "woven={} matched={} failed={} unmodifiable={} skippedByVersion={} catchAll={} gate={} dropped={}",
+        let mut line = format!(
+            "woven={} matched={} failed={} unmodifiable={} skippedByVersion={} catchAll={} gate={} dropped={} matchedByInterface={} nestStale={} assembleFailures={}",
             self.woven,
             self.matched,
             self.failed,
@@ -160,13 +201,47 @@ impl AgentHealth {
             self.skipped_by_version,
             self.catch_all,
             self.gate,
-            self.dropped
-        )
+            self.dropped,
+            self.matched_by_interface,
+            self.nest_stale,
+            self.assemble_failures
+        );
+        for (label, names) in [("unreg", &self.unreg), ("blind", &self.blind)] {
+            if !names.is_empty() {
+                line.push_str(&format!(" {label}={}", names.join(",")));
+            }
+        }
+        line
     }
 
     /// The agent stopped capture on its own because no `CONFIG` arrived.
     pub fn stopped_by_watchdog(&self) -> bool {
         self.gate == 1
+    }
+}
+
+/// A comma-separated class-name list from a heartbeat body.
+///
+/// The agent writes these as one string (`unreg":"a.B,c.D"`, always present,
+/// empty when there are none) because the IDE side scans the body without a
+/// JSON parser. A JSON array is accepted too, so an agent that switches to one
+/// needs no change here. Blank entries and blanks around them are dropped.
+fn name_list(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    match object.get(key) {
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1741,6 +1816,75 @@ mod tests {
         );
         assert!(health.summary().contains("woven=41"));
         assert!(health.summary().contains("gate=1"));
+    }
+
+    /// D-06b: the heartbeat keys that were dropped on arrival. `unreg` is the
+    /// "this driver is not on the agent's whitelist" answer and `nestStale` the
+    /// "nested depth is leaking" one — the two shapes of 「连上了却一条没有」
+    /// that used to look identical.
+    #[test]
+    fn the_heartbeat_blind_spots_reach_agent_health() {
+        // The shape `SenderLoop.heartbeatBody()` writes, verbatim: the two name
+        // lists are comma-separated strings, always present, empty when there is
+        // nothing to name.
+        let body = "{\"weavable\":42,\"woven\":41,\"failed\":1,\"matched\":7,\
+                    \"unmodifiable\":2,\"matchedByInterface\":3,\"interfaceWoven\":3,\
+                    \"skippedByVersion\":1,\"catchAll\":0,\"gate\":0,\"dropped\":5,\
+                    \"unreg\":\"com.panwei.PanWeiDriver\",\
+                    \"blind\":\"com.panwei.PSImpl, com.other.PSImpl\",\
+                    \"assembleFailures\":4,\"nestStale\":2}";
+        let health = AgentHealth::from_body(body).expect("counters present");
+        assert_eq!(health.matched_by_interface, 3);
+        assert_eq!(health.unreg, vec!["com.panwei.PanWeiDriver".to_string()]);
+        assert_eq!(
+            health.blind,
+            vec![
+                "com.panwei.PSImpl".to_string(),
+                "com.other.PSImpl".to_string()
+            ],
+            "the comma-separated list is split and trimmed"
+        );
+        assert_eq!(health.assemble_failures, 4);
+        assert_eq!(health.nest_stale, 2);
+        let summary = health.summary();
+        assert!(summary.contains("nestStale=2"), "{summary}");
+        assert!(summary.contains("assembleFailures=4"), "{summary}");
+        assert!(
+            summary.contains("unreg=com.panwei.PanWeiDriver"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("blind=com.panwei.PSImpl,com.other.PSImpl"),
+            "{summary}"
+        );
+
+        // Empty strings are the ordinary "nothing to name" case, and the summary
+        // then says nothing about them rather than printing `unreg=`.
+        let quiet = AgentHealth::from_body(
+            "{\"woven\":9,\"unreg\":\"\",\"blind\":\"\",\"nestStale\":0,\"assembleFailures\":0}",
+        )
+        .expect("counters present");
+        assert!(quiet.unreg.is_empty() && quiet.blind.is_empty());
+        assert!(!quiet.summary().contains("unreg="), "{}", quiet.summary());
+        assert!(!quiet.summary().contains("blind="), "{}", quiet.summary());
+
+        // An older agent's body has none of the keys: everything is empty, and
+        // the frame is still health.
+        let old = AgentHealth::from_body("{\"woven\":9,\"gate\":0}").expect("counters present");
+        assert_eq!(old.matched_by_interface, 0);
+        assert!(old.unreg.is_empty() && old.blind.is_empty());
+        assert_eq!(old.nest_stale, 0);
+        assert_eq!(old.assemble_failures, 0);
+
+        // A body that carries only a new key is still this agent's heartbeat.
+        let only_new =
+            AgentHealth::from_body("{\"unreg\":\"a.B\"}").expect("a new key is a known key");
+        assert_eq!(only_new.unreg, vec!["a.B".to_string()]);
+        // An array is accepted too, so an agent that switches to one needs no
+        // change here.
+        let as_array =
+            AgentHealth::from_body("{\"blind\":[\"a.PS\",\"b.PS\"]}").expect("counters present");
+        assert_eq!(as_array.blind, vec!["a.PS".to_string(), "b.PS".to_string()]);
     }
 
     /// The host rejects a drain request above its own `DRAIN_BATCH` (32) instead

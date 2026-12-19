@@ -2214,8 +2214,8 @@ fn poll_inner(
     session.frames += outcome.events.len() as u64 + outcome.controls.len() as u64 + bad_delta;
     session.events += outcome.events.len() as u64;
     let health = outcome.health;
-    if let Some(health) = health {
-        session.health = Some(health);
+    if let Some(health) = &health {
+        session.health = Some(health.clone());
     }
 
     let options = parse_options();
@@ -2445,7 +2445,7 @@ fn rewait_after_disconnect() -> Option<Waiting> {
 /// `None` means no heartbeat yet: the socket may be up while the agent has not
 /// reported, which is different from an agent that reports zero woven classes.
 pub fn agent_health() -> Option<crate::capture::ws::AgentHealth> {
-    slot().as_ref().and_then(|session| session.health)
+    slot().as_ref().and_then(|session| session.health.clone())
 }
 
 /// The pid the attached agent announced in its `HELLO`, if any.
@@ -3635,7 +3635,7 @@ mod tests {
         // And the ladder really has its budget back: the next full budget of
         // rounds still does not give up.
         for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
-            let waiting = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            let _ = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
             assert!(waiting_in(&key).is_some(), "round {round} gave up early");
         }
     }
