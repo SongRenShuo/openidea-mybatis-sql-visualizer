@@ -2325,6 +2325,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "This is Java wrapper code, not SQL: open the chain in the editor and use Preview SQL, or click the gutter icon beside it",
         "这是 Java Wrapper 代码，不是 SQL：请在编辑器里对该链用「预览 SQL」，或点击行号栏旁的 gutter 图标",
     ),
+    (
+        "wrapper.too_deep",
+        "The chain nests lambda bodies or sub-selects deeper than this version reads; no SQL is emitted",
+        "该链嵌套的 lambda 体或子查询层数超过本版能读的上限，因此不输出 SQL",
+    ),
     // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
     // The three labels are the reference's texts verbatim: `default_true` says
     // "true by default" on purpose, because a runtime placeholder is not an

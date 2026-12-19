@@ -742,7 +742,7 @@ pub fn render_with_alias_compact(
     compact: bool,
 ) -> WrapperOutput {
     render_inner(
-        text, columns, dialect, disabled, alias, false, compact, true,
+        text, columns, dialect, disabled, alias, false, compact, true, 0,
     )
 }
 
@@ -750,6 +750,11 @@ pub fn render_with_alias_compact(
 /// same rules, but **without** the entity-annotation injection. The injection
 /// belongs to the statement the user wrote, not to a relation or a sub-select
 /// embedded in it (the reference injects into the top-level statement model).
+///
+/// `depth` is how many statements enclose this one; it feeds [`Ctx::depth`] so
+/// the lambda recursion guard sees sub-selects and `and(w -> …)` groups as the
+/// one recursion they are.
+#[allow(clippy::too_many_arguments)]
 fn render_nested_with_alias(
     text: &str,
     columns: &EntityColumns,
@@ -757,6 +762,7 @@ fn render_nested_with_alias(
     alias: Option<&str>,
     sub_column_values: bool,
     compact: bool,
+    depth: usize,
 ) -> WrapperOutput {
     render_inner(
         text,
@@ -767,6 +773,7 @@ fn render_nested_with_alias(
         sub_column_values,
         compact,
         false,
+        depth,
     )
 }
 
@@ -775,11 +782,18 @@ fn render_nested_with_alias(
 /// → `order_id = id`), the way the reference's `QueryWrapperParser` treats a
 /// `ColumnArg` right side — there is no alias context inside a sub-select, so
 /// the column renders without one.
-fn render_sub_statement(text: &str, columns: &EntityColumns, dialect: &Dialect) -> WrapperOutput {
+///
+/// `depth` is the enclosing statement count, as in [`render_nested_with_alias`].
+fn render_sub_statement(
+    text: &str,
+    columns: &EntityColumns,
+    dialect: &Dialect,
+    depth: usize,
+) -> WrapperOutput {
     // Sub-selects render compact (single-line): the reference passes
     // `compact = true` to every nested `generate` — the statement lives
     // inside parentheses of the outer one.
-    render_nested_with_alias(text, columns, dialect, None, true, true)
+    render_nested_with_alias(text, columns, dialect, None, true, true, depth)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +806,7 @@ fn render_inner(
     sub_column_values: bool,
     compact: bool,
     inject_entity_conditions: bool,
+    depth: usize,
 ) -> WrapperOutput {
     // MPJ recognition must come from the whole text, not from the call list: a
     // chain written `JoinWrappers.lambda(User.class)` names its factory in the
@@ -818,7 +833,17 @@ fn render_inner(
         set_entity_seq: 0,
         unmapped_class: String::new(),
         unmapped_parents: Vec::new(),
+        depth,
     };
+
+    // N-2: refuse a chain nested past the limit before anything else reads a
+    // lambda body. The depth is this statement's own lambda nesting plus the
+    // statements enclosing it (`ctx.depth`), so a sub-select ten levels down
+    // that nests one more lambda is refused as a whole. The scan is linear and
+    // non-recursive, which is what makes refusing a 10⁴-level chain cheap.
+    if depth + lambda_nest_depth(text) > MAX_NEST_DEPTH {
+        return too_deep(non_empty(&columns.table));
+    }
 
     let calls = extract_calls(text);
     let detected = detect_kind(text);
@@ -1097,6 +1122,155 @@ pub(super) struct Ctx<'a> {
     /// is never reported as "not a field".
     pub(super) unmapped_class: String,
     pub(super) unmapped_parents: Vec<String>,
+    /// How many lambda / sub-statement levels enclose the call list being
+    /// parsed. [`parse_calls`] recurses into every `.and(w -> …)` body and
+    /// every sub-select, and a hand-written or machine-generated chain can
+    /// nest without bound (N-2). The guard stops *before* recursing: a native
+    /// stack overflow is not a panic and `catch_unwind` cannot catch it
+    /// (`panic = "abort"` in release), the same reason `render::MAX_NEST_DEPTH`
+    /// exists. Raised by one on the way into a nested body.
+    pub(super) depth: usize,
+}
+
+/// `messageKey`: the chain nests lambda bodies or sub-selects deeper than
+/// [`MAX_NEST_DEPTH`]. The render is `Unresolved` and ships no SQL. The key is
+/// the renderer's own (`xml.too_deep` is the XML renderer's); it is not in
+/// `src/i18n.rs` yet — registered in `docs/registration/L-B-engine-wrapper.md`.
+pub const KEY_TOO_DEEP: &str = "wrapper.too_deep";
+
+/// How many lambda bodies / sub-selects a chain may nest. 10 is far above what
+/// a hand-written wrapper does (two or three `and(w -> …)` levels is already
+/// unusual); deeper input is a machine-generated or hostile chain, which is
+/// exactly the input the MCP surface can be handed (`sqlv_render_sql`,
+/// `kind=wrapper`, ≤ 1 MiB). The limit counts the nesting, not the number of
+/// conditions: a flat chain of any length is unaffected.
+pub const MAX_NEST_DEPTH: usize = 10;
+
+/// N-2: the deepest lambda nesting of `text`, counted without recursing.
+///
+/// One pass over the bytes: a stack of frames, one per `(`. A `->` inside a
+/// frame marks it as a lambda body; on `)` the frame's depth is `1 + the
+/// deepest child` when it is a lambda, else just `the deepest child`. Sibling
+/// lambdas (`and(w -> …).and(w -> …)`) are two frames at the same level and
+/// do not add up; `and(w -> w.and(x -> …))` does.
+///
+/// This is the pre-scan that keeps a 10⁴-level chain from costing quadratic
+/// time before the recursion guard in [`enter_nested_body`] gets to say no: it
+/// is linear, and a text over the limit is refused right here.
+pub fn lambda_nest_depth(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    // `(is_lambda, deepest_child)` per open frame.
+    let mut stack: Vec<(bool, usize)> = Vec::new();
+    let mut deepest = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                index = skip_string(bytes, index);
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            b'(' => stack.push((false, 0)),
+            b')' => {
+                if let Some((is_lambda, child)) = stack.pop() {
+                    let depth = child + usize::from(is_lambda);
+                    deepest = deepest.max(depth);
+                    if let Some((_, parent_child)) = stack.last_mut() {
+                        *parent_child = (*parent_child).max(depth);
+                    }
+                }
+            }
+            b'-' if bytes.get(index + 1) == Some(&b'>') => {
+                if let Some((is_lambda, _)) = stack.last_mut() {
+                    *is_lambda = true;
+                }
+                index += 2;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    deepest
+}
+
+/// The unresolved result for a chain nested past [`MAX_NEST_DEPTH`].
+fn too_deep(table: Option<String>) -> WrapperOutput {
+    WrapperOutput {
+        confidence: Confidence::Unresolved,
+        sql: None,
+        chain: WrapperChain {
+            table,
+            ..Default::default()
+        },
+        params: Vec::new(),
+        param_hints: Vec::new(),
+        message_keys: vec![KEY_TOO_DEEP.to_string()],
+        notes: vec![format!(
+            "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+        )],
+    }
+}
+
+/// N-2: whether the parser may open one more nested body. At or past the limit
+/// the render turns `Unresolved` with [`KEY_TOO_DEEP`] and the caller reads no
+/// further — the caller's own `return` then drops what it had collected, which
+/// is fine because `Unresolved` ships no SQL.
+///
+/// The check is against the depth *before* entering, so a chain nested exactly
+/// [`MAX_NEST_DEPTH`] deep renders and one level more does not.
+fn enter_nested_body(ctx: &mut Ctx) -> bool {
+    if ctx.depth >= MAX_NEST_DEPTH {
+        ctx.unresolved = true;
+        ctx.partial = false;
+        push_key(ctx, KEY_TOO_DEEP);
+        if !ctx.notes.iter().any(|note| note.contains("deeper than")) {
+            ctx.notes.push(format!(
+                "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+            ));
+        }
+        return false;
+    }
+    true
+}
+
+/// Runs `body` one nesting level deeper. Paired with [`enter_nested_body`]:
+/// the caller checks first, then recurses through here.
+fn nested<T>(ctx: &mut Ctx, body: impl FnOnce(&mut Ctx) -> T) -> T {
+    ctx.depth += 1;
+    let out = body(ctx);
+    ctx.depth -= 1;
+    out
+}
+
+/// Carries a sub-render's [`KEY_TOO_DEEP`] up to the enclosing statement: a
+/// sub-select refused for depth is the whole statement refused for depth, and
+/// the reader should see that reason rather than a generic "could not render".
+fn bubble_too_deep(sub: &WrapperOutput, ctx: &mut Ctx) {
+    if sub.message_keys.iter().any(|key| key == KEY_TOO_DEEP) {
+        ctx.unresolved = true;
+        ctx.partial = false;
+        push_key(ctx, KEY_TOO_DEEP);
+        if !ctx.notes.iter().any(|note| note.contains("deeper than")) {
+            ctx.notes.push(format!(
+                "the chain nests lambda bodies or sub-selects deeper than {MAX_NEST_DEPTH}; no SQL is emitted"
+            ));
+        }
+    }
 }
 
 /// `messageKey`: an `…IfExists` / `…IfNotEmpty` condition carries a runtime
@@ -1548,16 +1722,25 @@ fn parse_calls(
                 }
                 let inner_text = args.join(",");
                 let body = strip_lambda_prefix(&inner_text);
+                // N-2: the guard runs before the body is read, not inside the
+                // recursive call. Each level re-scans the text it encloses, so
+                // a machine-generated chain would cost quadratic time before it
+                // ever reached a guard placed one frame deeper.
+                if !enter_nested_body(ctx) {
+                    return nodes;
+                }
                 let inner_calls = extract_calls(&body);
                 if inner_calls.is_empty() {
                     ctx.partial = true;
                     push_key(ctx, "wrapper.unsupported_method");
                     ctx.notes
-                        .push(format!("could not parse the `.{}` group", call.name));
-                    chain.unsupported.push(format!("{}(group)", call.name));
+                        .push(format!("could not parse the `.{}` group", name));
+                    chain.unsupported.push(format!("{}(group)", name));
                 } else {
                     let mut inner_pending = Connector::And;
-                    let inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+                    let inner = nested(ctx, |ctx| {
+                        parse_calls(&inner_calls, &mut inner_pending, chain, ctx)
+                    });
                     nodes.push(CondNode::Group {
                         connector,
                         inner,
@@ -2020,6 +2203,10 @@ fn parse_group_family(
 
     let inner_text = parsed.args.join(",");
     let body = strip_lambda_prefix(&inner_text);
+    // N-2: same guard, same place, as the `and` / `or` branch of `parse_calls`.
+    if !enter_nested_body(ctx) {
+        return;
+    }
     let inner_calls = extract_calls(&body);
     if inner_calls.is_empty() {
         ctx.partial = true;
@@ -2030,7 +2217,9 @@ fn parse_group_family(
         return;
     }
     let mut inner_pending = Connector::And;
-    let mut inner = parse_calls(&inner_calls, &mut inner_pending, chain, ctx);
+    let mut inner = nested(ctx, |ctx| {
+        parse_calls(&inner_calls, &mut inner_pending, chain, ctx)
+    });
     if inner.is_empty() {
         return;
     }
@@ -2463,8 +2652,17 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
         // the sub-alias so its columns and its conditions agree on one name.
         let sub = {
             let joined = JoinWrappers::rehead(&inner, &entity.class_name);
-            render_nested_with_alias(&joined, &entity, ctx.dialect, Some(&sub_alias), false, true)
+            render_nested_with_alias(
+                &joined,
+                &entity,
+                ctx.dialect,
+                Some(&sub_alias),
+                false,
+                true,
+                ctx.depth + 1,
+            )
         };
+        bubble_too_deep(&sub, ctx);
         if sub.confidence == Confidence::Unresolved {
             ctx.unresolved = true;
             push_key(ctx, "wrapper.structural_method");
@@ -2603,6 +2801,10 @@ fn parse_join(name: &str, args: &[String], chain: &mut WrapperChain, ctx: &mut C
 /// parser runs with `on_mode` on: the second argument of a comparison resolves
 /// as a column instead of a runtime value.
 fn parse_on_lambda(body: &str, ctx: &mut Ctx, chain: &mut WrapperChain) -> Vec<CondNode> {
+    // N-2: an ON lambda is one nesting level, guarded like `and(w -> …)`.
+    if !enter_nested_body(ctx) {
+        return Vec::new();
+    }
     let calls = extract_calls(body);
     if calls.is_empty() {
         ctx.unresolved = true;
@@ -2616,7 +2818,7 @@ fn parse_on_lambda(body: &str, ctx: &mut Ctx, chain: &mut WrapperChain) -> Vec<C
     let was = ctx.on_mode;
     ctx.on_mode = true;
     let mut pending = Connector::And;
-    let nodes = parse_calls(&calls, &mut pending, chain, ctx);
+    let nodes = nested(ctx, |ctx| parse_calls(&calls, &mut pending, chain, ctx));
     ctx.on_mode = was;
     nodes
 }
@@ -3213,8 +3415,9 @@ fn parse_select_sub(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
     related.extend(ctx.columns.related.iter().cloned());
     sub_entity.related = related;
     let body = strip_lambda_prefix(lambda);
-    let out = render_sub_statement(&body, &sub_entity, ctx.dialect);
+    let out = render_sub_statement(&body, &sub_entity, ctx.dialect, ctx.depth + 1);
     if out.confidence == Confidence::Unresolved || !out.params.is_empty() {
+        bubble_too_deep(&out, ctx);
         refuse(
             ctx,
             chain,
@@ -3276,7 +3479,9 @@ fn parse_from(args: &[String], ctx: &mut Ctx, chain: &mut WrapperChain) {
         Some(&sub_alias),
         false,
         true,
+        ctx.depth + 1,
     );
+    bubble_too_deep(&sub, ctx);
     if sub.confidence != Confidence::Exact {
         refuse(
             ctx,
@@ -3477,7 +3682,7 @@ fn parse_exists_subquery(
 /// the statement. Any other gap the sub-render reports (a dropped condition,
 /// an unmapped field) still refuses: embedding a partially-blind sub-select
 /// would read as a complete one.
-fn subquery_sql(class: &str, lambda: &str, ctx: &Ctx) -> Option<(String, Vec<String>)> {
+fn subquery_sql(class: &str, lambda: &str, ctx: &mut Ctx) -> Option<(String, Vec<String>)> {
     let entity = ctx.columns.find(class)?;
     // The sub-render sees the sub entity as its own table plus every entity
     // the main chain projects: a method-reference value may name the main
@@ -3492,7 +3697,10 @@ fn subquery_sql(class: &str, lambda: &str, ctx: &Ctx) -> Option<(String, Vec<Str
         }
     }
     let body = strip_lambda_prefix(lambda);
-    let out = render_sub_statement(&body, &projection, ctx.dialect);
+    let out = render_sub_statement(&body, &projection, ctx.dialect, ctx.depth + 1);
+    if out.message_keys.iter().any(|key| key == KEY_TOO_DEEP) {
+        bubble_too_deep(&out, ctx);
+    }
     let sql = out.sql?;
     if out.confidence != Confidence::Exact && out.params.is_empty() {
         return None;
@@ -8218,6 +8426,131 @@ public class D254AddressEntity {
         assert!(
             sql.contains("<Map 等值条件: col = ? AND col = ? ...>"),
             "{sql}"
+        );
+    }
+
+    // N-2: the nested-lambda recursion guard -------------------------------
+
+    /// `.and(w -> …)` nested `levels` deep around one condition.
+    fn nested_group(levels: usize, inner: &str) -> String {
+        let mut text = String::from("new LambdaQueryWrapper<User>()");
+        for _ in 0..levels {
+            text.push_str(".and(w -> w");
+        }
+        text.push_str(inner);
+        for _ in 0..levels {
+            text.push(')');
+        }
+        text
+    }
+
+    #[test]
+    fn a_chain_nested_at_the_limit_renders() {
+        let src = nested_group(MAX_NEST_DEPTH, ".eq(User::getStatus, \"A\")");
+        let out = render(&src, &cols(), mysql());
+        assert_ne!(out.confidence, Confidence::Unresolved, "{out:?}");
+        let sql = one_line(&out.sql.expect("SQL"));
+        assert_eq!(sql.matches('(').count(), MAX_NEST_DEPTH, "{sql}");
+        assert!(sql.contains("status = 'A'"), "{sql}");
+        assert!(
+            !out.message_keys.iter().any(|key| key == KEY_TOO_DEEP),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn a_chain_nested_one_past_the_limit_is_unresolved_with_a_stable_key() {
+        let src = nested_group(MAX_NEST_DEPTH + 1, ".eq(User::getStatus, \"A\")");
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert!(out.sql.is_none(), "unresolved ships no SQL: {:?}", out.sql);
+        assert!(
+            out.message_keys.contains(&KEY_TOO_DEEP.to_string()),
+            "{:?}",
+            out.message_keys
+        );
+        assert!(
+            out.notes
+                .iter()
+                .any(|note| note.contains(&MAX_NEST_DEPTH.to_string())),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// The acceptance input: 10⁴ nested `and(w -> …)`. Refused, not crashed,
+    /// and in linear time — the pre-scan reads the text once and never enters
+    /// the recursion.
+    #[test]
+    fn ten_thousand_nested_groups_are_refused_not_crashed() {
+        let src = nested_group(10_000, ".eq(User::getStatus, \"A\")");
+        let started = std::time::Instant::now();
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved);
+        assert!(out.sql.is_none());
+        assert_eq!(out.message_keys, vec![KEY_TOO_DEEP.to_string()]);
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "the refusal must be linear, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The limit counts nesting, not the number of groups: thirty sibling
+    /// `and(w -> …)` groups are one level deep and all render.
+    #[test]
+    fn sibling_groups_do_not_add_up_to_the_limit() {
+        let mut src = String::from("new LambdaQueryWrapper<User>()");
+        for index in 0..30 {
+            src.push_str(&format!(".and(w -> w.eq(User::getAge, {index}))"));
+        }
+        assert_eq!(lambda_nest_depth(&src), 1);
+        let out = render(&src, &cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(one_line(&out.sql.expect("SQL")).matches('(').count(), 30);
+    }
+
+    /// The non-recursive depth counter behind the pre-scan: siblings are not
+    /// summed, nesting is, strings and comments are skipped.
+    #[test]
+    fn lambda_nest_depth_counts_nesting_not_occurrences() {
+        assert_eq!(lambda_nest_depth("w.eq(User::getId, 1)"), 0);
+        assert_eq!(lambda_nest_depth("w.and(a -> a.eq(User::getId, 1))"), 1);
+        assert_eq!(
+            lambda_nest_depth("w.and(a -> a.and(b -> b.eq(User::getId, 1)))"),
+            2
+        );
+        assert_eq!(
+            lambda_nest_depth("w.and(a -> a.eq(User::getId, 1)).and(a -> a.eq(User::getAge, 2))"),
+            1,
+            "two sibling lambdas are one level"
+        );
+        // A `->` inside a string or a comment is not a lambda.
+        assert_eq!(lambda_nest_depth(r#"w.eq(User::getName, "a -> b")"#), 0);
+        assert_eq!(lambda_nest_depth("w.eq(User::getName, \"x\") // a -> b"), 0);
+        assert_eq!(lambda_nest_depth("w.eq(User::getName, \"x\") /* -> */"), 0);
+        // An unbalanced text does not panic; the deepest closed frame wins.
+        assert_eq!(lambda_nest_depth("w.and(a -> a.eq(User::getId, 1)"), 0);
+    }
+
+    /// A sub-select is a statement of its own: its depth adds to the enclosing
+    /// statement's, so a union nested ten levels down that nests one more
+    /// lambda is refused as a whole, with the same key.
+    #[test]
+    fn a_sub_select_nested_past_the_limit_bubbles_the_key_up() {
+        let inner = nested_group(MAX_NEST_DEPTH, ".eq(User::getId, 1)")
+            .replace("new LambdaQueryWrapper<User>()", "u");
+        let src = format!(
+            "new MPJLambdaWrapper<User>().selectAll(User.class).union(Address.class, u -> {inner})"
+        );
+        let out = render(&src, &user_cols(), mysql());
+        assert_eq!(out.confidence, Confidence::Unresolved, "{out:?}");
+        assert!(out.sql.is_none());
+        assert!(
+            out.message_keys.contains(&KEY_TOO_DEEP.to_string()),
+            "{:?}",
+            out.message_keys
         );
     }
 }
