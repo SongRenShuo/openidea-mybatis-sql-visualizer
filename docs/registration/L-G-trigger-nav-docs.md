@@ -260,4 +260,81 @@ path = "snippets/mapper-xml.json"
   `prefix` 与 `body` 都是字符串或字符串数组，且 `body` 里的占位符是 SDK 认的形态
   （`$1` / `${1:…}` / `$0`）。
 
+## D 守卫差集（计划 W6-2 的 G1 / G4 / G6）
+
+三条守卫都在车道里，各自能红（反向验证见提交说明）。**清理本体都归别的车道**，
+下面把差额与要动的文件点名。
+
+### D1 G1：设置键的读取点差额 `[跨车道·L-E]`
+
+守卫：`tests/settings_reality.rs`（两条测试）。
+
+读数（2026-12-19，本车道工作树）：
+
+```text
+G1: 143 settings, 58 with no read site, ledger 80 entries,
+    2 unread-and-unlisted (["dialect.mode", "about.buildNumber"]),
+    24 ledger entries that are read after all
+```
+
+要 L-E 在 `src/settings.rs` 做两件事：
+
+1. **`PREVIOUSLY_UNNAMED` 加两条**：`dialect.mode`、`about.buildNumber` —— 这两个键
+   在非测试 `src/` 里没有任何字面量读取点，也不在台账里（就是计划 N-4 说的「零读取」
+   还漏登记的）。或者给它们接上读取点（`dialect.mode` 大概该被方言选择读）。
+2. **`PREVIOUSLY_UNNAMED` 减 24 条**（台账过期）：`diagnostics.dialectQuotes`、
+   `diagnostics.unknownColumn`、`engine.autoDownload`、`engine.downloadUrl`、
+   `injections.language`、`inlay.insertColumns`、`log.autoCaptureOnStart`、
+   `log.autoSaveEnabled`、`log.autoSaveFileNamePattern`、`log.autoSaveMaxFiles`、
+   `log.dataSourceBadgeDetail`、`log.enhancedCapture`、`log.hibernateParamPrefix`、
+   `log.hibernateSqlPrefix`、`log.ignoreParamsInDedupe`、`log.nPlusOneThreshold`、
+   `log.refreshIntervalMs`、`log.shardingSphereEnabled`、`log.timestampOffsetMinutes`、
+   `nav.localMarkers`、`nav.showLineMarkers`、`ui.gutter.annotation`、
+   `ui.gutter.mapperXml`、`ui.gutter.wrapperChain`。这些键今天**有人读**，留在
+   「零读取」台账里会让人误判覆盖面。
+
+守卫侧现在把这两个键钉在 `UNREAD_UNLISTED` 常量里（`tests/settings_reality.rs:39`），
+**只许变小**：L-E 给它们接上读取点后，本测试会红并要求把它从常量里删掉。L-E 把
+它们加进台账后，本车道也可以把常量清空——两个方向都不会静默。
+
+### D2 G4：`src/i18n.rs` 的死键 `[跨车道·L-E]`
+
+守卫：`tests/i18n_dead_keys.rs`。
+
+读数（2026-12-19）：`TABLE` **795 键 / 29 个死键**（上限钉在 `MAX_DEAD_KEYS = 29`，
+只许变小）。死键清单（节选，完整清单见 `cargo test --test i18n_dead_keys -- --nocapture`）：
+`capture.agent.config_watchdog`、`view.logs.column.*`（5 条）、`view.logs.category.*`（5 条）、
+`view.logs.collapse`、`view.logs.badge.n_plus_one`、`the index is not used, do this`（一条
+明显的调试残留文案）等。清理归 `src/i18n.rs`（L-E）。
+
+`docs/SDK-REF.md` 自陈的「282 键 212 死」是 12 月初的读数，**现在是 795 键 29 死**
+（12 条车道补了键与读取点），若主控要同步那份文档，请用这两个数。
+
+### D3 G6：`scripts/check-doc-tables.py` `[待应用]`
+
+新增脚本 + `scripts/check-doc-tables.test.sh`（都只读，退出码 0/1/2 稳定）。
+校验三处：
+
+1. `docs/能力档.md` §3 每个 `src/…/` 旁边的「N 文件 / N 行 / N 个 `.rs` / N 个 JSON」
+   ——车道已把 §3 的 6 处过期读数订正（见提交 `docs(订正): 能力档 §3 的文件数/行数`）；
+2. `README.md` 的「设置页 N 项」↔ `src/settings.rs` 的 `DEFINITIONS` 条数与
+   `settings/*.json` 的 key 数（现 **144 vs 143**）；
+3. `README.md` 的 API 线 ↔ `plugin.toml` 的 `engines.openidea`（现 **1.19 vs ^1.24**）。
+
+**第 2、3 条在车道里是红的**，因为要改的是 `README.md`（D-01 / D-02，禁改文件）——
+主控应用 §A1 之后转绿。`bash scripts/check-doc-tables.test.sh` 因此把「仓库跑一次」
+的期望写成 `0 或 1`（**2 不算过**），合并后可以收紧成 `0`。
+
+> 合并注意：§3 的文件数/行数会随其它车道合并再次漂移（本车道加完 `completion.rs` /
+> `folding.rs` 后 `src/providers/` 已是 14 文件 7,819 行）。脚本每次都会打印
+> 「文档说 X / 实际 Y」，合并点跑一次、按读数改文档即可。
+
+### D4 新的 messageKey `preview.pick.title` `[跨车道·L-E]`
+
+A-03 的选择框标题现在借用现成的 `view.workbench.statement`（"Statement / 目标语句"）。
+更准确的键是 `preview.pick.title`（"Pick the statement to preview" / "选择要预览的语句"），
+但 `src/i18n.rs` 是 L-E 的地盘，车道没有加。要加的话在 `src/i18n.rs` 的 `TABLE` 里加一行，
+并把 `src/commands/preview_sql.rs` 的 `pick_annotation` 里那行 `crate::i18n::t("view.workbench.statement")`
+换掉。
+
 <!-- REGISTRATION:APPEND -->
