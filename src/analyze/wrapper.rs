@@ -445,6 +445,10 @@ pub struct WrapperChain {
     pub set_params: Vec<Value>,
     /// A `JoinWrappers.delete` chain's delete targets, in call order.
     pub delete_targets: Vec<DeleteTarget>,
+    /// `count()` on a chain wrapper (C-45): MyBatis-Plus's `ChainQuery.count()`
+    /// runs `selectCount`, whose projection is `COUNT(*)` whatever columns the
+    /// chain named. The chain is still a query — only the SELECT list changes.
+    pub count_only: bool,
 }
 
 /// How a join combines the joined table (`LEFT JOIN` / `INNER JOIN` / …).
@@ -1666,6 +1670,15 @@ fn parse_calls(
             // custom method of the reader — recording them as "unsupported"
             // would report a defect that is not there.
             "stringQuery" | "pageByMain" | "fill" => {}
+            // C-45: a chain wrapper's *consumption* methods. `list()` /
+            // `one()` / `listObjs()` run the statement the chain already
+            // describes — they change the result type, not the SQL — and
+            // `count()` runs `selectCount`, whose projection is `COUNT(*)`
+            // whatever columns the chain named. Recording them as unsupported
+            // reported a defect on the most common MyBatis-Plus shape there is
+            // (`service.lambdaQuery().eq(…).list()`).
+            "list" | "one" | "listObjs" | "topOne" => {}
+            "count" if call.args.is_empty() => chain.count_only = true,
             // MP 纯开关：`checkSqlInjection`（3.5.3.2+）是运行期的注入校验，
             // `enableAutoMapping` / `disableAutoMapping`（3.5.18+）只影响结果集
             // 自动映射。三个都不产出 SQL 片段，报出来是误报（W2-1 / C-18；原版
@@ -4630,16 +4643,20 @@ fn render_select(
     }
     // T-M21-07: `from(sub-lambda)` replaces the FROM target with the rendered
     // sub-select, aliased by the main table's alias.
+    //
+    // C-45: `count()` on a chain wrapper is MP's `selectCount`, so the
+    // projection is `COUNT(*)` whatever columns the chain named — the table,
+    // joins and conditions are untouched.
     if let (Some(sub), Some(alias)) = (&chain.from_sub, chain.main_alias.as_deref()) {
         sql.push_str(&format!(
             "SELECT {} FROM ({sub}) {alias}",
-            render_select_list(chain, columns, dialect)
+            select_projection(chain, columns, dialect)
         ));
     } else {
         sql.push_str(&match chain.table.as_deref() {
             Some(t) if chain.main_alias.is_some() => format!(
                 "SELECT {} FROM {} {}",
-                render_select_list(chain, columns, dialect),
+                select_projection(chain, columns, dialect),
                 quote(t, dialect),
                 chain.main_alias.as_deref().unwrap_or("t"),
             ),
@@ -4647,10 +4664,21 @@ fn render_select(
             // the mapper's `<select>` supplies it (`SELECT *` is the neutral case).
             Some(t) => format!(
                 "SELECT {} FROM {}",
-                render_single_table_list(chain, dialect),
+                if chain.count_only {
+                    "COUNT(*)".to_string()
+                } else {
+                    render_single_table_list(chain, dialect)
+                },
                 quote(t, dialect)
             ),
-            None => format!("SELECT {}", render_single_table_list(chain, dialect)),
+            None => format!(
+                "SELECT {}",
+                if chain.count_only {
+                    "COUNT(*)".to_string()
+                } else {
+                    render_single_table_list(chain, dialect)
+                }
+            ),
         });
     }
     for (index, join) in chain.joins.iter().enumerate() {
@@ -4673,6 +4701,19 @@ fn render_select(
     }
     sql.push_str(&render_clauses(chain, dialect, compact));
     sql
+}
+
+/// The SELECT list the statement projects: `COUNT(*)` for a chain that ended in
+/// `count()` (C-45), the chain's own columns otherwise.
+///
+/// MP's `ChainQuery.count()` runs `selectCount`, which counts rows — whatever
+/// columns the chain named are dropped, and the rest of the statement is the
+/// one the chain already built.
+fn select_projection(chain: &WrapperChain, columns: &EntityColumns, dialect: &Dialect) -> String {
+    if chain.count_only {
+        return "COUNT(*)".to_string();
+    }
+    render_select_list(chain, columns, dialect)
 }
 
 /// The single-table SELECT list: the chain's own columns when it named any,
@@ -5663,6 +5704,74 @@ mod tests {
             Some("UPDATE sys_user SET status = 'B' WHERE id = 1 LIMIT 1"),
             "{out:?}"
         );
+    }
+
+    /// C-45: a chain wrapper's consumption methods. `count()` is MP's
+    /// `selectCount` — the projection becomes `COUNT(*)` and the rest of the
+    /// statement is the one the chain built. `list()` / `one()` change the
+    /// result type, not the SQL, and were reported as unsupported methods
+    /// before this — a defect on the most common MyBatis-Plus shape there is.
+    #[test]
+    fn a_chain_ending_in_count_selects_count_star() {
+        let out = render(
+            r#"service.lambdaQuery().eq(User::getStatus, "A").count()"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT COUNT(*) FROM sys_user WHERE status = 'A'")
+        );
+        assert!(
+            !out.message_keys
+                .contains(&"wrapper.unsupported_method".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+
+        // The columns a chain named are dropped: `selectCount` counts rows.
+        let out = render(
+            "new MPJLambdaWrapper<User>().selectAll(User.class).eq(User::getStatus, \"A\").count()",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT COUNT(*) FROM sys_user t WHERE t.status = 'A'"),
+            "{out:?}"
+        );
+
+        // `count()` takes no argument in MP's `ChainQuery`; a chain method that
+        // merely starts with the name is not the consumption point.
+        let out = render(
+            "new LambdaQueryWrapper<User>().eq(User::getStatus, \"A\").countAll()",
+            &cols(),
+            mysql(),
+        );
+        assert!(
+            out.message_keys
+                .contains(&"wrapper.unsupported_method".to_string()),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn the_chain_terminals_that_only_consume_are_not_unsupported_methods() {
+        for src in [
+            r#"service.lambdaQuery().eq(User::getStatus, "A").list()"#,
+            r#"service.lambdaQuery().eq(User::getStatus, "A").one()"#,
+            r#"service.lambdaQuery().eq(User::getStatus, "A").listObjs()"#,
+        ] {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user WHERE status = 'A'"),
+                "src={src}"
+            );
+        }
     }
 
     #[test]

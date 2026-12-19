@@ -59,6 +59,14 @@ const WRAPPER_NEW_TOKENS: [&str; 7] = [
     "new QueryWrapper",
 ];
 
+/// The service-layer chain entries (A-32): MyBatis-Plus's `IService.lambdaQuery()`
+/// / `lambdaUpdate()` return a chain wrapper, so a whole statement is written
+/// with no wrapper class in it at all — `service.lambdaQuery().eq(User::getId,
+/// 1).list()`. The leading `.` is part of the token so a *declaration*
+/// (`LambdaQueryChainWrapper<User> lambdaQuery() {`) and a static import cannot
+/// match; [`service_chain_start`] adds the receiver guard on top.
+const SERVICE_CHAIN_TOKENS: [&str; 2] = [".lambdaQuery(", ".lambdaUpdate("];
+
 /// The wrapper's entity class could not be found, so there is no column mapping.
 pub const KEY_ENTITY_UNKNOWN: &str = "wrapper.entity.not_found";
 /// Some field→column mappings (or the table) came from MyBatis-Plus defaults.
@@ -125,16 +133,20 @@ pub const KEY_IBATIS_STATEMENT_REQUIRED: &str = "ibatis.statement.required";
 ///
 /// The class name alone is not enough: `import …QueryWrapper;` and a Javadoc
 /// mention both contain it. A chain needs a construction (`new …Wrapper`,
-/// `Wrappers.`) or at least one `.method(…)` call.
+/// `Wrappers.`) or at least one `.method(…)` call. A service-layer chain
+/// (`service.lambdaQuery().eq(…)`, A-32) names no wrapper class at all, so its
+/// call is the token.
 pub fn looks_like_wrapper(text: &str) -> bool {
     // One sufficient gate first: every token below carries the class suffix, so
     // a text without it cannot be a chain (T-D305 §3 — the gutter calls this on
     // every statement of every document).
-    if !text.contains("Wrapper") {
+    let service = service_chain_start(text).is_some();
+    if !text.contains("Wrapper") && !service {
         return false;
     }
     let has_token = WRAPPER_TOKENS.iter().any(|token| text.contains(token))
-        || text.contains(WRAPPERS_FACTORY_DOT);
+        || text.contains(WRAPPERS_FACTORY_DOT)
+        || service;
     if !has_token {
         return false;
     }
@@ -218,7 +230,36 @@ pub fn wrapper_entity_class(text: &str) -> Option<String> {
             }
         }
     }
-    class_literal(text)
+    class_literal(text).or_else(|| accessor_class(text))
+}
+
+/// The class a bean accessor method reference names (`User::getName` → `User`).
+///
+/// A service-layer chain (A-32) writes no wrapper class at all — `service
+/// .lambdaQuery().eq(User::getId, 1)` — so the lambda's receiver is the only
+/// place the entity is named. Only a *type* counts: the receiver must start
+/// uppercase, which is what keeps a variable's own reference (`wrapper::…`,
+/// `this::…`) out.
+fn accessor_class(text: &str) -> Option<String> {
+    let mut from = 0usize;
+    while let Some(found) = text[from..].find("::") {
+        let at = from + found;
+        from = at + 2;
+        let receiver: String = text[..at]
+            .chars()
+            .rev()
+            .take_while(|ch| ch.is_alphanumeric() || *ch == '_' || *ch == '$')
+            .collect::<Vec<char>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let first = receiver.chars().next();
+        if first.is_some_and(|ch| ch.is_uppercase()) && !WRAPPER_TOKENS.contains(&receiver.as_str())
+        {
+            return Some(receiver);
+        }
+    }
+    None
 }
 
 /// The `User` in `User.class`, when it is not one of the wrapper classes.
@@ -299,6 +340,46 @@ fn is_type_token(text: &str) -> bool {
             }
             chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
         })
+}
+
+/// Where a service-layer chain begins (byte offset inside `text`), or `None`.
+///
+/// A-32: `service.lambdaQuery().eq(User::getId, 1).list()` is how MyBatis-Plus
+/// is written at the service layer, and it names no wrapper class — the chain
+/// factory is the call. The receiver guard is what keeps the token honest:
+/// `lambdaQuery()` is also what a chain-wrapper *declaration* in an interface
+/// is called (`LambdaQueryChainWrapper<User> lambdaQuery();`), and a static
+/// import writes it with no receiver at all. So a `.` must be preceded by an
+/// identifier (`service`, `this`, `baseMapper`) before the token.
+///
+/// The offset returned is the *receiver's* start, not the token's, so the chain
+/// text (`service.lambdaQuery()…`) is what the composer wrote and names its own
+/// receiver — the wrapper renderer's no-op factory arm reads `.lambdaQuery(…)`
+/// off it.
+fn service_chain_start(text: &str) -> Option<usize> {
+    SERVICE_CHAIN_TOKENS
+        .iter()
+        .filter_map(|token| text.find(token))
+        .filter_map(|dot| receiver_start(text, dot))
+        .min()
+}
+
+/// Start of the receiver the `.` at `dot` is called on, or `None` when there is
+/// none (`dot == 0`, or only whitespace/an operator before it).
+fn receiver_start(text: &str, dot: usize) -> Option<usize> {
+    let head = text[..dot].trim_end();
+    let start = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || *ch == '_' || *ch == '$' || *ch == '.')
+        .last()
+        .map(|(at, _)| at)?;
+    // A receiver is an identifier or a dotted path to one — a `.` left dangling
+    // at the front (`..lambdaQuery()`) is not one.
+    if head[start..].starts_with('.') {
+        return None;
+    }
+    Some(start)
 }
 
 /// A `.method(…)` call anywhere in the text (string literals skipped).
@@ -659,13 +740,22 @@ const TYPE_TOKENS: [&str; 7] = [
 
 /// Where a statement's wrapper chain begins (byte offset inside `statement`),
 /// or `None` when the statement is not a chain root.
+///
+/// Three anchors are recognised (A-32): a wrapper class token (`new
+/// LambdaQueryWrapper<User>()`, `Wrappers.<User>lambdaQuery()`), a declared
+/// generic type (`LambdaQueryWrapper<User> q = …`), and the service-layer
+/// call (`service.lambdaQuery()`). A wrapper-less empty-wrapper call
+/// (`mapper.delete(null)`, `service.remove(null)`, `update(entity, null)`)
+/// names no chain at all — there is no condition, so there is no SQL beyond
+/// the method's own skeleton — and stays out on purpose.
 fn chain_token_at(statement: &str) -> Option<usize> {
-    // Every token below carries the class suffix; one `contains` skips the
-    // twelve `find`s for the many statements that cannot be a chain.
-    if !statement.contains("Wrapper") {
+    // Every token below carries the class suffix and the service-layer call is
+    // one `find`; the guard skips the twelve `find`s for the many statements
+    // that cannot be a chain.
+    if !statement.contains("Wrapper") && service_chain_start(statement).is_none() {
         return None;
     }
-    let mut earliest: Option<usize> = None;
+    let mut earliest: Option<usize> = service_chain_start(statement);
     for token in CHAIN_TOKENS.into_iter().chain(TYPE_TOKENS) {
         if let Some(found) = statement.find(token) {
             earliest = Some(earliest.map_or(found, |at: usize| at.min(found)));
@@ -706,9 +796,13 @@ fn as_chain_at(statement: &str, at: Option<usize>) -> Option<String> {
 /// is not a chain either: it has neither a construction nor a call.
 pub fn wrapper_chain_starts(java: &str) -> Vec<usize> {
     let mut out = Vec::new();
-    // A document without the class suffix cannot hold a chain; skip the
-    // statement split entirely (T-D305 §3).
-    if !java.contains("Wrapper") {
+    // A document holding neither a wrapper class nor a service-layer chain
+    // call cannot hold a chain; skip the statement split entirely (T-D305 §3).
+    if !java.contains("Wrapper")
+        && !SERVICE_CHAIN_TOKENS
+            .iter()
+            .any(|token| java.contains(token))
+    {
         return out;
     }
     for (start, end) in statements(java) {
@@ -2076,5 +2170,77 @@ public class UserServiceImpl {
         assert!(is_method_head("synchronized void f() "));
         assert!(is_method_head("@Override\npublic List<User> f() "));
         assert!(is_method_head("static void main(String[] args) "));
+    }
+
+    // -----------------------------------------------------------------------
+    // A-32: the service-layer anchor
+    // -----------------------------------------------------------------------
+
+    /// The service-layer chain names no wrapper class, so the anchor has to
+    /// come from the call itself — and the chain text must keep its receiver,
+    /// which is what the renderer's no-op factory arm reads.
+    #[test]
+    fn a_service_layer_chain_is_a_chain_root_a32() {
+        let text =
+            "class A { void run() {\n  service.lambdaQuery().eq(User::getId, 1).list();\n} }";
+        let starts = wrapper_chain_starts(text);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert!(
+            text[starts[0]..].starts_with("service.lambdaQuery()"),
+            "the root is the receiver the call is made on: {:?}",
+            &text[starts[0]..]
+        );
+        assert!(looks_like_wrapper(
+            "service.lambdaQuery().eq(User::getId, 1)"
+        ));
+        assert_eq!(
+            wrapper_chain_near(text, None).as_deref(),
+            Some("service.lambdaQuery().eq(User::getId, 1).list()")
+        );
+    }
+
+    #[test]
+    fn the_service_layer_lambdaUpdate_is_a_chain_root_too() {
+        let text = "class A { void run() {\n  this.lambdaUpdate().set(User::getName, \"x\").eq(User::getId, 1).update();\n} }";
+        let starts = wrapper_chain_starts(text);
+        assert_eq!(starts.len(), 1, "{starts:?}");
+        assert!(
+            text[starts[0]..].starts_with("this.lambdaUpdate()"),
+            "{:?}",
+            &text[starts[0]..]
+        );
+    }
+
+    #[test]
+    fn a_declaration_of_the_service_factory_is_not_a_chain_root() {
+        // The chain-wrapper interface declares exactly these two names, so the
+        // token alone would light up every interface in the project.
+        let text = "public interface UserService {\n  LambdaQueryChainWrapper<User> lambdaQuery();\n  LambdaUpdateChainWrapper<User> lambdaUpdate();\n}\n";
+        assert!(wrapper_chain_starts(text).is_empty(), "{text}");
+        // A static import writes the same call with no receiver at all.
+        assert!(!looks_like_wrapper(
+            "import static x.UserService.lambdaQuery;"
+        ));
+    }
+
+    #[test]
+    fn a_service_layer_chain_names_its_entity_through_the_accessor() {
+        // No wrapper class means no generic argument; the lambda's receiver is
+        // the only place the entity is named (`User::getId`).
+        assert_eq!(
+            wrapper_entity_class("service.lambdaQuery().eq(User::getId, 1)").as_deref(),
+            Some("User")
+        );
+        // A variable's own reference is not a type: the receiver has to start
+        // uppercase, so `wrapper::…` / `this::…` name nothing.
+        assert_eq!(
+            wrapper_entity_class("service.lambdaQuery().eq(wrapper::getId, 1)"),
+            None
+        );
+        assert_eq!(
+            wrapper_entity_class("new LambdaQueryWrapper<User>()").as_deref(),
+            Some("User"),
+            "the generic argument still wins"
+        );
     }
 }
