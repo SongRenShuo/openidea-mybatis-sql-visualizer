@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 
 use openidea_plugin::{ConnectedDataSource, DatabaseQueryColumn, Project};
 
-use super::{ExplainError, ExplainFormat, ExplainPlan, read_only_query};
+use super::{ExplainError, ExplainFormat, ExplainNode, ExplainPlan, read_only_query};
 
 /// The host clamps `max_rows` to `1..=1000`; ask for the cap so the report can
 /// say exactly how many rows it holds, and render `has_more` as `truncated`.
@@ -266,14 +266,168 @@ impl HostPlan {
     /// EXPLAIN columns are dialect-defined, so they cannot be forced into the
     /// engine's fixed seven-column `ExplainRow`; `plan` carries the verbatim
     /// rendered table and `format` carries its encoding.
+    ///
+    /// `tree` is filled from the rows (D-02b): a PG `FORMAT JSON` plan becomes
+    /// the node tree PostgreSQL itself describes, and MySQL's table form is
+    /// folded by `id` / `select_type` into one node per select. Before this the
+    /// tree was always empty, so a preview panel had nothing to draw for a host
+    /// plan and could only show the table text.
     pub fn plan(&self) -> ExplainPlan {
         ExplainPlan {
             dialect: self.dialect.clone(),
-            tree: Vec::new(),
+            tree: self.tree(),
             table: Vec::new(),
             format: self.format,
             plan: self.table_text(),
         }
+    }
+
+    /// The tree view of the rows, per encoding.
+    fn tree(&self) -> Vec<ExplainNode> {
+        match self.format {
+            ExplainFormat::Json => self.json_tree(),
+            // `Xml` has no host wrapper (Oracle / SQL Server are refused in
+            // `wrap_explain`), so anything that is not JSON is the table form.
+            ExplainFormat::Text | ExplainFormat::Xml => self.table_tree(),
+        }
+    }
+
+    /// A PostgreSQL `EXPLAIN (FORMAT JSON)` plan: one row, one cell, the whole
+    /// plan as JSON text — `[{"Plan": {…}, "Planning Time": …}]`.
+    ///
+    /// The node count matches the number of `Plan` objects in the JSON: every
+    /// object with a `Node Type` is one node, and `Plans` is its children. A
+    /// cell that is not JSON, or has no `Plan`, yields no tree rather than a
+    /// made-up one.
+    fn json_tree(&self) -> Vec<ExplainNode> {
+        let Some(text) = self
+            .rows
+            .first()
+            .and_then(|row| row.iter().flatten().find(|cell| !cell.trim().is_empty()))
+        else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+            return Vec::new();
+        };
+        // The outer array wraps one entry per statement; a single-statement
+        // EXPLAIN has exactly one.
+        let entry = value
+            .as_array()
+            .and_then(|items| items.first())
+            .unwrap_or(&value);
+        let plan = entry.get("Plan").unwrap_or(entry);
+        pg_node(plan, 0).into_iter().collect()
+    }
+
+    /// MySQL / MariaDB `EXPLAIN` as a table: fold the rows by `id`, which is the
+    /// select number, and label each node with its `select_type`
+    /// (`PRIMARY`, `SUBQUERY`, `DERIVED` …).
+    ///
+    /// The first select is the root; every other select hangs off it, and the
+    /// remaining rows of a select are its children — which is the shape the
+    /// plan really has, and is what a tree view needs to be worth drawing.
+    fn table_tree(&self) -> Vec<ExplainNode> {
+        let Some(id_col) = self.column_index("id") else {
+            // No `id` column (an engine we do not know): every row is a
+            // sibling, exactly like the engine's own flat tree.
+            return (0..self.rows.len())
+                .map(|index| self.row_node(index, 0))
+                .collect();
+        };
+        let select_type_col = self.column_index("select_type");
+        // Consecutive rows with the same `id` are one select.
+        let mut groups: Vec<(Option<String>, Vec<usize>)> = Vec::new();
+        for (index, row) in self.rows.iter().enumerate() {
+            let id = self.cell(index, id_col);
+            match groups.last_mut() {
+                Some((last, rows)) if *last == id => rows.push(index),
+                _ => groups.push((id, vec![index])),
+            }
+        }
+        let mut groups = groups.into_iter();
+        let Some((id, rows)) = groups.next() else {
+            return Vec::new();
+        };
+        let mut root = self.select_node(id, rows, select_type_col, 0);
+        for (id, rows) in groups {
+            root.children
+                .push(self.select_node(id, rows, select_type_col, 1));
+        }
+        vec![root]
+    }
+
+    /// One select: `select_type` as the label, its first row's summary as the
+    /// detail, and the select's remaining rows as children.
+    fn select_node(
+        &self,
+        id: Option<String>,
+        rows: Vec<usize>,
+        select_type_col: Option<usize>,
+        depth: u32,
+    ) -> ExplainNode {
+        let label = select_type_col
+            .and_then(|col| self.cell(rows[0], col))
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| format!("select #{}", id.as_deref().unwrap_or("?").trim()));
+        let children = rows[1..]
+            .iter()
+            .map(|index| self.row_node(*index, depth + 1))
+            .collect();
+        ExplainNode {
+            depth,
+            label,
+            detail: self.row_summary(rows[0]),
+            children,
+        }
+    }
+
+    /// One table row as a leaf: the table name as the label, the plan's own
+    /// columns as the detail.
+    fn row_node(&self, index: usize, depth: u32) -> ExplainNode {
+        ExplainNode {
+            depth,
+            label: self
+                .cell(index, self.column_index("table").unwrap_or(usize::MAX))
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| "row".to_string()),
+            detail: self.row_summary(index),
+            children: Vec::new(),
+        }
+    }
+
+    /// The columns a reader scans first, in order, as `key=value` pairs.
+    fn row_summary(&self, index: usize) -> String {
+        let mut parts = Vec::new();
+        for name in ["type", "key", "rows", "filtered", "Extra"] {
+            let Some(col) = self.column_index(name) else {
+                continue;
+            };
+            let Some(value) = self.cell(index, col) else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                continue;
+            }
+            parts.push(format!("{name}={value}"));
+        }
+        parts.join(" ")
+    }
+
+    /// The index of a column by name, case-insensitively.
+    fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+    }
+
+    /// One cell of one row, `None` for a NULL or a short row.
+    fn cell(&self, row: usize, column: usize) -> Option<String> {
+        self.rows
+            .get(row)?
+            .get(column)?
+            .as_deref()
+            .map(str::to_owned)
     }
 
     /// The columns/rows as text — the `text` field of the MCP result and the
@@ -319,6 +473,51 @@ impl HostPlan {
         let _ = writeln!(text, "format: {}", self.format_name());
         let _ = writeln!(text, "{}", self.table_text());
     }
+}
+
+/// One PostgreSQL plan object as a tree node, recursively.
+///
+/// `Node Type` is what makes an object a plan node — an object without it (the
+/// outer `{"Plan": …, "Planning Time": …}` wrapper, or a stray field) is not
+/// counted, which is what keeps the node count equal to the number of `Plan`
+/// objects in the JSON.
+fn pg_node(value: &serde_json::Value, depth: u32) -> Option<ExplainNode> {
+    let node_type = value.get("Node Type")?.as_str()?;
+    let label = match value.get("Relation Name").and_then(|name| name.as_str()) {
+        Some(relation) => format!("{node_type} on {relation}"),
+        None => node_type.to_string(),
+    };
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("Startup Cost", "startup"),
+        ("Total Cost", "cost"),
+        ("Plan Rows", "rows"),
+        ("Actual Rows", "actual"),
+        ("Actual Total Time", "time"),
+    ] {
+        if let Some(number) = value.get(key).and_then(|value| value.as_f64()) {
+            parts.push(format!("{label}={number}"));
+        }
+    }
+    if let Some(filter) = value.get("Filter").and_then(|filter| filter.as_str()) {
+        parts.push(format!("filter={filter}"));
+    }
+    let children = value
+        .get("Plans")
+        .and_then(|plans| plans.as_array())
+        .map(|plans| {
+            plans
+                .iter()
+                .filter_map(|child| pg_node(child, depth + 1))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(ExplainNode {
+        depth,
+        label,
+        detail: parts.join(" "),
+        children,
+    })
 }
 
 #[cfg(test)]
@@ -536,5 +735,219 @@ mod tests {
             zh.contains("经宿主已连接数据源执行只读 EXPLAIN"),
             "the Chinese capability text must be updated too"
         );
+    }
+
+    // ---- the tree view (D-02b) -------------------------------------------
+
+    /// A host plan with no tree was the gap: the preview had only the table
+    /// text. Build one for a plan we control — the tree is derived from rows,
+    /// so a hand-made `HostPlan` is a real fixture.
+    fn host_plan(
+        format: ExplainFormat,
+        columns: &[&str],
+        rows: Vec<Vec<Option<&str>>>,
+    ) -> HostPlan {
+        HostPlan {
+            source: SourceChoice::Explicit("db".to_string()),
+            dialect: if format == ExplainFormat::Json {
+                "PostgreSQL".to_string()
+            } else {
+                "MySQL".to_string()
+            },
+            wrapped_sql: "EXPLAIN SELECT 1".to_string(),
+            columns: columns
+                .iter()
+                .map(|name| DatabaseQueryColumn {
+                    name: (*name).to_string(),
+                    type_name: String::new(),
+                })
+                .collect(),
+            rows: rows
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|cell| cell.map(str::to_string))
+                        .collect()
+                })
+                .collect(),
+            has_more: false,
+            elapsed_ms: 3,
+            format,
+        }
+    }
+
+    /// A PostgreSQL `FORMAT JSON` plan: the node count is the number of `Plan`
+    /// objects in the JSON, and the shape is the one PostgreSQL describes.
+    #[test]
+    fn a_postgres_json_plan_becomes_the_tree_it_describes() {
+        // Shaped like a real `EXPLAIN (FORMAT JSON)` answer: the whole plan in
+        // one cell, an outer array, and the `Plan` object inside it.
+        let plan = r#"[{"Plan":{"Node Type":"Hash Join","Startup Cost":1.2,"Total Cost":42.5,"Plan Rows":100,"Plans":[{"Node Type":"Seq Scan","Relation Name":"users","Total Cost":10.0,"Plan Rows":50,"Filter":"(id > 1)"},{"Node Type":"Hash","Total Cost":5.0,"Plan Rows":10,"Plans":[{"Node Type":"Seq Scan","Relation Name":"orders","Total Cost":2.0,"Plan Rows":10}]}]},"Planning Time":0.12}]"#;
+        let host = host_plan(ExplainFormat::Json, &["QUERY PLAN"], vec![vec![Some(plan)]]);
+        let tree = host.plan().tree;
+        assert_eq!(tree.len(), 1, "one root: {tree:?}");
+        let root = &tree[0];
+        assert_eq!(root.depth, 0);
+        assert_eq!(root.label, "Hash Join");
+        assert!(root.detail.contains("cost=42.5"), "{}", root.detail);
+        assert!(root.detail.contains("rows=100"), "{}", root.detail);
+        assert_eq!(root.children.len(), 2, "the two Plans entries");
+
+        let seq_scan = &root.children[0];
+        assert_eq!(seq_scan.label, "Seq Scan on users");
+        assert_eq!(seq_scan.depth, 1);
+        assert!(
+            seq_scan.detail.contains("filter=(id > 1)"),
+            "{}",
+            seq_scan.detail
+        );
+        assert!(seq_scan.children.is_empty());
+
+        let hash = &root.children[1];
+        assert_eq!(hash.label, "Hash");
+        assert_eq!(hash.children.len(), 1);
+        assert_eq!(hash.children[0].label, "Seq Scan on orders");
+        assert_eq!(hash.children[0].depth, 2);
+
+        // The count matches the number of `Node Type` objects in the JSON: the
+        // assertion is on the JSON itself, not on a second copy of the parser.
+        let counted = count_plan_nodes(&serde_json::from_str::<serde_json::Value>(plan).unwrap());
+        assert_eq!(count_nodes(&tree), counted, "one tree node per Plan object");
+        assert_eq!(counted, 4);
+    }
+
+    /// MySQL's table form folds by `id`: one node per select, labelled with its
+    /// `select_type`, and the subquery's rows hang off the primary one.
+    #[test]
+    fn a_mysql_table_plan_folds_into_a_tree_by_select() {
+        let host = host_plan(
+            ExplainFormat::Text,
+            &["id", "select_type", "table", "type", "key", "rows", "Extra"],
+            vec![
+                vec![
+                    Some("1"),
+                    Some("PRIMARY"),
+                    Some("users"),
+                    Some("ALL"),
+                    None,
+                    Some("1000"),
+                    Some("Using where"),
+                ],
+                vec![
+                    Some("1"),
+                    Some("PRIMARY"),
+                    Some("orders"),
+                    Some("ref"),
+                    Some("idx_user"),
+                    Some("3"),
+                    None,
+                ],
+                vec![
+                    Some("2"),
+                    Some("SUBQUERY"),
+                    Some("roles"),
+                    Some("index"),
+                    Some("PRIMARY"),
+                    Some("5"),
+                    Some("Using index"),
+                ],
+            ],
+        );
+        let plan = host.plan();
+        assert_eq!(plan.tree.len(), 1, "one root select: {:?}", plan.tree);
+        let root = &plan.tree[0];
+        assert_eq!(root.label, "PRIMARY");
+        assert_eq!(root.depth, 0);
+        assert!(root.detail.contains("type=ALL"), "{}", root.detail);
+        assert!(root.detail.contains("rows=1000"), "{}", root.detail);
+        assert!(root.detail.contains("Extra=Using where"), "{}", root.detail);
+        // The second row of the same select, then the subquery.
+        assert_eq!(root.children.len(), 2, "{:?}", root.children);
+        assert_eq!(root.children[0].label, "orders");
+        assert!(root.children[0].detail.contains("key=idx_user"));
+        assert_eq!(root.children[1].label, "SUBQUERY");
+        assert_eq!(root.children[1].depth, 1);
+        // The subquery is one row, so the node *is* that row: its own summary
+        // carries the table and the index it used.
+        assert!(
+            root.children[1].detail.contains("type=index"),
+            "{}",
+            root.children[1].detail
+        );
+        assert!(root.children[1].children.is_empty());
+        // The table view is unchanged: the text the MCP result carries.
+        assert!(plan.plan.contains("PRIMARY | users"), "{}", plan.plan);
+    }
+
+    /// A plan whose rows carry no `id` column (an engine we do not know) is a
+    /// flat tree — the rows are siblings, exactly like the engine's own.
+    #[test]
+    fn a_table_plan_without_an_id_column_stays_flat() {
+        let host = host_plan(
+            ExplainFormat::Text,
+            &["operation", "object"],
+            vec![
+                vec![Some("scan"), Some("users")],
+                vec![Some("join"), Some("orders")],
+            ],
+        );
+        let tree = host.plan().tree;
+        assert_eq!(tree.len(), 2);
+        assert!(
+            tree.iter()
+                .all(|node| node.depth == 0 && node.children.is_empty())
+        );
+        // No recognised column: the label falls back rather than inventing one.
+        assert_eq!(tree[0].label, "row");
+    }
+
+    /// A cell that is not the JSON we expect yields no tree rather than a
+    /// made-up one, and the table text still carries what the database said.
+    #[test]
+    fn a_json_plan_this_side_cannot_read_yields_no_tree() {
+        for cell in [
+            "not json at all",
+            "[]",
+            "[{\"Planning Time\": 0.1}]",
+            "[{\"Plan\": {}}]",
+        ] {
+            let host = host_plan(ExplainFormat::Json, &["QUERY PLAN"], vec![vec![Some(cell)]]);
+            let plan = host.plan();
+            assert!(plan.tree.is_empty(), "{cell} -> {:?}", plan.tree);
+            assert!(plan.plan.contains(cell), "the table text keeps the cell");
+        }
+    }
+
+    /// The plan is serializable now (D-02b): a preview panel can consume the
+    /// tree without a second projection on this side.
+    #[test]
+    fn the_plan_and_its_tree_serialize() {
+        let host = host_plan(
+            ExplainFormat::Text,
+            &["id", "select_type", "table", "type"],
+            vec![vec![Some("1"), Some("PRIMARY"), Some("users"), Some("ALL")]],
+        );
+        let value = serde_json::to_value(host.plan()).expect("serializes");
+        assert_eq!(value["tree"][0]["label"], "PRIMARY");
+        assert_eq!(value["tree"][0]["depth"], 0);
+        assert_eq!(value["format"], "text");
+    }
+
+    fn count_nodes(nodes: &[ExplainNode]) -> usize {
+        nodes
+            .iter()
+            .map(|node| 1 + count_nodes(&node.children))
+            .sum()
+    }
+
+    fn count_plan_nodes(value: &serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::Object(object) => {
+                let own = usize::from(object.contains_key("Node Type"));
+                own + object.values().map(count_plan_nodes).sum::<usize>()
+            }
+            serde_json::Value::Array(items) => items.iter().map(count_plan_nodes).sum(),
+            _ => 0,
+        }
     }
 }

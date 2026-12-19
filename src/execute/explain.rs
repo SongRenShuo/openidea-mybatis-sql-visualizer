@@ -109,7 +109,7 @@ impl ExplainFormat {
 ///
 /// `id`/`parent_id` carry the nesting when the engine reports it (Postgres-style
 /// plan trees); MySQL-style tabular EXPLAIN leaves `parent_id` `None`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExplainRow {
     pub id: Option<i64>,
     pub parent_id: Option<i64>,
@@ -121,7 +121,7 @@ pub struct ExplainRow {
 }
 
 /// A node in the tree view.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExplainNode {
     pub depth: u32,
     pub label: String,
@@ -134,7 +134,7 @@ pub struct ExplainNode {
 /// For a **live** plan ([`run_live`]) the tree/table are empty and the raw
 /// engine output is carried verbatim in `plan` with its [`ExplainFormat`]; a
 /// caller that wants the normalized views feeds rows through [`build_plan`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ExplainPlan {
     pub dialect: String,
     pub tree: Vec<ExplainNode>,
