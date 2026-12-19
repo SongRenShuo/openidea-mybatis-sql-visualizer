@@ -54,10 +54,20 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
+/// The preview panel's entry (D-23b): same path as the command, but the caller
+/// keeps the report text and decides what status line to show.
+pub fn open_with(ctx: &Invocation, sql: &str, source_id: Option<&str>) -> Result<String, CliError> {
+    open_sql(ctx, sql, source_id)
+}
+
 fn open(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let arg = arg.ok_or_else(|| common::missing_arg(USAGE))?;
     let preview: PreviewArg = common::json_arg(ctx, Some(arg))?;
-    let sql = preview.sql.trim();
+    open_sql(ctx, &preview.sql, preview.source_id.as_deref())
+}
+
+fn open_sql(ctx: &Invocation, sql: &str, source_id: Option<&str>) -> Result<String, CliError> {
+    let sql = sql.trim();
     if sql.is_empty() {
         return Err(CliError::new(
             common::KEY_EMPTY_ARG,
@@ -70,7 +80,7 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         .map_err(|error| CliError::new(UNAVAILABLE_KEY, format!("{error:?}")))?;
     // The same rule the host EXPLAIN path uses: an explicit id wins, one
     // connected source is selected and named, several are refused with the list.
-    let choice = select_source(preview.source_id.as_deref(), &sources)
+    let choice = select_source(source_id, &sources)
         .map_err(|error| CliError::new(error.message_key(), error.reason()))?;
     let source_id = choice.source_id().to_string();
     project

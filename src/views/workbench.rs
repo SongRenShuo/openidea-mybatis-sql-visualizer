@@ -2774,7 +2774,7 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         // B-60: 复制回滚计划（只读；执行仍不可行）。
         "rollback-copy" => rollback_copy()?,
         // D-23b 的面板侧：把当前预览 SQL 预填进 Query Console（不执行）。
-        "open-console" => open_console_state()?,
+        "open-console" => open_console_state(ctx)?,
         // Rollback (lane L27): the workbench has no table/primary-key
         // metadata, so no plan can be built — the refusal is the designed
         // outcome, never a guessed table.
@@ -3408,12 +3408,23 @@ fn explain_state(ctx: Option<&Invocation>) -> Result<(), Error> {
     // error, if the statement could not be handed over) to Output.
     crate::commands::explain::run(ctx, Some(&sql))?;
     let status = explain_status(&sql);
-    // B-62: the plan view for the preview's own tab. `ExplainPlan.tree` on the
-    // host branch is lane L-D's (`src/commands/explain.rs`); this build has no
-    // connection setting, so the preview can only state which of the three
-    // outcomes the command reached — the page shows 计划不可用 plus the key and
-    // the next step, never an invented tree.
-    preview_store().plan = Some(plan_unavailable(&sql));
+    // B-62: the plan view for the preview's own tab. When the host branch
+    // produced a plan the command recorded it for this thread (`take_last_plan`)
+    // and the tab draws that tree; otherwise the three-way unavailable view
+    // stands — the page shows 计划不可用 plus the key and the next step, never an
+    // invented tree.
+    let plan_view = match crate::commands::explain::take_last_plan() {
+        Some(plan) => {
+            let view = plan_view_of(&plan);
+            if view.available {
+                view
+            } else {
+                plan_unavailable(&sql)
+            }
+        }
+        None => plan_unavailable(&sql),
+    };
+    preview_store().plan = Some(plan_view);
     set_status(status, false);
     Ok(())
 }
@@ -3667,7 +3678,7 @@ fn rollback_plan_state() {
 /// 预览的 SQL —— 拿它顶替「把当前预览 SQL 预填进控制台」就等于在状态行撒谎。
 /// 所以这里只做能诚实做到的那一步，并说清楚下一步。L-D 的「把当前预览 SQL 在
 /// Query Console 打开」命令合并后，这里换成调用它（见 registration §4）。
-fn open_console_state() -> Result<(), Error> {
+fn open_console_state(ctx: Option<&Invocation>) -> Result<(), Error> {
     let current = model();
     let sql = if current.has_sql() {
         current.sql.clone()
@@ -3683,6 +3694,46 @@ fn open_console_state() -> Result<(), Error> {
             false,
         );
         return Ok(());
+    }
+    // With an invocation: the command L-D landed (D-23b). It picks the
+    // connected source the same way EXPLAIN does, refuses several with the
+    // list, and calls `database_open_console` — typed in, never run.
+    if let Some(ctx) = ctx {
+        match crate::commands::open_preview_in_console::open_with(ctx, &sql, None) {
+            Ok(text) => {
+                let _ = crate::commands::common::emit_showing(&text);
+                set_status(
+                    preset_text(
+                        "已在 Query Console 预填当前 SQL（未执行）—— 到那里确认后自行按 Run",
+                        "the SQL is typed into the Query Console (NOT run) — press Run there when you are ready",
+                    ),
+                    false,
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                // No usable connection (or the host refused): say why with the
+                // command's own key, and still hand the SQL over the honest
+                // way — the clipboard.
+                host::copy_to_clipboard(&sql)?;
+                let reason = if err.key.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] {} · ", err.key, t(&err.key))
+                };
+                set_status(
+                    format!(
+                        "{reason}{}",
+                        preset_text(
+                            "已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
+                            "the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)"
+                        )
+                    ),
+                    false,
+                );
+                return Ok(());
+            }
+        }
     }
     host::copy_to_clipboard(&sql)?;
     set_status(

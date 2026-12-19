@@ -840,7 +840,7 @@ fn build_n_plus_one(entries: &[LogEntry], opts: &ParseOptions) -> Vec<NPlusOneGr
 
 /// Literal-parameterised, whitespace-normalised SQL used by N+1 and by
 /// "ignore parameters" dedupe (reference `structureFingerprint`).
-fn structure_template(sql: &str) -> String {
+pub fn structure_template(sql: &str) -> String {
     let normalised = normalize_ws(sql);
     let without_terminator = normalised.trim_end_matches(';').trim();
     parameterize_literals(without_terminator)

@@ -65,6 +65,22 @@ struct ExplainArg {
     source_id: Option<String>,
 }
 
+// The host plan the last `explain` run on this thread produced (B-62).
+//
+// The preview panel's 计划 tab calls `run` and then reads this, so the tab
+// draws the same tree the report rendered instead of running the query a
+// second time. `None` whenever the host branch produced no plan (refusal,
+// no connected source, host error).
+thread_local! {
+    static LAST_PLAN: std::cell::RefCell<Option<crate::execute::explain::ExplainPlan>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Takes the plan the last `explain` run on this thread produced.
+pub fn take_last_plan() -> Option<crate::execute::explain::ExplainPlan> {
+    LAST_PLAN.with(|slot| slot.borrow_mut().take())
+}
+
 /// Dispatch entry.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
     match explain(ctx, arg) {
@@ -79,6 +95,7 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 }
 
 fn explain(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
+    LAST_PLAN.with(|slot| *slot.borrow_mut() = None);
     let (sql, source_label, explicit_source) = input(ctx, arg)?;
     if sql.trim().is_empty() {
         return Err(common::missing_arg(USAGE));
@@ -133,7 +150,11 @@ fn explain(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         }
     };
     match HostPlan::execute(&project, &source, &wrapped) {
-        Ok(plan) => plan.render(&mut text),
+        Ok(plan) => {
+            // B-62: hand the normalised tree to the preview panel's plan tab.
+            LAST_PLAN.with(|slot| *slot.borrow_mut() = Some(plan.plan()));
+            plan.render(&mut text);
+        }
         Err(error) => host_unavailable(&mut text, &error),
     }
     Ok(text)

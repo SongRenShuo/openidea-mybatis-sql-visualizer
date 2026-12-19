@@ -1158,63 +1158,16 @@ fn history_separated(entries: &[HistoryEntry], separator: char) -> String {
     out
 }
 
-/// Literal-parameterised, whitespace-normalised SQL — the same shape the
-/// parser's own `structure_template` produces, for the two history actions
-/// that compare statements by structure.
+/// Literal-parameterised, whitespace-normalised SQL for the two history
+/// actions that compare statements by structure.
 ///
-/// `core::log::parser::structure_template` (and its two helpers) are private to
-/// that module, which lanes L-A / L-C own, so this is a local copy of the same
-/// idea rather than a second implementation of the parser: collapse whitespace,
-/// drop a trailing `;`, and replace every literal with `?`. See
-/// `docs/registration/L-E-logpanel-settings.md` for the cross-lane ask (export
-/// the parser's own function and this goes away).
+/// Lane L-C exported `core::log::structure_template` (it was private to the
+/// parser module when L-E first needed it), so this is now a one-line delegate
+/// instead of a second implementation. Note the two differ on one shape: the
+/// parser keeps identifier digits (`t2024`) intact, the old local copy folded
+/// them — the parser's own is the one the N+1 / dedupe paths already use.
 fn template_of(sql: &str) -> String {
-    let mut collapsed = String::with_capacity(sql.len());
-    let mut space = false;
-    for ch in sql.chars() {
-        if ch.is_whitespace() {
-            space = true;
-            continue;
-        }
-        if space && !collapsed.is_empty() {
-            collapsed.push(' ');
-        }
-        space = false;
-        collapsed.push(ch);
-    }
-    let trimmed = collapsed.trim().trim_end_matches(';').trim();
-    let mut out = String::with_capacity(trimmed.len());
-    let mut chars = trimmed.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' => {
-                // A quoted literal: consume through the closing quote, honouring
-                // the doubled `''` escape.
-                out.push('?');
-                while let Some(inner) = chars.next() {
-                    if inner == '\'' {
-                        if chars.peek() == Some(&'\'') {
-                            chars.next();
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            '0'..='9' => {
-                out.push('?');
-                while let Some(next) = chars.peek() {
-                    if next.is_ascii_digit() || *next == '.' {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    crate::core::log::structure_template(sql)
 }
 
 /// `history-jump-java`: opens the entry's Java method and states any miss.
