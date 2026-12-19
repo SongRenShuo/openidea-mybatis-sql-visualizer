@@ -1884,6 +1884,10 @@ pub fn preview_tab() -> Value {
     } else {
         String::new()
     };
+    // B-41 / B-42: the scheme list and the parameter history, from the
+    // in-process copy (the one storage read happened the first time either was
+    // used, never on a push).
+    let (presets, history) = param_payload();
     json!({
         "replaceInput": replace_input,
         "model": {
@@ -1954,6 +1958,15 @@ pub fn preview_tab() -> Value {
             "compact": display.compact,
             "keywordWrap": display.mode == DisplayMode::KeywordWrap,
             "vertical": display.mode == DisplayMode::Vertical,
+        },
+        // B-41 / B-42: 参数命名方案与参数历史。内存缓存（第一次用时从 storage
+        // 读一次），所以这次推送不碰 storage；`methodKey` 是当前渲染的方法键，
+        // 页面按它决定「有没有方案绑到这一步」。
+        "presets": {
+            "items": presets,
+            "methodKey": preset_method_key(&current),
+            "history": history,
+            "max": PRESET_MAX,
         },
     })
 }
@@ -2278,6 +2291,12 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
     // route it without colliding with its own `clear` / `export` / `copy`.
     let op = op.strip_prefix("preview").unwrap_or(op);
     let op = op.strip_prefix('-').unwrap_or(op);
+    // B-42: a parameter edit only marks the history dirty; the one storage
+    // write it needs happens here, on the next op that is not `params`, so a
+    // burst of keystrokes costs one write instead of one per debounce.
+    if op != "params" {
+        flush_param_history();
+    }
     match op {
         // The packaged page asks for the state once its script is ready. The
         // input pane starts from the model (nothing has been typed yet).
@@ -2403,6 +2422,13 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         // host renders each as a SQL literal and substitutes them into the
         // model's SQL through the core log placeholder scanner.
         "params" => rebind_params(values_of(message)),
+        // B-41: 参数命名方案 —— 保存 / 套用 / 重命名 / 删除 / 按方法绑定。
+        // 方案落在插件 storage（`PRESET_KEY`），进程内缓存一份，状态推送只读内存。
+        "preset-save" => save_preset(message),
+        "preset-apply" => apply_preset(message),
+        "preset-rename" => rename_preset(message),
+        "preset-delete" => delete_preset(message),
+        "preset-bind" => bind_preset(message),
         // Rollback (lane L27): the workbench has no table/primary-key
         // metadata, so no plan can be built — the refusal is the designed
         // outcome, never a guessed table.
@@ -3217,6 +3243,8 @@ fn rebind_params(values: Vec<String>) {
         base
     };
     let had_placeholders = base.contains('?');
+    // B-42: 记下这次的值（每个参数名留最近几个），落盘推到下一个非 `params` 的 op。
+    record_param_history(&current, &values);
     // A row the wrapper render marked as a fuzzy comparison is backfilled as a
     // pattern (`abc` → `'%abc'`); every other row is a plain literal. A row
     // with no metadata (a bare `?`, or more values than rows) is plain too.
@@ -3271,6 +3299,559 @@ fn rebind_params(values: Vec<String>) {
         t("view.workbench.status.params_no_placeholder")
     };
     set_status(status, false);
+}
+
+// ---------------------------------------------------------------------------
+// Named parameter schemes and the parameter history (B-41 / B-42)
+// ---------------------------------------------------------------------------
+//
+// The reference keeps named schemes in `PluginSettings`
+// (`ui/ParamSchemeManagerDialog.kt`, `config/PluginSettings.kt:536-557`) and the
+// recent values in a session-level `ParamHistoryCache`. This platform has no
+// `PropertiesComponent`, only the plugin's `host::storage` (N11: 64 MiB per
+// plugin, shared with this build's SQL history), so both live there — one key
+// each, the whole list in one value. One `get` reads everything and one `set`
+// writes it back, because a single `host::storage::get` costs 300–400 ms on
+// Windows (docs/能力档.md R3) and a parameter box fires on every keystroke.
+// The process keeps a copy, so a state push never touches storage.
+//
+// Quotas and counts (chosen here; the reason is N11's 64 MiB):
+//   * at most 20 schemes, each ≤ 8 KB encoded — 20 × 8 KB = 160 KB, 0.25 % of
+//     the budget and far below the history snapshots' own 10 × 512 KB;
+//   * at most 8 recent values per parameter name, at most 100 names, the whole
+//     history ≤ 64 KB — a value is a few dozen bytes, so a full history is
+//     around 100 KB at worst.
+// A full or refused store is never silent: hitting the scheme cap, an
+// over-sized scheme and a `storage::set` the host refuses each say so on the
+// status line, the one place this panel gives feedback.
+
+/// Storage keys (one value holds the whole list, see the note above).
+const PRESET_KEY: &str = "preview.presets.v1";
+const PARAM_HISTORY_KEY: &str = "preview.param_history.v1";
+/// Named schemes at most.
+const PRESET_MAX: usize = 20;
+/// One scheme's encoded size at most.
+const PRESET_MAX_BYTES: usize = 8 * 1024;
+/// Recent values kept per parameter name.
+const PARAM_HISTORY_PER_NAME: usize = 8;
+/// Parameter names the history keeps at most.
+const PARAM_HISTORY_MAX_NAMES: usize = 100;
+/// The whole history's encoded size at most.
+const PARAM_HISTORY_MAX_BYTES: usize = 64 * 1024;
+
+/// One named parameter scheme (B-41).
+///
+/// `method_key` is the statement the scheme is bound to (see
+/// [`preset_method_key`]); empty means "not bound" and the scheme is then only
+/// applied by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub method_key: String,
+}
+
+/// The stored shape of the scheme list.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PresetFile {
+    #[serde(default)]
+    presets: Vec<ParamPreset>,
+}
+
+/// The stored shape of the parameter history: name → recent values, newest
+/// first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HistoryFile {
+    #[serde(default)]
+    names: BTreeMap<String, Vec<String>>,
+}
+
+/// The in-process copy of both, plus what is still waiting to be written.
+#[derive(Debug, Default)]
+struct ParamMemo {
+    presets: Vec<ParamPreset>,
+    history: BTreeMap<String, Vec<String>>,
+    /// Names recorded this session, newest first: the eviction order when the
+    /// name cap is reached. A value read back from storage carries no order, so
+    /// after a restart the names outside this list go first — they are the ones
+    /// this session has not touched.
+    recent_names: Vec<String>,
+    /// `false` until storage was read once (the first use, never a state push
+    /// that merely paints the panel).
+    loaded: bool,
+    /// A value was recorded and not yet written back.
+    history_dirty: bool,
+}
+
+static PARAM_MEMO: OnceLock<Mutex<ParamMemo>> = OnceLock::new();
+
+fn param_memo() -> MutexGuard<'static, ParamMemo> {
+    PARAM_MEMO
+        .get_or_init(|| Mutex::new(ParamMemo::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Forgets the in-process copy (tests only): a `MockHost`'s storage is per
+/// install, so a cached list would otherwise carry one test's schemes into the
+/// next.
+#[cfg(test)]
+fn forget_param_memo() {
+    let mut memo = param_memo();
+    *memo = ParamMemo::default();
+}
+
+/// Reads both keys once. A storage the host refuses — or a value that is not
+/// this shape — answers "nothing stored yet", never an error the panel would
+/// have to draw: the reader has no way to act on it.
+fn ensure_param_memo(memo: &mut ParamMemo) {
+    if memo.loaded {
+        return;
+    }
+    memo.loaded = true;
+    memo.presets = host::storage::get(PRESET_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<PresetFile>(&text).ok())
+        .map(|file| file.presets)
+        .unwrap_or_default();
+    memo.history = host::storage::get(PARAM_HISTORY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<HistoryFile>(&text).ok())
+        .map(|file| file.names)
+        .unwrap_or_default();
+}
+
+/// The schemes and the history as the page draws them — from memory, so a
+/// state push costs nothing.
+fn param_payload() -> (Vec<ParamPreset>, BTreeMap<String, Vec<String>>) {
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    (memo.presets.clone(), memo.history.clone())
+}
+
+/// The key a scheme binds to (B-41).
+///
+/// The reference binds a scheme to a method (`namespace + id`, or file + line).
+/// A render here names the file only when it came from one — `render_input`
+/// stores the statement id in `source`, `load_file_state` overwrites it with
+/// the path — so the key is `path#statement` and nothing else: two unrelated
+/// mappers whose statements share an id must not share a scheme. A wrapper
+/// chain has no file at all; its entity table is the closest stable identity
+/// the render carries, so that is the key. A render that names neither (typed
+/// inline SQL, a log row) has no key, and a scheme saved there is never bound
+/// — it is applied by hand.
+fn preset_method_key(model: &WorkbenchModel) -> String {
+    if !model.statement.is_empty() && !model.source.is_empty() && model.source != model.statement {
+        return format!("{}#{}", model.source, model.statement);
+    }
+    if model.kind == KIND_WRAPPER && !model.table.is_empty() {
+        return format!("wrapper:{}", model.table);
+    }
+    String::new()
+}
+
+/// A module-local status sentence: these keys are requested in
+/// `docs/registration/L-F-preview-panel.md`, and until the `i18n` table carries
+/// them the panel still has to say something in the host's language.
+fn preset_text(chinese: &str, english: &str) -> String {
+    if crate::i18n::is_chinese() {
+        chinese.to_string()
+    } else {
+        english.to_string()
+    }
+}
+
+/// The id of a new scheme: the highest `p<n>` in use plus one, so ids stay
+/// stable across a rename and a deletion never renumbers a neighbour.
+fn next_preset_id(presets: &[ParamPreset]) -> String {
+    let mut max = 0usize;
+    for preset in presets {
+        if let Some(rest) = preset.id.strip_prefix('p')
+            && let Ok(number) = rest.parse::<usize>()
+            && number > max
+        {
+            max = number;
+        }
+    }
+    format!("p{}", max + 1)
+}
+
+/// Writes the scheme list back. A refused write is reported, never swallowed:
+/// the reader has just named a scheme and would otherwise lose it silently.
+fn store_presets(memo: &mut ParamMemo, presets: Vec<ParamPreset>) -> bool {
+    let encoded = serde_json::to_string(&PresetFile { presets }).unwrap_or_default();
+    match host::storage::set(PRESET_KEY, &encoded) {
+        Ok(()) => {
+            memo.presets = serde_json::from_str::<PresetFile>(&encoded)
+                .map(|file| file.presets)
+                .unwrap_or_default();
+            true
+        }
+        Err(_) => {
+            set_status(
+                preset_text(
+                    "命名方案未能保存：插件的 storage 拒绝了这次写入",
+                    "the scheme was not saved: the plugin storage refused the write",
+                ),
+                false,
+            );
+            false
+        }
+    }
+}
+
+/// `preview-preset-save`: `{name, values, bind}` — stores the reader's current
+/// values under `name`, replacing a scheme of the same name. `bind` also binds
+/// it to the statement on screen (the reference's "绑定到当前方法").
+fn save_preset(message: &Value) {
+    let name = message
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return set_status(
+            preset_text("方案名不能为空", "a scheme needs a name"),
+            false,
+        );
+    }
+    let values = values_of(message);
+    if values.iter().all(|value| value.trim().is_empty()) {
+        return set_status(
+            preset_text(
+                "当前没有参数值可保存",
+                "there are no parameter values to save",
+            ),
+            false,
+        );
+    }
+    // The key is read off the model before the memo lock: the store and the
+    // memo are two locks, and one order keeps them from deadlocking.
+    let bind = message
+        .get("bind")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let key = if bind {
+        preset_method_key(&model())
+    } else {
+        String::new()
+    };
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    match presets.iter().position(|preset| preset.name == name) {
+        Some(index) => {
+            presets[index].values = values;
+            if bind {
+                presets[index].method_key = key;
+            }
+        }
+        None => {
+            if presets.len() >= PRESET_MAX {
+                drop(memo);
+                return set_status(
+                    preset_text(
+                        &format!("命名方案已到上限（{PRESET_MAX} 个），请先删除一个"),
+                        &format!("the scheme list is full ({PRESET_MAX}); delete one first"),
+                    ),
+                    false,
+                );
+            }
+            let preset = ParamPreset {
+                id: next_preset_id(&presets),
+                name: name.clone(),
+                values,
+                method_key: key,
+            };
+            let size = serde_json::to_string(&preset)
+                .map(|text| text.len())
+                .unwrap_or(0);
+            if size > PRESET_MAX_BYTES {
+                drop(memo);
+                return set_status(
+                    preset_text(
+                        &format!("方案太大（超过 {PRESET_MAX_BYTES} 字节），未保存"),
+                        &format!(
+                            "the scheme is too large (over {PRESET_MAX_BYTES} bytes) and was not saved"
+                        ),
+                    ),
+                    false,
+                );
+            }
+            presets.push(preset);
+        }
+    }
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            preset_text(
+                &format!("已保存方案「{name}」"),
+                &format!("scheme \"{name}\" saved"),
+            ),
+            false,
+        );
+    }
+}
+
+/// `preview-preset-apply`: `{id}` — writes the scheme's values into the
+/// parameter boxes and re-binds the statement, exactly as if the reader had
+/// typed them.
+fn apply_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let preset = {
+        let mut memo = param_memo();
+        ensure_param_memo(&mut memo);
+        memo.presets.iter().find(|preset| preset.id == id).cloned()
+    };
+    let Some(preset) = preset else {
+        return set_status(
+            preset_text(
+                "方案不存在（可能已被删除）",
+                "no such scheme (it may have been deleted)",
+            ),
+            false,
+        );
+    };
+    // Aligned to the rows on screen: a scheme with fewer values leaves the rest
+    // empty rather than shifting them, one with more is cut.
+    let current = model();
+    let rows = current.parameters.len().max(current.params.len());
+    let mut values = Vec::with_capacity(rows);
+    for index in 0..rows {
+        values.push(preset.values.get(index).cloned().unwrap_or_default());
+    }
+    if values.is_empty() {
+        return set_status(
+            preset_text(
+                "当前预览没有参数行可套用",
+                "this render has no parameter rows to fill",
+            ),
+            false,
+        );
+    }
+    rebind_params(values);
+    set_status(
+        preset_text(
+            &format!("已套用方案「{}」", preset.name),
+            &format!("scheme \"{}\" applied", preset.name),
+        ),
+        false,
+    );
+}
+
+/// `preview-preset-rename`: `{id, name}`.
+fn rename_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = message
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return set_status(
+            preset_text("方案名不能为空", "a scheme needs a name"),
+            false,
+        );
+    }
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    if presets
+        .iter()
+        .any(|preset| preset.id != id && preset.name == name)
+    {
+        drop(memo);
+        return set_status(
+            preset_text(
+                &format!("已有同名方案「{name}」"),
+                &format!("a scheme named \"{name}\" already exists"),
+            ),
+            false,
+        );
+    }
+    let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
+        drop(memo);
+        return set_status(
+            preset_text(
+                "方案不存在（可能已被删除）",
+                "no such scheme (it may have been deleted)",
+            ),
+            false,
+        );
+    };
+    target.name = name.clone();
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            preset_text(
+                &format!("已重命名为「{name}」"),
+                &format!("renamed to \"{name}\""),
+            ),
+            false,
+        );
+    }
+}
+
+/// `preview-preset-delete`: `{id}`.
+fn delete_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    let before = presets.len();
+    presets.retain(|preset| preset.id != id);
+    if presets.len() == before {
+        drop(memo);
+        return set_status(
+            preset_text(
+                "方案不存在（可能已被删除）",
+                "no such scheme (it may have been deleted)",
+            ),
+            false,
+        );
+    }
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(preset_text("已删除方案", "the scheme was deleted"), false);
+    }
+}
+
+/// `preview-preset-bind`: `{id, bind}` — binds the scheme to the statement on
+/// screen, or clears the binding.
+fn bind_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let bind = message.get("bind").and_then(Value::as_bool).unwrap_or(true);
+    let key = if bind {
+        preset_method_key(&model())
+    } else {
+        String::new()
+    };
+    if bind && key.is_empty() {
+        return set_status(
+            preset_text(
+                "当前预览没有可绑定的方法（请从文件或数据表渲染后再绑定）",
+                "this render names no method to bind to (open it from a file or a table first)",
+            ),
+            false,
+        );
+    }
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
+        drop(memo);
+        return set_status(
+            preset_text(
+                "方案不存在（可能已被删除）",
+                "no such scheme (it may have been deleted)",
+            ),
+            false,
+        );
+    };
+    target.method_key = key;
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            if bind {
+                preset_text("已绑定到当前方法", "bound to this statement")
+            } else {
+                preset_text("已取消绑定", "the binding was cleared")
+            },
+            false,
+        );
+    }
+}
+
+/// Records the values the reader typed (B-42): newest first, one entry per
+/// distinct value, capped per name and in the number of names.
+///
+/// The write is deferred ([`flush_param_history`]): a parameter box fires on
+/// every debounce, and one `host::storage::set` per keystroke burst would cost
+/// more than the panel's whole render.
+fn record_param_history(model: &WorkbenchModel, values: &[String]) {
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut changed = false;
+    for (index, value) in values.iter().enumerate() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // The row's own name when the render knows it (`#{}` property), the
+        // ordinal otherwise — a bare `?` still gets a history.
+        let name = model
+            .parameters
+            .get(index)
+            .map(|param| param.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("#{}", index + 1));
+        let entry = memo.history.entry(name.clone()).or_default();
+        let before = entry.clone();
+        entry.retain(|known| known != trimmed);
+        entry.insert(0, trimmed.to_string());
+        entry.truncate(PARAM_HISTORY_PER_NAME);
+        if *entry != before {
+            changed = true;
+        }
+        memo.recent_names.retain(|known| known != &name);
+        memo.recent_names.insert(0, name);
+    }
+    if memo.recent_names.len() > PARAM_HISTORY_MAX_NAMES {
+        memo.recent_names.truncate(PARAM_HISTORY_MAX_NAMES);
+    }
+    // Names outside this session's list go first: nothing has touched them.
+    while memo.history.len() > PARAM_HISTORY_MAX_NAMES {
+        let victim = memo
+            .history
+            .keys()
+            .find(|name| !memo.recent_names.contains(name))
+            .cloned()
+            .or_else(|| memo.recent_names.last().cloned());
+        let Some(victim) = victim else { break };
+        memo.history.remove(&victim);
+        memo.recent_names.retain(|known| known != &victim);
+    }
+    if changed {
+        memo.history_dirty = true;
+    }
+}
+
+/// Writes the parameter history when a value changed since the last write.
+///
+/// Called at the head of every op that is not `params`, so a burst of edits
+/// costs one write. Over the byte cap the oldest names are dropped until the
+/// value fits — the cap is the quota, and dropping is how a quota is kept.
+fn flush_param_history() {
+    let mut memo = param_memo();
+    if !memo.history_dirty {
+        return;
+    }
+    memo.history_dirty = false;
+    loop {
+        let encoded = serde_json::to_string(&HistoryFile {
+            names: memo.history.clone(),
+        })
+        .unwrap_or_default();
+        if encoded.len() <= PARAM_HISTORY_MAX_BYTES || memo.history.is_empty() {
+            let _ = host::storage::set(PARAM_HISTORY_KEY, &encoded);
+            return;
+        }
+        let victim = memo
+            .recent_names
+            .last()
+            .cloned()
+            .or_else(|| memo.history.keys().next().cloned());
+        let Some(victim) = victim else { return };
+        memo.history.remove(&victim);
+        memo.recent_names.retain(|known| known != &victim);
+    }
 }
 
 /// One user-typed parameter value as a SQL literal.
@@ -3551,6 +4132,9 @@ mod tests {
         // would make a later `preview-conditions` op take the wrapper branch.
         store.wrapper = None;
         drop(store);
+        // B-41 / B-42: the scheme and history cache is process-wide, and this
+        // test's storage is a fresh one — a cached list would be another test's.
+        forget_param_memo();
         (host, guard)
     }
 
@@ -4437,9 +5021,15 @@ public class User {
             module.contains("id=\"pvPresetManage\""),
             "the preset management entry"
         );
+        // B-41: the fold has a real store behind it now (the plugin storage), so
+        // the controls are live instead of disabled with a "no backend" note.
         assert!(
-            module.contains("presetManage.disabled = true"),
-            "no preset backend, so the controls say so"
+            !module.contains("presetManage.disabled = true"),
+            "the scheme controls are no longer permanently disabled"
+        );
+        assert!(
+            module.contains("id=\"pvPresetSave\"") && module.contains("id=\"pvPresetName\""),
+            "saving the current values under a name is in the fold"
         );
         assert!(
             module.contains("id=\"pvConditionsClear\""),
@@ -6954,6 +7544,243 @@ public class User {
         assert!(
             css.contains(".pv-tab-actions .btn [data-btnlabel]"),
             "the tab footer needs its own display rule"
+        );
+    }
+
+    // B-41 / B-42: 参数命名方案与参数历史。
+
+    /// A render with two named parameters, the shape a mapper statement has.
+    fn two_param_model() -> WorkbenchModel {
+        let mut model = WorkbenchModel::new(
+            "select id from user where id = ? and status = ?",
+            Vec::new(),
+            "MySQL",
+        );
+        model.confidence = "exact".to_string();
+        model.params = vec![String::new(), String::new()];
+        model.parameters = vec![
+            ParamView {
+                name: "id".to_string(),
+                kind: "number".to_string(),
+                kind_source: "inferred".to_string(),
+                placeholder: String::new(),
+                value: String::new(),
+                warning: String::new(),
+                injected: false,
+                like_position: String::new(),
+            },
+            ParamView {
+                name: "status".to_string(),
+                kind: "number".to_string(),
+                kind_source: "inferred".to_string(),
+                placeholder: String::new(),
+                value: String::new(),
+                warning: String::new(),
+                injected: false,
+                like_position: String::new(),
+            },
+        ];
+        model
+    }
+
+    #[test]
+    fn a_named_scheme_survives_a_reopen_and_fills_the_values_in() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "按 id 查",
+            "values": ["42", "1"],
+        }));
+        // The scheme is in the storage, not only in the panel's memory.
+        let stored = openidea_plugin::host::storage::get(PRESET_KEY)
+            .expect("the mock grants storage")
+            .expect("the scheme list is stored");
+        assert!(stored.contains("按 id 查"), "{stored}");
+        // A reopened IDE: the in-process copy is gone, storage is all there is.
+        forget_param_memo();
+        let items = tab()["presets"]["items"].clone();
+        assert_eq!(
+            items.as_array().map(Vec::len),
+            Some(1),
+            "the scheme comes back from storage: {items}"
+        );
+        assert_eq!(items[0]["name"], "按 id 查");
+        // 一键套用: the values land in the boxes and in the SQL.
+        let id = items[0]["id"].as_str().expect("an id").to_string();
+        set_model(two_param_model());
+        send(json!({ "op": "preview-preset-apply", "id": id }));
+        assert_eq!(model().params, vec!["42".to_string(), "1".to_string()]);
+        assert!(
+            model().sql.contains("id = 42") && model().sql.contains("status = 1"),
+            "{}",
+            model().sql
+        );
+    }
+
+    #[test]
+    fn a_scheme_bound_to_a_method_carries_that_key_to_the_page() {
+        let (_host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.source = "/project/UserMapper.xml".to_string();
+        model.statement = "findById".to_string();
+        set_model(model);
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "默认值",
+            "values": ["1", "0"],
+            "bind": true,
+        }));
+        let pushed = tab();
+        assert_eq!(
+            pushed["presets"]["methodKey"],
+            "/project/UserMapper.xml#findById"
+        );
+        assert_eq!(
+            pushed["presets"]["items"][0]["method_key"], "/project/UserMapper.xml#findById",
+            "the scheme names the method it is bound to"
+        );
+        // An unbound scheme carries no key, and a render that names no method
+        // refuses the binding instead of guessing one.
+        send(json!({ "op": "preview-preset-bind", "id": "p1", "bind": false }));
+        assert_eq!(tab()["presets"]["items"][0]["method_key"], "");
+        set_model(two_param_model());
+        send(json!({ "op": "preview-preset-bind", "id": "p1", "bind": true }));
+        assert_eq!(
+            tab()["presets"]["items"][0]["method_key"],
+            "",
+            "a render that names no method is not bound to one"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            !status.is_empty(),
+            "a refused binding says why instead of doing nothing"
+        );
+    }
+
+    #[test]
+    fn the_scheme_list_stops_at_its_cap_and_says_so() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        for index in 0..PRESET_MAX {
+            send(json!({
+                "op": "preview-preset-save",
+                "name": format!("方案{index}"),
+                "values": ["1", "0"],
+            }));
+        }
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "多出来的一个",
+            "values": ["1", "0"],
+        }));
+        assert_eq!(
+            tab()["presets"]["items"].as_array().map(Vec::len),
+            Some(PRESET_MAX),
+            "the list stays at the cap"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            status.contains(&PRESET_MAX.to_string()),
+            "a full list is reported, not silent: {status}"
+        );
+    }
+
+    #[test]
+    fn a_scheme_renames_and_deletes_through_the_storage() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "旧名",
+            "values": ["7", "1"],
+        }));
+        send(json!({ "op": "preview-preset-rename", "id": "p1", "name": "新名" }));
+        assert_eq!(tab()["presets"]["items"][0]["name"], "新名");
+        // A name already in use is refused rather than silently doubled.
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "另一个",
+            "values": ["8", "1"],
+        }));
+        send(json!({ "op": "preview-preset-rename", "id": "p2", "name": "新名" }));
+        assert_eq!(tab()["presets"]["items"][1]["name"], "另一个");
+        send(json!({ "op": "preview-preset-delete", "id": "p1" }));
+        let items = tab()["presets"]["items"].clone();
+        assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
+        assert_eq!(items[0]["name"], "另一个");
+    }
+
+    #[test]
+    fn a_typed_value_goes_into_the_history_and_the_next_op_writes_it_out() {
+        let (host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-params",
+            "values": ["42", "1"],
+        }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(history["id"][0], "42", "{history}");
+        assert_eq!(history["status"][0], "1", "{history}");
+        // Typing only marks it: one storage write happens on the next op that
+        // is not `params`.
+        assert!(
+            openidea_plugin::host::storage::get(PARAM_HISTORY_KEY)
+                .expect("the mock grants storage")
+                .is_none(),
+            "a keystroke does not write storage"
+        );
+        send(json!({ "op": "preview-copy" }));
+        let stored = host
+            .storage()
+            .iter()
+            .find(|(key, _)| key.as_str() == PARAM_HISTORY_KEY)
+            .map(|(_, value)| value.clone())
+            .expect("the history is written by the next op");
+        assert!(stored.contains("42"), "{stored}");
+        // A second value of the same parameter comes first, the older one stays.
+        send(json!({ "op": "preview-params", "values": ["43", "1"] }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(history["id"][0], "43", "{history}");
+        assert_eq!(history["id"][1], "42", "{history}");
+        // An empty box records nothing: an untouched row is not a value.
+        send(json!({ "op": "preview-params", "values": ["43", ""] }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(
+            history["status"].as_array().map(Vec::len),
+            Some(1),
+            "{history}"
+        );
+    }
+
+    #[test]
+    fn the_page_draws_the_scheme_fold_and_the_history_drop_down() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-preset-save'",
+            "op: 'preview-preset-apply'",
+            "op: 'preview-preset-rename'",
+            "op: 'preview-preset-delete'",
+            "op: 'preview-preset-bind'",
+            "doc.createElement('datalist')",
+            "input.setAttribute('list', listId);",
+            "function autoApplyPreset()",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The fold is live: no "no preset store in this build" any more.
+        assert!(
+            !module.contains("presetSelect.disabled = true;"),
+            "the scheme select is no longer permanently disabled"
+        );
+        assert!(
+            module.contains("id=\"pvPresetBind\""),
+            "the bind-to-this-method switch is in the fold"
+        );
+        assert!(
+            css.contains(".pv-root .pv-preset-bind"),
+            "the bind row is styled"
         );
     }
 

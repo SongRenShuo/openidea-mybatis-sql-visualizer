@@ -1,0 +1,132 @@
+# L-F（预览面板）注册申请
+
+本车道做计划 §4.2 的预览面板缺口（B-53 / B-57 / B-61、B-41 / B-42、B-43 / B-44、B-45、
+B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`locales/*.json`、
+`settings/*.json` 由主控 / L-E 独占，本车道**未改**。
+
+> 状态：随节点追加（一个节点一节）。**需要主控合入的只有 §1「文案键」**——本车道新增的
+> 页面文案与状态行句子目前是模块内文本（`workbench.rs` 的 `preset_text` 等），要进
+> `src/i18n.rs` 的 `TABLE`（归 L-E）；其余改动都在本车道自有文件里，随合并自动生效。
+
+## 1 新增文案键（申请写入 `src/i18n.rs`，归 L-E）
+
+### 1.1 B-55 / B-56（警示横幅「共 N 条」+ 复制三态）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.banner.count` | `{0} items` | 共 {0} 条 |
+| `view.workbench.copy.diagnostics` | Copy diagnostics | 复制诊断信息 |
+| `view.workbench.copy.warnings` | Copy warnings | 复制警示 |
+| `view.workbench.copy.error` | Copy error | 复制错误信息 |
+
+现状：这三条在 `web/preview.js` 的 `PV_TEXT` 与 `workbench.rs` 的 `copy_kind()` 里
+双份维护（页面读不到 `i18n`，宿主按 tier 选载荷）。合并后由 `labels` 下发覆盖。
+
+### 1.2 B-61（「与上次对比」两侧的名字）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.diff.previous` | previous render | 上次渲染 |
+| `view.workbench.diff.current` | current render | 本次渲染 |
+| `view.workbench.status.diff_vs_previous` | diff opened: previous render vs current render | 已打开对比：上次渲染 ↔ 本次渲染 |
+
+现状：`workbench.rs` 的 `diff_previous_label()` / `diff_current_label()` 与
+`open_diff_tab()` 里的内联句子（模块内文本，随 `is_chinese()` 双语）。
+
+### 1.3 B-57（「含固定」作用域）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.conditions.fixed_scope` | incl. fixed | 含固定 |
+| `view.workbench.conditions.fixed_tag` | fixed condition | 固定条件 |
+| `view.workbench.conditions.fixed_note` | Fixed condition: it has no switch and always takes part at runtime; Select all / none leaves it alone unless "incl. fixed" is ticked | 固定条件：没有判断开关，运行时恒参与；「全选 / 全不选」不动它，勾选「含固定」后才一并处理 |
+
+现状：`web/preview.js` 的 `PV_TEXT`（`fixedScope` / `fixedTag` / `fixedConditionNote`）。
+
+### 1.4 B-41 / B-42（命名方案与参数历史）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.status.preset_saved` | scheme "{0}" saved | 已保存方案「{0}」 |
+| `view.workbench.status.preset_applied` | scheme "{0}" applied | 已套用方案「{0}」 |
+| `view.workbench.status.preset_renamed` | renamed to "{0}" | 已重命名为「{0}」 |
+| `view.workbench.status.preset_deleted` | the scheme was deleted | 已删除方案 |
+| `view.workbench.status.preset_name_required` | a scheme needs a name | 方案名不能为空 |
+| `view.workbench.status.preset_no_values` | there are no parameter values to save | 当前没有参数值可保存 |
+| `view.workbench.status.preset_full` | the scheme list is full ({0}); delete one first | 命名方案已到上限（{0} 个），请先删除一个 |
+| `view.workbench.status.preset_too_large` | the scheme is too large (over {0} bytes) and was not saved | 方案太大（超过 {0} 字节），未保存 |
+| `view.workbench.status.preset_storage_refused` | the scheme was not saved: the plugin storage refused the write | 命名方案未能保存：插件的 storage 拒绝了这次写入 |
+| `view.workbench.status.preset_missing` | no such scheme (it may have been deleted) | 方案不存在（可能已被删除） |
+| `view.workbench.status.preset_duplicate` | a scheme named "{0}" already exists | 已有同名方案「{0}」 |
+| `view.workbench.status.preset_no_rows` | this render has no parameter rows to fill | 当前预览没有参数行可套用 |
+| `view.workbench.status.preset_no_method` | this render names no method to bind to (open it from a file or a table first) | 当前预览没有可绑定的方法（请从文件或数据表渲染后再绑定） |
+| `view.workbench.status.preset_bound` | bound to this statement | 已绑定到当前方法 |
+| `view.workbench.status.preset_unbound` | the binding was cleared | 已取消绑定 |
+
+现状：`workbench.rs` 的 `preset_text(zh, en)` 模块内文本（见 §2.3）。
+
+## 2 宿主改了什么
+
+### 2.1 B-55 / B-56（已提交 2dc9b81）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | `WorkbenchModel` 加 `warnings: Vec<String>`（在 `set_model_with_base` 里由 `warning_lines()` 从 `reason` 派生，单一来源）；`copy_kind(&self, dialect)` 三态（`diagnostics` / `warnings` / `error` / `none`）；op `preview-copy-error` 按 tier 选载荷。 |
+| `web/preview.js` | 横幅按「共 N 条 + 首条摘要 + `title` 全文」渲染；复制按钮文案与可见性由 `model.copyKind` 决定（只有性能建议时也可见）。 |
+| `web/preview.css` | 横幅计数与首条摘要的排版。 |
+
+### 2.2 B-53 / B-57 / B-61（已提交 8ab07f3）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | `ConditionView` 加 `fixed: bool`（原版 `ConditionToggle.fixed = flagSource == null`；wrapper 叶子无布尔前缀即固定，mapper 的 `<if>`/`<when>` 与分组行永不固定）；`PreviewStore` 加 `previous_sql`（上次渲染的 SQL），`set_model_with_base` 在 SQL 变了时推进、`rebind_params` 不动它、`clear()` 清空；「与上次对比」左右改为上次 / 本次，首次渲染回落到 raw vs sql。 |
+| `web/preview.js` | `#pvTabBody[data-pvpane]` 标出当前页签；条件标题行加「含固定」作用域复选（页面内存态、不落盘，与原版 `PreviewUiState` 同）；`setAllConditions` 与批量按钮的文案跳过固定条件；固定行加 `data-cond-fixed` 与提示。 |
+| `web/preview.css` | SQL 页签 `pre-wrap` + `overflow-wrap: anywhere` + `min-width: 0`（原文 / 列信息仍 `pre`）；「含固定」与固定行标记的样式。 |
+
+### 2.3 B-41 / B-42（本节点）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | 新增 `ParamPreset { id, name, values, method_key }`；storage 键 `preview.presets.v1`（整份方案一个键）与 `preview.param_history.v1`（参数名 → 最近 8 个值）；进程内 `ParamMemo` 缓存（第一次用时读一次 storage，状态推送只读内存——`storage::get` 实测 300–400 ms）；`preset_method_key()` = `文件路径#语句 id`，wrapper 链用 `wrapper:表名`，两者都没有则为空（不绑定，不猜）；5 个 op 见 §3；`rebind_params` 记历史、`handle_preview_message_with` 在非 `params` 的 op 头部落盘；`preview_tab()` 多下发 `presets: {items, methodKey, history, max}`。 |
+| `web/preview.js` | 预设折叠块改为可用：`#pvPresetSelect`（选中即套用）、`#pvPresetName` + `#pvPresetSave`、`#pvPresetManage`（重命名）、`#pvPresetDelete`、`#pvPresetBind`（绑定到当前方法）；`applyPresets()` / `autoApplyPreset()`（方法键变了且有方案绑到它就套用一次）；每个参数框挂 `<datalist>`（`applyParamHistory()`），值是宿主下发的历史。 |
+| `web/preview.css` | `.pv-preset-bind` 一行（对齐上面的行）。 |
+
+## 3 新 op（并入 op 全表）
+
+| # | op | 入参 | 出参（`tabs.preview` 内） | 触发点 | Rust 分支 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `preview-preset-save` | `name: string`、`values: string[]`、`bind?: bool` | `presets.items` 多/改一项；`status` 说明结果 | 折叠块「保存当前值」 | `"preset-save"` |
+| 2 | `preview-preset-apply` | `id: string` | `model.params` / `model.sql` 换成方案里的值（同 `preview-params`） | 下拉选中 / 绑定自动带出 | `"preset-apply"` |
+| 3 | `preview-preset-rename` | `id: string`、`name: string` | `presets.items` 的名字；同名拒绝 | 「重命名」 | `"preset-rename"` |
+| 4 | `preview-preset-delete` | `id: string` | `presets.items` 少一项 | 「删除」 | `"preset-delete"` |
+| 5 | `preview-preset-bind` | `id: string`、`bind: bool` | `presets.items[i].method_key`；无方法键时拒绝并写 `status` | 「绑定到当前方法」 | `"preset-bind"` |
+
+**没有新增 settings 键**（故 `settings/*.json` 无需改动）。
+
+### 3.1 配额与条数（自定，理由）
+
+N11：storage **64 MiB / 插件**，与本仓的 SQL 历史快照（≤10 文件 × 512 KB）共用。
+
+- 方案最多 **20 个**，单个方案编码后 ≤ **8 KB** ⇒ 上限约 160 KB（占 64 MiB 的 0.25 %）。
+- 每个参数名留最近 **8** 个值，最多记 **100** 个参数名，整份历史 ≤ **64 KB**。
+- 满了**不静默**：到上限 / 单个超限 / `storage::set` 被拒，三种都在状态行说出来。
+
+### 3.2 「绑定到方法」的键
+
+原版绑 `namespace + id`（或文件 + 行）。本平台的渲染只在「从文件来」时才带路径
+（`render_input` 把语句 id 写进 `source`，`load_file_state` 再用路径覆盖），所以键是
+`<文件路径>#<语句 id>`；wrapper 链没有文件，用 `wrapper:<实体表名>`；内联 SQL 与日志行
+两者都没有 ⇒ 键为空 ⇒ 不绑定（只能手动套用），**不猜**。
+
+### 3.3 落盘时机
+
+参数框每次击键都发 `preview-params`（150 ms 防抖），一次 `storage::set` 是 300–400 ms，
+所以编辑只把历史标脏，**下一个非 `params` 的 op** 才写一次（`flush_param_history()`）。
+`preview-clear` 等 op 天然触发；只改参数然后立刻关掉 IDE 会丢最后一次未落盘的历史。
+
+## 4 跨车道依赖
+
+- **L-E**：§1 的文案键要进 `src/i18n.rs` 的 `TABLE`（本车道不能改）。
+- **L-B**：B-43 的集合字面量展开在 `src/analyze/wrapper.rs`（本车道只做面板的多值输入与回填）。
+- **L-D**：B-62 的 `ExplainPlan.tree`（host 分支）与不可用分支的结构化原因；D-23b 的
+  「在 Query Console 打开」命令 id 以 L-D 的 registration 为准。

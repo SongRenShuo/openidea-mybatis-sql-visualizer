@@ -141,14 +141,25 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
     <div class="pv-params">
       <div class="pv-scroll">
         <!-- Preset fold (the reference's HideableTitledPanel): collapsed by
-             default. There is no preset store in this build, so the controls
-             are disabled with the reason visible on hover. -->
+             default. B-41: the schemes live in the plugin storage (the host's
+             presets push carries them), so the controls are live: 套用 (the
+             select), 重命名 / 删除 (the two mini buttons), 保存当前值 under the
+             name in the box, and 绑定到当前方法. -->
         <details class="pv-preset" id="pvPresetBlock">
           <summary id="pvPresetSummary"></summary>
           <div class="pv-preset-row">
             <select id="pvPresetSelect" class="pv-select"><option id="pvPresetDefault"></option></select>
-            <button id="pvPresetManage" class="pv-mini" type="button" disabled><span data-btnlabel></span></button>
+            <button id="pvPresetManage" class="pv-mini" type="button"><span data-btnlabel></span></button>
+            <button id="pvPresetDelete" class="pv-mini" type="button"><span data-btnlabel></span></button>
           </div>
+          <div class="pv-preset-row">
+            <input id="pvPresetName" class="pv-select" type="text" autocomplete="off" spellcheck="false">
+            <button id="pvPresetSave" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          </div>
+          <label class="pv-preset-bind" id="pvPresetBindWrap">
+            <input type="checkbox" id="pvPresetBind">
+            <span id="pvPresetBindLabel"></span>
+          </label>
         </details>
         <!-- Dynamic conditions (C07): one checkbox per "if" / "when" node.
              B-57: the header carries a 含固定 scope checkbox, built only when
@@ -275,8 +286,21 @@ const PV_TEXT = {
     executeNote: '本插件从不执行用户 SQL；请复制到数据库控制台执行',
     preset: '预设:',
     presetDefault: '默认预设',
-    presetManage: '管理预设…',
-    presetManageNote: '本构建没有预设存储后端',
+    presetManage: '重命名',
+    presetManageNote: '把选中的方案改成下面输入框里的名字',
+    // B-41 / B-42: 命名方案与参数历史（方案落在插件 storage，页面只画宿主的推送）。
+    presetNone: '（未选择方案）',
+    presetDelete: '删除',
+    presetDeleteNote: '删除选中的方案（已绑定的方法不再自动带出）',
+    presetSave: '保存当前值',
+    presetSaveNote: '把当前参数值存成方案；同名方案会被覆盖',
+    presetName: '方案名，如「按用户查列表」',
+    presetBind: '绑定到当前方法',
+    presetBindNote: '绑定后，打开这个方法时自动带出方案里的参数值',
+    presetBound: '已绑定',
+    presetApplyNote: '选中即套用该方案的参数值',
+    presetEmpty: '还没有方案：填个名字，点「保存当前值」',
+    presetHistoryNote: '最近用过的值（下拉里选）',
     conditions: '动态条件',
     paramsSection: '参数',
     selectAll: '全选',
@@ -345,8 +369,20 @@ const PV_TEXT = {
     executeNote: 'This plugin never executes user SQL; copy the statement into a database console',
     preset: 'Preset:',
     presetDefault: 'Default preset',
-    presetManage: 'Manage presets…',
-    presetManageNote: 'This build has no preset store',
+    presetManage: 'Rename',
+    presetManageNote: 'Rename the selected scheme to the name in the box below',
+    presetNone: '(no scheme selected)',
+    presetDelete: 'Delete',
+    presetDeleteNote: 'Delete the selected scheme (a bound method stops filling it in)',
+    presetSave: 'Save values',
+    presetSaveNote: 'Save the current parameter values as a scheme; a scheme of the same name is overwritten',
+    presetName: 'Scheme name, e.g. "by user"',
+    presetBind: 'Bind to this method',
+    presetBindNote: 'Once bound, opening this method fills the scheme\'s values in',
+    presetBound: 'bound',
+    presetApplyNote: 'Selecting a scheme applies its values',
+    presetEmpty: 'No schemes yet: type a name and press Save values',
+    presetHistoryNote: 'Recently used values (pick from the drop-down)',
     conditions: 'Dynamic conditions',
     paramsSection: 'Parameters',
     selectAll: 'Select all',
@@ -721,6 +757,9 @@ export function mountPreview(root, deps) {
   const preview = {
     model: {}, labels: {}, dialect: {}, tab: 'sql', mode: 'normal',
     compact: false,
+    // B-41 / B-42: the host's `presets` block — the named schemes, the method
+    // key of the render on screen and the parameter history.
+    presets: { items: [], history: {}, methodKey: '', max: 0 },
     // The display state in the host's shape: the mode (`normal` / `formatted`
     // / `keyword_wrap` / `vertical`) and the compact switch. It rides every
     // push so a remount restores what the reader chose.
@@ -1069,17 +1108,46 @@ export function mountPreview(root, deps) {
     // Preset fold.
     setText(node('pvPresetSummary'), L('preset'));
     setText(node('pvPresetDefault'), L('presetDefault'));
+    // B-41: the preset fold is live now — the schemes are in the plugin
+    // storage, so there is no "no store in this build" note any more. Each
+    // control carries what it does; the scheme list itself is painted by
+    // `applyPresets` from the host's push.
     const presetSelect = node('pvPresetSelect');
-    const presetManage = node('pvPresetManage');
     if (presetSelect) {
-      presetSelect.disabled = true;
-      presetSelect.title = L('presetManageNote');
+      presetSelect.title = L('presetApplyNote');
+      presetSelect.setAttribute('aria-label', L('presetApplyNote'));
     }
+    setText(node('pvPresetManage'), L('presetManage'));
+    const presetManage = node('pvPresetManage');
     if (presetManage) {
-      presetManage.disabled = true;
       presetManage.title = L('presetManageNote');
       presetManage.setAttribute('aria-label', L('presetManageNote'));
     }
+    setText(node('pvPresetDelete'), L('presetDelete'));
+    const presetDelete = node('pvPresetDelete');
+    if (presetDelete) {
+      presetDelete.title = L('presetDeleteNote');
+      presetDelete.setAttribute('aria-label', L('presetDeleteNote'));
+    }
+    setText(node('pvPresetSave'), L('presetSave'));
+    const presetSave = node('pvPresetSave');
+    if (presetSave) {
+      presetSave.title = L('presetSaveNote');
+      presetSave.setAttribute('aria-label', L('presetSaveNote'));
+    }
+    const presetName = node('pvPresetName');
+    if (presetName) {
+      presetName.placeholder = L('presetName');
+      presetName.title = L('presetName');
+      presetName.setAttribute('aria-label', L('presetName'));
+    }
+    setText(node('pvPresetBindLabel'), L('presetBind'));
+    const presetBind = node('pvPresetBind');
+    if (presetBind) {
+      presetBind.title = L('presetBindNote');
+      presetBind.setAttribute('aria-label', L('presetBindNote'));
+    }
+    applyPresets();
     // Condition section.
     setText(node('pvConditionsTitle'), labels.conditions || L('conditions'));
     setText(node('pvConditionsHint'), labels.conditionsHint || '');
@@ -1215,6 +1283,148 @@ export function mountPreview(root, deps) {
     return key ? L(key) : '';
   }
 
+  /* ---- Named schemes and the parameter history (B-41 / B-42) --------------
+   *
+   * The host keeps both in the plugin storage and rides them on every state
+   * push (`presets.items` / `presets.history` / `presets.methodKey`), so the
+   * page never asks for them: it paints the list, sends the ops
+   * (`preview-preset-save` / `-apply` / `-rename` / `-delete` / `-bind`) and
+   * fills each parameter box's drop-down from the history.
+   *
+   * `methodKey` is the statement the render came from. A scheme bound to it is
+   * filled in once, the first time that key shows up — the reference's
+   * "绑定后打开该方法自动带出". Once applied, the key is remembered so a later
+   * push (the rebind this very apply triggers, a condition toggle) cannot
+   * apply it again over values the reader has since typed.
+   */
+  let pvPresetSig = null;
+  let pvPresetAppliedKey = '';
+
+  function presetItems() {
+    const block = preview.presets || {};
+    return Array.isArray(block.items) ? block.items : [];
+  }
+
+  function presetHistory() {
+    const block = preview.presets || {};
+    return block.history || {};
+  }
+
+  function selectedPreset() {
+    const select = node('pvPresetSelect');
+    if (!select || !select.value) { return null; }
+    const items = presetItems();
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].id === select.value) { return items[i]; }
+    }
+    return null;
+  }
+
+  /** One scheme as the select shows it: its name, and 已绑定 when it carries a
+   *  method key. */
+  function presetOptionText(item) {
+    return item.name + (item.method_key ? ' \u00b7 ' + L('presetBound') : '');
+  }
+
+  function applyPresets() {
+    const select = node('pvPresetSelect');
+    const items = presetItems();
+    const bindBox = node('pvPresetBind');
+    if (select) {
+      // Rebuild only when the list itself changed: a rebuild closes the
+      // drop-down and drops the reader's selection.
+      let sig = '';
+      for (let i = 0; i < items.length; i++) {
+        sig += items[i].id + '\u0002' + items[i].name + '\u0002' + (items[i].method_key || '') + '\u0001';
+      }
+      if (sig !== pvPresetSig) {
+        pvPresetSig = sig;
+        const keep = select.value;
+        while (select.firstChild) { select.removeChild(select.firstChild); }
+        const none = doc.createElement('option');
+        none.value = '';
+        none.textContent = items.length ? L('presetNone') : L('presetEmpty');
+        select.appendChild(none);
+        for (let i = 0; i < items.length; i++) {
+          const option = doc.createElement('option');
+          option.value = items[i].id;
+          option.textContent = presetOptionText(items[i]);
+          select.appendChild(option);
+        }
+        select.value = items.some(function (item) { return item.id === keep; }) ? keep : '';
+      }
+      select.disabled = items.length === 0;
+    }
+    const chosen = selectedPreset();
+    if (bindBox) {
+      // The box mirrors the selected scheme; with nothing selected it shows
+      // what a save would do (bind the new scheme to this method).
+      bindBox.checked = chosen ? !!chosen.method_key : !!bindBox.checked;
+      bindBox.disabled = !chosen && !(preview.presets || {}).methodKey;
+    }
+    applyParamHistory();
+    autoApplyPreset();
+  }
+
+  /** Fills each parameter box's drop-down from the history the host sent.
+   *
+   *  The drop-down is the platform's own `<datalist>`: it needs no popup
+   *  markup, keeps the box editable (the reader can still type a new value)
+   *  and is dropped when the name has no history yet. */
+  function applyParamHistory() {
+    const history = presetHistory();
+    const inputs = paramInputs();
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const name = input.getAttribute('data-pvparam') || ('#' + (i + 1));
+      const values = Array.isArray(history[name]) ? history[name] : [];
+      const listId = 'pvParamHistory' + i;
+      let list = node(listId);
+      if (!list) {
+        list = doc.createElement('datalist');
+        list.id = listId;
+        (input.parentNode || root).appendChild(list);
+      }
+      while (list.firstChild) { list.removeChild(list.firstChild); }
+      for (let v = 0; v < values.length; v++) {
+        const option = doc.createElement('option');
+        option.value = String(values[v]);
+        list.appendChild(option);
+      }
+      if (values.length) {
+        input.setAttribute('list', listId);
+        input.title = input.getAttribute('data-pvfull') || input.title;
+      } else {
+        input.removeAttribute('list');
+      }
+    }
+  }
+
+  /** A scheme bound to the statement now on screen is filled in once. */
+  function autoApplyPreset() {
+    const key = (preview.presets || {}).methodKey || '';
+    if (!key || key === pvPresetAppliedKey) { return; }
+    pvPresetAppliedKey = key;
+    const items = presetItems();
+    let bound = null;
+    for (let i = 0; i < items.length; i++) {
+      if ((items[i].method_key || '') === key) { bound = items[i]; break; }
+    }
+    // No rows to fill yet (a render that carries no parameters): nothing to do,
+    // and the key stays remembered so the next push of the same render does not
+    // retry.
+    if (!bound || paramInputs().length === 0) { return; }
+    post({ op: 'preview-preset-apply', id: bound.id });
+  }
+
+  /** The values currently in the boxes, in row order. */
+  function currentParamValues() {
+    const inputs = paramInputs();
+    const values = [];
+    for (let i = 0; i < inputs.length; i++) { values.push(inputs[i].value); }
+    return values;
+  }
+
   function buildParams() {
     const host = node('pvParamsList');
     if (!host) { return; }
@@ -1267,6 +1477,12 @@ export function mountPreview(root, deps) {
       // full name too.
       input.title = fullName;
       input.setAttribute('aria-label', fullName);
+      // B-42: the name the host keys the value history by — the `#{}` property
+      // when the render knows it, the row's ordinal otherwise (the host's own
+      // fallback). The full label is kept for the tooltip `applyParamHistory`
+      // restores.
+      input.setAttribute('data-pvparam', meta && meta.name ? meta.name : '');
+      input.setAttribute('data-pvfull', fullName);
       cell.appendChild(input);
       // The warning mark appears only when the value does not fit the type the
       // statement declared (or inferred); it is a hint, never a gate.
@@ -1290,6 +1506,8 @@ export function mountPreview(root, deps) {
       host.appendChild(empty);
     }
     pvParamsSig = paramSignature(parameters, params);
+    // B-42: the freshly built boxes get their drop-downs straight away.
+    applyParamHistory();
   }
 
   // Dynamic conditions (C07) --------------------------------------------
@@ -1788,6 +2006,10 @@ export function mountPreview(root, deps) {
     preview.model = tab.model || {};
     preview.labels = tab.labels || {};
     preview.dialect = tab.dialect || {};
+    // B-41 / B-42: the named schemes and the parameter history ride every push
+    // (the host keeps them in memory, so this costs nothing). Absent (an older
+    // host) keeps what the page has.
+    if (tab.presets) { preview.presets = tab.presets; }
     // The display state travels with every push. Absent (an older host, the
     // standalone page's first paint) keeps what the page has, so a missing
     // field never resets a choice the reader made.
@@ -2041,6 +2263,52 @@ export function mountPreview(root, deps) {
   if (paramsHost) {
     paramsHost.addEventListener('input', onParamInput);
     paramsHost.addEventListener('change', onParamInput);
+  }
+  // B-41: 命名方案的四条动作 —— 保存当前值 / 重命名 / 删除 / 绑定，加上选中即
+  // 套用。方案本身在宿主那边（插件 storage），页面只发 op，列表由下一次推送
+  // 画回来。
+  on('pvPresetSave', function () {
+    const nameBox = node('pvPresetName');
+    const bindBox = node('pvPresetBind');
+    post({
+      op: 'preview-preset-save',
+      name: nameBox ? nameBox.value.trim() : '',
+      values: currentParamValues(),
+      bind: !!(bindBox && bindBox.checked),
+    });
+  });
+  on('pvPresetManage', function () {
+    const chosen = selectedPreset();
+    const nameBox = node('pvPresetName');
+    if (!chosen || !nameBox) { return; }
+    post({ op: 'preview-preset-rename', id: chosen.id, name: nameBox.value.trim() });
+  });
+  on('pvPresetDelete', function () {
+    const chosen = selectedPreset();
+    if (!chosen) { return; }
+    post({ op: 'preview-preset-delete', id: chosen.id });
+  });
+  const presetSelectBox = node('pvPresetSelect');
+  if (presetSelectBox) {
+    presetSelectBox.addEventListener('change', function () {
+      const chosen = selectedPreset();
+      // The name box starts from the scheme's own name, so 重命名 edits it
+      // instead of asking for it again.
+      const nameBox = node('pvPresetName');
+      if (nameBox && chosen) { nameBox.value = chosen.name; }
+      applyPresets();
+      if (chosen) { post({ op: 'preview-preset-apply', id: chosen.id }); }
+    });
+  }
+  const presetBindBox = node('pvPresetBind');
+  if (presetBindBox) {
+    presetBindBox.addEventListener('change', function () {
+      const chosen = selectedPreset();
+      // With nothing selected the box is a save-time option only; it rides
+      // `preview-preset-save` when the reader saves.
+      if (!chosen) { return; }
+      post({ op: 'preview-preset-bind', id: chosen.id, bind: !!presetBindBox.checked });
+    });
   }
   // C07: the section header's toggle flips every branch at once; the map is
   // complete, so the host applies exactly what the page shows.

@@ -303,6 +303,15 @@ body.pv-root { margin: 0; }
   border: 1px solid var(--openidea-border); border-radius: 3px; padding: 1px 4px;
 }
 .pv-root .pv-select[disabled] { opacity: 0.6; }
+/* B-41: the "bind to this method" switch under the scheme rows — a checkbox
+   row, aligned with the rows above it. */
+.pv-root .pv-preset-bind {
+  display: flex; align-items: center; gap: 4px;
+  padding: 0 0 4px 14px;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-preset-bind input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-preset-bind[hidden] { display: none; }
 
 /* Section title: a rule above it and the text, with the batch buttons on the
    right (the reference's TitledSeparator row). */
