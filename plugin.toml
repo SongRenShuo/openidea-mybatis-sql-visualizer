@@ -443,6 +443,20 @@ category = "MyBatis SQL Visualizer"
 # 导出的文档形状：{ "version": 1, "plugin": "...", "keys": 143, "settings": { "<key>": <json> } }。
 # 导入**不写回设置**：平台的 settings 接口只有 get / open / open-permissions，没有写入 API，
 # 所以它只做「键集 + 类型」校验并列出「键: 当前值 → 导入值」，由用户在设置页手工改。
+# D-31（第二轮 R-B）：表节点右键的两个固定 kind 命令。`open-query-console` 已能从选择 JSON
+# 的顶层 `kind` 读 explain / count，但 `[[contributes.menus]]` 没有 `args`，菜单项塞不进
+# 那个字段，所以退成两个命令各固定一种 kind（`src/commands/console_table.rs`）。
+# 不 hidden：用户在 Find Action 里也能找到它们。两者都只**预填** Query Console，不执行。
+[[contributes.commands]]
+id = "console-explain-table"
+title = "EXPLAIN This Table"
+category = "MyBatis SQL Visualizer"
+
+[[contributes.commands]]
+id = "console-count-table"
+title = "Count Rows in This Table"
+category = "MyBatis SQL Visualizer"
+
 [[contributes.commands]]
 id = "settings-export"
 title = "Export settings"
@@ -706,6 +720,15 @@ command = "open-query-console"
 [[contributes.menus]]
 menu = "database.table.context"
 command = "view-table-data"
+
+# D-31（第二轮 R-B）：同一个表节点菜单上的两个固定 kind 条目（`open-query-console` 之后）。
+[[contributes.menus]]
+menu = "database.table.context"
+command = "console-explain-table"
+
+[[contributes.menus]]
+menu = "database.table.context"
+command = "console-count-table"
 
 # API 1.21 adds the other three levels. Which command fits where is decided by
 # what each level actually names:

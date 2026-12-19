@@ -163,6 +163,9 @@ impl Plugin for Main {
             commands::generate_crud_files::ID => commands::generate_crud_files::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
             commands::open_query_console::ID => commands::open_query_console::run(ctx, arg),
+            // Lane R-B (D-31): table-node EXPLAIN / COUNT prefill commands.
+            commands::console_table::ID_EXPLAIN => commands::console_table::run_explain(ctx, arg),
+            commands::console_table::ID_COUNT => commands::console_table::run_count(ctx, arg),
             commands::view_table_data::ID => commands::view_table_data::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
             commands::render_log::ID => commands::render_log::run(ctx, arg),

@@ -17,6 +17,8 @@
   "推导类名时先去掉的表前缀：t_user → User。留空则整个表名转驼峰（sys_role → SysRole）。": "推导类名时先去掉的表前缀：t_user → User。留空则整个表名转驼峰（sys_role → SysRole）。",
   "SQL → Java": "SQL → Java",
   "Open in Query Console": "在查询控制台打开",
+  "EXPLAIN This Table": "EXPLAIN 这张表",
+  "Count Rows in This Table": "统计这张表的行数",
   "View Table Data": "查看表数据",
   "Rollback Plan": "回滚计划",
   "Render SQL Log": "还原 SQL 日志",

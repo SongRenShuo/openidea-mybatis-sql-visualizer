@@ -62,6 +62,8 @@ const USER_COMMANDS: &[&str] = &[
     "capture-status",
     "capture-stop",
     "check-sql",
+    "console-count-table",
+    "console-explain-table",
     "explain",
     "generate-crud",
     "index-stats",

@@ -17,6 +17,8 @@
   "推导类名时先去掉的表前缀：t_user → User。留空则整个表名转驼峰（sys_role → SysRole）。": "Table prefix dropped before the class name is derived: t_user → User. Empty camel-cases the whole table name (sys_role → SysRole).",
   "SQL → Java": "SQL → Java",
   "Open in Query Console": "Open in Query Console",
+  "EXPLAIN This Table": "EXPLAIN This Table",
+  "Count Rows in This Table": "Count Rows in This Table",
   "View Table Data": "View Table Data",
   "Rollback Plan": "Rollback Plan",
   "Render SQL Log": "Render SQL Log",
