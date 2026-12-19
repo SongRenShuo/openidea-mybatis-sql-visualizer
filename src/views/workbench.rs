@@ -496,9 +496,9 @@ table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
                 out.push_str(&format!("<pre>{}</pre>\n", share_escape_html(&sql)));
                 out.push_str(&format!(
                     "<p>{}: {} &middot; {}: {}</p>\n",
-                    share_text_of("方言", "Dialect"),
+                    t("view.workbench.dialect"),
                     share_escape_html(&dialect),
-                    share_text_of("置信度", "Confidence"),
+                    t("view.workbench.confidence"),
                     share_escape_html(&confidence)
                 ));
                 if diagnostics {
@@ -508,7 +508,7 @@ table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
                     ));
                     out.push_str(&format!(
                         "<li>{}: {}</li>\n",
-                        share_text_of("参数", "Parameters"),
+                        t("view.workbench.params"),
                         share_escape_html(&params)
                     ));
                     if !self.advice.is_empty() {
@@ -539,11 +539,11 @@ table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
                     out.push_str(&format!(
                         "\n\n**{}**\n- {}: {}\n- {}: {}\n- {}: {}\n",
                         share_text_of("诊断信息", "Diagnostics"),
-                        share_text_of("置信度", "Confidence"),
+                        t("view.workbench.confidence"),
                         confidence,
-                        share_text_of("方言", "Dialect"),
+                        t("view.workbench.dialect"),
                         dialect,
-                        share_text_of("参数", "Parameters"),
+                        t("view.workbench.params"),
                         params
                     ));
                     if !self.advice.is_empty() {
@@ -576,11 +576,7 @@ table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
             meta.push(format!("{}：{}", share_text_of("表", "Table"), self.table));
         }
         if !self.dialect.is_empty() {
-            meta.push(format!(
-                "{}：{}",
-                share_text_of("方言", "Dialect"),
-                self.dialect
-            ));
+            meta.push(format!("{}：{}", t("view.workbench.dialect"), self.dialect));
         }
         meta
     }
@@ -2596,6 +2592,41 @@ fn labels(confidence: &str, show_confidence: bool) -> Value {
         "flagAlwaysFalse": t("view.workbench.flag.always_false"),
         "flagDefaultTrue": t("view.workbench.flag.default_true"),
         "flagTooltip": t("view.workbench.flag.tooltip"),
+        // R-E: the panel text lane L-F registered (its registration §1). The
+        // page keeps its own `PV_TEXT` as the fallback for an older host; once
+        // the label is here, `L(key)` in `web/preview.js` reads this one, so a
+        // sentence lives in exactly one place. The names are the page's keys.
+        //
+        // B-55 / B-56: the strip's count and its three copy tiers.
+        "warningCount": t("view.workbench.banner.count"),
+        "copyDiagnostics": t("view.workbench.copy.diagnostics"),
+        "copyWarnings": t("view.workbench.copy.warnings"),
+        "copyError": t("view.workbench.copy.error"),
+        // B-57: the "incl. fixed" scope and the fixed-condition mark.
+        "fixedScope": t("view.workbench.conditions.fixed_scope"),
+        "fixedTag": t("view.workbench.conditions.fixed_tag"),
+        "fixedConditionNote": t("view.workbench.conditions.fixed_note"),
+        // B-43 / B-44: the multi-value dialog and the batch column ticks.
+        "multiTitlePaste": t("view.workbench.multi.paste"),
+        "multiTitleEdit": t("view.workbench.multi.edit"),
+        "multiHint": t("view.workbench.multi.hint"),
+        "multiDedup": t("view.workbench.multi.dedup"),
+        "multiCount": t("view.workbench.multi.count"),
+        // B-45: the share dialog's four formats and the diagnostics switch.
+        "shareTitle": t("view.workbench.share.title"),
+        "shareFmtMd": t("view.workbench.share.markdown"),
+        "shareFmtTable": t("view.workbench.share.table"),
+        "shareFmtSql": t("view.workbench.share.sql"),
+        "shareFmtHtml": t("view.workbench.share.html"),
+        "shareDiag": t("view.workbench.share.diagnostics"),
+        "shareDiagNote": t("view.workbench.share.diagnostics.note"),
+        // B-60 / B-62 / D-23b: the plan tab, its two fallback lines and the
+        // Query Console entry.
+        "tabPlan": t("view.workbench.tab.plan"),
+        "planUnavailable": t("view.workbench.plan.unavailable"),
+        "planNextConnect": t("view.workbench.plan.next_connect"),
+        "openConsole": t("view.workbench.action.open_console"),
+        "openConsoleNote": t("view.workbench.open_console.note"),
     })
 }
 
@@ -3217,23 +3248,14 @@ fn export_sql() -> Result<(), Error> {
 }
 
 /// The diff sides' names for the "last render vs this render" comparison
-/// (B-61). Module-local text until the `i18n` keys land (they are requested in
-/// `docs/registration/L-F-preview-panel.md`); the existing
-/// `preview.diff.left` / `right` stay the names of the first-render fallback.
-fn diff_previous_label() -> &'static str {
-    if crate::i18n::is_chinese() {
-        "上次渲染"
-    } else {
-        "previous render"
-    }
+/// (B-61). The existing `preview.diff.left` / `right` stay the names of the
+/// first-render fallback.
+fn diff_previous_label() -> String {
+    t("view.workbench.diff.previous")
 }
 
-fn diff_current_label() -> &'static str {
-    if crate::i18n::is_chinese() {
-        "本次渲染"
-    } else {
-        "current render"
-    }
+fn diff_current_label() -> String {
+    t("view.workbench.diff.current")
 }
 
 /// Opens the rendered SQL in the platform diff viewer (lane L44).
@@ -3260,12 +3282,7 @@ fn open_diff_tab() -> Result<(), Error> {
     }
     let previous = preview_store().previous_sql.clone();
     let (left, left_label, right_label, against_previous) = if !previous.trim().is_empty() {
-        (
-            previous,
-            diff_previous_label().to_string(),
-            diff_current_label().to_string(),
-            true,
-        )
+        (previous, diff_previous_label(), diff_current_label(), true)
     } else {
         let left = if current.raw.is_empty() {
             current.sql.clone()
@@ -3292,12 +3309,7 @@ fn open_diff_tab() -> Result<(), Error> {
     // the source text is told why the sides are two renders instead.
     set_status(
         if against_previous {
-            if crate::i18n::is_chinese() {
-                "已打开对比：上次渲染 ↔ 本次渲染"
-            } else {
-                "diff opened: previous render vs current render"
-            }
-            .to_string()
+            t("view.workbench.status.diff_vs_previous")
         } else {
             t("view.workbench.status.diff_opened")
         },
@@ -3574,13 +3586,7 @@ fn rollback_copy() -> Result<(), Error> {
         "
 ",
     ))?;
-    set_status(
-        preset_text(
-            "已复制回滚计划（只读：本插件不执行 SQL）",
-            "rollback plan copied (read-only: this plugin runs no SQL)",
-        ),
-        false,
-    );
+    set_status(t("view.workbench.status.rollback_copied"), false);
     Ok(())
 }
 
@@ -3600,13 +3606,7 @@ fn rollback_plan_state() {
         return;
     }
     let Some(context) = wrapper_context() else {
-        set_status(
-            preset_text(
-                "回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）",
-                "a rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)",
-            ),
-            false,
-        );
+        set_status(t("view.workbench.status.rollback_no_table"), false);
         return;
     };
     let spec = wrapper_table_spec(&context, &current.table);
@@ -3638,13 +3638,7 @@ fn rollback_plan_state() {
                 message: String::new(),
             };
             preview_store().rollback = Some(view);
-            set_status(
-                preset_text(
-                    "已生成回滚计划（只读：本插件不执行 SQL，请复制到数据库控制台执行）",
-                    "rollback plan built (read-only: this plugin runs no SQL — copy it into a database console)",
-                ),
-                false,
-            );
+            set_status(t("view.workbench.status.rollback_planned"), false);
         }
         Err(error) => {
             let key = error
@@ -3736,13 +3730,7 @@ fn open_console_state(ctx: Option<&Invocation>) -> Result<(), Error> {
         }
     }
     host::copy_to_clipboard(&sql)?;
-    set_status(
-        preset_text(
-            "本构建没有数据源绑定，开不出 Query Console：已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
-            "this build holds no data source, so no Query Console can be opened here: the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)",
-        ),
-        false,
-    );
+    set_status(t("view.workbench.status.console_no_source"), false);
     Ok(())
 }
 
@@ -3767,10 +3755,7 @@ fn explain_status(sql: &str) -> String {
             "{} {} · {}",
             t("view.workbench.status.explain_written"),
             t("view.workbench.status.explain_no_connection"),
-            preset_text(
-                "下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）",
-                "next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)"
-            )
+            t("view.workbench.plan.next_connect")
         ),
         Err(reason) => format!(
             "[{}] {} · [{}] {} · {}",
@@ -4181,13 +4166,7 @@ fn apply_batch_columns_state(message: &Value) {
         (store.batch_columns.clone(), store.batch_original.clone())
     };
     if all.is_empty() {
-        return set_status(
-            preset_text(
-                "当前语句不是可勾选列的批量 INSERT",
-                "this statement is not a batch INSERT with a column list",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.not_batch_insert"), false);
     }
     let wanted: Vec<String> = message
         .get("columns")
@@ -4206,10 +4185,7 @@ fn apply_batch_columns_state(message: &Value) {
         .cloned()
         .collect();
     if kept.is_empty() {
-        return set_status(
-            preset_text("批量 INSERT 至少保留一列", "keep at least one column"),
-            false,
-        );
+        return set_status(t("view.workbench.status.batch_keep_one"), false);
     }
     let sql = if kept.len() == all.len() {
         original.clone()
@@ -4491,9 +4467,11 @@ fn preset_method_key(model: &WorkbenchModel) -> String {
     String::new()
 }
 
-/// A module-local status sentence: these keys are requested in
-/// `docs/registration/L-F-preview-panel.md`, and until the `i18n` table carries
-/// them the panel still has to say something in the host's language.
+/// A module-local status sentence: the panel still has to say something in the
+/// host's language for the three `open_console_state` outcomes lane L-F did not
+/// register a key for (no SQL to hand over, the typed-in success line, and the
+/// clipboard fallback after a refused console). Everything lane R-E registered
+/// goes through `t()`; this helper is the remainder, not the rule.
 fn preset_text(chinese: &str, english: &str) -> String {
     if crate::i18n::is_chinese() {
         chinese.to_string()
@@ -4502,7 +4480,11 @@ fn preset_text(chinese: &str, english: &str) -> String {
     }
 }
 
-/// The same for the share formats (B-45), which are built in the model.
+/// The same for the share report's own section headings (B-45): the report
+/// document is built here, and its remaining headings — the report title,
+/// 「诊断信息」, 「性能建议」, 「来源」 and 「表」 — have no `i18n` key yet (lane
+/// L-F registered the dialog's labels, not the document's). The three that do
+/// have one (dialect / confidence / parameters) call `t()` directly.
 fn share_text_of(chinese: &str, english: &str) -> String {
     preset_text(chinese, english)
 }
@@ -4553,13 +4535,7 @@ fn store_presets(memo: &mut ParamMemo, presets: Vec<ParamPreset>) -> bool {
             true
         }
         Err(_) => {
-            set_status(
-                preset_text(
-                    "命名方案未能保存：插件的 storage 拒绝了这次写入",
-                    "the scheme was not saved: the plugin storage refused the write",
-                ),
-                false,
-            );
+            set_status(t("view.workbench.status.preset_storage_refused"), false);
             false
         }
     }
@@ -4576,20 +4552,11 @@ fn save_preset(message: &Value) {
         .trim()
         .to_string();
     if name.is_empty() {
-        return set_status(
-            preset_text("方案名不能为空", "a scheme needs a name"),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_name_required"), false);
     }
     let values = values_of(message);
     if values.iter().all(|value| value.trim().is_empty()) {
-        return set_status(
-            preset_text(
-                "当前没有参数值可保存",
-                "there are no parameter values to save",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_no_values"), false);
     }
     // The key is read off the model before the memo lock: the store and the
     // memo are two locks, and one order keeps them from deadlocking.
@@ -4616,10 +4583,7 @@ fn save_preset(message: &Value) {
             if presets.len() >= PRESET_MAX {
                 drop(memo);
                 return set_status(
-                    preset_text(
-                        &format!("命名方案已到上限（{PRESET_MAX} 个），请先删除一个"),
-                        &format!("the scheme list is full ({PRESET_MAX}); delete one first"),
-                    ),
+                    t("view.workbench.status.preset_full").replace("{0}", &PRESET_MAX.to_string()),
                     false,
                 );
             }
@@ -4635,12 +4599,8 @@ fn save_preset(message: &Value) {
             if size > PRESET_MAX_BYTES {
                 drop(memo);
                 return set_status(
-                    preset_text(
-                        &format!("方案太大（超过 {PRESET_MAX_BYTES} 字节），未保存"),
-                        &format!(
-                            "the scheme is too large (over {PRESET_MAX_BYTES} bytes) and was not saved"
-                        ),
-                    ),
+                    t("view.workbench.status.preset_too_large")
+                        .replace("{0}", &PRESET_MAX_BYTES.to_string()),
                     false,
                 );
             }
@@ -4650,10 +4610,7 @@ fn save_preset(message: &Value) {
     if store_presets(&mut memo, presets) {
         drop(memo);
         set_status(
-            preset_text(
-                &format!("已保存方案「{name}」"),
-                &format!("scheme \"{name}\" saved"),
-            ),
+            t("view.workbench.status.preset_saved").replace("{0}", &name),
             false,
         );
     }
@@ -4670,13 +4627,7 @@ fn apply_preset(message: &Value) {
         memo.presets.iter().find(|preset| preset.id == id).cloned()
     };
     let Some(preset) = preset else {
-        return set_status(
-            preset_text(
-                "方案不存在（可能已被删除）",
-                "no such scheme (it may have been deleted)",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_missing"), false);
     };
     // Aligned to the rows on screen: a scheme with fewer values leaves the rest
     // empty rather than shifting them, one with more is cut.
@@ -4687,20 +4638,11 @@ fn apply_preset(message: &Value) {
         values.push(preset.values.get(index).cloned().unwrap_or_default());
     }
     if values.is_empty() {
-        return set_status(
-            preset_text(
-                "当前预览没有参数行可套用",
-                "this render has no parameter rows to fill",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_no_rows"), false);
     }
     rebind_params(values);
     set_status(
-        preset_text(
-            &format!("已套用方案「{}」", preset.name),
-            &format!("scheme \"{}\" applied", preset.name),
-        ),
+        t("view.workbench.status.preset_applied").replace("{0}", &preset.name),
         false,
     );
 }
@@ -4715,10 +4657,7 @@ fn rename_preset(message: &Value) {
         .trim()
         .to_string();
     if name.is_empty() {
-        return set_status(
-            preset_text("方案名不能为空", "a scheme needs a name"),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_name_required"), false);
     }
     let mut memo = param_memo();
     ensure_param_memo(&mut memo);
@@ -4729,31 +4668,19 @@ fn rename_preset(message: &Value) {
     {
         drop(memo);
         return set_status(
-            preset_text(
-                &format!("已有同名方案「{name}」"),
-                &format!("a scheme named \"{name}\" already exists"),
-            ),
+            t("view.workbench.status.preset_duplicate").replace("{0}", &name),
             false,
         );
     }
     let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
         drop(memo);
-        return set_status(
-            preset_text(
-                "方案不存在（可能已被删除）",
-                "no such scheme (it may have been deleted)",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_missing"), false);
     };
     target.name = name.clone();
     if store_presets(&mut memo, presets) {
         drop(memo);
         set_status(
-            preset_text(
-                &format!("已重命名为「{name}」"),
-                &format!("renamed to \"{name}\""),
-            ),
+            t("view.workbench.status.preset_renamed").replace("{0}", &name),
             false,
         );
     }
@@ -4769,17 +4696,11 @@ fn delete_preset(message: &Value) {
     presets.retain(|preset| preset.id != id);
     if presets.len() == before {
         drop(memo);
-        return set_status(
-            preset_text(
-                "方案不存在（可能已被删除）",
-                "no such scheme (it may have been deleted)",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_missing"), false);
     }
     if store_presets(&mut memo, presets) {
         drop(memo);
-        set_status(preset_text("已删除方案", "the scheme was deleted"), false);
+        set_status(t("view.workbench.status.preset_deleted"), false);
     }
 }
 
@@ -4794,35 +4715,23 @@ fn bind_preset(message: &Value) {
         String::new()
     };
     if bind && key.is_empty() {
-        return set_status(
-            preset_text(
-                "当前预览没有可绑定的方法（请从文件或数据表渲染后再绑定）",
-                "this render names no method to bind to (open it from a file or a table first)",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_no_method"), false);
     }
     let mut memo = param_memo();
     ensure_param_memo(&mut memo);
     let mut presets = memo.presets.clone();
     let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
         drop(memo);
-        return set_status(
-            preset_text(
-                "方案不存在（可能已被删除）",
-                "no such scheme (it may have been deleted)",
-            ),
-            false,
-        );
+        return set_status(t("view.workbench.status.preset_missing"), false);
     };
     target.method_key = key;
     if store_presets(&mut memo, presets) {
         drop(memo);
         set_status(
             if bind {
-                preset_text("已绑定到当前方法", "bound to this statement")
+                t("view.workbench.status.preset_bound")
             } else {
-                preset_text("已取消绑定", "the binding was cleared")
+                t("view.workbench.status.preset_unbound")
             },
             false,
         );
@@ -7557,16 +7466,13 @@ public class User {
         );
         assert_eq!(
             diff.left_label.as_deref(),
-            Some(diff_previous_label()),
+            Some(diff_previous_label().as_str()),
             "the header says which comparison this is"
         );
         assert_eq!(
             tab()["status"]["text"],
-            if crate::i18n::is_chinese() {
-                "已打开对比：上次渲染 ↔ 本次渲染".to_string()
-            } else {
-                "diff opened: previous render vs current render".to_string()
-            }
+            t("view.workbench.status.diff_vs_previous"),
+            "the status line names the comparison that opened"
         );
     }
 

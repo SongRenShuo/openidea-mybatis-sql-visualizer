@@ -17,17 +17,30 @@
 //! * `plugin.toml`（`[[contributes.menus]]`/设置项等清单侧引用）；
 //! * `web/**`、`locales/**`、`settings/**`（页面与设置 schema 直接引用的键）。
 //!
-//! 键被拼出来（`format!("view.logs.column.{name}")`）**不算**读取点：这条守卫只认
+//! 键被拼出来（`format!("view.logs.status.{name}")`）**不算**读取点：这条守卫只认
 //! 字面量，宁可漏报也不要把拼串当证据。
 //!
-//! 读数（2026-12-19）：`TABLE` 795 键 / **29 个死键**；`docs/SDK-REF.md` 记的
-//! 「282 键 212 死」是 2026-12 初的数字，此后 12 条车道补了大量键与读取点，表的
-//! 规模与死键数都变了。
+//! 读数（2026-12-19，车道 R-E 清理后）：`TABLE` 861 键 / **2 个死键**；R-E 之前是
+//! 840 键 / 29 死（50 条 `view.workbench.*` 文案键进表、27 条 `view.logs.*` 表头 /
+//! 设置项键删掉）。`docs/SDK-REF.md` 记的「282 键 212 死」是 2026-12 初的数字，此后
+//! 各条车道补了大量键与读取点，表的规模与死键数都变了。
+//!
+//! 剩下这 2 个是**有理由留着**的，不是漏网：
+//!
+//! * `capture.agent.config_watchdog` —— `src/commands/capture_poll.rs` 把它写在
+//!   `[capture.agent.config_watchdog]` 这种方括号里（Reader 看到的是这条诊断码），
+//!   而本守卫只认整条带引号的字面量；`src/i18n.rs` 的
+//!   `every_key_literal_that_reaches_a_reader_has_text` 恰好认方括号形式，会要求
+//!   它在表里——删了那条守卫就红。
+//! * `view.logs.tab.more` —— `web/log-panel.html` 的 `#tabMore` 读 `L.tabMore`，
+//!   可宿主侧 `src/views/log_panel/mod.rs` 的 `labels_base()` 一直没下发 `tabMore`
+//!   （页面只好回落英文 `All tabs`）。键是对的、接线缺一步；那个文件不归 R-E，
+//!   所以键留着、缺口写在 R-E 的报告里，别删掉中文再补回来。
 
 use std::path::{Path, PathBuf};
 
 /// 死键数的上限：当天读数。**只许变小**——加了新键没人用就会红。
-const MAX_DEAD_KEYS: usize = 29;
+const MAX_DEAD_KEYS: usize = 2;
 
 fn repo() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
