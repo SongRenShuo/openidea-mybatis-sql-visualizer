@@ -223,6 +223,9 @@ fn xml_case(case: &Case) -> Result<Vec<String>, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| missing("statement", &case.id))?;
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
+    // C-54: a case may name the dialect it asks for; absent is the default
+    // statement, which is what every older case meant.
+    let database_id = case.input.get("database_id").and_then(Value::as_str);
     let output = if let Some(docs) = case.input.get("docs").and_then(Value::as_array) {
         let mut owned: Vec<(String, String)> = Vec::new();
         for entry in docs {
@@ -239,14 +242,14 @@ fn xml_case(case: &Case) -> Result<Vec<String>, String> {
             .map(|(p, x)| (p.as_str(), x.as_str()))
             .collect();
         let (set, _issues) = xml::MapperSet::load(&refs);
-        set.render(statement, &parameters)
+        set.render_for(statement, database_id, &parameters)
     } else {
         let text = case
             .input
             .get("xml")
             .and_then(Value::as_str)
             .ok_or_else(|| missing("xml", &case.id))?;
-        xml::render_statement(text, statement, &parameters)
+        xml::render_statement_for(text, statement, database_id, &parameters)
     };
 
     let mut diffs = Vec::new();
@@ -357,7 +360,21 @@ fn ibatis_case(case: &Case) -> Result<Vec<String>, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| missing("statement", &case.id))?;
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
-    let output = ibatis::render(text, statement, &parameters);
+    // C-09: `select_key: true` renders the `<selectKey>` sub-statement instead
+    // of the host — the one query the host render never contains.
+    let output = if case.input.get("select_key").and_then(Value::as_bool) == Some(true) {
+        match ibatis::render_select_key(text, statement, &parameters) {
+            Some(output) => output,
+            None => {
+                return Ok(vec![format!(
+                    "select_key: case {} expects a <selectKey>, the statement has none",
+                    case.id
+                )]);
+            }
+        }
+    } else {
+        ibatis::render(text, statement, &parameters)
+    };
 
     let mut diffs = Vec::new();
     if let Some(expected) = case.expect.get("sql") {
