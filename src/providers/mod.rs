@@ -24,9 +24,11 @@
 //! lane fills once it has real metadata. Until then no inlay hint is produced
 //! and no column is reported unknown.
 
+pub mod completion;
 pub mod debug;
 pub mod decorations;
 pub mod diag;
+pub mod folding;
 pub mod gutter;
 pub mod hover;
 pub mod inject;
@@ -60,6 +62,48 @@ pub(crate) fn dialect_setting() -> String {
         return host::setting_string(diag::DIALECT_SETTING_LEGACY).unwrap_or_default();
     }
     value
+}
+
+/// What the mapper XML index says about the statement a mapper method runs
+/// (A-33).
+///
+/// Three answers, because two would be wrong: the reference's own
+/// `locateOrUnknown` keeps a *provisional* icon when the answer is "cannot tell
+/// yet" (cold start, an unindexed module) and drops it only on a positive
+/// "there is no such statement". Without the third state, opening a project
+/// would make every method row's icon blink out until the index caught up.
+///
+/// `Unknown` is also what a unit test sees: the index is process-wide and empty
+/// until a document is fed in, so the existing gutter fixtures keep their two
+/// markers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatementState {
+    /// The index knows a statement with this namespace and id.
+    Found,
+    /// The namespace is indexed and has no such statement — the method is an
+    /// override of a MyBatis-Plus built-in (`selectById`), an empty shell, or a
+    /// statement that was renamed in the XML.
+    Absent,
+    /// Nothing indexed this namespace yet: cannot tell.
+    Unknown,
+}
+
+/// What the index says about `(namespace, id)`.
+pub(crate) fn statement_state(namespace: &str, id: &str) -> StatementState {
+    let namespace = namespace.trim();
+    let id = id.trim();
+    if namespace.is_empty() || id.is_empty() {
+        return StatementState::Unknown;
+    }
+    let index = crate::indexer::xml_statements();
+    if !index.lookup(namespace, id).is_empty() {
+        return StatementState::Found;
+    }
+    if index.files_for_namespace(namespace).is_empty() {
+        StatementState::Unknown
+    } else {
+        StatementState::Absent
+    }
 }
 
 pub(crate) fn is_xml(path: &str) -> bool {

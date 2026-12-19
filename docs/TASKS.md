@@ -28,7 +28,7 @@ T5 sidecar（依赖 T1 的接口与主仓 engine-jar 扩展）
 | T1-9 | 性能规则 21 条 + 复杂度评分 + 索引建议 | `src/core/perf/*` | 每条规则 ≥2 例；返回 messageKey | 3d |
 | T1-10 | 生成：CRUD / SQL→MyBatis-Plus Java / 回滚计划 | `src/core/gen/*` | 与主仓对拍；无主键时拒绝生成回滚 | 3d |
 | T1-11 | 日志解析四族 + 去重/N+1/慢查询/错误行 | `src/core/log/*` | 与主仓对拍 ≥30 例 | 3d |
-| T1-12 | `cases.jsonl` 对拍框架 + 首批 100 例（从主仓测试派生） | `tests/`、`cases/` | CI 跑对拍，diff 入白名单需写明理由 | 2d |
+| T1-12 | `cases.jsonl` 对拍框架 + 首批 100 例（期望值按 MyBatis / 参考仓语义**手写推导**，不是从主仓测试机器派生；口径见 `cases/README.md`「新增一例」） | `tests/`、`cases/` | CI 跑对拍，diff 入白名单需写明理由 | 2d |
 
 ## P2 界面
 
@@ -70,7 +70,7 @@ T5 sidecar（依赖 T1 的接口与主仓 engine-jar 扩展）
 | T5-4 | 文本 → WrapperChain（首版：LambdaQuery 链 + 实体注解 + 表列映射） | `src/analyze/wrapper.rs` | 语料 30 例 `exact` ≥90% | 6d |
 | T5-5 | EXPLAIN 执行 + 结果渲染（树/表） | `src/execute/explain.rs`、`web/explain` | 3 个真实库出结果；超时/权限错误分类 | 3d |
 | T5-6 | schema 元数据缓存 + 诊断联动 | `src/execute/schema.rs` | DDL 后失效；离线不误报 | 2d |
-| T5-7 | 投影行为对拍（jar vs 主仓测试期望） | `tests/engine_parity.rs` | 关键 5 类各 ≥10 例 | 2d |
+| T5-7 | 投影行为对拍（jar vs 主仓测试期望） | `src/execute/parity.rs` + `tests/l8_parity.rs`（原写的 `tests/engine_parity.rs` 从未存在，2026-12-19 订正） | 关键 5 类各 ≥10 例 | 2d |
 
 ## P6 MCP
 

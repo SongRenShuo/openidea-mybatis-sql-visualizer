@@ -4,7 +4,7 @@
 
 1. `docs/ROADMAP.md`——阶段、退出门禁、待证伪前提（**排期与验收的唯一权威**）。
 2. `docs/ARCHITECTURE.md`——平台硬约束、双路径、引擎契约、置信度模型。
-3. `docs/FEATURES.md`——201 条四档范围，19 条明确不做。
+3. `docs/FEATURES.md`——201 条四档范围，18 条明确不做（2026-12-19：F26 翻案移出，F178 改「部分」）。
 4. `docs/LIMITS.md`——对用户明示的不支持项。
 
 能力边界与证据在 **IntelliJ 仓**：`docs/调研报告/20261125-1336-OpenIDEA全面支持-调研报告.md`（提交 `816e8c0a0`）+ `docs/调研报告/20261125-openidea-support/`。两处冲突：**能力以该报告为准，排期以本仓 ROADMAP 为准。**
@@ -13,7 +13,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 插件 API | `engines.openidea = "^1.24"`（OpenIDEA 0.1.61 起，`v0.1.61` 正式版随附 API 1.24.0）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.24 的特性。1.22–1.24 的新能力（`commands.hidden`、`ui.pick-at`、`webTabs`、`ui.message`、`documentIndexers.filenames`、`editor.refresh-line-markers` 等）**已到货但本仓尚未接入**，要用先看 `docs/能力档.md` 与 `scripts/check-manifest-api.sh` |
+| 插件 API | `engines.openidea = "^1.24"`（OpenIDEA 0.1.61 起，`v0.1.61` 正式版随附 API 1.24.0）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.24 的特性。1.22–1.24 的新能力**已接 4 项**：`commands.hidden`（7 条管线命令）、`ui.message`（`build-info`）、`dialogs.modeless`（`sqlv-preview` / `sqlv-crud`）、`editor.refresh-line-markers`（薄封装已落、无调用点）；`ui.pick-at`、`webTabs`、`documentIndexers.filenames`、`change-review` 等**仍未接**。逐项状态见 `docs/开发计划/20261218-1125-T-接入API122-124新能力-开发计划.md` §六；要用先看 `docs/能力档.md` 与 `scripts/check-manifest-api.sh` |
 | SDK | `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }`（插件 API 1.24，`Cargo.lock` rev `2ecabf4a`）；CLI 同步 `CLI_TAG: v0.1.61`（`build.yml`/`release.yml`，release 附 linux CLI 资产，`release.yml` 断言 `grep -F "0.1.61"`）；本机 CLI 同版本（cargo install 自 tag `v0.1.61`） |
 | Rust | 1.98.1（`rust-toolchain.toml`），target `wasm32-wasip2` |
 | Node | 22.22.3（`.nvmdrc`，NVM Desktop 目录级切换） |
@@ -73,6 +73,6 @@
 | provider 预算 | 软 50 ms / 硬 500 ms；每次传整文档 → 必须增量 + 缓存 |
 | 无 PSI | 类型/成员查询官方推到 API 2.0；`textDocument/*` 对插件封死 |
 | `database` 不执行 SQL | EXPLAIN/预览执行只能走 sidecar |
-| 读不到运行控制台 | 捕获只能 `java.agent` 或「导出日志 + 读文件」 |
+| 读不到运行控制台 | 只对**非 Run 配置**的控制台成立。API 1.21 的 `run.output`（中风险、仅受信工程）已能订阅 Run / Debug 控制台，本仓已接（`src/capture/run_output.rs`）；agent 与「导出日志 + 读文件」是另两条通道 |
 | 无 provider 失效接口 | 设置改完不重开文件不生效，设置页要写明 |
 | `web/**` 的 JS 没有任何 cargo 门禁 | 面板逻辑在 `web/*.js` 与 `log-panel.html` 的行内 `<script type="module">` 里，Rust 侧从不读它们。一次解析失败（如模板字符串里出现反引号）会让整段脚本不执行 → 页签无文字、按钮无回调、正文空白，看着像宿主断链。改完必跑 `node scripts/check-web-syntax.mjs` |
