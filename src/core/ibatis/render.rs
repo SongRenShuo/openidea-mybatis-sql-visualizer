@@ -65,6 +65,10 @@ enum RenderError {
 struct Renderer<'a> {
     params: &'a Value,
     model: &'a IbatisModel,
+    /// The statement's `parameterMap` id, for the `jdbcType`s it declares
+    /// (C-10: a declared `DATE` / `TIMESTAMP` decides how a comparison reads
+    /// its two values).
+    parameter_map: Option<&'a str>,
     state: TagState,
     /// Parameter names in SQL order.
     mappings: Vec<String>,
@@ -80,6 +84,7 @@ pub fn render_statement(
     let mut renderer = Renderer {
         params,
         model,
+        parameter_map: statement.parameter_map.as_deref(),
         state: TagState::default(),
         mappings: Vec::new(),
         warnings: Vec::new(),
@@ -138,6 +143,38 @@ pub fn render_statement(
         has_dollar_raw_segments,
         dollar_raw_count,
     }
+}
+
+/// Renders a statement's `<selectKey>` sub-statement on its own (C-09).
+///
+/// iBATIS 2.x runs `<selectKey>` as a separate round trip before the insert
+/// (`SqlMapExecutor.insert`), so the sequence read never appears in the host
+/// statement's SQL — which is why the host render drops it. Previewing only the
+/// host leaves that query invisible; this renders it the way the host is
+/// rendered, from the node list [`IbatisStatement::select_key`] kept.
+///
+/// `None` when the statement has no `<selectKey>`.
+///
+/// The sub-statement is rendered as its own statement: the host's
+/// `parameterMap` is **not** borrowed (a `<selectKey>` declares its own
+/// `parameterClass`, which this model does not carry, and reading the host's
+/// parameter names would put the wrong names against the placeholders), and
+/// the host's statement-level issues stay on the host render.
+pub fn render_select_key(
+    statement: &IbatisStatement,
+    model: &IbatisModel,
+    params: &Value,
+) -> Option<RenderOutput> {
+    let nodes = statement.select_key.as_ref()?;
+    let sub = IbatisStatement {
+        id: format!("{}!selectKey", statement.id),
+        kind: statement.kind,
+        body: nodes.clone(),
+        select_key: None,
+        parameter_map: None,
+        issues: Vec::new(),
+    };
+    Some(render_statement(&sub, model, params))
 }
 
 impl Renderer<'_> {
@@ -493,14 +530,37 @@ impl Renderer<'_> {
             TagKind::IsNotPropertyAvailable => !self.is_property_available(tag),
             TagKind::IsParameterPresent => !params.is_null(),
             TagKind::IsNotParameterPresent => params.is_null(),
-            TagKind::IsEqual => self.compare_tag(tag) == 0,
-            TagKind::IsNotEqual => self.compare_tag(tag) != 0,
-            TagKind::IsGreaterThan => self.compare_tag(tag) > 0,
-            TagKind::IsGreaterEqual => self.compare_tag(tag) >= 0,
-            TagKind::IsLessThan => self.compare_tag(tag) < 0,
-            TagKind::IsLessEqual => self.compare_tag(tag) <= 0,
+            TagKind::IsEqual
+            | TagKind::IsNotEqual
+            | TagKind::IsGreaterThan
+            | TagKind::IsGreaterEqual
+            | TagKind::IsLessThan
+            | TagKind::IsLessEqual => self.condition_holds(tag),
             TagKind::Dynamic | TagKind::Iterate => true,
         })
+    }
+
+    /// Whether one of the six comparison tags is satisfied.
+    ///
+    /// The ordering comes from [`Renderer::compare_tag`]; `None` — a value the
+    /// declared `jdbcType` could not convert — is false for **every** tag,
+    /// negation included. That is the one outcome the plain `i64` cannot carry:
+    /// `NOT_COMPARABLE` is negative so `<` / `<=` read as true, which is the
+    /// reference's null quirk and must stay for nulls, but a value that could
+    /// not be read as the type it was declared as is not a smaller value.
+    fn condition_holds(&mut self, tag: &IbatisTag) -> bool {
+        let Some(order) = self.compare_tag(tag) else {
+            return false;
+        };
+        match tag.kind {
+            TagKind::IsEqual => order == 0,
+            TagKind::IsNotEqual => order != 0,
+            TagKind::IsGreaterThan => order > 0,
+            TagKind::IsGreaterEqual => order >= 0,
+            TagKind::IsLessThan => order < 0,
+            TagKind::IsLessEqual => order <= 0,
+            _ => false,
+        }
     }
 
     fn is_null_value(&mut self, tag: &IbatisTag) -> bool {
@@ -550,7 +610,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn compare_tag(&mut self, tag: &IbatisTag) -> i64 {
+    fn compare_tag(&mut self, tag: &IbatisTag) -> Option<i64> {
         let property = self.resolve_property(tag);
         let value1 = match &property {
             Some(property) => token::lookup(self.params, property).unwrap_or(Value::Null),
@@ -567,10 +627,59 @@ impl Renderer<'_> {
                         tag.kind.tag_name()
                     ),
                 );
-                return NOT_COMPARABLE;
+                return Some(NOT_COMPARABLE);
             }
         };
-        compare_values(&value1, &value2)
+        // C-10: the `jdbcType` the statement's `<parameterMap>` declares for the
+        // property decides *how* the two values are read. Without it a date is
+        // compared as text — right for `'2024-01-02'` against `'2024-01-02'`,
+        // wrong the moment one side carries a time, an offset or another
+        // separator.
+        let declared = self
+            .declared_jdbc_type(property.as_deref())
+            .map(str::to_string);
+        if let Some(jdbc_type) = declared
+            && is_temporal_jdbc_type(&jdbc_type)
+        {
+            let (Some(left), Some(right)) = (parse_temporal(&value1), parse_temporal(&value2))
+            else {
+                self.warn(
+                    KEY_COMPARE_UNCONVERTIBLE,
+                    format!(
+                        "{jdbc_type}: {} vs {}",
+                        value_text(&value1),
+                        value_text(&value2)
+                    ),
+                );
+                // Not `NOT_COMPARABLE`: the condition is not satisfied —
+                // whichever tag asked.
+                return None;
+            };
+            return Some(match left.cmp(&right) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Equal => 0,
+                std::cmp::Ordering::Greater => 1,
+            });
+        }
+        Some(compare_values(&value1, &value2))
+    }
+
+    /// The `jdbcType` the statement's `<parameterMap>` declares for `property`
+    /// (C-10). Resolved the way the static branch resolves the map itself: the
+    /// bare id first, then the namespace-qualified one.
+    fn declared_jdbc_type(&self, property: Option<&str>) -> Option<&str> {
+        let property = property?;
+        let map_id = self.parameter_map?;
+        let namespaced = apply_namespace(map_id, self.model.namespace.as_deref());
+        let map = self
+            .model
+            .parameter_maps
+            .get(map_id)
+            .or_else(|| self.model.parameter_maps.get(&namespaced))?;
+        map.parameters
+            .iter()
+            .find(|parameter| parameter.property == property)
+            .and_then(|parameter| parameter.jdbc_type.as_deref())
     }
 
     fn resolve_property(&mut self, tag: &IbatisTag) -> Option<String> {
@@ -753,6 +862,161 @@ fn as_number(value: &Value) -> Option<f64> {
         Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     }
+}
+
+/// The declared `jdbcType` could not convert a comparison value (C-10).
+pub const KEY_COMPARE_UNCONVERTIBLE: &str = "ibatis.compare.unconvertible";
+
+/// Whether a declared `jdbcType` is a date/time one, so a comparison of its
+/// values is done in time order rather than as text (C-10).
+pub fn is_temporal_jdbc_type(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "DATE" | "TIME" | "TIMESTAMP" | "DATETIME"
+    )
+}
+
+/// A value read as an instant, in nanoseconds since the epoch: `None` when it
+/// is not one of the shapes a mapper writes (C-10).
+///
+/// Accepted, because they are what mappers and JDBC drivers actually hand in:
+///
+/// - `YYYY-MM-DD`, optionally with ` HH:MM[:SS[.fff…]]` or `THH:MM[:SS[.fff…]]`,
+///   and an optional zone (`Z`, `+08:00`, `-0500`); a value without one is UTC,
+///   which keeps two offset-free values comparable with each other;
+/// - `/` in place of `-` in the date part (`2024/01/02`, the form older mappers
+///   and Oracle defaults use);
+/// - a bare number, read as **milliseconds** since the epoch — a `java.util.
+///   Date` that reached JSON as a number;
+/// - a bare `HH:MM[:SS[.fff…]]`, read on 1970-01-01, for a `TIME` parameter.
+///
+/// Refusing rather than guessing is the whole point: this is what turns
+/// "compared as text and silently wrong" into `ibatis.compare.unconvertible`.
+fn parse_temporal(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(number) => number.as_i64().map(|ms| ms as i128 * 1_000_000),
+        Value::String(text) => parse_temporal_text(text),
+        _ => None,
+    }
+}
+
+fn parse_temporal_text(raw: &str) -> Option<i128> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // Splits on the first `T` / space so a `TIME` value has no date part.
+    let (date_part, rest) = match text.split_once(['T', ' ']) {
+        Some((date, rest)) => (Some(date), rest.trim_start()),
+        None => {
+            // `2024-01-02` (no time) vs `08:30:00` (time only): the first has a
+            // `-` or `/` separator in position 4, the second a `:`.
+            if text.contains(':') {
+                (None, text)
+            } else {
+                (Some(text), "")
+            }
+        }
+    };
+    let date = match date_part {
+        Some(date) => parse_date(date)?,
+        None => 0,
+    };
+    let (seconds_of_day, nanos, offset_minutes) = parse_time_of_day(rest)?;
+    let seconds = (date as i128) * 86_400 + seconds_of_day as i128 - (offset_minutes as i128) * 60;
+    Some(seconds * 1_000_000_000 + nanos as i128)
+}
+
+/// Days since 1970-01-01 for `YYYY-MM-DD` / `YYYY/MM/DD`
+/// (Howard Hinnant's `days_from_civil`).
+fn parse_date(text: &str) -> Option<i64> {
+    let mut parts = text.split(['-', '/']);
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let longest = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if day > longest {
+        return None;
+    }
+    let shifted = if month <= 2 { year - 1 } else { year };
+    let era = if shifted >= 0 { shifted } else { shifted - 399 } / 400;
+    let year_of_era = shifted - era * 400;
+    let month_index = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let day_of_year = (153 * month_index + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    Some(era * 146_097 + day_of_era - 719_468)
+}
+
+/// `HH:MM[:SS[.fff…]][Z|±HH:MM|±HHMM]` → (seconds of day, nanos, zone minutes
+/// east of UTC). An empty string is midnight, UTC.
+fn parse_time_of_day(text: &str) -> Option<(u32, u32, i32)> {
+    if text.is_empty() {
+        return Some((0, 0, 0));
+    }
+    // Peel the zone first: it is the only part that can start with a letter
+    // other than `T`.
+    let (time, zone) = match text.find(['Z', 'z', '+']) {
+        Some(index) => (&text[..index], &text[index..]),
+        None => match text.rfind('-') {
+            Some(index) if index > 0 => (&text[..index], &text[index..]),
+            _ => (text, ""),
+        },
+    };
+    let offset_minutes = parse_zone(zone)?;
+    let mut parts = time.split(':');
+    let hour: u32 = parts.next()?.trim().parse().ok()?;
+    let minute: u32 = parts.next().unwrap_or("0").trim().parse().ok()?;
+    let second_text = parts.next().unwrap_or("0").trim();
+    if parts.next().is_some() || hour > 23 || minute > 59 {
+        return None;
+    }
+    let (second, nanos) = match second_text.split_once('.') {
+        Some((whole, fraction)) => {
+            let second: u32 = whole.parse().ok()?;
+            let mut digits = fraction.to_string();
+            digits.truncate(9);
+            while digits.len() < 9 {
+                digits.push('0');
+            }
+            (second, digits.parse::<u32>().ok()?)
+        }
+        None => (second_text.parse().ok()?, 0),
+    };
+    if second > 60 {
+        return None;
+    }
+    Some((hour * 3600 + minute * 60 + second, nanos, offset_minutes))
+}
+
+/// The zone suffix: `Z`, `+08:00`, `-0500`, or empty. Minutes east of UTC.
+fn parse_zone(zone: &str) -> Option<i32> {
+    if zone.is_empty() || zone == "Z" || zone == "z" {
+        return Some(0);
+    }
+    let sign = match zone.as_bytes()[0] {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits: String = zone[1..].chars().filter(|c| *c != ':').collect();
+    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let hours: i32 = digits[..2].parse().ok()?;
+    let minutes: i32 = digits[2..].parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 60 + minutes))
 }
 
 /// `ConditionalTagHandler.compareValues`: null-vs-null is 0, any other
@@ -1136,5 +1400,128 @@ mod tests {
         assert_eq!(compare_values(&json!(null), &json!(null)), 0);
         assert!(compare_values(&json!(2), &json!(10)) < 0);
         assert!(compare_values(&json!("b"), &json!("a")) > 0);
+    }
+
+    // C-10: comparing by the declared `jdbcType` -----------------------------
+
+    /// A `<select>` whose `<parameterMap>` declares `created` with `jdbc_type`.
+    fn temporal_map(jdbc_type: &str) -> String {
+        format!(
+            r#"<sqlMap namespace="U">
+                <parameterMap id="m" class="U">
+                    <parameter property="created" jdbcType="{jdbc_type}"/>
+                </parameterMap>
+                <select id="s" parameterMap="m">
+                    SELECT * FROM t
+                    <dynamic prepend="WHERE">
+                        <isGreaterThan property="created" compareValue="X" prepend="AND">created &gt; X</isGreaterThan>
+                    </dynamic>
+                </select>
+            </sqlMap>"#
+        )
+    }
+
+    fn greater_than_hit(jdbc_type: &str, compare: &str, value: Value) -> bool {
+        let xml = temporal_map(jdbc_type)
+            .replace("compareValue=\"X\"", &format!("compareValue=\"{compare}\""));
+        let out = super::super::render(&xml, "s", &json!({"created": value}));
+        out.sql.contains("created >")
+    }
+
+    #[test]
+    fn a_declared_date_compares_in_time_order_not_text_order() {
+        // `2024-01-02T00:30:00+08:00` is 2024-01-01T16:30Z. As text it sorts
+        // *after* `2024-01-01T20:00:00Z` (day 02 > day 01); as an instant it is
+        // earlier, so the branch must not render.
+        let value = json!("2024-01-02T00:30:00+08:00");
+        assert!(
+            !greater_than_hit("TIMESTAMP", "2024-01-01T20:00:00Z", value.clone()),
+            "16:30Z is before 20:00Z"
+        );
+        assert!(
+            greater_than_hit("TIMESTAMP", "2024-01-01T16:00:00Z", value),
+            "16:30Z is after 16:00Z"
+        );
+    }
+
+    #[test]
+    fn the_separator_of_a_date_does_not_decide_the_order() {
+        // `2024-01-03` sorts *before* `2024/01/02` as text (`-` < `/`), while
+        // the date is a day later. Only the declared type can tell them apart.
+        assert!(greater_than_hit("DATE", "2024/01/02", json!("2024-01-03")));
+        assert!(!greater_than_hit("DATE", "2024-01-04", json!("2024-01-03")));
+        // A time of day compares on its own, and a millisecond number is an
+        // instant too (a `java.util.Date` that reached JSON as a number).
+        assert!(greater_than_hit("TIME", "08:00", json!("09:30:15")));
+        assert!(!greater_than_hit("TIME", "10:00", json!("09:30:15")));
+        assert!(greater_than_hit(
+            "TIMESTAMP",
+            "2023-11-14T22:00:00Z",
+            json!(1_700_000_000_000i64)
+        ));
+    }
+
+    #[test]
+    fn an_undeclared_comparison_is_still_textual() {
+        // The guard on the change: with no temporal declaration the old
+        // reading stays — `2024-01-03` compares below `2024/01/02` as text.
+        assert!(!greater_than_hit(
+            "VARCHAR",
+            "2024/01/02",
+            json!("2024-01-03")
+        ));
+        let xml = r#"<sqlMap><select id="s">SELECT * FROM t
+            <dynamic prepend="WHERE">
+                <isGreaterThan property="n" compareValue="10" prepend="AND">n &gt; 10</isGreaterThan>
+            </dynamic></select></sqlMap>"#;
+        let out = super::super::render(xml, "s", &json!({"n": 9}));
+        assert_eq!(out.confidence, Confidence::Exact);
+        assert!(!out.sql.contains("n >"));
+        // Numeric comparison needs no declaration.
+        let out = super::super::render(xml, "s", &json!({"n": 11}));
+        assert!(out.sql.contains("n >"), "{}", out.sql);
+    }
+
+    #[test]
+    fn a_value_the_declared_type_cannot_read_makes_the_condition_false() {
+        // The whole tag family, negated ones included: an unreadable value is
+        // not "smaller than" anything, so `<isNotEqual>` / `<isLessThan>` must
+        // not turn true the way `NOT_COMPARABLE` makes them.
+        for tag in ["isEqual", "isNotEqual", "isLessThan", "isLessEqual"] {
+            let xml = format!(
+                r#"<sqlMap namespace="U">
+                    <parameterMap id="m" class="U">
+                        <parameter property="created" jdbcType="DATE"/>
+                    </parameterMap>
+                    <select id="s" parameterMap="m">SELECT * FROM t
+                        <dynamic prepend="WHERE">
+                            <{tag} property="created" compareValue="2024-01-01" prepend="AND">hit</{tag}>
+                        </dynamic></select></sqlMap>"#
+            );
+            let out = super::super::render(&xml, "s", &json!({"created": "not a date"}));
+            assert!(!out.sql.contains("hit"), "{tag}: {}", out.sql);
+            assert!(
+                out.message_keys
+                    .iter()
+                    .any(|k| k == KEY_COMPARE_UNCONVERTIBLE),
+                "{tag}: {:?}",
+                out.message_keys
+            );
+        }
+    }
+
+    #[test]
+    fn temporal_parsing_refuses_what_it_cannot_read() {
+        assert!(parse_temporal(&json!("2024-13-01")).is_none());
+        assert!(parse_temporal(&json!("2023-02-29")).is_none());
+        assert!(parse_temporal(&json!("2024-02-29")).is_some());
+        assert!(parse_temporal(&json!("2024-01-01 25:00")).is_none());
+        assert!(parse_temporal(&json!("2024-01-01T00:00:00+0800")).is_some());
+        assert!(parse_temporal(&json!("garbage")).is_none());
+        assert!(parse_temporal(&json!(true)).is_none());
+        // A zone is applied: the same wall clock in +08:00 is 8 h earlier.
+        let utc = parse_temporal(&json!("2024-01-02T00:00:00Z")).unwrap();
+        let shifted = parse_temporal(&json!("2024-01-02T08:00:00+08:00")).unwrap();
+        assert_eq!(utc, shifted);
     }
 }
