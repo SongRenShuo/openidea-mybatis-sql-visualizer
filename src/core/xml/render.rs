@@ -669,6 +669,38 @@ pub fn is_ew_placeholder(content: &str) -> bool {
     matches!(kind, "customSqlSegment" | "sqlSelect" | "sqlSet")
 }
 
+/// The binding name a Wrapper argument is visible under inside `${…}`.
+pub const WRAPPER_BINDING: &str = "ew";
+
+/// The `@Param` value that marks a Wrapper argument, normalised to the binding
+/// name the fragment is looked up under (C-41).
+///
+/// Mappers usually write the argument as `@Param(Constants.WRAPPER)`, and as
+/// the literal `"ew"` where the constant was inlined by hand. Both spellings —
+/// and any qualified `…Constants.WRAPPER` — name the same binding, so
+/// `${ew.customSqlSegment}` finds the fragment the call site produced instead
+/// of resolving to nothing and losing the whole WHERE clause. `None` means "not
+/// a Wrapper argument": any other name binds under itself.
+///
+/// The caller that reads `@Param` hands the raw source text in; this is the one
+/// place the equivalence lives.
+pub fn wrapper_binding_name(param: &str) -> Option<&'static str> {
+    let trimmed = param.trim();
+    let bare = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if bare == WRAPPER_BINDING {
+        return Some(WRAPPER_BINDING);
+    }
+    // `Constants.WRAPPER`, `com.baomidou.…Constants.WRAPPER`, or a bare
+    // `WRAPPER` after a static import.
+    if bare.rsplit('.').next() == Some("WRAPPER") {
+        return Some(WRAPPER_BINDING);
+    }
+    None
+}
+
 pub fn value_to_sql(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -1864,5 +1896,42 @@ mod tests {
         assert_eq!(metas[1].name, "b");
         assert_eq!(metas[1].jdbc_type.as_deref(), Some("VARCHAR"));
         assert_eq!(metas[1].java_type.as_deref(), Some("java.lang.String"));
+    }
+
+    // C-41: the Wrapper argument's binding name ------------------------------
+
+    #[test]
+    fn every_spelling_of_the_wrapper_constant_binds_as_ew() {
+        // The three ways a mapper names the Wrapper argument all reach the
+        // same binding, so `${ew.customSqlSegment}` finds the fragment.
+        for param in [
+            "Constants.WRAPPER",
+            "com.baomidou.mybatisplus.core.toolkit.Constants.WRAPPER",
+            "\"ew\"",
+            "ew",
+            " WRAPPER ",
+        ] {
+            assert_eq!(
+                wrapper_binding_name(param),
+                Some(WRAPPER_BINDING),
+                "param {param:?}"
+            );
+        }
+        // Anything else is a name of its own: `@Param("ew2")` must not be
+        // silently rewritten into the Wrapper's binding.
+        for param in ["ew2", "wrapper", "Constants.OTHER", "\"\"", "myEw"] {
+            assert_eq!(wrapper_binding_name(param), None, "param {param:?}");
+        }
+    }
+
+    #[test]
+    fn the_wrapper_fragment_reaches_the_sql_through_the_binding_name() {
+        // End to end: the caller normalises the `@Param` value, injects the
+        // fragment under that name, and the placeholder resolves.
+        let name = wrapper_binding_name("Constants.WRAPPER").expect("a Wrapper argument");
+        let params = json!({ name: { "customSqlSegment": "WHERE (age > 3)" } });
+        let (sql, _, ctx) = render("SELECT * FROM t ${ew.customSqlSegment}", params);
+        assert_eq!(sql, "SELECT * FROM t WHERE (age > 3)");
+        assert!(!ctx.partial, "{:?}", ctx.notes);
     }
 }
