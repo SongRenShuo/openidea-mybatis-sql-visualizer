@@ -65,6 +65,22 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 
 现状：`workbench.rs` 的 `preset_text(zh, en)` 模块内文本（见 §2.3）。
 
+### 1.5 B-43 / B-44（多值对话框与批量 INSERT 列勾选）
+
+| key | en | zh-CN |
+| --- | --- | --- |
+| `view.workbench.multi.paste` | Paste multiple values | 粘贴多个值 |
+| `view.workbench.multi.edit` | Edit multiple values | 编辑多个值 |
+| `view.workbench.multi.hint` | One value per line, or comma separated; a whole IN ('a','b') loses its wrapper | 一行一个值，或用逗号分隔；整段 IN ('a','b') 会自动剥掉外壳 |
+| `view.workbench.multi.dedup` | De-duplicate | 去重 |
+| `view.workbench.multi.count` | {0} items | 已识别 {0} 项 |
+| `view.workbench.status.not_batch_insert` | this statement is not a batch INSERT with a column list | 当前语句不是可勾选列的批量 INSERT |
+| `view.workbench.status.batch_keep_one` | keep at least one column | 批量 INSERT 至少保留一列 |
+
+现状：`web/preview.js` 的 `PV_TEXT`（`multiOpen` / `multiTitlePaste` / `multiTitleEdit` /
+`multiHint` / `multiDedup` / `multiCount` / `batchTitle` / `batchNote` / `batchEmpty`）与
+`workbench.rs` 里 `apply_batch_columns_state()` 的两条 `preset_text(...)` 模块内文本。
+
 ## 2 宿主改了什么
 
 ### 2.1 B-55 / B-56（已提交 2dc9b81）
@@ -91,6 +107,18 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 | `web/preview.js` | 预设折叠块改为可用：`#pvPresetSelect`（选中即套用）、`#pvPresetName` + `#pvPresetSave`、`#pvPresetManage`（重命名）、`#pvPresetDelete`、`#pvPresetBind`（绑定到当前方法）；`applyPresets()` / `autoApplyPreset()`（方法键变了且有方案绑到它就套用一次）；每个参数框挂 `<datalist>`（`applyParamHistory()`），值是宿主下发的历史。 |
 | `web/preview.css` | `.pv-preset-bind` 一行（对齐上面的行）。 |
 
+### 2.4 B-43 / B-44（本节点）
+
+| 文件 | 改动 |
+| --- | --- |
+| `src/views/workbench.rs` | 批量 INSERT 形状识别 `batch_insert_shape()`（`insert into t (a, b) values (…), (…)`，引号感知的括号 / 逗号扫描；元组与列名表对不上就不认，页面也就不画勾选框）；`apply_batch_columns()` 按勾选重建语句（列名表 + 每条 VALUES 一起去掉未勾选的列）；`PreviewStore` 加 `batch_columns` / `batch_row_count` / `batch_kept` / `batch_original`（整张列名表与「未勾选前」的原文，所以取消勾选的列能再勾回来）；op `preview-batch-columns`；`rebind_params` 在重绑后重新套用勾选；`preview_tab()` 的 `model.batchInsert` 下发 `{columns, kept, rows}`。 |
+| `web/preview.js` | 值框尾加列表图标（`.pv-param-multi`）→ 页内浮层多值对话框（`#pvMulti*`）：初值取该框当前文本（**不读系统剪贴板**）、引号感知拆分、`IN (…)` 外壳剥离、去空、可去重、底部实时回显「已识别 N 项」、确认后按 `, ` 单行形态回填并走同一个防抖重绑；批量 INSERT 的列勾选（`#pvBatchCols`）在参数行上方。 |
+| `web/preview.css` | `.pv-multi*`（浮层对话框）、`.pv-param-multi`（列表图标）、`.pv-batch*`（列勾选）。 |
+
+**改写 SQL 的口径**：取消勾选一列会**改写预览里的 SQL**（列名表与每条 VALUES 一起去掉），
+这是原版的行为，不是纯展示开关。改写由宿主按解析出的形状重建，VALUES 段的空白会被规范化；
+预览、复制、导出拿到的都是这同一份文本。形状认不出来时**不改写**（不猜）。
+
 ## 3 新 op（并入 op 全表）
 
 | # | op | 入参 | 出参（`tabs.preview` 内） | 触发点 | Rust 分支 |
@@ -100,6 +128,7 @@ B-60 / B-62 面板侧、D-23b 面板侧）。`plugin.toml`、`src/lib.rs`、`loc
 | 3 | `preview-preset-rename` | `id: string`、`name: string` | `presets.items` 的名字；同名拒绝 | 「重命名」 | `"preset-rename"` |
 | 4 | `preview-preset-delete` | `id: string` | `presets.items` 少一项 | 「删除」 | `"preset-delete"` |
 | 5 | `preview-preset-bind` | `id: string`、`bind: bool` | `presets.items[i].method_key`；无方法键时拒绝并写 `status` | 「绑定到当前方法」 | `"preset-bind"` |
+| 6 | `preview-batch-columns` | `columns: string[]`（勾选的列名） | `model.sql` 换成按勾选重建的语句、`model.batchInsert.kept` 跟随；空选择 / 非批量 INSERT 时只写 `status` | 批量 INSERT 的列勾选框 | `"batch-columns"` |
 
 **没有新增 settings 键**（故 `settings/*.json` 无需改动）。
 

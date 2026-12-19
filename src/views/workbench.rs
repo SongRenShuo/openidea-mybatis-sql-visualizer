@@ -1486,6 +1486,19 @@ struct PreviewStore {
     /// diff would then show every `?` turning into a literal as "the last
     /// render").
     previous_sql: String,
+    /// The columns a batch INSERT writes (B-44), in the statement's order. Empty
+    /// for every other statement, and then the page draws no column checkboxes:
+    /// the shape is recognised from the rendered SQL, never guessed.
+    batch_columns: Vec<String>,
+    /// How many value tuples the batch INSERT carries.
+    batch_row_count: usize,
+    /// The columns the reader left ticked. Empty means "all of them"; the page
+    /// still draws the whole list, so an unticked column can be ticked back.
+    batch_kept: Vec<String>,
+    /// The batch INSERT as it was rendered (or as the last parameter edit left
+    /// it), before any column was unticked. Every column selection is rebuilt
+    /// from this text, so ticking a column back restores it.
+    batch_original: String,
 }
 
 static PREVIEW: OnceLock<Mutex<PreviewStore>> = OnceLock::new();
@@ -1531,6 +1544,16 @@ pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
     store.sql_base = base.to_string();
     store.model = model;
     store.mapper_xml = None;
+    // B-44: a batch INSERT's column list belongs to the statement that produced
+    // it, and every column starts out ticked.
+    store.batch_columns.clear();
+    store.batch_row_count = 0;
+    store.batch_kept.clear();
+    store.batch_original = store.model.sql.clone();
+    if let Some(view) = batch_insert_view(&store.model.sql) {
+        store.batch_columns = view.columns;
+        store.batch_row_count = view.rows;
+    }
     // A hand-set model carries no wrapper projection either; the caller that
     // rendered one calls `set_wrapper_context` right after.
     store.wrapper = None;
@@ -1762,6 +1785,11 @@ pub fn clear() {
     store.wrapper = None;
     // C07: and no condition switches either.
     store.conditions.clear();
+    // B-44: no statement, so no column list either.
+    store.batch_columns.clear();
+    store.batch_row_count = 0;
+    store.batch_kept.clear();
+    store.batch_original.clear();
 }
 
 /// Asks the page to open and select the "SQL 预览" tab on the next push.
@@ -1888,6 +1916,18 @@ pub fn preview_tab() -> Value {
     // in-process copy (the one storage read happened the first time either was
     // used, never on a push).
     let (presets, history) = param_payload();
+    // B-44: the batch INSERT's column list (empty for every other statement).
+    // `kept` is the effective selection: the store keeps "nothing unticked" as
+    // an empty list, and the page should not have to know that.
+    let (batch_columns, batch_kept, batch_rows) = {
+        let store = preview_store();
+        let kept = if store.batch_kept.is_empty() {
+            store.batch_columns.clone()
+        } else {
+            store.batch_kept.clone()
+        };
+        (store.batch_columns.clone(), kept, store.batch_row_count)
+    };
     json!({
         "replaceInput": replace_input,
         "model": {
@@ -1941,6 +1981,14 @@ pub fn preview_tab() -> Value {
                 "formatted": current.formatted_sql(&dialect_name),
                 "raw": raw,
                 "columns": current.columns_text(),
+            },
+            // B-44: 批量 INSERT 的列勾选。`columns` 是**渲染时**的整张列名表（不是
+            // 被改写后的语句里的），所以取消勾选的列还能再勾回来；空表 = 这条语句
+            // 不是可勾选列的批量 INSERT，页面就不画勾选框。
+            "batchInsert": {
+                "columns": &batch_columns,
+                "kept": &batch_kept,
+                "rows": batch_rows,
             },
         },
         "dialect": {
@@ -2429,6 +2477,8 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         "preset-rename" => rename_preset(message),
         "preset-delete" => delete_preset(message),
         "preset-bind" => bind_preset(message),
+        // B-44: 批量 INSERT 的列勾选 —— 取消勾选的列从列名表与每一条 VALUES 里一起去掉。
+        "batch-columns" => apply_batch_columns_state(message),
         // Rollback (lane L27): the workbench has no table/primary-key
         // metadata, so no plan can be built — the refusal is the designed
         // outcome, never a guessed table.
@@ -3217,6 +3267,276 @@ fn values_of(message: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// A batch INSERT's column list (B-44)
+// ---------------------------------------------------------------------------
+//
+// The reference lists the columns of a `<foreach>` batch insert as checkboxes in
+// the parameter panel and drops an unticked one from the statement
+// (`ui/SqlPreviewPanelParamPanel.kt:735`). The engine has no such switch, so this
+// build recognises the shape in the SQL it was handed — and only that shape: a
+// statement whose value tuples do not line up with its column list is not a
+// batch insert this build can edit, and the page then draws no checkboxes rather
+// than a wrong list. The rewritten statement is rebuilt from the parsed shape,
+// so the spacing inside its VALUES list is normalised; the preview, Copy and
+// Export all carry that same text.
+
+/// `insert into t (a, b) values (…), (…)` taken apart.
+#[derive(Debug, Clone, PartialEq)]
+struct BatchInsertShape {
+    /// Everything before the column list (`insert into user `).
+    prefix: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    /// Whatever follows the last tuple (`;`, a trailing comment).
+    suffix: String,
+}
+
+/// What the page needs to draw the column checkboxes.
+struct BatchView {
+    columns: Vec<String>,
+    rows: usize,
+}
+
+fn batch_insert_view(sql: &str) -> Option<BatchView> {
+    let shape = batch_insert_shape(sql)?;
+    Some(BatchView {
+        columns: shape.columns,
+        rows: shape.rows.len(),
+    })
+}
+
+/// The index just past the quoted run that starts at `start` (`'…'`, `"…"`,
+/// `` `…` ``), with a doubled quote treated as an escaped one.
+fn skip_quoted(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// The index of the `)` that closes the `(` at `open`, skipping quoted text.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => index = skip_quoted(text, index),
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Splits a comma-separated list at top level, quote- and parenthesis-aware.
+fn split_top_level(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => index = skip_quoted(text, index),
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b',' if depth == 0 => {
+                out.push(text[start..index].trim().to_string());
+                index += 1;
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Takes a batch INSERT apart, or answers `None` for every other statement.
+fn batch_insert_shape(sql: &str) -> Option<BatchInsertShape> {
+    let lower = sql.to_ascii_lowercase();
+    let insert_at = lower.find("insert into")?;
+    let open = sql[insert_at..].find('(')? + insert_at;
+    let close = matching_paren(sql, open)?;
+    let columns = split_top_level(&sql[open + 1..close]);
+    if columns.is_empty() || columns.iter().any(|column| column.is_empty()) {
+        return None;
+    }
+    // `values` follows the column list.
+    let after = &sql[close + 1..];
+    let trimmed = after.trim_start();
+    let mut cursor = close + 1 + (after.len() - trimmed.len());
+    if !trimmed.get(..6)?.eq_ignore_ascii_case("values") {
+        return None;
+    }
+    cursor += 6;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        let rest = &sql[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if !trimmed.starts_with('(') {
+            break;
+        }
+        let tuple_close = matching_paren(sql, cursor)?;
+        let cells = split_top_level(&sql[cursor + 1..tuple_close]);
+        if cells.len() != columns.len() {
+            return None;
+        }
+        rows.push(cells);
+        cursor = tuple_close + 1;
+        let rest = &sql[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if !trimmed.starts_with(',') {
+            break;
+        }
+        cursor += 1;
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(BatchInsertShape {
+        prefix: sql[..open].to_string(),
+        columns,
+        rows,
+        suffix: sql[cursor..].to_string(),
+    })
+}
+
+/// The statement with the unticked columns removed from both the column list and
+/// every value tuple (B-44). A statement this build cannot read, or a selection
+/// that keeps every column (or none), keeps its text unchanged.
+fn apply_batch_columns(sql: &str, kept: &[String]) -> String {
+    let Some(shape) = batch_insert_shape(sql) else {
+        return sql.to_string();
+    };
+    if kept.is_empty() {
+        return sql.to_string();
+    }
+    let indices: Vec<usize> = shape
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| kept.iter().any(|name| name == *column))
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() || indices.len() == shape.columns.len() {
+        return sql.to_string();
+    }
+    let columns: Vec<&str> = indices
+        .iter()
+        .map(|index| shape.columns[*index].as_str())
+        .collect();
+    let rows: Vec<String> = shape
+        .rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<&str> = indices.iter().map(|index| row[*index].as_str()).collect();
+            format!("({})", cells.join(", "))
+        })
+        .collect();
+    format!(
+        "{}({}) values {}{}",
+        shape.prefix,
+        columns.join(", "),
+        rows.join(", "),
+        shape.suffix
+    )
+}
+
+/// `preview-batch-columns`: `{columns: [names]}` — the batch INSERT's ticked
+/// columns (B-44).
+///
+/// The whole column list stays on the page (the host sends `batchInsert.columns`
+/// from the render, not from the rewritten statement), so a column the reader
+/// unticked can be ticked back: the statement is always rebuilt from
+/// `batch_original`, the render as it was. Ticking none is refused — a statement
+/// with no columns is not one.
+fn apply_batch_columns_state(message: &Value) {
+    let current = model();
+    let (all, original) = {
+        let store = preview_store();
+        (store.batch_columns.clone(), store.batch_original.clone())
+    };
+    if all.is_empty() {
+        return set_status(
+            preset_text(
+                "当前语句不是可勾选列的批量 INSERT",
+                "this statement is not a batch INSERT with a column list",
+            ),
+            false,
+        );
+    }
+    let wanted: Vec<String> = message
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let kept: Vec<String> = all
+        .iter()
+        .filter(|name| wanted.contains(name))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return set_status(
+            preset_text("批量 INSERT 至少保留一列", "keep at least one column"),
+            false,
+        );
+    }
+    let sql = if kept.len() == all.len() {
+        original.clone()
+    } else {
+        apply_batch_columns(&original, &kept)
+    };
+    let mut store = preview_store();
+    store.batch_kept = if kept.len() == all.len() {
+        Vec::new()
+    } else {
+        kept
+    };
+    store.model.sql = sql;
+    drop(store);
+    let _ = current;
+}
+
 /// Rebinds the user's edited parameter values into the model's SQL (lane L27).
 ///
 /// `sql` keeps its `?` placeholders; each value becomes a SQL literal — a
@@ -3261,8 +3581,24 @@ fn rebind_params(values: Vec<String>) {
         })
         .collect();
     let rebound = crate::core::log::restore_rendered(&base, &literals);
+    // B-44: a batch INSERT's column selection is applied on top of the freshly
+    // bound statement, and the un-ticked form is what "the render as it was"
+    // means for the next column toggle.
+    let batch = {
+        let store = preview_store();
+        (
+            store.batch_columns.clone(),
+            store.batch_row_count,
+            store.batch_kept.clone(),
+        )
+    };
+    let bound = if batch.2.is_empty() {
+        rebound.clone()
+    } else {
+        apply_batch_columns(&rebound, &batch.2)
+    };
     let mut next = current;
-    next.sql = rebound;
+    next.sql = bound;
     next.params = values;
     // C06: the structured rows follow the same edit, so the page keeps the
     // names and only the values change.
@@ -3290,6 +3626,16 @@ fn rebind_params(values: Vec<String>) {
     // `set_model` keeps the SQL it was given as the new base; put the render's
     // own SQL back so the next edit still finds its placeholders.
     preview_store().sql_base = base;
+    // B-44: `set_model` re-reads the column list from the SQL it was given —
+    // which may already have a column dropped. Put the render's own list, the
+    // reader's selection and the un-ticked text back.
+    {
+        let mut store = preview_store();
+        store.batch_columns = batch.0;
+        store.batch_row_count = batch.1;
+        store.batch_kept = batch.2;
+        store.batch_original = rebound;
+    }
     set_mapper_source(mapper);
     set_wrapper_context(wrapper);
     preview_store().conditions = switches;
@@ -7751,6 +8097,152 @@ public class User {
             Some(1),
             "{history}"
         );
+    }
+
+    // B-43 / B-44: 多值对话框与批量 INSERT 的列勾选。
+
+    const BATCH_INSERT: &str =
+        "insert into user (id, name, status) values (1, 'a', 1), (2, 'b', 1)";
+
+    #[test]
+    fn a_batch_insert_lists_its_columns_and_drops_an_unticked_one() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(BATCH_INSERT, Vec::new(), "MySQL"));
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name", "status"]),
+            "the column list comes from the render"
+        );
+        assert_eq!(pushed["model"]["batchInsert"]["rows"], 2);
+        assert_eq!(
+            pushed["model"]["batchInsert"]["kept"],
+            json!(["id", "name", "status"]),
+            "every column starts ticked"
+        );
+        send(json!({
+            "op": "preview-batch-columns",
+            "columns": ["id", "status"],
+        }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id, status) values (1, 1), (2, 1)",
+            "the unticked column leaves the column list and every tuple"
+        );
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["kept"],
+            json!(["id", "status"])
+        );
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name", "status"]),
+            "the whole list stays on the page, so the column can be ticked back"
+        );
+        send(json!({
+            "op": "preview-batch-columns",
+            "columns": ["id", "name", "status"],
+        }));
+        assert_eq!(model().sql, BATCH_INSERT, "ticking it back restores it");
+    }
+
+    #[test]
+    fn a_statement_that_is_not_a_batch_insert_shows_no_column_list() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user",
+            Vec::new(),
+            "MySQL",
+        ));
+        assert_eq!(tab()["model"]["batchInsert"]["columns"], json!([]));
+        send(json!({ "op": "preview-batch-columns", "columns": ["id"] }));
+        assert_eq!(model().sql, "select id from user");
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+        // A statement whose tuples do not line up with its columns is not one
+        // this build can edit: no checkboxes rather than a wrong list.
+        set_model(WorkbenchModel::new(
+            "insert into user (id, name) values (1, 'a', 9)",
+            Vec::new(),
+            "MySQL",
+        ));
+        assert_eq!(tab()["model"]["batchInsert"]["columns"], json!([]));
+    }
+
+    #[test]
+    fn an_empty_column_selection_is_refused() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(BATCH_INSERT, Vec::new(), "MySQL"));
+        send(json!({ "op": "preview-batch-columns", "columns": [] }));
+        assert_eq!(model().sql, BATCH_INSERT, "no columns is not a statement");
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+    }
+
+    #[test]
+    fn a_parameter_edit_keeps_the_batch_column_selection() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "insert into user (id, name) values (?, ?), (?, ?)",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-params", "values": ["1", "a", "2", "b"] }));
+        send(json!({ "op": "preview-batch-columns", "columns": ["id"] }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id) values (1), (2)",
+            "{}",
+            model().sql
+        );
+        // A value edit rebinds from the render's `?` form and re-applies the
+        // selection; the column list is still the render's own.
+        send(json!({ "op": "preview-params", "values": ["7", "x", "8", "y"] }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id) values (7), (8)",
+            "{}",
+            model().sql
+        );
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name"])
+        );
+        assert_eq!(pushed["model"]["batchInsert"]["kept"], json!(["id"]));
+    }
+
+    #[test]
+    fn the_page_draws_the_multi_value_dialog_and_the_column_checkboxes() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-batch-columns'",
+            "id=\"pvMulti\"",
+            "id=\"pvMultiText\"",
+            "id=\"pvMultiDedup\"",
+            "id=\"pvMultiCount\"",
+            "function multiTokenize(text)",
+            "function multiJoin(items)",
+            "function openMultiDialog(index)",
+            "data-pvmulti",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The dialog's echo of the item count and the de-dupe switch are the
+        // two things the acceptance names.
+        assert!(
+            module.contains("L('multiCount').replace('{0}'"),
+            "item count"
+        );
+        assert!(module.contains("multiDedup"), "de-dupe switch");
+        for style in [
+            ".pv-root .pv-multi",
+            ".pv-root .pv-param-multi",
+            ".pv-root .pv-batch-list",
+        ] {
+            assert!(css.contains(style), "the stylesheet misses {style}");
+        }
     }
 
     #[test]

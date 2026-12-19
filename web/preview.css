@@ -498,3 +498,68 @@ body.pv-root { margin: 0; }
    panel is narrow. This rule has to come after the `.btn [data-btnlabel]`
    default, which hides every label it is not told to show. */
 .pv-root .pv-input-toolbar .btn [data-btnlabel] { display: inline; }
+/* ---- B-43: the multi-value paste dialog -------------------------------
+   An in-page overlay rather than a platform dialog: the reference's
+   MultiValuePasteDialog is an explicit command (not paste interception), and
+   the platform's dialog contribution list is owned by the host, not by this
+   page. `position: fixed` so it covers the whole view, whatever the shell. */
+.pv-root .pv-multi {
+  position: fixed; inset: 0; z-index: 40;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-multi[hidden] { display: none; }
+.pv-root .pv-multi-box {
+  display: flex; flex-direction: column; gap: 6px;
+  width: min(520px, 90vw); max-height: 80vh;
+  padding: 10px 12px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-multi-title { font-size: 12px; font-weight: 600; }
+.pv-root .pv-multi-hint { font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-multi-text {
+  flex: 1 1 auto; min-height: 140px; resize: vertical;
+  background: var(--openidea-bg-input); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 3px;
+  padding: 4px 6px; font-size: 12px; line-height: 1.5;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: pre; overflow: auto;
+}
+.pv-root .pv-multi-dedup {
+  display: flex; align-items: center; gap: 4px;
+  font-size: 11px; color: var(--openidea-fg-muted); cursor: pointer;
+}
+.pv-root .pv-multi-dedup input { flex: 0 0 auto; margin: 0; }
+.pv-root .pv-multi-foot { display: flex; align-items: center; gap: 8px; }
+.pv-root .pv-multi-count { flex: 1 1 auto; font-size: 11px; color: var(--openidea-fg-muted); }
+.pv-root .pv-multi-actions { display: flex; gap: 6px; flex: 0 0 auto; }
+.pv-root .pv-mini[disabled] { opacity: 0.5; cursor: default; }
+
+/* ---- B-43: the list icon at the tail of a value box -------------------- */
+.pv-root .pv-param-multi {
+  flex: 0 0 auto; cursor: pointer; line-height: 1;
+  font-size: 11px; padding: 1px 3px;
+  background: transparent; color: var(--openidea-fg-muted);
+  border: 1px solid transparent; border-radius: 3px;
+}
+.pv-root .pv-param-multi:hover {
+  color: var(--openidea-fg); border-color: var(--openidea-border);
+}
+
+/* ---- B-44: the batch INSERT's column checkboxes ----------------------- */
+.pv-root .pv-batch { margin: 0 0 6px; }
+.pv-root .pv-batch[hidden] { display: none; }
+.pv-root .pv-batch-title {
+  font-size: 11px; font-weight: 600; color: var(--openidea-fg-muted);
+  padding: 0 0 3px;
+}
+.pv-root .pv-batch-list {
+  display: flex; flex-wrap: wrap; gap: 2px 10px;
+  font-size: 11px;
+}
+.pv-root .pv-batch-item {
+  display: flex; align-items: center; gap: 4px; cursor: pointer;
+}
+.pv-root .pv-batch-box { flex: 0 0 auto; margin: 0; }

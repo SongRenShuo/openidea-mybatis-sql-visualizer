@@ -185,6 +185,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
           <div class="pv-section-head" id="pvParamsHead" hidden>
             <span class="pv-section-title" id="pvParamsTitle"></span>
           </div>
+          <!-- B-44: 批量 INSERT 的列勾选（原版 SqlPreviewPanelParamPanel:735）。
+               只在渲染是一条可勾选列的批量 INSERT 时出现，列名表来自宿主。 -->
+          <div class="pv-batch" id="pvBatchCols" hidden></div>
           <div id="pvParamsList"></div>
         </div>
         <div class="hint" id="pvParamsHint"></div>
@@ -227,6 +230,27 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
         <button id="pvCancel" class="btn" type="button"><span data-btnlabel></span></button>
       </span>
     </span>
+  </div>
+  <!-- B-43: 多值粘贴对话框（原版 MultiValuePasteDialog 的显式命令）。值框尾的列表
+       图标打开它：初值是那个框的当前文本（不读系统剪贴板），逐行 / 逗号分隔粘贴，
+       去空、可去重，底部实时回显项数，确认后按单行形态回填。 -->
+  <div class="pv-multi" id="pvMulti" hidden>
+    <div class="pv-multi-box" id="pvMultiBox" role="dialog" aria-modal="true">
+      <div class="pv-multi-title" id="pvMultiTitle"></div>
+      <div class="pv-multi-hint" id="pvMultiHint"></div>
+      <textarea id="pvMultiText" class="pv-multi-text" spellcheck="false"></textarea>
+      <label class="pv-multi-dedup">
+        <input type="checkbox" id="pvMultiDedup">
+        <span id="pvMultiDedupLabel"></span>
+      </label>
+      <div class="pv-multi-foot">
+        <span class="pv-multi-count" id="pvMultiCount"></span>
+        <span class="pv-multi-actions">
+          <button id="pvMultiCancel" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvMultiOk" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
   </div>
 </div>`;
 
@@ -301,6 +325,19 @@ const PV_TEXT = {
     presetApplyNote: '选中即套用该方案的参数值',
     presetEmpty: '还没有方案：填个名字，点「保存当前值」',
     presetHistoryNote: '最近用过的值（下拉里选）',
+    // B-43 / B-44: 多值对话框与批量 INSERT 的列勾选。
+    multiOpen: '粘贴多个值…',
+    multiOpenNote: '粘贴多个值到这一格（逐行或逗号分隔，可去重）',
+    multiTitlePaste: '粘贴多个值',
+    multiTitleEdit: '编辑多个值',
+    multiHint: '一行一个值，或用逗号分隔；整段 IN (\'a\',\'b\') 会自动剥掉外壳',
+    multiDedup: '去重',
+    multiCount: '已识别 {0} 项',
+    multiOk: '确定',
+    multiCancel: '取消',
+    batchTitle: '批量 INSERT 的列',
+    batchNote: '取消勾选的列会从列名表与每一条 VALUES 里一起去掉；至少保留一列',
+    batchEmpty: '至少保留一列',
     conditions: '动态条件',
     paramsSection: '参数',
     selectAll: '全选',
@@ -383,6 +420,18 @@ const PV_TEXT = {
     presetApplyNote: 'Selecting a scheme applies its values',
     presetEmpty: 'No schemes yet: type a name and press Save values',
     presetHistoryNote: 'Recently used values (pick from the drop-down)',
+    multiOpen: 'Paste multiple values…',
+    multiOpenNote: 'Paste several values into this box (one per line or comma separated, optional de-dupe)',
+    multiTitlePaste: 'Paste multiple values',
+    multiTitleEdit: 'Edit multiple values',
+    multiHint: "One value per line, or comma separated; a whole IN ('a','b') loses its wrapper",
+    multiDedup: 'De-duplicate',
+    multiCount: '{0} items',
+    multiOk: 'OK',
+    multiCancel: 'Cancel',
+    batchTitle: 'Batch INSERT columns',
+    batchNote: 'An unticked column leaves both the column list and every VALUES tuple; keep at least one',
+    batchEmpty: 'Keep at least one column',
     conditions: 'Dynamic conditions',
     paramsSection: 'Parameters',
     selectAll: 'Select all',
@@ -1425,6 +1474,234 @@ export function mountPreview(root, deps) {
     return values;
   }
 
+  /* ---- Batch INSERT column checkboxes (B-44) -----------------------------
+   *
+   * The host recognises `insert into t (a, b) values (…), (…)` in the SQL it
+   * rendered and rides the column list on every push (`batchInsert.columns`,
+   * the whole list as rendered, plus `kept`). An unticked column is dropped
+   * from the column list and from every value tuple by the host — the page
+   * never rewrites SQL — and because the list comes from the render, a column
+   * the reader unticked can be ticked back.
+   */
+  let pvBatchSig = null;
+
+  function batchBlock() {
+    const block = (preview.model || {}).batchInsert || {};
+    const columns = Array.isArray(block.columns) ? block.columns : [];
+    const kept = Array.isArray(block.kept) && block.kept.length ? block.kept : columns;
+    return { columns: columns, kept: kept };
+  }
+
+  function applyBatchColumns() {
+    const host = node('pvBatchCols');
+    if (!host) { return; }
+    const block = batchBlock();
+    if (block.columns.length === 0) {
+      host.hidden = true;
+      host.textContent = '';
+      pvBatchSig = null;
+      return;
+    }
+    host.hidden = false;
+    const sig = block.columns.join('\u0002') + '\u0001' + block.kept.join('\u0002');
+    if (sig === pvBatchSig) { return; }
+    pvBatchSig = sig;
+    while (host.firstChild) { host.removeChild(host.firstChild); }
+    const title = doc.createElement('div');
+    title.className = 'pv-batch-title';
+    title.textContent = L('batchTitle');
+    title.title = L('batchNote');
+    host.appendChild(title);
+    const list = doc.createElement('div');
+    list.className = 'pv-batch-list';
+    for (let i = 0; i < block.columns.length; i++) {
+      const label = doc.createElement('label');
+      label.className = 'pv-batch-item';
+      const box = doc.createElement('input');
+      box.type = 'checkbox';
+      box.className = 'pv-batch-box';
+      box.value = block.columns[i];
+      box.checked = block.kept.indexOf(block.columns[i]) >= 0;
+      label.appendChild(box);
+      const text = doc.createElement('span');
+      text.textContent = block.columns[i];
+      label.appendChild(text);
+      list.appendChild(label);
+    }
+    host.appendChild(list);
+  }
+
+  /** Posts the ticked columns; an empty selection is refused here as well as in
+   *  the host, so the last column cannot be unticked by a stray click. */
+  function postBatchColumns() {
+    const boxes = root.querySelectorAll('.pv-batch-box');
+    const columns = [];
+    for (let i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked) { columns.push(boxes[i].value); }
+    }
+    if (columns.length === 0) {
+      setText(node('pvStatus'), L('batchEmpty'));
+      updateFooter();
+      applyBatchColumns();
+      return;
+    }
+    post({ op: 'preview-batch-columns', columns: columns });
+  }
+
+  /* ---- Multi-value paste dialog (B-43) -----------------------------------
+   *
+   * The reference's `MultiValuePasteDialog`: an explicit command, not paste
+   * interception. The box's initial text is the value box's own text — the
+   * system clipboard is never read here (it may hold a password, and the old
+   * shape, where the dialog showed something other than what was typed, was a
+   * reported bug). Confirm writes the normalised single-line form back.
+   */
+  let pvMultiRow = -1;
+
+  function multiClosingParen(text) {
+    let depth = 0;
+    let quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (quote) { if (ch === quote) { quote = ''; } continue; }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === '(') { depth += 1; }
+      if (ch === ')') { depth -= 1; if (depth === 0) { return i; } }
+    }
+    return -1;
+  }
+
+  function pushMultiItem(items, raw) {
+    let value = String(raw == null ? '' : raw).trim();
+    if (value === '') { return; }
+    // Only a whole item wrapped in one pair of quotes loses a layer: `it's`
+    // stays as typed (the reference's `PreQuotedLiteral` rule).
+    const first = value.charAt(0);
+    if ((first === "'" || first === '"') && value.length > 1
+      && value.charAt(value.length - 1) === first
+      && value.slice(1, -1).indexOf(first) < 0) {
+      value = value.slice(1, -1);
+    }
+    items.push(value);
+  }
+
+  /** Splits pasted text into items: quote-aware, wrapper-aware (a whole
+   *  `IN ('a','b')` loses its shell first), blank items dropped. */
+  function multiTokenize(text) {
+    let body = String(text == null ? '' : text).trim();
+    body = body.replace(/^(?:not\s+)?in\s*(?=\()/i, '').trim();
+    while (body.length > 1 && body.charAt(0) === '('
+      && multiClosingParen(body) === body.length - 1) {
+      body = body.slice(1, -1).trim();
+    }
+    const items = [];
+    let current = '';
+    let quote = '';
+    for (let i = 0; i < body.length; i++) {
+      const ch = body.charAt(i);
+      if (quote) {
+        if (ch === quote) {
+          if (body.charAt(i + 1) === quote) { current += ch + ch; i += 1; continue; }
+          quote = '';
+        }
+        current += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; current += ch; continue; }
+      if (ch === ',' || ch === '\n' || ch === '\r') {
+        pushMultiItem(items, current);
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    pushMultiItem(items, current);
+    return items;
+  }
+
+  /** The items the dialog would write back: de-duplicated when asked. */
+  function multiItems(text) {
+    const items = multiTokenize(text);
+    const dedup = node('pvMultiDedup');
+    if (!dedup || !dedup.checked) { return items; }
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      if (seen[items[i]]) { continue; }
+      seen[items[i]] = true;
+      out.push(items[i]);
+    }
+    return out;
+  }
+
+  /** The single-line form written back into the value box: items joined with
+   *  `, `, an item that would re-split quoted (the reference's
+   *  `quoteIfNeeded`, so the round trip is idempotent). */
+  function multiJoin(items) {
+    const parts = [];
+    for (let i = 0; i < items.length; i++) {
+      const value = items[i];
+      const needsQuote = /[,\r\n]/.test(value) || value !== value.trim()
+        || /^['"]/.test(value) || /['"]$/.test(value);
+      parts.push(needsQuote ? "'" + value.replace(/'/g, "''") + "'" : value);
+    }
+    return parts.join(', ');
+  }
+
+  function refreshMultiDialog() {
+    const text = node('pvMultiText');
+    const items = multiItems(text ? text.value : '');
+    setText(node('pvMultiCount'), L('multiCount').replace('{0}', String(items.length)));
+    const ok = node('pvMultiOk');
+    // Nothing parsed (blank / only separators): the confirm is refused, as the
+    // reference's `isOKActionEnabled` is.
+    if (ok) { ok.disabled = items.length === 0; }
+  }
+
+  function openMultiDialog(index) {
+    const inputs = paramInputs();
+    const input = inputs[index];
+    if (!input) { return; }
+    pvMultiRow = index;
+    const overlay = node('pvMulti');
+    const text = node('pvMultiText');
+    const initial = input.value || '';
+    setText(node('pvMultiTitle'), initial.trim() === '' ? L('multiTitlePaste') : L('multiTitleEdit'));
+    setText(node('pvMultiHint'), L('multiHint'));
+    setText(node('pvMultiDedupLabel'), L('multiDedup'));
+    setText(node('pvMultiOk'), L('multiOk'));
+    setText(node('pvMultiCancel'), L('multiCancel'));
+    if (text) {
+      text.value = initial;
+      // The caret goes to the end and nothing is selected: the echo is there to
+      // be extended, and a select-all would let one stray key clear it all.
+      text.focus();
+      text.setSelectionRange(initial.length, initial.length);
+    }
+    if (overlay) { overlay.hidden = false; }
+    refreshMultiDialog();
+  }
+
+  function closeMultiDialog() {
+    const overlay = node('pvMulti');
+    if (overlay) { overlay.hidden = true; }
+    pvMultiRow = -1;
+  }
+
+  function confirmMultiDialog() {
+    const text = node('pvMultiText');
+    const items = multiItems(text ? text.value : '');
+    if (items.length === 0) { return; }
+    const inputs = paramInputs();
+    const input = inputs[pvMultiRow];
+    if (input) {
+      input.value = multiJoin(items);
+      // The value goes through the same debounced rebind a typed one does.
+      onParamInput();
+    }
+    closeMultiDialog();
+  }
+
   function buildParams() {
     const host = node('pvParamsList');
     if (!host) { return; }
@@ -1494,6 +1771,18 @@ export function mountPreview(root, deps) {
         warn.setAttribute('aria-label', meta.warning);
         cell.appendChild(warn);
       }
+      // B-43: the list icon at the tail of the value box opens the multi-value
+      // dialog (the reference's MultiValuePasteDialog entry). Every row gets
+      // one: the dialog is an explicit "this is several values" command, and
+      // which rows hold a collection is the render's call, not the page's.
+      const multi = doc.createElement('button');
+      multi.type = 'button';
+      multi.className = 'pv-param-multi';
+      multi.textContent = '\u2630';
+      multi.title = L('multiOpenNote');
+      multi.setAttribute('aria-label', L('multiOpenNote'));
+      multi.setAttribute('data-pvmulti', String(i));
+      cell.appendChild(multi);
       row.appendChild(name);
       row.appendChild(cell);
       host.appendChild(row);
@@ -1508,6 +1797,8 @@ export function mountPreview(root, deps) {
     pvParamsSig = paramSignature(parameters, params);
     // B-42: the freshly built boxes get their drop-downs straight away.
     applyParamHistory();
+    // B-44: the batch INSERT's column checkboxes sit above the rows.
+    applyBatchColumns();
   }
 
   // Dynamic conditions (C07) --------------------------------------------
@@ -2263,7 +2554,44 @@ export function mountPreview(root, deps) {
   if (paramsHost) {
     paramsHost.addEventListener('input', onParamInput);
     paramsHost.addEventListener('change', onParamInput);
+    // B-43: the list icon at the tail of a value box opens the multi-value
+    // dialog for that row.
+    paramsHost.addEventListener('click', function (event) {
+      const target = event.target;
+      if (!target || !target.getAttribute) { return; }
+      const index = target.getAttribute('data-pvmulti');
+      if (index === null || index === undefined) { return; }
+      event.preventDefault();
+      openMultiDialog(Number(index));
+    });
   }
+  // B-43: the dialog's own controls. Escape closes it without writing back.
+  const multiText = node('pvMultiText');
+  if (multiText) { multiText.addEventListener('input', refreshMultiDialog); }
+  const multiDedup = node('pvMultiDedup');
+  if (multiDedup) { multiDedup.addEventListener('change', refreshMultiDialog); }
+  on('pvMultiOk', confirmMultiDialog);
+  on('pvMultiCancel', closeMultiDialog);
+  const multiOverlay = node('pvMulti');
+  if (multiOverlay) {
+    multiOverlay.addEventListener('click', function (event) {
+      // A click on the dimmed backdrop cancels; a click inside the box stays.
+      if (event.target === multiOverlay) { closeMultiDialog(); }
+    });
+  }
+  doc.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') { return; }
+    const overlay = node('pvMulti');
+    if (overlay && !overlay.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMultiDialog();
+    }
+  }, true);
+  // B-44: ticking a column posts the whole ticked list; the host rebuilds the
+  // statement from the render and pushes the new SQL back.
+  const batchHost = node('pvBatchCols');
+  if (batchHost) { batchHost.addEventListener('change', postBatchColumns); }
   // B-41: 命名方案的四条动作 —— 保存当前值 / 重命名 / 删除 / 绑定，加上选中即
   // 套用。方案本身在宿主那边（插件 storage），页面只发 op，列表由下一次推送
   // 画回来。
