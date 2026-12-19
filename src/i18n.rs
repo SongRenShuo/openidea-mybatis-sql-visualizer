@@ -2296,6 +2296,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "项目里找不到该实体类，没有字段到列的映射",
     ),
     (
+        "wrapper.entity.ambiguous",
+        "Several classes share that name and nothing says which one is meant; use the fully-qualified name",
+        "有多个同名类，无法判断指哪一个；请用全限定名",
+    ),
+    (
         "wrapper.column.derived",
         "The table name or some column names follow MyBatis-Plus defaults; fields without @TableField use default naming",
         "表名或部分列名按 MyBatis-Plus 默认规则推导，未标注 @TableField 的字段按默认命名",
