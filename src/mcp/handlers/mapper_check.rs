@@ -14,6 +14,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use openidea_plugin::Invocation;
+
 use crate::core::xml::include::KEY_INCLUDE_NOT_FOUND;
 use crate::core::xml::xmltree::{Element, parse_document};
 use crate::core::xml::{MapperSet, STATEMENT_TAGS};
@@ -31,7 +33,15 @@ struct Document {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Args {
+    /// The mapper documents to check. Optional since D-13: a caller that names
+    /// `file_path` sends none.
+    #[serde(default)]
     documents: Vec<Document>,
+    /// Check the mapper file at this project-relative path instead of pasting
+    /// its text (D-13). Read leniently — the runtime schema does not declare it
+    /// yet (`docs/registration/L-D-capture-mcp.md` §5.3).
+    #[serde(default, alias = "filePath")]
+    file_path: Option<String>,
     /// How many issues the answer may carry (D-15; default 30, clamped to
     /// `1..=200` — see `contract::max_findings`). Read leniently: the runtime
     /// schema does not declare it yet (`docs/registration/L-D-capture-mcp.md`
@@ -52,11 +62,36 @@ struct MapperDoc {
     root: Element,
 }
 
+/// [`run_in`] without a window: the entry point the unit tests drive.
+#[cfg(test)]
 pub fn run(arguments: &str) -> String {
-    let args = match parse_args::<Args>(arguments) {
+    run_in(arguments, None)
+}
+
+/// [`run`] with the invoking window, which `file_path` needs (D-13).
+pub fn run_in(arguments: &str, ctx: Option<&Invocation>) -> String {
+    let mut args = match parse_args::<Args>(arguments) {
         Ok(args) => args,
         Err(failure) => return failure,
     };
+    // D-13: a path reads the mapper out of the project instead of pasting it.
+    // The two are one-or-the-other; both together is refused rather than
+    // silently preferring one, because the caller would not know which text
+    // was checked.
+    if let Some(path) = args
+        .file_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+    {
+        if !args.documents.is_empty() {
+            return invalid("pass either documents or file_path, not both");
+        }
+        match crate::mcp::project_read::read_file(ctx, path) {
+            Ok((path, text)) => args.documents.push(Document { path, text }),
+            Err(failure) => return failure,
+        }
+    }
     if args.documents.is_empty() {
         return invalid("documents must contain at least one mapper file");
     }
@@ -212,5 +247,68 @@ fn collect_includes(element: &Element, out: &mut Vec<String>) {
             out.push(child.attr_or_empty("refid").to_string());
         }
         collect_includes(child, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    const MAPPER_PATH: &str = "src/main/resources/UserMapper.xml";
+    const MAPPER: &str = r#"<mapper namespace="a"><select id="s">SELECT <include refid="nope"/> FROM t</select></mapper>"#;
+
+    /// D-13: the mapper is read out of the project instead of pasted in.
+    #[test]
+    fn a_file_path_reads_the_mapper_out_of_the_project() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        host.add_file(MAPPER_PATH, MAPPER);
+        let ctx = host.invocation();
+        let response: Value = serde_json::from_str(&run_in(
+            r#"{"file_path":"src/main/resources/UserMapper.xml"}"#,
+            Some(&ctx),
+        ))
+        .expect("valid JSON");
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["confidence"], "partial", "{response}");
+        assert_eq!(
+            response["data"]["issues"][0]["message_key"], KEY_INCLUDE_NOT_FOUND,
+            "{response}"
+        );
+        assert_eq!(response["data"]["documents"], 1);
+    }
+
+    /// Both inputs at once is refused rather than silently preferring one: the
+    /// caller would not know which text was checked.
+    #[test]
+    fn a_file_path_and_documents_together_are_refused() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        host.add_file(MAPPER_PATH, MAPPER);
+        let ctx = host.invocation();
+        let response: Value = serde_json::from_str(&run_in(
+            r#"{"file_path":"src/main/resources/UserMapper.xml","documents":[{"path":"a.xml","text":"<mapper/>"}]}"#,
+            Some(&ctx),
+        ))
+        .expect("valid JSON");
+        assert_eq!(response["ok"], false, "{response}");
+        assert_eq!(response["error"]["code"], "invalid_arguments");
+    }
+
+    /// A path outside the project (or a missing one) is the shared structured
+    /// refusal, not a panic and not an empty success.
+    #[test]
+    fn a_refused_path_is_a_structured_failure() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/project"));
+        let ctx = host.invocation();
+        for path in ["../outside.xml", "src/main/resources/Missing.xml"] {
+            let response: Value =
+                serde_json::from_str(&run_in(&format!(r#"{{"file_path":"{path}"}}"#), Some(&ctx)))
+                    .expect("valid JSON");
+            assert_eq!(response["ok"], false, "{path} -> {response}");
+            assert_eq!(response["confidence"], "unresolved", "{path}");
+        }
     }
 }

@@ -28,6 +28,7 @@ pub mod generate_crud_files;
 pub mod index_stats;
 pub mod mapper_goto;
 pub mod mapper_preview;
+pub mod mcp_audit;
 pub mod memory_stats;
 pub mod open_logs;
 pub mod open_permissions;
