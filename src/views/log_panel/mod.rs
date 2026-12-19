@@ -1093,6 +1093,8 @@ fn labels_base() -> Value {
         "stackJarOnly": t("view.logs.stack.jar_only"),
         "stackCandidates": t("view.logs.stack.candidates"),
         "stackCandidatesHint": t("view.logs.stack.candidates_hint"),
+        // 页签过多时的「全部页签」入口（页读 `L.tabMore`，此前从没下发）。
+        "tabMore": t("view.logs.tab.more"),
         // The page draws its own action row: a packaged view gets no host toolbar.
         "pause": t("view.logs.button.pause"),
         "resume": t("view.logs.button.resume"),
