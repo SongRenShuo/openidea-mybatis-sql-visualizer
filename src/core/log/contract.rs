@@ -421,6 +421,7 @@ mod tests {
             error_text: None,
             actual_sql: None,
             param_types: Vec::new(),
+            thread: None,
         }
     }
 

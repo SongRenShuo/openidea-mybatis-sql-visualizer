@@ -180,6 +180,7 @@ impl<'a> Emitter<'a> {
             error_text: pending.error_text,
             actual_sql: pending.actual_sql,
             param_types: pending.param_types,
+            thread: (!thread_key.is_empty()).then(|| thread_key.clone()),
         };
         self.entries.push(entry);
         let index = self.entries.len() - 1;
@@ -214,6 +215,7 @@ impl<'a> Emitter<'a> {
             error_text: None,
             actual_sql: None,
             param_types: Vec::new(),
+            thread: self.current_thread.clone(),
         };
         self.entries.push(entry);
         self.last_entry = Some(self.entries.len() - 1);
@@ -710,21 +712,83 @@ fn build_duplicates(entries: &[LogEntry], opts: &ParseOptions) -> Vec<DuplicateG
     groups
 }
 
+/// Sliding window of the per-thread N+1 judgement (60 s, matching the reference
+/// `NplusOneSuspect.DEFAULT_WINDOW_MS`).
+pub const N_PLUS_ONE_WINDOW_MS: i64 = 60 * 1000;
+
+/// Occurrences of one template inside one console thread, in line order.
+struct ThreadWindow {
+    /// Every occurrence on that thread carried a timestamp.
+    all_stamped: bool,
+    /// Occurrence count on that thread.
+    total: usize,
+    /// Timestamps of the stamped occurrences.
+    stamps: Vec<i64>,
+}
+
+impl ThreadWindow {
+    /// True when this thread alone reaches `threshold` inside one
+    /// [`N_PLUS_ONE_WINDOW_MS`] sliding window.
+    ///
+    /// A thread whose occurrences carry no timestamp cannot be windowed at all
+    /// (plain `==>  Preparing:` rows without a log-framework prefix): it falls
+    /// back to the session-level count, which is what the port judged on before
+    /// the window existed.
+    fn is_suspect(&self, threshold: usize) -> bool {
+        if self.total < threshold {
+            return false;
+        }
+        if !self.all_stamped {
+            return true;
+        }
+        let mut stamps = self.stamps.clone();
+        stamps.sort_unstable();
+        let mut left = 0usize;
+        for right in 0..stamps.len() {
+            while stamps[right].saturating_sub(stamps[left]) > N_PLUS_ONE_WINDOW_MS {
+                left += 1;
+            }
+            if right - left + 1 >= threshold {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// N+1 groups, judged on the reference's two thresholds.
+///
+/// * The **amber** `同结构 N 条` badge shows from three repeats of one template
+///   (`TEMPLATE_BADGE_MIN_COUNT`); the panel reads it off the row's
+///   `group_count`, not off this list.
+/// * The **red** N+1 suspicion needs `n_plus_one_threshold` (default 5) repeats
+///   of one template **on the same console thread inside a 60 s sliding
+///   window** (reference `NplusOneSuspect.windowSuspect` /
+///   `SqlLogEntryBuffer.windowSuspectKeys`). A template that only reaches the
+///   threshold by adding up several threads, or by spreading a handful of runs
+///   over several minutes, is no longer reported.
+///
+/// `count` stays the session-level template count (the reference badge text is
+/// `structureKeyCounts`, not the window count) and `line_nos` holds every
+/// occurrence of a suspect template, matching `windowSuspectKeys` returning
+/// template keys that then badge all their rows.
 fn build_n_plus_one(entries: &[LogEntry], opts: &ParseOptions) -> Vec<NPlusOneGroup> {
     let threshold = opts.n_plus_one_threshold.max(2);
     let mut groups: Vec<NPlusOneGroup> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
+    let mut windows: Vec<HashMap<Option<String>, ThreadWindow>> = Vec::new();
     for entry in entries {
         if !entry.has_sql() {
             continue;
         }
         let template = structure_template(&entry.sql);
-        match index.get(&template) {
+        let group_index = match index.get(&template) {
             Some(&group_index) => {
                 let group = &mut groups[group_index];
                 group.count += 1;
                 group.last_line_no = entry.line_no;
                 group.line_nos.push(entry.line_no);
+                group_index
             }
             None => {
                 index.insert(template.clone(), groups.len());
@@ -736,10 +800,36 @@ fn build_n_plus_one(entries: &[LogEntry], opts: &ParseOptions) -> Vec<NPlusOneGr
                     last_line_no: entry.line_no,
                     line_nos: vec![entry.line_no],
                 });
+                windows.push(HashMap::new());
+                groups.len() - 1
             }
+        };
+        let window = windows[group_index]
+            .entry(entry.thread.clone())
+            .or_insert_with(|| ThreadWindow {
+                all_stamped: true,
+                total: 0,
+                stamps: Vec::new(),
+            });
+        window.total += 1;
+        match entry.timestamp_ms {
+            Some(ts) => window.stamps.push(ts),
+            None => window.all_stamped = false,
         }
     }
-    groups.retain(|group| group.count >= threshold);
+    let suspect: Vec<bool> = windows
+        .iter()
+        .map(|by_thread| {
+            by_thread
+                .values()
+                .any(|window| window.is_suspect(threshold))
+        })
+        .collect();
+    groups = groups
+        .into_iter()
+        .zip(suspect)
+        .filter_map(|(group, is_suspect)| is_suspect.then_some(group))
+        .collect();
     groups.sort_by(|a, b| {
         b.count
             .cmp(&a.count)

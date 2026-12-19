@@ -2007,9 +2007,11 @@
             meta.appendChild(makePart('badge dedupe', dedupeText));
           }
         }
-        if (row.group_count > 1) {
-          // The reference's phrase form (`同结构 N 条`); the old `×N` prefix
-          // stays as the fallback for a label set that predates the key.
+        if (row.group_count >= 3) {
+          // The reference's amber `同结构 N 条` badge shows from three repeats
+          // (`TEMPLATE_BADGE_MIN_COUNT = 3`, E-07); two repeats are not a
+          // pattern worth a badge. Phrase form first, the old `×N` prefix stays
+          // as the fallback for a label set that predates the key.
           var groupText = L.groupBadge
             ? L.groupBadge.replace('{n}', String(row.group_count))
             : (L.groupBadgePrefix || '') + row.group_count;

@@ -133,6 +133,11 @@ pub struct LogEntry {
     pub raw_line: Option<String>,
     /// Dotted lower-case message keys explaining `Partial` / diagnostics.
     pub message_keys: Vec<String>,
+    /// Console thread that produced the statement, when the line carried a
+    /// thread token. The N+1 judgement counts per thread (E-07), and the panel
+    /// row falls back to the provenance pass when this is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
     /// Error text bound back from a subsequent error block on the same thread
     /// within the 5-minute binding window (E-04). Standalone `EntryClass::Error`
     /// entries keep their original text in `raw_line` and leave this `None`.

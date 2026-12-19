@@ -1659,3 +1659,82 @@ fn flush_settled_holds_single_line_preparing_with_placeholder_and_flushes_settle
         "SELECT code FROM acct WHERE id = 'ABC-0099'"
     );
 }
+
+// ---------------------------------------------------------------------------
+// W2-12 / E-07: N+1 dual thresholds — per-thread 60 s window
+// ---------------------------------------------------------------------------
+
+/// `2026-12-01 10:00:00.000` shifted by `offset_ms`, in logback's shape.
+fn stamp_at(offset_ms: i64) -> String {
+    let base = super::timestamp::parse_line("2026-12-01 10:00:00.000", 0).expect("base stamp");
+    let ts = base + offset_ms;
+    let secs = ts / 1000;
+    format!(
+        "2026-12-01 {:02}:{:02}:{:02}.{:03}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+        ts % 1000
+    )
+}
+
+/// One timestamped MyBatis pair on a named console thread, `offset_ms` after
+/// `2026-12-01 10:00:00.000`.
+fn mybatis_pair_at(thread: &str, offset_ms: i64, id: u64) -> String {
+    let stamp = stamp_at(offset_ms);
+    format!(
+        "{stamp} DEBUG 1 --- [{thread}] c.e.UserMapper.find : ==>  Preparing: SELECT id FROM user WHERE id = ?\n\
+         {stamp} DEBUG 1 --- [{thread}] c.e.UserMapper.find : ==> Parameters: {id}(Long)"
+    )
+}
+
+#[test]
+fn n_plus_one_needs_one_thread_inside_the_sixty_second_window() {
+    // Three runs on exec-1 and three on exec-2, all inside one minute: six
+    // repeats of the template, but no thread reaches the threshold of five.
+    let text = [
+        mybatis_pair_at("exec-1", 0, 1),
+        mybatis_pair_at("exec-2", 100, 2),
+        mybatis_pair_at("exec-1", 200, 3),
+        mybatis_pair_at("exec-2", 300, 4),
+        mybatis_pair_at("exec-1", 400, 5),
+        mybatis_pair_at("exec-2", 500, 6),
+    ]
+    .join("\n");
+    let analysis = parse(&text, &ParseOptions::default());
+    assert_eq!(analysis.entries.len(), 6);
+    assert!(
+        analysis.n_plus_one.is_empty(),
+        "cross-thread accumulation must not be reported: {:?}",
+        analysis.n_plus_one
+    );
+}
+
+#[test]
+fn n_plus_one_marks_a_same_thread_burst_inside_the_window() {
+    let text = (0..5)
+        .map(|i| mybatis_pair_at("exec-1", i * 500, i as u64))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let analysis = parse(&text, &ParseOptions::default());
+    assert_eq!(analysis.n_plus_one.len(), 1);
+    let group = &analysis.n_plus_one[0];
+    assert_eq!(group.count, 5);
+    assert_eq!(group.line_nos.len(), 5);
+}
+
+#[test]
+fn n_plus_one_ignores_a_slow_loop_spread_beyond_the_window() {
+    // Five runs on one thread, two minutes apart: a slow loop, not a burst.
+    let text = (0..5)
+        .map(|i| mybatis_pair_at("exec-1", i * 120_000, i as u64))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let analysis = parse(&text, &ParseOptions::default());
+    assert_eq!(analysis.entries.len(), 5);
+    assert!(
+        analysis.n_plus_one.is_empty(),
+        "runs spread over ten minutes are not N+1: {:?}",
+        analysis.n_plus_one
+    );
+}

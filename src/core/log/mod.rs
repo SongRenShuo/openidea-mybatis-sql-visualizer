@@ -58,7 +58,8 @@ pub use model::{
     ParseOptions, UnparsedLine, message_keys,
 };
 pub use parser::{
-    DEFAULT_SETTLE_MS, ERROR_BIND_WINDOW_MS, Parser, classify_sql, parse, parse_with_sources,
+    DEFAULT_SETTLE_MS, ERROR_BIND_WINDOW_MS, N_PLUS_ONE_WINDOW_MS, Parser, classify_sql, parse,
+    parse_with_sources,
 };
 pub use source::{
     LineSource, LogSources, ParsedLog, SourceRef, by_line, source_of_line, sources_for,
