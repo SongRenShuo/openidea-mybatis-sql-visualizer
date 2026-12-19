@@ -25,7 +25,10 @@ use serde_json::Value;
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
 use crate::capture::retry;
-use crate::capture::ws::{CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, WsConsumer, WsError};
+use crate::capture::ws::{
+    CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, ReconnectDecision, ReconnectPlan, ReconnectPolicy,
+    WsConsumer, WsError,
+};
 use crate::core::log::{LogEntry, ParseOptions, parse};
 use crate::settings;
 use crate::views::log_panel;
@@ -1182,6 +1185,10 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
     );
     let id = session.consumer.socket_id();
     *guard = Some(session);
+    // A socket is live: the reconnect budget is spent and a previous give-up is
+    // over (D-04). Here, not at the scan's success arm, because this is the one
+    // place a session becomes live — the direct dial and the scan both end here.
+    note_connected();
     Ok(id)
 }
 
@@ -1547,6 +1554,109 @@ fn waits_slot() -> MutexGuard<'static, Waits> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// ---------------------------------------------------------------------------
+// Giving up on the target application (D-04)
+// ---------------------------------------------------------------------------
+//
+// The ladder (`capture::retry`) paces a wait 2 s → 4 s → 8 s → 10 s and then
+// "10 s forever". Forever is the defect: a user who never starts the target
+// application (or stopped it and walked away) got 「正在重连」 for the rest of
+// the session, indistinguishable from the first two seconds of a start that is
+// about to work. The original agent gives up instead
+// (`AgentManager.MAX_PREMAIN_RECONNECTS = 32`), and [`ReconnectPlan`] is the
+// schedule that decision was already written into — it simply had no
+// production caller.
+//
+// What counts as a round: one dial that found no agent, which is exactly what
+// [`mark_waiting`] records. That is the death branch of [`poll_and_rewait`]
+// (the socket went away → `rewait_after_disconnect` → `mark_waiting`) as well
+// as the click's own refused first dial and the panel's 2 s tick — one budget
+// for all three, because to the user they are the same wait.
+//
+// A dial that *works* resets the budget ([`note_connected`]), and so does a
+// fresh click ([`mark_connecting`]): the give-up is about one episode of
+// "the application is not there", not about the plugin's lifetime.
+
+/// The budget: consecutive failed reconnect rounds since the last live socket.
+static RECONNECT: OnceLock<Mutex<ReconnectPlan>> = OnceLock::new();
+
+fn reconnect_slot() -> MutexGuard<'static, ReconnectPlan> {
+    let mutex =
+        RECONNECT.get_or_init(|| Mutex::new(ReconnectPlan::new(ReconnectPolicy::capture())));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why the chain stopped dialling, for a reader that wants to say so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenUp {
+    /// The round the budget ran out on (1-based, counted from the last live
+    /// socket or the last click).
+    pub rounds: u32,
+    /// [`crate::capture::ws::KEY_GIVE_UP`] — the key a reader branches on.
+    pub message_key: &'static str,
+}
+
+static GIVEN_UP: OnceLock<Mutex<Option<GivenUp>>> = OnceLock::new();
+
+fn given_up_slot() -> MutexGuard<'static, Option<GivenUp>> {
+    let mutex = GIVEN_UP.get_or_init(|| Mutex::new(None));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the capture chain has used up its reconnect budget.
+///
+/// `None` is every ordinary state — including "waiting for the target
+/// application", which is [`waiting`]. `Some` means the wait was cleared and
+/// nothing will dial again until the user starts capture
+/// (`capture-start`) or a dial succeeds on its own.
+///
+/// Read by the panel state push (`src/views/log_panel`) to tell 「还没起」 from
+/// 「已放弃」; see `docs/registration/L-D-capture-mcp.md` §2.2.
+pub fn given_up() -> Option<GivenUp> {
+    given_up_slot().clone()
+}
+
+/// A dial worked: the budget starts over, and a previous give-up is forgotten.
+///
+/// Called from [`connect_at`] — the one place a session becomes live, so a
+/// recovered capture can never stay marked as given up.
+pub fn note_connected() {
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
+}
+
+/// Stops dialling: the wait goes, the give-up is recorded and said out loud.
+///
+/// The wait going is what stops the ladder — every dial path is gated on a
+/// wait existing (`capture::retry::on_timer` and `capture_start::retry` both
+/// return early without one) — and `clear_waiting` cancels the pending beat
+/// when no other project is waiting.
+fn give_up(key: &WaitKey, rounds: u32, message_key: &'static str) {
+    clear_waiting(key);
+    *given_up_slot() = Some(GivenUp {
+        rounds,
+        message_key,
+    });
+    // Two readers, one line each, as the disconnect path does: the host log
+    // keeps the greppable marker, the Output tab the localized sentence
+    // (appended — a give-up must not wipe the block the user is reading).
+    host::log(
+        LogLevel::Warn,
+        &format!(
+            "-- capture: giving up on the target application after {rounds} reconnect rounds [{message_key}]"
+        ),
+    );
+    let body = crate::i18n::t(message_key);
+    let _ = host::output_append(
+        crate::commands::common::CHANNEL,
+        &crate::commands::common::capped(&format!("-- capture: {body} [{message_key}]\n")),
+    );
+}
+
 /// The pending capture start of **this call's** project (see [`WaitKey::here`]).
 ///
 /// The read side: the panel state push and everything that drains into it ask
@@ -1653,6 +1763,24 @@ pub fn mark_waiting(
         all_taken,
         reason_port: error.port(),
     };
+    // The round found nothing: this is one failed reconnect (D-04). Past the
+    // budget the wait is **not** stored — the ladder dials only while a wait
+    // exists, so not storing it is what stops the loop, and the give-up is
+    // recorded for the panel to tell 「已放弃」 from 「还没起」.
+    //
+    // The decision is taken out of the guard before `give_up` runs: that one
+    // calls into the host, and no lock of ours is held across a host call.
+    let decision = reconnect_slot().on_disconnect();
+    if let ReconnectDecision::GiveUp {
+        attempts: rounds,
+        message_key,
+    } = decision
+    {
+        give_up(key, rounds, message_key);
+        // Returned un-stored so the callers that print the round still have a
+        // `Waiting` to print; nothing reads it back (there is no entry).
+        return waiting;
+    }
     // `store_waiting` releases the table before returning: the ladder takes its
     // own lock and calls into the host, and holding one process-wide store across
     // a host call is how a test deadlocks against `push_state`.
@@ -1669,6 +1797,12 @@ pub fn mark_waiting(
 /// is what makes the button settle in one host round-trip instead of after the
 /// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
 pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
+    // A click is a fresh episode: the reconnect budget starts over and a
+    // previous give-up is forgotten, so 「重新开始捕获」 really does dial again
+    // (D-04). Only here and on a live socket — a round that merely failed must
+    // not reset the budget it is spending.
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
     let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts);
     let waiting = Waiting {
         port: first,
@@ -1718,6 +1852,11 @@ pub fn clear_waiting(key: &WaitKey) {
 /// project's wait, which is the whole point of the table.
 pub fn clear_all_waiting() {
     waits_slot().by_key.clear();
+    // The reconnect budget and a recorded give-up belong to the same episode as
+    // the waits: both callers above mean "forget the runtime state", so they go
+    // with it (and a test cannot inherit another test's spent budget).
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
     retry::note_wait_ended();
 }
 
@@ -3417,6 +3556,112 @@ mod tests {
         );
         // The wait is still there — the target application has not come back.
         assert!(waiting_in(&key(&host)).is_some());
+    }
+
+    // -- giving up on the target application (D-04) -------------------------
+
+    /// The defect: the ladder was "10 s forever". A user who never starts the
+    /// target application got 「正在重连」 for the rest of the session, which
+    /// reads exactly like the first two seconds of a start that is about to
+    /// work. Past the budget the wait goes (so nothing dials again) and the
+    /// give-up is recorded, so the panel can say 「已放弃」 instead.
+    #[test]
+    fn the_reconnect_ladder_gives_up_after_its_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+
+        // Inside the budget: the behaviour is exactly what it was — one wait,
+        // one more attempt, the beat still armed, no give-up recorded.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let waiting = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert_eq!(waiting.attempts, round, "round {round}");
+            assert!(waiting_in(&key).is_some(), "gave up on round {round}");
+            assert_eq!(given_up(), None, "gave up on round {round}");
+            assert!(
+                host.timers().contains_key(retry::TIMER_ID),
+                "round {round} left the ladder unarmed"
+            );
+        }
+
+        // The round that spends the last of the budget.
+        let last = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        assert_eq!(last.attempts, crate::capture::ws::GIVE_UP_AFTER_ROUNDS + 1);
+        assert!(
+            waiting_in(&key).is_none(),
+            "the wait survived the give-up, so the ladder keeps dialling"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "the give-up left a beat armed: {:?}",
+            host.timers()
+        );
+        let given = given_up().expect("the give-up is not recorded");
+        assert_eq!(given.rounds, crate::capture::ws::GIVE_UP_AFTER_ROUNDS + 1);
+        assert_eq!(given.message_key, crate::capture::ws::KEY_GIVE_UP);
+        let output = host
+            .output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            output.contains(crate::capture::ws::KEY_GIVE_UP),
+            "the Output does not say the chain gave up: {output:?}"
+        );
+    }
+
+    /// A give-up is about one episode. A fresh click starts a new one: the
+    /// budget starts over and the recorded give-up is forgotten, so
+    /// 「重新开始捕获」 really does dial again.
+    #[test]
+    fn a_fresh_click_starts_a_new_reconnect_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+        for _ in 0..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        }
+        assert!(given_up().is_some(), "the budget was not spent");
+
+        mark_connecting(&key, 17890);
+        assert_eq!(given_up(), None, "the click inherited the give-up");
+        // And the ladder really has its budget back: the next full budget of
+        // rounds still does not give up.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let waiting = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert!(waiting_in(&key).is_some(), "round {round} gave up early");
+        }
+    }
+
+    /// A live socket spends the budget too: a session that comes back and dies
+    /// again is a new episode, not round 33 of the old one.
+    #[test]
+    fn a_live_socket_resets_the_reconnect_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+        for _ in 0..(crate::capture::ws::GIVE_UP_AFTER_ROUNDS / 2) {
+            mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        }
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        // The dial that worked reset the budget: a whole budget of fresh
+        // rounds is available again.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let _ = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert!(
+                waiting_in(&key).is_some(),
+                "round {round} gave up on a budget that was reset"
+            );
+        }
     }
 
     /// No session at all is not a death: a poll that finds nothing must not

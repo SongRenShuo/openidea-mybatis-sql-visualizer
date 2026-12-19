@@ -626,6 +626,10 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Exponential reconnect schedule: 200 ms doubling, capped at 5 s, at most 3
 /// attempts, then the capture chain degrades with [`KEY_GIVE_UP`].
+///
+/// The default policy is the short one a *single* dial sequence uses. The
+/// capture chain uses [`ReconnectPolicy::capture`], which keeps the same
+/// backoff shape and only raises the attempt budget (D-04).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     pub initial_ms: u64,
@@ -633,12 +637,37 @@ pub struct ReconnectPolicy {
     pub max_attempts: u32,
 }
 
+/// How many consecutive failed reconnect rounds the capture chain allows
+/// before it stops dialling for good.
+///
+/// **Why 32.** The original agent gives up on its own pre-main reconnect after
+/// `AgentManager.MAX_PREMAIN_RECONNECTS = 32` rounds, and the number has to
+/// clear the same bar here: a round of the capture ladder is 2 s → 4 s → 8 s →
+/// 10 s, so 32 rounds is about five minutes of dialling — long enough for an
+/// IDE restart, a rebooted target application or a slow `mvn spring-boot:run`,
+/// and short enough that "the application is not coming back" turns into a
+/// stated give-up instead of an endless 「重连中」. Anything smaller gives up
+/// while the user is still starting the application; anything larger is
+/// indistinguishable from the "10 s forever" this replaces.
+pub const GIVE_UP_AFTER_ROUNDS: u32 = 32;
+
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
             initial_ms: 200,
             max_ms: 5_000,
             max_attempts: 3,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// The capture chain's policy: the default backoff, [`GIVE_UP_AFTER_ROUNDS`]
+    /// attempts (D-04).
+    pub fn capture() -> Self {
+        Self {
+            max_attempts: GIVE_UP_AFTER_ROUNDS,
+            ..Self::default()
         }
     }
 }
