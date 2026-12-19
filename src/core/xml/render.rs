@@ -31,6 +31,9 @@ pub const KEY_BIND_FAILED: &str = "xml.bind.failed";
 /// running application rejects it (C-56).
 pub const KEY_BIND_OR_BAR_WRAP: &str = "ognl.or_bar_wrap";
 pub const KEY_SELECT_KEY_SKIPPED: &str = "xml.select_key.skipped";
+/// `<selectKey>` written where the mapper DTD does not allow it (C-57): the
+/// preview leaves it out, and MyBatis refuses to load the whole mapper file.
+pub const KEY_SELECT_KEY_ILLEGAL_POSITION: &str = "xml.select_key.illegal_position";
 pub const KEY_TOO_DEEP: &str = "xml.too_deep";
 pub const KEY_OGNL_TEST_FAILED: &str = "ognl.test.unresolved";
 
@@ -278,7 +281,7 @@ pub fn nest_depth(node: &SqlNode) -> usize {
             SqlNode::StaticText(_)
             | SqlNode::Text(_)
             | SqlNode::Bind { .. }
-            | SqlNode::SelectKey => {}
+            | SqlNode::SelectKey { .. } => {}
         }
     }
     deepest
@@ -318,7 +321,7 @@ pub fn has_dollar_token(node: &SqlNode) -> bool {
                     stack.push(default);
                 }
             }
-            SqlNode::StaticText(_) | SqlNode::Bind { .. } | SqlNode::SelectKey => {}
+            SqlNode::StaticText(_) | SqlNode::Bind { .. } | SqlNode::SelectKey { .. } => {}
         }
     }
     false
@@ -496,13 +499,22 @@ fn render_node(node: &SqlNode, ctx: &mut RenderCtx, sink: &mut dyn Sink, path: &
             }
         }
         SqlNode::Bind { name, value } => bind(name, value, ctx),
-        SqlNode::SelectKey => {
+        SqlNode::SelectKey { illegal_in } => {
             // MyBatis 3.5.19 drops `<selectKey>` while building the statement
             // (`XMLStatementBuilder.removeSelectKeyNodes`): it is a second
             // statement, so it never reaches the database as part of this one.
             // Skipping it silently would hide the loss, hence the note.
             ctx.partial = true;
-            ctx.note(KEY_SELECT_KEY_SKIPPED, path.to_string());
+            match illegal_in {
+                // Written where the DTD allows it: the skip is all there is to
+                // say.
+                None => ctx.note(KEY_SELECT_KEY_SKIPPED, path.to_string()),
+                // Written anywhere else, the mapper file will not load at all —
+                // a much bigger fact than "left out of this statement".
+                Some(parent) => {
+                    ctx.note(KEY_SELECT_KEY_ILLEGAL_POSITION, format!("<{parent}>"));
+                }
+            }
         }
         SqlNode::Trim(trim) => {
             let mut buffer = TrimSink {
@@ -1036,7 +1048,7 @@ impl Collector {
             SqlNode::StaticText(_)
             | SqlNode::Text(_)
             | SqlNode::Bind { .. }
-            | SqlNode::SelectKey => {}
+            | SqlNode::SelectKey { .. } => {}
         }
     }
 
@@ -1105,7 +1117,7 @@ fn count_parameters(node: &SqlNode) -> usize {
                 .sum::<usize>()
                 + otherwise.as_deref().map(count_parameters).unwrap_or(0)
         }
-        SqlNode::Bind { .. } | SqlNode::SelectKey => 0,
+        SqlNode::Bind { .. } | SqlNode::SelectKey { .. } => 0,
     }
 }
 
@@ -1168,7 +1180,14 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn render(body: &str, params: Value) -> (String, Vec<Value>, RenderCtx) {
-        let text = format!("<select id=\"s\">{body}</select>");
+        render_in("select", body, params)
+    }
+
+    /// The same, with the statement element named by the caller: some rules
+    /// depend on it (`<selectKey>` is legal only under `<insert>` / `<update>`,
+    /// C-57).
+    fn render_in(tag: &str, body: &str, params: Value) -> (String, Vec<Value>, RenderCtx) {
+        let text = format!("<{tag} id=\"s\">{body}</{tag}>");
         let node = build(&parse_document(&text).unwrap()).unwrap();
         let mut ctx = RenderCtx::new(&params);
         let raw = render_tree(&node, &mut ctx);
@@ -1695,7 +1714,10 @@ mod tests {
 
     #[test]
     fn select_key_is_skipped_with_a_note() {
-        let (sql, values, ctx) = render(
+        // Inside `<insert>` — the position the mapper DTD allows — the only
+        // thing to say is that the element is not part of this SQL.
+        let (sql, values, ctx) = render_in(
+            "insert",
             "<selectKey order=\"BEFORE\" keyProperty=\"id\" resultType=\"long\">SELECT seq.nextval FROM dual</selectKey>\
              INSERT INTO t (name) VALUES (#{name})",
             json!({"name": "Ada"}),
@@ -1705,6 +1727,38 @@ mod tests {
         assert!(ctx.unresolved.is_none(), "must stay renderable");
         assert!(ctx.partial);
         assert_eq!(ctx.notes[0].message_key, KEY_SELECT_KEY_SKIPPED);
+    }
+
+    #[test]
+    fn a_select_key_outside_insert_or_update_is_reported_as_illegal() {
+        // C-57: the DTD admits `<selectKey>` only directly under `<insert>` /
+        // `<update>`. Anywhere else the file fails to load at runtime, which is
+        // a bigger thing to tell the reader than "left out".
+        for tag in ["select", "delete"] {
+            let (sql, _, ctx) = render_in(
+                tag,
+                "<selectKey keyProperty=\"id\">SELECT seq.nextval FROM dual</selectKey>SELECT 1",
+                json!({}),
+            );
+            assert_eq!(sql, "SELECT 1", "{tag}");
+            assert!(ctx.partial, "{tag}");
+            assert_eq!(
+                ctx.notes[0].message_key,
+                KEY_SELECT_KEY_ILLEGAL_POSITION,
+                "{tag}: {:?}",
+                ctx.notes
+            );
+            assert_eq!(ctx.notes[0].detail, format!("<{tag}>"));
+        }
+        // Nested inside another dynamic tag it is illegal too — the DTD gives
+        // `<if>` no `selectKey` either.
+        let (_, _, ctx) = render_in(
+            "insert",
+            "<if test=\"id != null\"><selectKey keyProperty=\"id\">SELECT 1</selectKey></if>INSERT INTO t (id) VALUES (1)",
+            json!({"id": 1}),
+        );
+        assert_eq!(ctx.notes[0].message_key, KEY_SELECT_KEY_ILLEGAL_POSITION);
+        assert_eq!(ctx.notes[0].detail, "<if>");
     }
 
     #[test]
