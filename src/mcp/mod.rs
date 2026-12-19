@@ -55,7 +55,9 @@
 //! `mcp.audit.` (ring of the last [`audit::MAX_RECORDS`]). It never touches the
 //! filesystem, so an agent cannot use it to write into the user's tree.
 
-mod audit;
+/// Public since D-12: the `mcp-audit` command reads the ring back, which is the
+/// caller the trail was kept for.
+pub mod audit;
 mod contract;
 #[cfg(test)]
 mod envelope_tests;
@@ -403,10 +405,10 @@ fn dispatch(tool: &str, arguments: &str, ctx: Option<&Invocation>) -> String {
         "sqlv_render_logs" => handlers::render_logs::run(arguments),
         "sqlv_check_sql" => handlers::check_sql::run(arguments),
         "sqlv_perf_advice" => handlers::perf_advice::run(arguments),
-        "sqlv_crud_sql" => handlers::crud_sql::run(arguments),
+        "sqlv_crud_sql" => handlers::crud_sql::run_in(arguments, ctx),
         "sqlv_rollback_plan" => handlers::rollback_plan::run(arguments),
         "sqlv_reverse_sql" => handlers::reverse_sql::run(arguments),
-        "sqlv_mapper_check" => handlers::mapper_check::run(arguments),
+        "sqlv_mapper_check" => handlers::mapper_check::run_in(arguments, ctx),
         "sqlv_history_search" => handlers::history_search::run_in(arguments, ctx),
         "sqlv_schema_context" => handlers::schema_context::run(arguments),
         "sqlv_explain" => handlers::explain::run(arguments),

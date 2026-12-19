@@ -92,7 +92,7 @@ pub const KEY_DENIED: &str = "capture.start.denied";
 /// numbers "connected but nothing captured" cannot be attributed: hooks that
 /// never attached, hooks that attached but never fired, and a session the agent
 /// stopped all look alike from the plugin side.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AgentHealth {
     /// Classes whose bytecode the agent could rewrite.
     pub weavable: u64,
@@ -114,6 +114,31 @@ pub struct AgentHealth {
     pub gate: u64,
     /// Events dropped after the agent's own overflow ledger gave up.
     pub dropped: u64,
+
+    // ---- the heartbeat keys this side did not read (D-06b) -----------------
+    //
+    // The agent has always written them (`SenderLoop.heartbeatBody`); they were
+    // dropped on arrival, which is why "connected but not one statement" could
+    // not be told apart: a driver the whitelist does not know (`unreg`) and a
+    // nested-depth leak (`nestStale`) both just looked like an empty panel.
+    /// Targets matched through the interface fallback — the other half of
+    /// `matched`, and the counter to compare `interface_woven` against.
+    pub matched_by_interface: u64,
+    /// Classes whose interface matched but whose driver is not on the agent's
+    /// whitelist (comma-separated, at most 8, always present — empty when there
+    /// are none). This is the "which driver is the next unknown one" answer.
+    pub unreg: Vec<String>,
+    /// Prepared-statement implementation classes the agent could not read a
+    /// statement out of (comma-separated, at most 8). Pairs with the cumulative
+    /// blind count on the agent side.
+    pub blind: Vec<String>,
+    /// Nested entries whose chain age was past the threshold — the direct
+    /// reading of a depth leak (`nestSuppressed` alone is 0 for the "outermost
+    /// frame itself was suppressed" shape).
+    pub nest_stale: u64,
+    /// Event-assembly failures swallowed by the agent's outer catch: the events
+    /// that never became a frame at all.
+    pub assemble_failures: u64,
 }
 
 impl AgentHealth {
@@ -131,6 +156,13 @@ impl AgentHealth {
             "unmodifiable",
             "skippedByVersion",
             "gate",
+            // D-06b: a body that carries only the new keys is still this
+            // agent's heartbeat, so these count as known too.
+            "matchedByInterface",
+            "unreg",
+            "blind",
+            "nestStale",
+            "assembleFailures",
         ];
         if !known.iter().any(|key| object.contains_key(*key)) {
             return None;
@@ -146,13 +178,22 @@ impl AgentHealth {
             catch_all: num("catchAll"),
             gate: num("gate"),
             dropped: num("dropped"),
+            matched_by_interface: num("matchedByInterface"),
+            unreg: name_list(object, "unreg"),
+            blind: name_list(object, "blind"),
+            nest_stale: num("nestStale"),
+            assemble_failures: num("assembleFailures"),
         })
     }
 
     /// One line for the Output channel: the numbers a reader needs first.
+    ///
+    /// The D-06b counters are appended so the existing shape stays greppable;
+    /// `unreg` / `blind` appear only when they name something — "empty" is the
+    /// ordinary case and a trailing `unreg=` on every line is noise.
     pub fn summary(&self) -> String {
-        format!(
-            "woven={} matched={} failed={} unmodifiable={} skippedByVersion={} catchAll={} gate={} dropped={}",
+        let mut line = format!(
+            "woven={} matched={} failed={} unmodifiable={} skippedByVersion={} catchAll={} gate={} dropped={} matchedByInterface={} nestStale={} assembleFailures={}",
             self.woven,
             self.matched,
             self.failed,
@@ -160,13 +201,47 @@ impl AgentHealth {
             self.skipped_by_version,
             self.catch_all,
             self.gate,
-            self.dropped
-        )
+            self.dropped,
+            self.matched_by_interface,
+            self.nest_stale,
+            self.assemble_failures
+        );
+        for (label, names) in [("unreg", &self.unreg), ("blind", &self.blind)] {
+            if !names.is_empty() {
+                line.push_str(&format!(" {label}={}", names.join(",")));
+            }
+        }
+        line
     }
 
     /// The agent stopped capture on its own because no `CONFIG` arrived.
     pub fn stopped_by_watchdog(&self) -> bool {
         self.gate == 1
+    }
+}
+
+/// A comma-separated class-name list from a heartbeat body.
+///
+/// The agent writes these as one string (`unreg":"a.B,c.D"`, always present,
+/// empty when there are none) because the IDE side scans the body without a
+/// JSON parser. A JSON array is accepted too, so an agent that switches to one
+/// needs no change here. Blank entries and blanks around them are dropped.
+fn name_list(object: &serde_json::Map<String, Value>, key: &str) -> Vec<String> {
+    match object.get(key) {
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -215,6 +290,72 @@ pub struct CaptureEvent {
     /// row then shows no badge at all.
     #[serde(default)]
     pub url: Option<String>,
+
+    // ---- the seven keys the agent writes and this side used to drop (E-19 /
+    // E-21, plan §4.4.6-4.1) ------------------------------------------------
+    //
+    // The agent has always sent these (`Jsons.writeEvent`); `decode_frame` read
+    // eight keys and threw the rest away, so the information reached the plugin
+    // and stopped there. They are all optional: a frame without the key (an
+    // older agent, a console log, a hand-pasted statement) leaves `None`, which
+    // is exactly the behaviour before this existed.
+    /// `u` — rows the statement changed (`SqlEvent.updateCount`, written only
+    /// when the driver reported one). `None` is "not reported", never 0.
+    #[serde(default)]
+    pub affected_rows: Option<i64>,
+    /// `cands` — source candidates the agent found, in its own order: the
+    /// fallback for when `sf`/`sl` cannot be resolved on this side.
+    #[serde(default)]
+    pub source_candidates: Vec<SourceCandidate>,
+    /// `mk` — `{SimpleClass}#{method}` the agent attributed the statement to.
+    #[serde(default)]
+    pub method_key: Option<String>,
+    /// `sd` — call-stack snapshot, at most 16 frames of `类#方法:行` separated by
+    /// newlines (the agent's `stackDigest`).
+    #[serde(default)]
+    pub stack_digest: Option<String>,
+    /// `th` — the thread that ran the statement. Two rows from one thread inside
+    /// a short window is what an N+1 looks like.
+    #[serde(default)]
+    pub thread_name: Option<String>,
+    /// `rt` — the request tag the agent's MDC carried (a trace/request id).
+    #[serde(default)]
+    pub request_tag: Option<String>,
+    /// `c` — how many same-template events this one stands for. The agent writes
+    /// the key only when it aggregated (`aggregatedCount > 1`), so a frame
+    /// without it is **one** event, not zero.
+    #[serde(default)]
+    pub aggregated_count: u32,
+}
+
+impl CaptureEvent {
+    /// How many events this one stands for: at least one.
+    ///
+    /// The agent's `c` is written only when it aggregated, so `0` (absent key)
+    /// means one event. Read through this rather than the field, so a caller
+    /// cannot accidentally count an ordinary event as zero.
+    pub fn event_count(&self) -> u32 {
+        self.aggregated_count.max(1)
+    }
+}
+
+/// One `cands` entry: `[file, line, className, method]` (the agent appends
+/// columns, so an older agent's 2-column entry still parses — `class_name` and
+/// `method` stay `None`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCandidate {
+    /// The file the agent attributed the statement to.
+    #[serde(default)]
+    pub file: String,
+    /// 1-based line, `0` when the agent did not know one.
+    #[serde(default)]
+    pub line: u64,
+    /// Declaring class, when the agent sent the third column.
+    #[serde(default)]
+    pub class_name: Option<String>,
+    /// Method name, when the agent sent the fourth column.
+    #[serde(default)]
+    pub method: Option<String>,
 }
 
 /// What a single frame turned into.
@@ -486,7 +627,109 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         source,
         error,
         url,
+        affected_rows: decode_affected_rows(object),
+        source_candidates: decode_source_candidates(object),
+        method_key: decode_text(object, "mk", "method_key"),
+        stack_digest: decode_text(object, "sd", "stack_digest"),
+        thread_name: decode_text(object, "th", "thread_name"),
+        request_tag: decode_text(object, "rt", "request_tag"),
+        aggregated_count: decode_aggregated_count(object),
     })
+}
+
+/// A trimmed, non-empty string under either the agent's short key or the
+/// canonical long one (the canonical name wins, as it does for `ts`/`dn`).
+///
+/// A blank value is "the agent said nothing", not a value: the row would
+/// otherwise carry an empty badge or an empty request tag.
+fn decode_text(object: &serde_json::Map<String, Value>, short: &str, long: &str) -> Option<String> {
+    let value = object.get(long).or_else(|| object.get(short))?;
+    let text = value.as_str()?.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// `u` / `affected_rows`: rows the statement changed.
+///
+/// Only a non-negative integer counts. A negative or fractional value is not an
+/// affected-row count, and `null` is "the driver did not report one" — both stay
+/// `None` rather than becoming a 0 the panel would show as a measurement.
+fn decode_affected_rows(object: &serde_json::Map<String, Value>) -> Option<i64> {
+    let value = object.get("affected_rows").or_else(|| object.get("u"))?;
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .filter(|rows| *rows >= 0)
+            .or_else(|| number.as_u64().and_then(|rows| i64::try_from(rows).ok())),
+        _ => None,
+    }
+}
+
+/// `cands` / `source_candidates`: `[[file, line, className, method], …]`.
+///
+/// The agent appends columns, so a 2-column entry from an older agent parses
+/// (class and method stay `None`) and an entry this side cannot read at all is
+/// dropped rather than failing the frame — a lost candidate is a lost hint, not
+/// a lost statement.
+fn decode_source_candidates(object: &serde_json::Map<String, Value>) -> Vec<SourceCandidate> {
+    let items = match object
+        .get("source_candidates")
+        .or_else(|| object.get("cands"))
+    {
+        Some(Value::Array(items)) => items,
+        _ => return Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let columns = item.as_array()?;
+            let file = columns.first()?.as_str()?.trim();
+            if file.is_empty() {
+                return None;
+            }
+            let line = columns
+                .get(1)
+                .and_then(|value| match value {
+                    Value::Number(number) => number.as_u64(),
+                    Value::String(text) => text.trim().parse::<u64>().ok(),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            let class_name = columns
+                .get(2)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            let method = columns
+                .get(3)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            Some(SourceCandidate {
+                file: file.to_owned(),
+                line,
+                class_name,
+                method,
+            })
+        })
+        .collect()
+}
+
+/// `c` / `aggregated_count`: how many same-template events this frame stands for.
+///
+/// The agent writes the key only when it aggregated, so an absent key is one
+/// event — `0` here means "not aggregated", and [`CaptureEvent::event_count`] is
+/// what a counter should add.
+fn decode_aggregated_count(object: &serde_json::Map<String, Value>) -> u32 {
+    let value = object.get("aggregated_count").or_else(|| object.get("c"));
+    match value {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// Execution time in milliseconds, or `None` when the producer reported none.
@@ -626,6 +869,10 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Exponential reconnect schedule: 200 ms doubling, capped at 5 s, at most 3
 /// attempts, then the capture chain degrades with [`KEY_GIVE_UP`].
+///
+/// The default policy is the short one a *single* dial sequence uses. The
+/// capture chain uses [`ReconnectPolicy::capture`], which keeps the same
+/// backoff shape and only raises the attempt budget (D-04).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReconnectPolicy {
     pub initial_ms: u64,
@@ -633,12 +880,37 @@ pub struct ReconnectPolicy {
     pub max_attempts: u32,
 }
 
+/// How many consecutive failed reconnect rounds the capture chain allows
+/// before it stops dialling for good.
+///
+/// **Why 32.** The original agent gives up on its own pre-main reconnect after
+/// `AgentManager.MAX_PREMAIN_RECONNECTS = 32` rounds, and the number has to
+/// clear the same bar here: a round of the capture ladder is 2 s → 4 s → 8 s →
+/// 10 s, so 32 rounds is about five minutes of dialling — long enough for an
+/// IDE restart, a rebooted target application or a slow `mvn spring-boot:run`,
+/// and short enough that "the application is not coming back" turns into a
+/// stated give-up instead of an endless 「重连中」. Anything smaller gives up
+/// while the user is still starting the application; anything larger is
+/// indistinguishable from the "10 s forever" this replaces.
+pub const GIVE_UP_AFTER_ROUNDS: u32 = 32;
+
 impl Default for ReconnectPolicy {
     fn default() -> Self {
         Self {
             initial_ms: 200,
             max_ms: 5_000,
             max_attempts: 3,
+        }
+    }
+}
+
+impl ReconnectPolicy {
+    /// The capture chain's policy: the default backoff, [`GIVE_UP_AFTER_ROUNDS`]
+    /// attempts (D-04).
+    pub fn capture() -> Self {
+        Self {
+            max_attempts: GIVE_UP_AFTER_ROUNDS,
+            ..Self::default()
         }
     }
 }
@@ -1180,6 +1452,133 @@ mod tests {
         }
     }
 
+    /// The seven keys the agent writes and this side used to drop (E-19 / E-21,
+    /// plan §4.4.6-4.1). The frame below is the shape `Jsons.writeEvent` emits,
+    /// key for key.
+    #[test]
+    fn the_seven_agent_keys_reach_the_decoded_event() {
+        let body = json!({
+            "sql": "update t set a = ?",
+            "ts": 1_700_000_000_456u64,
+            "dn": 2_500_000,
+            "u": 3,
+            "err": "",
+            "sf": "T.java",
+            "sl": 12,
+            "cands": [
+                ["UserMapper.java", 12, "c.s.UserMapper", "updateById"],
+                ["Other.java", 4],
+            ],
+            "mk": "UserMapper#updateById",
+            "rt": "req-7f3a",
+            "sd": "UserMapper#updateById:12\nUserServiceImpl#save:40",
+            "th": "http-nio-8080-exec-3",
+            "url": "jdbc:mysql://h:3306/app",
+            "c": 5,
+            "p": [[1, "x", "String"]],
+        });
+        let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(event.affected_rows, Some(3), "u");
+        assert_eq!(
+            event.source_candidates,
+            vec![
+                SourceCandidate {
+                    file: "UserMapper.java".to_string(),
+                    line: 12,
+                    class_name: Some("c.s.UserMapper".to_string()),
+                    method: Some("updateById".to_string()),
+                },
+                // An older agent's 2-column entry still parses.
+                SourceCandidate {
+                    file: "Other.java".to_string(),
+                    line: 4,
+                    class_name: None,
+                    method: None,
+                },
+            ],
+            "cands"
+        );
+        assert_eq!(event.method_key.as_deref(), Some("UserMapper#updateById"));
+        assert_eq!(
+            event.stack_digest.as_deref(),
+            Some("UserMapper#updateById:12\nUserServiceImpl#save:40")
+        );
+        assert_eq!(event.thread_name.as_deref(), Some("http-nio-8080-exec-3"));
+        assert_eq!(event.request_tag.as_deref(), Some("req-7f3a"));
+        assert_eq!(event.aggregated_count, 5, "c");
+        assert_eq!(event.event_count(), 5, "an aggregated event counts as five");
+        // The eight keys that were already read are unaffected.
+        assert_eq!(event.source, "T.java:12");
+        assert_eq!(event.duration_ms, Some(2.5));
+    }
+
+    /// A frame without the seven keys is exactly what it was before: `None`
+    /// everywhere, and one event — the agent writes `c` only when it aggregated,
+    /// so an absent `c` must not count as zero.
+    #[test]
+    fn a_frame_without_the_seven_keys_leaves_them_empty() {
+        let FrameDecode::Event(event) = decode_frame(&canonical()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(event.affected_rows, None);
+        assert!(event.source_candidates.is_empty());
+        assert_eq!(event.method_key, None);
+        assert_eq!(event.stack_digest, None);
+        assert_eq!(event.thread_name, None);
+        assert_eq!(event.request_tag, None);
+        assert_eq!(event.aggregated_count, 0);
+        assert_eq!(event.event_count(), 1, "an ordinary event is one event");
+    }
+
+    /// A value this side cannot read is "not reported", not a measurement: a
+    /// negative row count, a string where a number belongs, a blank thread name
+    /// and a `null` all stay empty rather than becoming a 0 the panel would draw.
+    #[test]
+    fn an_unreadable_value_for_a_new_key_is_not_a_measurement() {
+        for body in [
+            json!({"sql": "select 1", "u": -1}),
+            json!({"sql": "select 1", "u": "3"}),
+            json!({"sql": "select 1", "u": null}),
+        ] {
+            let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+                panic!("expected an event: {body}");
+            };
+            assert_eq!(event.affected_rows, None, "{body}");
+        }
+        for body in [
+            json!({"sql": "select 1", "th": "   "}),
+            json!({"sql": "select 1", "th": null}),
+            json!({"sql": "select 1", "th": 7}),
+        ] {
+            let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+                panic!("expected an event: {body}");
+            };
+            assert_eq!(event.thread_name, None, "{body}");
+        }
+        // Candidates this side cannot place are dropped, and the rest of the
+        // frame survives: a lost candidate is a lost hint, not a lost statement.
+        let body = json!({
+            "sql": "select 1",
+            "cands": [["", 1], "not an array", ["Ok.java", "9", "", "m"], 42],
+        });
+        let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+            panic!("expected an event");
+        };
+        assert_eq!(
+            event.source_candidates,
+            vec![SourceCandidate {
+                file: "Ok.java".to_string(),
+                // A line that arrives as a string still counts; a blank class
+                // name is "not sent".
+                line: 9,
+                class_name: None,
+                method: Some("m".to_string()),
+            }]
+        );
+    }
+
     #[test]
     fn decodes_the_agent_envelope_and_legacy_keys() {
         match decode_frame(&agent_envelope()) {
@@ -1417,6 +1816,75 @@ mod tests {
         );
         assert!(health.summary().contains("woven=41"));
         assert!(health.summary().contains("gate=1"));
+    }
+
+    /// D-06b: the heartbeat keys that were dropped on arrival. `unreg` is the
+    /// "this driver is not on the agent's whitelist" answer and `nestStale` the
+    /// "nested depth is leaking" one — the two shapes of 「连上了却一条没有」
+    /// that used to look identical.
+    #[test]
+    fn the_heartbeat_blind_spots_reach_agent_health() {
+        // The shape `SenderLoop.heartbeatBody()` writes, verbatim: the two name
+        // lists are comma-separated strings, always present, empty when there is
+        // nothing to name.
+        let body = "{\"weavable\":42,\"woven\":41,\"failed\":1,\"matched\":7,\
+                    \"unmodifiable\":2,\"matchedByInterface\":3,\"interfaceWoven\":3,\
+                    \"skippedByVersion\":1,\"catchAll\":0,\"gate\":0,\"dropped\":5,\
+                    \"unreg\":\"com.panwei.PanWeiDriver\",\
+                    \"blind\":\"com.panwei.PSImpl, com.other.PSImpl\",\
+                    \"assembleFailures\":4,\"nestStale\":2}";
+        let health = AgentHealth::from_body(body).expect("counters present");
+        assert_eq!(health.matched_by_interface, 3);
+        assert_eq!(health.unreg, vec!["com.panwei.PanWeiDriver".to_string()]);
+        assert_eq!(
+            health.blind,
+            vec![
+                "com.panwei.PSImpl".to_string(),
+                "com.other.PSImpl".to_string()
+            ],
+            "the comma-separated list is split and trimmed"
+        );
+        assert_eq!(health.assemble_failures, 4);
+        assert_eq!(health.nest_stale, 2);
+        let summary = health.summary();
+        assert!(summary.contains("nestStale=2"), "{summary}");
+        assert!(summary.contains("assembleFailures=4"), "{summary}");
+        assert!(
+            summary.contains("unreg=com.panwei.PanWeiDriver"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("blind=com.panwei.PSImpl,com.other.PSImpl"),
+            "{summary}"
+        );
+
+        // Empty strings are the ordinary "nothing to name" case, and the summary
+        // then says nothing about them rather than printing `unreg=`.
+        let quiet = AgentHealth::from_body(
+            "{\"woven\":9,\"unreg\":\"\",\"blind\":\"\",\"nestStale\":0,\"assembleFailures\":0}",
+        )
+        .expect("counters present");
+        assert!(quiet.unreg.is_empty() && quiet.blind.is_empty());
+        assert!(!quiet.summary().contains("unreg="), "{}", quiet.summary());
+        assert!(!quiet.summary().contains("blind="), "{}", quiet.summary());
+
+        // An older agent's body has none of the keys: everything is empty, and
+        // the frame is still health.
+        let old = AgentHealth::from_body("{\"woven\":9,\"gate\":0}").expect("counters present");
+        assert_eq!(old.matched_by_interface, 0);
+        assert!(old.unreg.is_empty() && old.blind.is_empty());
+        assert_eq!(old.nest_stale, 0);
+        assert_eq!(old.assemble_failures, 0);
+
+        // A body that carries only a new key is still this agent's heartbeat.
+        let only_new =
+            AgentHealth::from_body("{\"unreg\":\"a.B\"}").expect("a new key is a known key");
+        assert_eq!(only_new.unreg, vec!["a.B".to_string()]);
+        // An array is accepted too, so an agent that switches to one needs no
+        // change here.
+        let as_array =
+            AgentHealth::from_body("{\"blind\":[\"a.PS\",\"b.PS\"]}").expect("counters present");
+        assert_eq!(as_array.blind, vec!["a.PS".to_string(), "b.PS".to_string()]);
     }
 
     /// The host rejects a drain request above its own `DRAIN_BATCH` (32) instead

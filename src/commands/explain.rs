@@ -208,10 +208,10 @@ fn host_unavailable(text: &mut String, error: &HostPlanError) {
         }
     }
     let _ = writeln!(text, "connection: {}", error.reason());
-    let _ = writeln!(
-        text,
-        "next: pass connection to sqlv_explain (execute=true) to get the plan"
-    );
+    // D-23: the next step depends on *why* no plan could be produced. One
+    // sentence for every case told a reader with an unsupported dialect to pass
+    // a connection, which cannot help.
+    let _ = writeln!(text, "next: {}", error.next_step());
 }
 
 /// The statement to explain, where it came from and an explicit sourceId.
@@ -319,6 +319,36 @@ mod tests {
             }
         }
         host
+    }
+
+    /// D-23: the unavailable branch names a next step that fits the reason. One
+    /// sentence for every case told a reader with an unsupported dialect to pass
+    /// a connection, which cannot help them.
+    #[test]
+    fn the_unavailable_report_names_the_next_step_for_its_own_reason() {
+        // No connected data source.
+        let host = host_with(Vec::new(), None);
+        run(&host.invocation(), Some("SELECT 1")).unwrap();
+        let text = output(&host);
+        assert!(text.contains("plan: unavailable"), "{text}");
+        assert!(
+            text.contains("next:") && text.contains("Database tool window"),
+            "the next step must say where to connect a source: {text}"
+        );
+
+        // A dialect the host cannot explain: a connection would not help.
+        let host = host_with(vec![source("ora", "oracle")], None);
+        run(&host.invocation(), Some("SELECT 1")).unwrap();
+        let text = output(&host);
+        assert!(text.contains("plan: unavailable"), "{text}");
+        assert!(
+            text.contains("next:") && text.contains("Query Console"),
+            "the next step must name the fallback that works: {text}"
+        );
+        assert!(
+            !text.contains("next: pass connection"),
+            "the one-size sentence must be gone: {text}"
+        );
     }
 
     #[test]
@@ -437,8 +467,10 @@ mod tests {
             text.contains("[engine.download.disabled]"),
             "the lifecycle's own reason rides along: {text}"
         );
+        // D-23: the next step names what to do about *this* reason (no
+        // connected data source), not one sentence for every case.
         assert!(
-            text.contains("next: pass connection to sqlv_explain"),
+            text.contains("next:") && text.contains("Database tool window"),
             "{text}"
         );
     }

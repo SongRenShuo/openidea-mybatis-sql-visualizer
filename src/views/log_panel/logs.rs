@@ -36,8 +36,11 @@ const SILENT_TICKS_BEFORE_REPORT: u32 = 40;
 thread_local! {
     /// The health line last written to Output, so a tick that sees the same
     /// counters stays quiet.
-    static PRINTED_HEALTH: std::cell::Cell<Option<crate::capture::ws::AgentHealth>> =
-        const { std::cell::Cell::new(None) };
+    ///
+    /// A `RefCell`, not a `Cell`: `AgentHealth` grew the agent's named blind
+    /// spots (`unreg` / `blind`, D-06b) and is no longer `Copy`.
+    static PRINTED_HEALTH: std::cell::RefCell<Option<crate::capture::ws::AgentHealth>> =
+        const { std::cell::RefCell::new(None) };
     static HAD_HEARTBEAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MISSING_REPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SILENT_TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -943,8 +946,8 @@ pub(super) fn capture_poll() -> Result<(), Error> {
                 Some(health) => {
                     HAD_HEARTBEAT.with(|latch| latch.set(true));
                     SILENT_TICKS.with(|count| count.set(0));
-                    if PRINTED_HEALTH.with(|last| last.get()) != Some(health) {
-                        PRINTED_HEALTH.with(|last| last.set(Some(health)));
+                    if PRINTED_HEALTH.with(|last| last.borrow().clone()) != Some(health.clone()) {
+                        PRINTED_HEALTH.with(|last| last.replace(Some(health.clone())));
                         // One line per change of the counters: the panel's status
                         // row is too narrow for them, and "connected with zero
                         // rows" has to be attributable without a command.
@@ -981,7 +984,7 @@ pub(super) fn capture_poll() -> Result<(), Error> {
         // A tick every 500 ms must not turn "nothing open" into an error; a closed
         // session starts over, so the next capture reports again.
         Err(crate::capture::bridge::BridgeError::NotConnected) => {
-            PRINTED_HEALTH.with(|last| last.set(None));
+            PRINTED_HEALTH.with(|last| last.replace(None));
             HAD_HEARTBEAT.with(|latch| latch.set(false));
             MISSING_REPORTED.with(|flag| flag.set(false));
             SILENT_TICKS.with(|count| count.set(0));

@@ -770,7 +770,9 @@ fn history_search_enforces_the_limit() {
             "limit": 2
         }),
     );
-    assert_eq!(response["confidence"], "exact");
+    // D-14b: two of five hits were cut away, so the answer is partial — the
+    // envelope must not call a truncated list `exact`.
+    assert_eq!(response["confidence"], "partial");
     assert_eq!(response["data"]["total_matches"], 5);
     assert_eq!(response["data"]["returned"], 2);
     assert_eq!(response["data"]["truncated"], true);
@@ -964,4 +966,136 @@ fn render_sql_kind_unresolved_never_carries_sql() {
         no_entity["data"]["message_keys"],
         json!(["wrapper.entity.not_found"])
     );
+}
+
+// ---- D-15: the list caps ---------------------------------------------------
+
+/// A mapper with a thousand dangling `<include>`s is one answer, not a thousand
+/// rows. The default cap is 30 (the original's `MAX_FINDINGS`), `truncated`
+/// says the list the caller got is short, and the whole response stays far
+/// below the host's 4 MiB output limit (N12).
+#[test]
+fn a_thousand_mapper_issues_are_capped_at_thirty_and_flagged() {
+    let includes = "<include refid=\"nope\"/>".repeat(1000);
+    let xml =
+        format!("<mapper namespace=\"a\"><select id=\"s\">SELECT {includes}</select></mapper>");
+    let response = call(
+        "sqlv_mapper_check",
+        json!({ "documents": [{ "path": "UserMapper.xml", "text": xml }] }),
+    );
+    assert_eq!(response["ok"], true, "{response}");
+    assert_eq!(response["confidence"], "partial", "{response}");
+    assert_eq!(response["data"]["total_issues"], 1000, "{response}");
+    assert_eq!(response["data"]["truncated"], true, "{response}");
+    assert_eq!(
+        response["data"]["issues"].as_array().expect("issues").len(),
+        30,
+        "the default cap is 30"
+    );
+    let size = response.to_string().len();
+    assert!(
+        size < 64 * 1024,
+        "1000 issues came back as {size} bytes — the cap is not doing its job"
+    );
+}
+
+/// `max_findings` is honoured (and clamped), and a list under the cap is not
+/// flagged.
+#[test]
+fn max_findings_is_honoured_and_clamped() {
+    let includes = "<include refid=\"nope\"/>".repeat(50);
+    let xml =
+        format!("<mapper namespace=\"a\"><select id=\"s\">SELECT {includes}</select></mapper>");
+    let args = |max: Value| json!({ "documents": [{ "path": "UserMapper.xml", "text": xml }], "max_findings": max });
+    let five = call("sqlv_mapper_check", args(json!(5)));
+    assert_eq!(five["data"]["issues"].as_array().expect("issues").len(), 5);
+    assert_eq!(five["data"]["truncated"], true);
+    assert_eq!(five["data"]["total_issues"], 50);
+
+    // Under the cap: the whole list, and `truncated` is false.
+    let plenty = call("sqlv_mapper_check", args(json!(200)));
+    assert_eq!(
+        plenty["data"]["issues"].as_array().expect("issues").len(),
+        50
+    );
+    assert_eq!(plenty["data"]["truncated"], false, "{plenty}");
+
+    // Above the ceiling the argument is clamped, not refused: 5000 → 200.
+    let clamped = call("sqlv_mapper_check", args(json!(5000)));
+    assert_eq!(clamped["ok"], true, "{clamped}");
+    assert_eq!(
+        clamped["data"]["issues"].as_array().expect("issues").len(),
+        50,
+        "50 issues is under the ceiling, so all of them come back"
+    );
+}
+
+/// The same cap on the two SQL analysers: `findings` is what the cap applies
+/// to, `truncated` reports it, and the envelope is never `exact` over a cut
+/// list.
+#[test]
+fn check_sql_and_perf_advice_report_truncation() {
+    // `SELECT *` with no LIMIT and a subquery fires more than one rule.
+    let sql = "SELECT * FROM user WHERE id IN (SELECT id FROM big) OR name LIKE '%x%'";
+    for tool in ["sqlv_check_sql", "sqlv_perf_advice"] {
+        let all = call(tool, json!({ "sql": sql }));
+        let total = all["data"]["total_findings"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("{tool} has no total_findings: {all}"));
+        assert!(total >= 1, "{tool} found nothing to cap: {all}");
+        assert_eq!(
+            all["data"]["findings"].as_array().expect("findings").len() as u64,
+            total,
+            "{tool}: a list under the cap must come back whole"
+        );
+        assert_eq!(all["data"]["truncated"], false, "{tool}: {all}");
+        assert_ne!(all["confidence"], "exact", "{tool}: {all}");
+
+        // Cap at one: the list is one entry, flagged, and still not `exact`.
+        let capped = call(tool, json!({ "sql": sql, "max_findings": 1 }));
+        assert_eq!(capped["ok"], true, "{tool}: {capped}");
+        assert_eq!(
+            capped["data"]["findings"]
+                .as_array()
+                .expect("findings")
+                .len(),
+            1,
+            "{tool}: {capped}"
+        );
+        assert_eq!(capped["data"]["total_findings"].as_u64(), Some(total));
+        assert_eq!(
+            capped["data"]["truncated"],
+            json!(total > 1),
+            "{tool}: {capped}"
+        );
+        assert_ne!(capped["confidence"], "exact", "{tool}: {capped}");
+    }
+}
+
+/// The cap helper itself, including the clamp: 0 is not "no cap" and a huge
+/// number is not "the caller decides the host's memory".
+#[test]
+fn the_findings_cap_clamps_instead_of_accepting_zero_or_infinity() {
+    use crate::mcp::contract::{
+        MAX_FINDINGS_DEFAULT, MAX_FINDINGS_LIMIT, max_findings, truncate_findings,
+    };
+    assert_eq!(max_findings(None), MAX_FINDINGS_DEFAULT);
+    assert_eq!(MAX_FINDINGS_DEFAULT, 30);
+    assert_eq!(max_findings(Some(0)), 1, "0 is not \"no cap\"");
+    assert_eq!(max_findings(Some(7)), 7);
+    assert_eq!(max_findings(Some(MAX_FINDINGS_LIMIT)), MAX_FINDINGS_LIMIT);
+    assert_eq!(
+        max_findings(Some(MAX_FINDINGS_LIMIT + 1)),
+        MAX_FINDINGS_LIMIT
+    );
+
+    let mut items: Vec<usize> = (0..100).collect();
+    assert!(truncate_findings(&mut items, 30));
+    assert_eq!(items.len(), 30);
+    assert!(
+        !truncate_findings(&mut items, 30),
+        "a second pass cuts nothing"
+    );
+    assert!(!truncate_findings(&mut items, 200), "under the cap");
+    assert_eq!(items.len(), 30);
 }

@@ -18,7 +18,7 @@ use crate::core::perf::{
     Finding, IndexAdvice, IndexDef, PerfAdvice, StatementAdvice, advise, index_advice,
     resolved_dialect,
 };
-use crate::mcp::contract::{invalid, parse_args, success};
+use crate::mcp::contract::{invalid, max_findings, parse_args, success, truncate_findings};
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +49,14 @@ struct Args {
     dialect: String,
     #[serde(default)]
     indexes: Vec<IndexArg>,
+    /// How many findings the answer may carry (D-15; default 30, clamped to
+    /// `1..=200` — see `contract::max_findings`).
+    ///
+    /// Read leniently: the runtime schema does not declare it yet (see
+    /// `docs/registration/L-D-capture-mcp.md` §5.2), so a caller that passes it
+    /// gets the cap and a caller that does not is unaffected.
+    #[serde(default)]
+    max_findings: Option<usize>,
 }
 
 fn default_dialect() -> String {
@@ -79,8 +87,13 @@ pub fn run(arguments: &str) -> String {
     }
     let indexes: Vec<IndexDef> = args.indexes.iter().map(IndexArg::to_def).collect();
     let report = advise(&args.sql, dialect);
-    let findings = findings_payload(&report);
+    let mut findings = findings_payload(&report);
+    let total_findings = findings.len();
+    let truncated = truncate_findings(&mut findings, max_findings(args.max_findings));
     let advice = statement_advice(&report.statements, &indexes);
+    // Already `partial` whenever the statement was recognised, so a truncated
+    // list cannot be reported as `exact` here; the `truncated` flag is what
+    // tells the caller the list is short.
     let confidence = if report.complexity.recognized {
         "partial"
     } else {
@@ -91,6 +104,10 @@ pub fn run(arguments: &str) -> String {
         // an unregistered name → `MySQL`).
         "dialect": dialect,
         "findings": findings,
+        // D-15: `total_findings` is how many rules fired, `truncated` whether
+        // the cap cut the list the caller received.
+        "total_findings": total_findings,
+        "truncated": truncated,
         "score": report.complexity,
         "advice": advice,
     });
