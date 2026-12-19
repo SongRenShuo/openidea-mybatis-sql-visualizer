@@ -171,12 +171,8 @@ impl Selection {
 
     /// The console to open: the first selected node, with the statement this
     /// plugin would type for it (never run — see
-    /// [`crate::commands::open_query_console`]).
-    pub fn console_plan(&self) -> Result<ConsolePlan, CliError> {
-        self.console_plan_with(ConsoleKind::Select)
-    }
-
-    /// [`console_plan`] with the statement a table-node menu item asked for
+    /// [`crate::commands::open_query_console`]). `kind` picks which statement a
+    /// table-node menu item asked for
     /// (D-31): `SELECT *` (the default), `EXPLAIN SELECT *`, or `SELECT COUNT(*)`.
     ///
     /// A source or a schema names no table, so no kind can write a statement
@@ -695,7 +691,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let plan = selection.console_plan().unwrap();
+        let plan = selection.console_plan_with(ConsoleKind::Select).unwrap();
         assert_eq!(plan.source_id, "pg:inventory");
         assert_eq!(plan.schema.as_deref(), Some("public"));
         assert_eq!(plan.sql.as_deref(), Some("SELECT * FROM public.users"));
@@ -712,7 +708,7 @@ mod tests {
             Some(r#"{"sources":[{"sourceId":"pg:inventory","name":"Inventory","driver":"postgres","readOnly":false}]}"#),
         )
         .unwrap()
-        .console_plan()
+        .console_plan_with(ConsoleKind::Select)
         .unwrap();
         assert_eq!(plan.source_id, "pg:inventory");
         assert_eq!(plan.sql, None, "a source names no table to write about");
@@ -732,7 +728,7 @@ mod tests {
             ),
         )
         .unwrap()
-        .console_plan()
+        .console_plan_with(ConsoleKind::Select)
         .unwrap();
         assert_eq!(plan.sql, None);
         assert_eq!(plan.schema.as_deref(), Some("public"));
@@ -752,7 +748,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let plan = selection.console_plan().unwrap();
+        let plan = selection.console_plan_with(ConsoleKind::Select).unwrap();
         assert_eq!(plan.sql.as_deref(), Some("SELECT email FROM public.users"));
         assert_eq!(plan.label, "email (public.users)");
 
@@ -771,7 +767,7 @@ mod tests {
             Some(r#"{"tables":[{"sourceId":"lite","schema":"","table":"users"}]}"#),
         )
         .unwrap()
-        .console_plan()
+        .console_plan_with(ConsoleKind::Select)
         .unwrap();
         assert_eq!(plan.sql.as_deref(), Some("SELECT * FROM users"));
         assert_eq!(plan.schema, None, "Some(\"\") would ask for no schema");
@@ -791,7 +787,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let plan = selection.console_plan().unwrap();
+        let plan = selection.console_plan_with(ConsoleKind::Select).unwrap();
         assert_eq!(plan.label, "public.a", "one console, one grid");
         assert_eq!(plan.ignored, 2);
     }
@@ -867,7 +863,11 @@ mod tests {
         .unwrap();
         assert_eq!(selection.kind(), "tables");
         assert_eq!(
-            selection.console_plan().unwrap().sql.as_deref(),
+            selection
+                .console_plan_with(ConsoleKind::Select)
+                .unwrap()
+                .sql
+                .as_deref(),
             Some("SELECT * FROM public.users")
         );
     }

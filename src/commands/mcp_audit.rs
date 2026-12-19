@@ -36,7 +36,7 @@ pub fn run(_ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error
         .unwrap_or(LIMIT);
     let records = audit::recent(limit);
     let mut text = String::new();
-    let _ = writeln!(text, "-- mcp-audit: newest {limit} MCP calls");
+    let _ = writeln!(text, "-- {ID}: newest {limit} MCP calls");
     if records.is_empty() {
         let _ = writeln!(
             text,

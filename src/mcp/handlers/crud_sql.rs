@@ -31,12 +31,6 @@ fn default_dialect() -> String {
     "mysql".to_string()
 }
 
-/// [`run_in`] without a window: the entry point the unit tests drive.
-#[cfg(test)]
-pub fn run(arguments: &str) -> String {
-    run_in(arguments, None)
-}
-
 /// [`run_in`] with the invoking window, which `file_path` needs (D-13).
 pub fn run_in(arguments: &str, ctx: Option<&Invocation>) -> String {
     let args = match parse_args::<Args>(arguments) {

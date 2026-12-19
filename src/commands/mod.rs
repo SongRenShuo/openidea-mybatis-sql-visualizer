@@ -11,6 +11,9 @@
 pub mod build_info;
 pub mod cache_clear;
 pub mod capture_open_log;
+// Registered in `plugin.toml` / `src/lib.rs` at merge time
+// (`docs/registration/L-D-capture-mcp.md` §4); nothing in-crate calls it yet.
+#[allow(dead_code)]
 pub mod capture_pause;
 pub mod capture_poll;
 pub mod capture_start;
@@ -28,10 +31,16 @@ pub mod generate_crud_files;
 pub mod index_stats;
 pub mod mapper_goto;
 pub mod mapper_preview;
+// Registered in `plugin.toml` / `src/lib.rs` at merge time
+// (`docs/registration/L-D-capture-mcp.md` §4); nothing in-crate calls it yet.
+#[allow(dead_code)]
 pub mod mcp_audit;
 pub mod memory_stats;
 pub mod open_logs;
 pub mod open_permissions;
+// Registered in `plugin.toml` / `src/lib.rs` at merge time
+// (`docs/registration/L-D-capture-mcp.md` §4); nothing in-crate calls it yet.
+#[allow(dead_code)]
 pub mod open_preview_in_console;
 pub mod open_query_console;
 pub mod open_workbench;
