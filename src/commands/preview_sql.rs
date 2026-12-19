@@ -52,6 +52,7 @@ use crate::analyze::{EntityColumns, entity};
 use crate::capture::bridge;
 use crate::commands::class_lookup::{ClassHint, MAX_PARENT_LEVELS, resolve_class_path};
 use crate::commands::common::{self, CliError};
+use crate::core::dialect::infer;
 use crate::core::xml::{Confidence, MapperSet, RenderOutput};
 use crate::settings;
 use crate::views::{log_panel, workbench};
@@ -97,14 +98,13 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// (`preview-sql-diff`), and — for a wrapper chain — the projection the preview
 /// keeps so the page can re-render without the host re-reading the entity.
 pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliError> {
-    let dialect = dialect_name();
     match resolve(ctx, arg)? {
         Input::Mapper {
             path,
             xml,
             statement,
         } => {
-            let (model, rendered) = mapper_model(&path, &xml, statement.as_deref(), &dialect)?;
+            let (model, rendered) = mapper_model(ctx, &path, &xml, statement.as_deref())?;
             let detail = format!(
                 "{path}#{} (statements: {}, confidence: {}, sql: {} chars)",
                 model.source,
@@ -119,6 +119,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             xml,
             statement,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, source) = ibatis_model(&path, &xml, statement.as_deref(), &dialect);
             let detail = format!(
                 "{source} (kind: {}, confidence: {}, sql: {} chars)",
@@ -134,6 +135,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             method,
             caret,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, source) =
                 annotation_model(&path, &java, method.as_deref(), caret, &dialect);
             let detail = format!(
@@ -150,6 +152,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             class,
             projection,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, label, context) = wrapper_model(
                 &text,
                 source.as_deref(),
@@ -166,6 +169,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             Ok((model, detail, text, context))
         }
         Input::Text { text, source } => {
+            let dialect = dialect_name(ctx, None);
             let mut model = workbench::render_input(&text, "", &dialect);
             if let Some(source) = &source {
                 model.source = source.clone();
@@ -240,13 +244,78 @@ fn preview(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
 }
 
 /// The dialect the settings page declares, or [`FALLBACK_DIALECT`].
-fn dialect_name() -> String {
+fn configured_dialect() -> String {
     let configured = common::configured_dialect();
     if configured.trim().is_empty() {
         FALLBACK_DIALECT.to_string()
     } else {
         configured
     }
+}
+
+/// The dialect a preview renders in: **evidence first, the setting last** (C-62).
+///
+/// Rungs, strongest first — each one answers `None` when it states nothing, and
+/// the last rung is the configured setting *unchanged*, so a project with no
+/// evidence behaves exactly as before:
+///
+/// 1. the driver of a **connected project data source**
+///    (`Project::connected_data_sources`, API 1.21 — the host states the driver
+///    id, never the URL, so no credential is ever read here). Several sources
+///    that disagree are not evidence for either and fall through;
+/// 2. the **`databaseId` attribute** of the statement being previewed, and only
+///    when the statement leaves no choice (see [`statement_database_id`]);
+/// 3. `dialect.default` (legacy `sql.dialect`), then [`FALLBACK_DIALECT`].
+///
+/// A host that denies `database.schema`, an untrusted project, a driver this
+/// edition has no rendering dialect for (`clickhouse`, `db2`) and two sources
+/// that disagree are all "no evidence", never an error and never a guess — the
+/// setting decides, exactly as it did before this function grew evidence.
+///
+/// The captured-URL evidence the IntelliJ edition puts first
+/// (`PreviewDialectResolver.kt`) is applied *before* this point: a captured row
+/// carries its own dialect badge (`log_panel::row_dialect`) and the row
+/// hand-off already renders with it.
+fn dialect_name(ctx: &Invocation, statement_database_id: Option<&str>) -> String {
+    project_dialect(ctx)
+        .or_else(|| statement_database_id.and_then(infer::from_database_id))
+        .map_or_else(configured_dialect, str::to_string)
+}
+
+/// The dialect the invoking window's connected data sources state, when they
+/// state one ([`infer`] for the mapping and the disagreement rule).
+fn project_dialect(ctx: &Invocation) -> Option<&'static str> {
+    let sources = common::project(ctx)
+        .ok()
+        .and_then(|project| project.connected_data_sources().ok())
+        .unwrap_or_default();
+    infer::consensus(
+        sources
+            .iter()
+            .map(|source| infer::from_driver(&source.driver)),
+    )
+}
+
+/// The `databaseId` a mapper statement's variants agree on, when they leave no
+/// choice.
+///
+/// A statement that exists only as `databaseId="oracle"` says the project runs
+/// Oracle. One that exists both with and without a `databaseId` (or with two
+/// different ones) says the file supports several databases — that is not
+/// evidence for any of them, so it answers `None` and the setting decides.
+fn statement_database_id(set: &MapperSet, id: &str) -> Option<String> {
+    let variants = set.statement_variants(id);
+    if variants.is_empty() || variants.iter().any(Option::is_none) {
+        return None;
+    }
+    let names: Vec<Option<&'static str>> = variants
+        .iter()
+        .map(|variant| variant.as_deref().and_then(infer::from_database_id))
+        .collect();
+    // `consensus` is `Some` only when every variant named the same dialect, so
+    // the first variant's raw attribute is the one to ask the render for.
+    infer::consensus(names)?;
+    variants.into_iter().next().flatten()
 }
 
 /// What the command resolved its input to.
@@ -681,7 +750,7 @@ pub(crate) fn wrapper_model_from(
     ctx: &Invocation,
     text: &str,
 ) -> (workbench::WorkbenchModel, Option<workbench::WrapperContext>) {
-    let dialect = dialect_name();
+    let dialect = dialect_name(ctx, None);
     let (class, projection) = wrapper_projection(ctx, text, None);
     let (model, _label, context) =
         wrapper_model(text, None, class.as_deref(), &projection, &dialect);
@@ -949,10 +1018,10 @@ type MapperRender = (workbench::WorkbenchModel, Vec<RenderedStatement>);
 /// chosen one (`statement`), so the preview page can switch between them without
 /// the host shipping the file again.
 fn mapper_model(
+    ctx: &Invocation,
     path: &str,
     xml: &str,
     statement: Option<&str>,
-    dialect: &str,
 ) -> Result<MapperRender, CliError> {
     let (set, issues) = MapperSet::load(&[(path, xml)]);
     let all_ids = unique_statement_ids(&set);
@@ -966,6 +1035,11 @@ fn mapper_model(
             format!("{path}: no <select>/<insert>/<update>/<delete> statement found"),
         ));
     }
+    // C-62: a statement whose variants all carry the same `databaseId` names the
+    // database this file is for, so the render uses it as dialect evidence — and
+    // asks for that variant, which is the one that runs there.
+    let database_id = ids.iter().find_map(|id| statement_database_id(&set, id));
+    let dialect = dialect_name(ctx, database_id.as_deref());
 
     let rendered: Vec<(String, crate::core::xml::DetailedRender)> = ids
         .into_iter()
@@ -974,8 +1048,9 @@ fn mapper_model(
             // and condition switches the workbench page shows. `Defaults` is the
             // preview's own profile — commands and MCP keep `Evaluate`, so a
             // shared render never changes meaning under them.
-            let detailed = set.render_detailed(
+            let detailed = set.render_detailed_for(
                 &id,
+                database_id.as_deref(),
                 &json!({}),
                 crate::core::xml::ConditionSwitches::Defaults,
             );
@@ -984,6 +1059,7 @@ fn mapper_model(
         .collect();
     let (first_id, detailed) = &rendered[0];
     let out = &detailed.output;
+    let dialect = dialect.as_str();
 
     // Reuse the workbench's own plain-SQL path for the model shell (advice and
     // the formatted tab), then put the mapper fields back on top.
@@ -1436,6 +1512,160 @@ mod tests {
     /// compare the whitespace-normalised form (same rule as `render_xml`).
     fn compact(text: &str) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// C-62: a connected project data source states the dialect the preview
+    /// renders in, ahead of the configured setting.
+    ///
+    /// The setting says MySQL; one connected source says Oracle, so the render
+    /// the command produces is Oracle's — the model's dialect field is what
+    /// every downstream use of the dialect (advice, formatting, capabilities)
+    /// reads.
+    #[test]
+    fn dialect_evidence_from_a_connected_data_source_wins_over_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            host.set_connected_data_sources("/project", vec![connected_source("db1", "oracle")]);
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "Oracle");
+        });
+    }
+
+    /// …and with no evidence at all the configured setting is left exactly as it
+    /// was: a project that connects nothing behaves as it did before C-62.
+    #[test]
+    fn dialect_evidence_absent_keeps_the_configured_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"PostgreSQL\"");
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "PostgreSQL");
+        });
+    }
+
+    /// A denied `database.schema` capability and a driver with no rendering
+    /// dialect are both "no evidence" — the setting decides, the preview still
+    /// renders.
+    #[test]
+    fn dialect_evidence_denied_or_unusable_falls_back_to_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            // A driver this edition has no rendering dialect for.
+            host.set_connected_data_sources(
+                "/project",
+                vec![connected_source("db1", "clickhouse")],
+            );
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+
+        with_model_restore(|| {
+            // `database.schema` is not among the granted capabilities: the host
+            // refuses `connected_data_sources`, which must read as no evidence.
+            let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"PostgreSQL\"");
+            host.set_connected_data_sources("/project", vec![connected_source("db1", "oracle")]);
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "PostgreSQL");
+        });
+    }
+
+    /// Two connected sources on different databases are not evidence for either:
+    /// the setting decides, rather than the first source in the list.
+    #[test]
+    fn dialect_evidence_disagreement_falls_back_to_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            host.set_connected_data_sources(
+                "/project",
+                vec![
+                    connected_source("db1", "oracle"),
+                    connected_source("db2", "postgres"),
+                ],
+            );
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+    }
+
+    /// A statement that exists only under one `databaseId` names the database the
+    /// file is for, so the preview renders in that dialect and asks for that
+    /// variant. A statement that exists both with and without one says the file
+    /// supports several databases — no evidence, the setting decides.
+    #[test]
+    fn database_id_variant_is_evidence_and_routes_the_render_to_that_variant() {
+        const VARIANT_MAPPER: &str = r#"<mapper namespace="com.example.UserMapper">
+    <select id="all" databaseId="oracle">SELECT id FROM users WHERE ROWNUM &lt;= 10</select>
+    <select id="mixed">SELECT id FROM users</select>
+    <select id="mixed" databaseId="oracle">SELECT id FROM users WHERE ROWNUM &lt;= 10</select>
+</mapper>"#;
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", VARIANT_MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.all"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "Oracle");
+            assert!(compact(&model.sql).contains("ROWNUM"));
+        });
+
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", VARIANT_MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+
+            // `mixed` has both a plain and an `oracle` variant: the file supports
+            // several databases, so the attribute is not evidence.
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.mixed"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+    }
+
+    fn connected_source(id: &str, driver: &str) -> openidea_plugin::ConnectedDataSource {
+        openidea_plugin::ConnectedDataSource {
+            source_id: id.to_string(),
+            name: format!("DB {id}"),
+            driver: driver.to_string(),
+            database: None,
+        }
     }
 
     #[test]

@@ -15,6 +15,7 @@
 //! - Reserved-word tables live in [`keywords`] (lowercase), transcribed from
 //!   the reference keyword data.
 
+pub mod infer;
 pub mod jdbc_url;
 pub mod keywords;
 
@@ -53,6 +54,14 @@ pub enum PaginationStyle {
     /// `LIMIT count OFFSET offset` — PostgreSQL family / H2 / SQLite.
     Pg,
     /// Oracle: `OFFSET n ROWS FETCH NEXT m ROWS ONLY` / `FETCH FIRST m ROWS ONLY`.
+    ///
+    /// C-63: Oracle has a **second** pagination shape — the `ROWNUM` wrapper —
+    /// which is not a tail clause but a wrapper around the whole statement. It is
+    /// deliberately *not* a fifth variant of this enum: `PaginationStyle` is
+    /// matched exhaustively by `src/core/xml/intercept.rs:347`, a file this lane
+    /// does not own, so a new variant would stop that file compiling. The shape
+    /// is therefore a separate decision ([`OracleLimitShape`]) carried by the
+    /// renderer that has the SQL text: see [`Dialect::render_limit_wrapped`].
     OracleFetch,
     /// SQL Server: `OFFSET n ROWS FETCH NEXT m ROWS ONLY` (offset defaults to 0).
     SqlServerOffsetFetch,
