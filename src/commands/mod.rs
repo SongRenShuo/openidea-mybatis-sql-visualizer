@@ -31,6 +31,7 @@ pub mod mapper_preview;
 pub mod memory_stats;
 pub mod open_logs;
 pub mod open_permissions;
+pub mod open_preview_in_console;
 pub mod open_query_console;
 pub mod open_workbench;
 pub mod perf_advice;

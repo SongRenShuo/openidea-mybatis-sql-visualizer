@@ -67,7 +67,11 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 fn open(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let arg = arg.ok_or_else(|| common::missing_arg(USAGE))?;
     let selection = db_menu::parse(ctx, Some(arg))?;
-    let plan = selection.console_plan()?;
+    // D-31: a table-node menu item may add `"kind":"explain"` / `"count"` to
+    // the host's own selection JSON. Absent or unrecognised is the plain
+    // `SELECT *`, so the existing menu entry keeps its behaviour.
+    let kind = db_menu::parse_console_kind(ctx, Some(arg))?;
+    let plan = selection.console_plan_with(kind)?;
     let project = common::project(ctx)?;
     project
         .database_open_console(&plan.source_id, plan.sql.as_deref(), plan.schema.as_deref())
@@ -160,6 +164,77 @@ mod tests {
             "the Output line says the statement was not executed: {text}"
         );
         assert!(text.contains("SELECT * FROM public.users"), "{text}");
+    }
+
+    /// D-31: the two extra table-node menu items. `kind` rides in the host's own
+    /// selection JSON; absent (or unknown) is the plain `SELECT *`, so the
+    /// existing menu entry keeps its behaviour.
+    #[test]
+    fn a_table_node_can_prefill_explain_and_count() {
+        let host = host_with(&["project.read", "database.schema"]);
+        let arg = |kind: &str| {
+            format!(
+                r#"{{"tables":[{{"sourceId":"pg:inventory","schema":"public","table":"users","kind":"table"}}],"kind":"{kind}"}}"#
+            )
+        };
+        run(&host.invocation(), Some(&arg("explain"))).unwrap();
+        assert_eq!(
+            host.opened_db_consoles()[0].2.as_deref(),
+            Some("EXPLAIN SELECT * FROM public.users"),
+            "the explain menu item"
+        );
+        run(&host.invocation(), Some(&arg("count"))).unwrap();
+        assert_eq!(
+            host.opened_db_consoles()[1].2.as_deref(),
+            Some("SELECT COUNT(*) FROM public.users"),
+            "the count menu item"
+        );
+        // Default: unchanged.
+        run(&host.invocation(), Some(&arg("select"))).unwrap();
+        assert_eq!(
+            host.opened_db_consoles()[2].2.as_deref(),
+            Some("SELECT * FROM public.users")
+        );
+        // An unknown kind is the default, not a refusal: a typo must not break
+        // a selection the host produced.
+        run(&host.invocation(), Some(&arg("nonsense"))).unwrap();
+        assert_eq!(
+            host.opened_db_consoles()[3].2.as_deref(),
+            Some("SELECT * FROM public.users")
+        );
+        // Nothing is ever run, whatever the kind.
+        for (_, _, sql, _) in host.opened_db_consoles() {
+            assert!(
+                sql.as_deref()
+                    .is_none_or(|sql| !sql.to_ascii_lowercase().contains("insert")),
+                "a fill-in command must not build a write: {sql:?}"
+            );
+        }
+    }
+
+    /// A column node gets the same two kinds, written against its own column.
+    #[test]
+    fn a_column_node_can_prefill_explain_and_count_too() {
+        let host = host_with(&["project.read", "database.schema"]);
+        let column = r#""columns":[{"sourceId":"pg:inventory","schema":"public","table":"users","column":"email","typeName":"varchar"}]"#;
+        run(
+            &host.invocation(),
+            Some(&format!(r#"{{{column},"kind":"explain"}}"#)),
+        )
+        .unwrap();
+        run(
+            &host.invocation(),
+            Some(&format!(r#"{{{column},"kind":"count"}}"#)),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_db_consoles()[0].2.as_deref(),
+            Some("EXPLAIN SELECT email FROM public.users")
+        );
+        assert_eq!(
+            host.opened_db_consoles()[1].2.as_deref(),
+            Some("SELECT COUNT(email) FROM public.users")
+        );
     }
 
     /// The hard requirement: this command must never reach the execution API.

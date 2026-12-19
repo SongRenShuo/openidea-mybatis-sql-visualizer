@@ -54,6 +54,39 @@ impl HostPlanError {
     /// A bilingual, concrete reason. The key stays visible next to it in the
     /// report, so a reader can act on either the translation or the detail.
     pub fn reason(&self) -> String {
+        self.reason_text()
+    }
+
+    /// What the reader can do about it (D-23).
+    ///
+    /// The report used to end with one sentence for every case — "pass
+    /// `connection` to `sqlv_explain`" — which is the wrong advice when the
+    /// problem is a dialect the host cannot explain at all. One actionable line
+    /// per case, in the same bilingual form as [`reason`](Self::reason).
+    pub fn next_step(&self) -> &'static str {
+        match self {
+            HostPlanError::NoProject => {
+                "open the project this window belongs to, then run the command again / 先打开项目，再重跑这条命令"
+            }
+            HostPlanError::NoConnectedSource => {
+                "connect a data source in the Database tool window (View | Tool Windows | Database), then run the command again / 在 Database 工具窗连接一个数据源后重跑"
+            }
+            HostPlanError::AmbiguousSources(_) => {
+                "pass `sourceId` with the connection you mean (the list above names them) / 用 `sourceId` 指明要用哪个连接（上面已列出）"
+            }
+            HostPlanError::Refused(_) => {
+                "the statement is not a plain read; send a SELECT/WITH/VALUES/TABLE query without EXPLAIN / 换成普通只读查询，不要自带 EXPLAIN"
+            }
+            HostPlanError::UnsupportedDialect(_) => {
+                "this dialect's plan needs a second statement the host cannot issue: run EXPLAIN by hand in the Query Console, or use sqlv_explain with a connection / 这个方言的计划要第二条语句，宿主拿不到：在 Query Console 里手跑 EXPLAIN，或用带连接的 sqlv_explain"
+            }
+            HostPlanError::Host(_) => {
+                "the database refused the EXPLAIN; the detail above is the database's own message / 数据库拒绝了这次 EXPLAIN，上面一行是数据库自己的原因"
+            }
+        }
+    }
+
+    fn reason_text(&self) -> String {
         match self {
             HostPlanError::NoProject => {
                 "没有打开的项目，拿不到宿主已连接数据源 / no project is open in this window".into()
@@ -338,7 +371,7 @@ impl HostPlan {
         let select_type_col = self.column_index("select_type");
         // Consecutive rows with the same `id` are one select.
         let mut groups: Vec<(Option<String>, Vec<usize>)> = Vec::new();
-        for (index, row) in self.rows.iter().enumerate() {
+        for index in 0..self.rows.len() {
             let id = self.cell(index, id_col);
             match groups.last_mut() {
                 Some((last, rows)) if *last == id => rows.push(index),

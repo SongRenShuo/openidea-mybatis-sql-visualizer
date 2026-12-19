@@ -59,6 +59,43 @@ pub struct TablePlan {
     pub ignored: usize,
 }
 
+/// What statement a table (or column) node prefills the console with (D-31).
+///
+/// `Select` is the menu's own behaviour and the default; `Explain` and `Count`
+/// are the two extra table-node menu items. All three are **typed into** the
+/// console and never run — see [`crate::commands::open_query_console`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConsoleKind {
+    /// `SELECT * FROM t` — the plain "Open in Query Console".
+    #[default]
+    Select,
+    /// `EXPLAIN SELECT * FROM t` — the same statement, asking for its plan.
+    Explain,
+    /// `SELECT COUNT(*) FROM t` — how many rows the table has.
+    Count,
+}
+
+/// The `kind` the argument carries, if any.
+///
+/// Read on its own (not through [`Argument`]) so a menu item can add
+/// `"kind":"explain"` to the host's own selection JSON without changing what
+/// `view-table-data` sees. Anything unrecognised is `Select`: a typo must not
+/// make the command refuse a selection the host produced.
+pub fn parse_console_kind(ctx: &Invocation, arg: Option<&str>) -> Result<ConsoleKind, CliError> {
+    #[derive(Deserialize)]
+    struct KindArgument {
+        #[serde(default)]
+        kind: Option<ConsoleKind>,
+    }
+    // A malformed argument is `parse`'s refusal to make, with its own message;
+    // here it only means "no kind".
+    let Ok(argument) = common::json_arg::<KindArgument>(ctx, arg) else {
+        return Ok(ConsoleKind::Select);
+    };
+    Ok(argument.kind.unwrap_or_default())
+}
+
 /// Parses the host's menu argument (or a hand-typed one).
 pub fn parse(ctx: &Invocation, arg: Option<&str>) -> Result<Selection, CliError> {
     let argument = common::json_arg::<Argument>(ctx, arg)?;
@@ -136,13 +173,27 @@ impl Selection {
     /// plugin would type for it (never run — see
     /// [`crate::commands::open_query_console`]).
     pub fn console_plan(&self) -> Result<ConsolePlan, CliError> {
+        self.console_plan_with(ConsoleKind::Select)
+    }
+
+    /// [`console_plan`] with the statement a table-node menu item asked for
+    /// (D-31): `SELECT *` (the default), `EXPLAIN SELECT *`, or `SELECT COUNT(*)`.
+    ///
+    /// A source or a schema names no table, so no kind can write a statement
+    /// for it — those open an empty console exactly as before.
+    pub fn console_plan_with(&self, kind: ConsoleKind) -> Result<ConsolePlan, CliError> {
         let ignored = self.len().saturating_sub(1);
         let plan = match self {
             Self::Tables(list) => {
                 let node = &list[0];
+                let sql = match kind {
+                    ConsoleKind::Select => node.select_all(),
+                    ConsoleKind::Explain => node.explain_select(),
+                    ConsoleKind::Count => node.count_select(),
+                };
                 ConsolePlan {
                     source_id: node.source_id.clone(),
-                    sql: node.select_all(),
+                    sql,
                     schema: non_empty(&node.schema),
                     label: node.label(),
                     detail: node.detail(),
@@ -177,9 +228,14 @@ impl Selection {
             }
             Self::Columns(list) => {
                 let node = &list[0];
+                let sql = match kind {
+                    ConsoleKind::Select => node.select_column(),
+                    ConsoleKind::Explain => node.explain_column(),
+                    ConsoleKind::Count => node.count_column(),
+                };
                 ConsolePlan {
                     source_id: node.source_id.clone(),
-                    sql: node.select_column(),
+                    sql,
                     schema: non_empty(&node.schema),
                     label: node.label(),
                     detail: node.detail(),
@@ -367,6 +423,27 @@ impl TableNode {
         }
         Some(format!("SELECT * FROM {}", qualified(&self.schema, table)))
     }
+
+    /// `EXPLAIN SELECT * FROM public.users` (D-31).
+    ///
+    /// The same statement as [`select_all`](Self::select_all) with `EXPLAIN` in
+    /// front: the user asked for this table's plan, and the console is where
+    /// they can edit it before pressing Run. It is **not** run here.
+    pub fn explain_select(&self) -> Option<String> {
+        self.select_all().map(|sql| format!("EXPLAIN {sql}"))
+    }
+
+    /// `SELECT COUNT(*) FROM public.users` (D-31).
+    pub fn count_select(&self) -> Option<String> {
+        let table = self.table.trim();
+        if table.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "SELECT COUNT(*) FROM {}",
+            qualified(&self.schema, table)
+        ))
+    }
 }
 
 /// One selected data source.
@@ -513,6 +590,27 @@ impl ColumnNode {
         }
         Some(format!(
             "SELECT {column} FROM {}",
+            qualified(&self.schema, table)
+        ))
+    }
+
+    /// `EXPLAIN SELECT email FROM public.users` (D-31).
+    pub fn explain_column(&self) -> Option<String> {
+        self.select_column().map(|sql| format!("EXPLAIN {sql}"))
+    }
+
+    /// `SELECT COUNT(email) FROM public.users` (D-31).
+    ///
+    /// `COUNT(email)`, not `COUNT(*)`: the user right-clicked a *column*, so
+    /// the non-null count of that column is the question they asked.
+    pub fn count_column(&self) -> Option<String> {
+        let table = self.table.trim();
+        let column = self.column.trim();
+        if table.is_empty() || column.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "SELECT COUNT({column}) FROM {}",
             qualified(&self.schema, table)
         ))
     }
