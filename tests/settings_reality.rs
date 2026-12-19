@@ -253,8 +253,13 @@ fn the_unread_settings_and_the_ledger_are_counted_out_loud() {
         "the DEFINITIONS scan found {} keys",
         keys.len()
     );
+    // The ledger held 80 entries when L-G wrote this guard; lane L-E then gave
+    // four of them real read sites (`log.timestampEnabled`, `log.timestampFormat`,
+    // `log.timestampSource`, `log.showMethodName`) and moved them out of
+    // `PREVIOUSLY_UNNAMED`, so today's reading is 76. The floor only has to
+    // catch a broken scan reporting an empty ledger, not pin the count.
     assert!(
-        listed.len() >= 80,
+        listed.len() >= 70,
         "the ledger scan found {} entries",
         listed.len()
     );
