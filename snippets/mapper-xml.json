@@ -1,0 +1,16 @@
+{
+  "CDATA wrapper": {
+    "prefix": ["cd"],
+    "body": ["<![CDATA[$1]]>$0"],
+    "description": "Wrap the selection in CDATA (inside a mapper statement)"
+  },
+  "foreach skeleton": {
+    "prefix": ["co"],
+    "body": [
+      "<foreach collection=\"${1:collection}\" item=\"item\" open=\"(\" separator=\",\" close=\")\">",
+      "    #{item}",
+      "</foreach>$0"
+    ],
+    "description": "foreach skeleton (inside a mapper statement)"
+  }
+}

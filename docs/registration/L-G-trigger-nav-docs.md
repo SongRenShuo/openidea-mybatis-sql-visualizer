@@ -174,4 +174,90 @@ mac = "Alt+Shift+P"
 同一份清单还断言 `[[contributes.menus]]` 的每一条都有 `menu` 和 `command` 两个键、
 `[[contributes.keymaps]]` 的每一条都有 `command` 和 `key`，免得片段本身写坏。
 
+## C provider kind 与 Live Template（A-30 / A-12 / A-13，波次 W3-2 / W3-3）
+
+实现都在车道里写好了（`src/providers/completion.rs`、`src/providers/folding.rs`），
+差的是两行 `kinds` 声明和一份片段文件。**`plugin.toml` 与 `src/lib.rs` 车道没碰。**
+
+### C1 `completion` kind（A-30）`[待应用]`
+
+粘到 `plugin.toml` 的 `[[contributes.providers]]` 那一段（现 `:865-903`）之后：
+
+```toml
+# Completion inside mapper XML (A-30): `#{}`/`${}` parameter names, SQL keywords
+# and the entity columns a statement's resultType/parameterType names. Declared
+# for `xml` only — completion inside a Java `@Select("…")` string would need a
+# second declaration and a Java candidate set (plan A-30 lists it; this lane did
+# not do it).
+[[contributes.providers]]
+kinds = ["completion"]
+languages = ["xml"]
+```
+
+`src/lib.rs` 不用动：`register_plugin!` 的 `providers` 那一项已经在了，而
+`Providers` 是**一个** trait、`crate::Main` 的实现在 `src/providers/nav.rs`
+（`completion` 是新增的 trait 方法，与 `definition` 并列）。用 `completion_list`
+（API 1.16）换 `completion` 也不必——本次返回的是完整列表（`incomplete = false`）。
+
+`scripts/check-manifest-api.sh` 的映射表**不用加行**：`contributes.providers` 早在
+1.15 就有，`kinds` 里的值不是该脚本判的键（该脚本只看 section 键）。
+
+### C2 `folding` kind（A-12）`[待应用]` + 平台缺口
+
+```toml
+# Fold regions for the statement tags of a mapper XML (A-12).
+[[contributes.providers]]
+kinds = ["folding"]
+languages = ["xml"]
+```
+
+实现在 `src/providers/folding.rs`，挂 `impl LanguageFeatures for crate::Main`
+（`src/providers/gutter.rs` 里那一个，`folding` 是新增的 trait 方法）。
+
+**原版的 `select#id` 占位文本这一版做不到**，这是平台面而不是实现偷懒：
+`openidea_plugin::language_features::FoldRange` 只有 `start_line` / `end_line` /
+`kind` 三个字段（WIT 侧 `wit/language-features.wit:56` 的 `record fold-range`
+同形），`kind` 是封闭词表（`region` / `comment` / `imports`，未知一律当 region），
+**没有 placeholder 字段**。原版能写 `select#findById` 是因为 IntelliJ 的
+`FoldingDescriptor` 带 `placeholderText`。所以本车道交付的是「折叠区本身」，
+占位文本列为平台缺口（计划 A-12 的验收要改口径，或等宿主加字段）。
+
+### C3 Live Template `cd` / `co`（A-13）`[待应用]`
+
+```toml
+# A-13: `cd` (CDATA wrapper) and `co` (foreach skeleton) for mapper XML. The
+# reference keeps them in a MyBatis-only template context
+# (`templates/mybatis-sql.xml:8-27`); the SDK has no template context, so they
+# apply to the whole `xml` language — accepted trade-off, see
+# docs/registration/L-G-trigger-nav-docs.md §C3.
+[[contributes.snippets]]
+language = "xml"
+path = "snippets/mapper-xml.json"
+```
+
+片段文件已在车道里：`snippets/mapper-xml.json`（包内路径，与 `agent/`、`icons/`
+同级）。两条：
+
+| prefix | body | 对应原版 |
+| --- | --- | --- |
+| `cd` | `<![CDATA[$1]]>$0` | `templates/mybatis-sql.xml:12` 的 `&lt;![CDATA[$SELECTION$]]&gt;$END$` |
+| `co` | `<foreach collection="${1:collection}" item="item" open="(" separator="," close=")">` / `    #{item}` / `</foreach>$0` | 同文件 `:20-21` |
+
+**已知取舍（计划 A-13 行）**：SDK 的 `[[contributes.snippets]]` 只按 `language`
+生效，没有「只在 mapper 语句内」的作用域，所以 `cd` / `co` 在**任何** XML 文件里
+都会出现在补全列表里（`pom.xml` 里也能打出来）。接受这个代价，换来的是两条
+最常用的骨架；`$SELECTION$`（用选区内容替换）SDK 没有，`cd` 因此是空占位而不是
+包裹选区。
+
+### C4 对账测试
+
+`tests/lg_provider_kinds.rs`：读本文件 §C 的 TOML 块，对账
+
+* 每个 `[[contributes.providers]]` 的 `kinds` 值都在 SDK 的 provider kind 词表里
+  （`completion` / `folding` / `definition` / `gutter-actions` / … 见
+  `plugins/README.md:2016`），且**实现侧**在 `src/` 里有对应的 trait 方法名；
+* `[[contributes.snippets]]` 的 `path` 在包里真的存在，JSON 能解析，每个条目的
+  `prefix` 与 `body` 都是字符串或字符串数组，且 `body` 里的占位符是 SDK 认的形态
+  （`$1` / `${1:…}` / `$0`）。
+
 <!-- REGISTRATION:APPEND -->

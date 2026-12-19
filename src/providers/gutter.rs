@@ -148,6 +148,17 @@ impl LanguageFeatures for crate::Main {
 
         actions
     }
+
+    /// A-12: fold regions for the statement tags of a mapper XML.
+    ///
+    /// Declared as a second kind in the same `[[contributes.providers]]` block
+    /// as `gutter-actions` — one block per language, one kind list. The
+    /// `select#id` placeholder the reference puts on a collapsed statement is
+    /// **not** expressible: the SDK's `FoldRange` has no placeholder field (see
+    /// `providers::folding`).
+    fn folding(&mut self, doc: &Document) -> Vec<openidea_plugin::language_features::FoldRange> {
+        super::folding::folding_in(doc)
+    }
 }
 
 impl crate::Main {
@@ -429,16 +440,27 @@ fn java_mapper_actions(
     if nav_on && let Some(offset) = offsets.byte_offset(type_name.range.start) {
         out.push(jump(offset, type_name.range.start.line));
     }
+    let namespace = facts.fqn.clone().unwrap_or_default();
     for method in &facts.methods {
         let Some(offset) = offsets.byte_offset(method.name.range.start) else {
             continue;
         };
+        // A-33: a method with no same-named XML statement gets **no** button —
+        // preview and jump share one answer and live or die together (the
+        // reference's `locateOrUnknown` rule: "方法没有同名 XML 语句 → 零图标").
+        // `selectById` and the rest of the MyBatis-Plus built-ins are overridden
+        // in almost every mapper; before this they carried a preview button that
+        // could only ever answer "not indexed". `Unknown` (nothing indexed the
+        // namespace yet) keeps the icons, so a cold start does not blink them
+        // out — see `providers::statement_state`.
+        let absent =
+            super::statement_state(&namespace, &method.name.name) == super::StatementState::Absent;
         // An annotated method's SQL already has a preview button on the
         // annotation line; a second one on the method row would be two buttons
         // for one statement, the same rule the wrapper chains follow above. With
         // the annotation group switched off the method row stays jump-only, which
         // is exactly what that switch asks for.
-        if preview_on && method.sql.is_empty() {
+        if preview_on && method.sql.is_empty() && !absent {
             out.push((
                 offset,
                 GutterAction {
@@ -450,7 +472,7 @@ fn java_mapper_actions(
                 },
             ));
         }
-        if nav_on {
+        if nav_on && !absent {
             out.push(jump(offset, method.line));
         }
     }

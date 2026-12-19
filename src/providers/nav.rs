@@ -191,6 +191,19 @@ impl Providers for crate::Main {
         }
         definition_in(doc, at)
     }
+
+    /// A-30: `#{}` parameter names, SQL keywords and entity columns inside
+    /// mapper XML. No switch of its own — completion is an editor affordance
+    /// like the gutter icon, and a settings key would have to live in
+    /// `src/settings.rs`, which this lane does not own.
+    fn completion(
+        &mut self,
+        doc: &Document,
+        at: Position,
+        _trigger: Option<&str>,
+    ) -> Vec<openidea_plugin::providers::CompletionItem> {
+        super::completion::completion_in(doc, at)
+    }
 }
 
 /// Every target the document at `at` has: the same-document references first,
