@@ -4136,7 +4136,18 @@ fn parse_leaf(op: Op, raw_args: &[String], connector: Connector, ctx: &mut Ctx) 
     let values: Vec<Value> = args
         .iter()
         .skip(1)
-        .map(|a| parse_value_in(a, ctx))
+        // W2-2 (C-43): `in(col, Arrays.asList("A", "B"))` expands to its
+        // elements when — and only when — every element is a literal. The
+        // reference's D331 reads the same (`ArgResolver.expandCollectionLiteral`);
+        // here a collection with one non-literal element stays the single `?`
+        // it always was, because the number of `?`s a partly-known list would
+        // produce is not something the text can say.
+        .flat_map(|a| match op {
+            Op::In | Op::NotIn => {
+                expand_collection_literal(a).unwrap_or_else(|| vec![parse_value_in(a, ctx)])
+            }
+            _ => vec![parse_value_in(a, ctx)],
+        })
         .collect();
     // A condition the `false` prefix switches off never reaches the statement,
     // so its values must not degrade the result: reporting `wrapper.param_value`
@@ -4297,6 +4308,75 @@ pub(super) fn parse_value(raw: &str) -> Value {
         return Value::Num(t.trim_end_matches(['L', 'l']).to_string());
     }
     Value::Param(t.to_string())
+}
+
+/// The collection factories whose literal elements are expanded into an IN
+/// list (W2-2, C-43; the reference's `COLLECTION_LITERAL_FACTORIES`, plus the
+/// array initializer the task names). A receiver is required where the
+/// reference requires one — a bare `of(…)` is not `List.of`.
+const COLLECTION_FACTORIES: [(&str, Option<&str>); 7] = [
+    ("asList", Some("Arrays")),
+    ("of", Some("List")),
+    ("of", Some("Set")),
+    ("of", Some("ImmutableList")),
+    ("of", Some("ImmutableSet")),
+    ("singletonList", Some("Collections")),
+    ("singleton", Some("Collections")),
+];
+
+/// A collection literal as one [`Value`] per element — `Some(values)` — when
+/// `raw` is a collection literal; `None` when it is not, and the caller keeps
+/// the argument as the single runtime value it always was.
+///
+/// Three things are read: a factory call (`Arrays.asList("A", "B")`), an array
+/// initializer (`new String[] {"A", "B"}`), and nothing else. A factory whose
+/// elements include a variable or a method call is **not** expanded — the
+/// reference would render `IN (?, 'b')` for `Arrays.asList(x, "b")`, but that
+/// commits the preview to one `?` for a list whose runtime length is unknown,
+/// so here it stays the one `?` it was. An empty factory is `Some([])`: no
+/// values, which the caller already reports as `wrapper.empty_in`.
+pub(super) fn expand_collection_literal(raw: &str) -> Option<Vec<Value>> {
+    let text = raw.trim();
+    let (elements, _factory) = collection_elements(text)?;
+    let values: Vec<Value> = elements.iter().map(|e| parse_value(e)).collect();
+    let all_literal = values.iter().all(|value| {
+        matches!(
+            value,
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null
+        )
+    });
+    all_literal.then_some(values)
+}
+
+/// The element texts of a collection literal, or `None` when `text` is not one.
+fn collection_elements(text: &str) -> Option<(Vec<String>, &'static str)> {
+    // `new T[] {a, b}` / `new T[]{a, b}`.
+    if let Some(rest) = text.strip_prefix("new ") {
+        let open = rest.find("{")?;
+        if !rest[open..].ends_with('}') {
+            return None;
+        }
+        let header = rest[..open].trim();
+        if !header.ends_with("[]") {
+            return None;
+        }
+        return Some((
+            split_args(&rest[open + 1..rest.len() - 1]),
+            "array-initializer",
+        ));
+    }
+    // `Receiver.method(args)`.
+    let open = text.find('(')?;
+    if !text.ends_with(')') {
+        return None;
+    }
+    let head = text[..open].trim_end();
+    let (receiver, method) = head.rsplit_once('.')?;
+    let known = COLLECTION_FACTORIES
+        .iter()
+        .find(|(name, owner)| *name == method && owner.map(|o| o == receiver).unwrap_or(false))
+        .map(|(name, _)| *name)?;
+    Some((split_args(&text[open + 1..text.len() - 1]), known))
 }
 
 /// A lambda field reference `User::getStatus` → `(User, getStatus)`.
@@ -6943,10 +7023,29 @@ mod tests {
     }
 
     #[test]
-    fn in_with_a_list_literal_is_not_guessed_and_becomes_a_param() {
-        // `Arrays.asList(...)` is not a literal we evaluate — it is a `?`.
+    fn in_with_a_literal_collection_expands_to_its_elements() {
+        // W2-2 (C-43): a collection whose every element is a literal expands,
+        // the reference's D331. The old expectation here was `IN (?)` — a
+        // behaviour that contradicted the reference and left the preview with
+        // one empty box for a list the source spelled out.
         let out = render(
             r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList("A", "B"))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Exact, "{out:?}");
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status IN ('A', 'B')")
+        );
+    }
+
+    #[test]
+    fn in_with_a_collection_holding_a_runtime_element_stays_one_param() {
+        // One non-literal element and the list's runtime length is unknown:
+        // the whole argument stays the single `?` it was, not `IN (?, 'B')`.
+        let out = render(
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList(status, "B"))"#,
             &cols(),
             mysql(),
         );
@@ -6955,6 +7054,105 @@ mod tests {
             out.sql.as_deref().map(one_line).as_deref(),
             Some("SELECT * FROM sys_user WHERE status IN (?)")
         );
+        assert_eq!(out.params, vec!["Arrays.asList(status, \"B\")".to_string()]);
+    }
+
+    /// W2-2 acceptance: four containers × string / numeric literals, and the
+    /// two shapes that are deliberately not expanded.
+    #[test]
+    fn the_four_literal_containers_expand_for_strings_and_numbers() {
+        let cases: [(&str, &str); 8] = [
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, Arrays.asList(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, List.of("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, List.of(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, Set.of("A", "B"))"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, Set.of(1, 2))"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getStatus, new String[]{"A", "B"})"#,
+                "SELECT * FROM sys_user WHERE status IN ('A', 'B')",
+            ),
+            (
+                r#"new LambdaQueryWrapper<User>().in(User::getAge, new Integer[]{1, 2})"#,
+                "SELECT * FROM sys_user WHERE age IN (1, 2)",
+            ),
+        ];
+        for (src, expected) in cases {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Exact, "src={src}\n{out:?}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some(expected),
+                "src={src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_quote_inside_an_expanded_string_is_escaped_and_numbers_stay_bare() {
+        // String elements go through the dialect's quoting rule, numeric ones
+        // do not — the same rule a hand-written value follows.
+        let out = render(
+            r#"new QueryWrapper<User>().in("name", Arrays.asList("O'Brien", 7L))"#,
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some(r"SELECT * FROM sys_user WHERE name IN ('O''Brien', 7)")
+        );
+    }
+
+    #[test]
+    fn a_bare_of_or_an_unknown_receiver_is_not_a_collection_literal() {
+        // `of(…)` with no receiver, or one the reference does not list, is a
+        // runtime expression: nothing about it says the elements are the list.
+        for src in [
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, of("A", "B"))"#,
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, foo.of("A", "B"))"#,
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, ids)"#,
+        ] {
+            let out = render(src, &cols(), mysql());
+            assert_eq!(out.confidence, Confidence::Partial, "src={src}");
+            assert_eq!(
+                out.sql.as_deref().map(one_line).as_deref(),
+                Some("SELECT * FROM sys_user WHERE status IN (?)"),
+                "src={src}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_collection_literal_reports_the_empty_in() {
+        let out = render(
+            "new LambdaQueryWrapper<User>().in(User::getStatus, List.of())",
+            &cols(),
+            mysql(),
+        );
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert_eq!(
+            out.sql.as_deref().map(one_line).as_deref(),
+            Some("SELECT * FROM sys_user WHERE status IN (NULL)")
+        );
+        assert!(out.message_keys.contains(&"wrapper.empty_in".to_string()));
     }
 
     // Boolean condition prefixes (W1) --------------------------------
