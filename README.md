@@ -95,7 +95,7 @@ MyBatis SQL Visualizer 是 OpenIDEA 的 SQL 调试插件。写代码时，不启
 | 项目视图右键 | 选中文件即作为命令参数，日志文件不必手抄路径 |
 | 代码左侧图标 | mapper XML 语句、`@Select` 族注解、Wrapper 链根三处预览图标；Mapper 接口 ↔ XML 语句定义跳转 |
 | 文件图标与高亮 | `*Mapper.xml` 专属文件图标；mapper XML 内 SQL 注入高亮与 INSERT 列 inlay（默认开启） |
-| 设置页 | `MyBatis SQL Visualizer`，8 页（UI and Actions / Shortcuts / SQL Preview / Table Name Mapping / SQL Log / MCP Tools / About / Engine）、144 项，schema 见 `settings/*.json` |
+| 设置页 | `MyBatis SQL Visualizer`，8 页（UI and Actions / Shortcuts / SQL Preview / Table Name Mapping / SQL Log / MCP Tools / About / Engine）、143 项，schema 见 `settings/*.json` |
 | 快捷键 | `Alt+Shift+Q` 打开 SQL 预览 |
 
 每条渲染结果都带置信度：`exact` / `partial` / `unresolved`。判不出来就写 `unresolved` 并给原因和补充入口，不猜；MCP 工具也不把 `partial` 当 `exact` 返回。
@@ -115,7 +115,7 @@ openidea-plugin pack           # → songrenshuo.mybatis-sql-visualizer-<version
 openidea-plugin link .         # 之后 Settings › Plugins › Reload
 ```
 
-注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.19（`engines.openidea = "^1.19"`，即 OpenIDEA 0.1.56 或更新；模态预览弹窗、能力用途说明与「打开设置页」都依赖这条线）。
+注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.24（`engines.openidea = "^1.24"`，即 OpenIDEA 0.1.61 或更新）。
 
 ## 能力申请，以及每一项为什么需要
 
