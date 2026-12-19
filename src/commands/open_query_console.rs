@@ -52,7 +52,28 @@ pub const UNAVAILABLE_KEY: &str = "db.schema.console-unavailable";
 
 /// Dispatch entry.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    match open(ctx, arg) {
+    // D-31: a table-node menu item may add `"kind":"explain"` / `"count"` to
+    // the host's own selection JSON. Absent or unrecognised is the plain
+    // `SELECT *`, so the existing menu entry keeps its behaviour.
+    // ([`parse_console_kind`](db_menu::parse_console_kind) never refuses: a
+    // malformed argument is `parse`'s error to report, below.)
+    let kind = db_menu::parse_console_kind(ctx, arg).unwrap_or_default();
+    open_with_kind(ctx, arg, ID, kind)
+}
+
+/// [`run`] with the statement kind and the command name passed in.
+///
+/// The two table-node commands of D-31
+/// ([`crate::commands::console_table`]) fix their own kind and report under
+/// their own name through this same entry, so "filled in, not executed" has
+/// exactly one implementation and one Output shape.
+pub(crate) fn open_with_kind(
+    ctx: &Invocation,
+    arg: Option<&str>,
+    command: &str,
+    kind: db_menu::ConsoleKind,
+) -> Result<Option<String>, Error> {
+    match open(ctx, arg, command, kind) {
         Ok(text) => {
             common::emit_showing(&text)?;
             Ok(None)
@@ -64,13 +85,14 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
     }
 }
 
-fn open(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
+fn open(
+    ctx: &Invocation,
+    arg: Option<&str>,
+    command: &str,
+    kind: db_menu::ConsoleKind,
+) -> Result<String, CliError> {
     let arg = arg.ok_or_else(|| common::missing_arg(USAGE))?;
     let selection = db_menu::parse(ctx, Some(arg))?;
-    // D-31: a table-node menu item may add `"kind":"explain"` / `"count"` to
-    // the host's own selection JSON. Absent or unrecognised is the plain
-    // `SELECT *`, so the existing menu entry keeps its behaviour.
-    let kind = db_menu::parse_console_kind(ctx, Some(arg))?;
     let plan = selection.console_plan_with(kind)?;
     let project = common::project(ctx)?;
     project
@@ -78,7 +100,7 @@ fn open(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
         .map_err(|error| unavailable(&plan, &error))?;
 
     let mut text = String::new();
-    let _ = writeln!(text, "-- open-query-console: {}{}", plan.label, plan.detail);
+    let _ = writeln!(text, "-- {command}: {}{}", plan.label, plan.detail);
     match plan.sql.as_deref() {
         Some(sql) => {
             let _ = writeln!(

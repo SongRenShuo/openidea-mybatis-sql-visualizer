@@ -23,6 +23,10 @@ pub mod check_sql;
 pub mod class_lookup;
 pub mod common;
 pub mod console_sql;
+// Registered in `plugin.toml` / `src/lib.rs` at merge time
+// (`docs/registration/R-B-table-menu.md` §4); nothing in-crate calls it yet.
+#[allow(dead_code)]
+pub mod console_table;
 pub mod db_menu;
 pub mod describe_table;
 pub mod explain;
