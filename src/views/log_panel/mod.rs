@@ -652,7 +652,7 @@ fn build_state(key: &WaitKey) -> Value {
         })
         .unwrap_or(Value::Null);
 
-    json!({
+    let mut out = json!({
         "op": "state",
         // Which project this frame describes (lane multiwindow-isolation). The
         // host's `views.post-message` has no window parameter — it broadcasts —
@@ -801,7 +801,45 @@ fn build_state(key: &WaitKey) -> Value {
         // settings page, so the page keeps its own colours for those.
         "typeColors": type_colors,
         "labels": labels_json(),
-    })
+    });
+    // D-21 (T-对齐原版 W3-11): what "pause" means on this panel — the list is
+    // frozen where it was, and the status line is not. While `paused`, the
+    // rows and their counts are served from the frame the list was paused at,
+    // so a reader who pauses to inspect a statement is not scrolled away from
+    // it; everything else in this frame (the health segment, the capture
+    // status, the history tab) is rebuilt fresh on every push, so "paused"
+    // never means "blind". The store keeps capturing: the rows reappear the
+    // moment the button is pressed again.
+    if paused {
+        let frozen = FROZEN_LIST.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            match slot.clone() {
+                Some(frozen) => Some(frozen),
+                None => {
+                    let rows = out["rows"].clone();
+                    let counts = out["counts"].clone();
+                    *slot = Some((rows, counts));
+                    None
+                }
+            }
+        });
+        if let Some((rows, counts)) = frozen {
+            out["rows"] = rows;
+            out["counts"] = counts;
+        }
+    } else {
+        FROZEN_LIST.with(|cell| *cell.borrow_mut() = None);
+    }
+    out
+}
+
+/// The `(rows, counts)` pair a paused list is frozen at (D-21).
+///
+/// One thread-local rather than a store field: it is a projection of the last
+/// push, not captured state — a restart rebuilds it, and nothing else reads it.
+thread_local! {
+    static FROZEN_LIST: std::cell::RefCell<Option<(Value, Value)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Posts the full state to the packaged page.
@@ -1297,9 +1335,11 @@ fn labels_actions() -> Value {
 /// stays: the live capture path (`refresh_view`) has no other way to reach the
 /// page.
 pub fn render_panel() -> View {
-    if !store().paused {
-        let _ = push_state();
-    }
+    // D-21: the push happens whether or not refresh is paused. A paused list
+    // serves the rows it froze at (`build_state`), while the status line — the
+    // health segment, the capture state — keeps updating; skipping the push
+    // outright made "paused" indistinguishable from "the channel died".
+    let _ = push_state();
     View::new(Body::Html(String::new()))
 }
 
@@ -5299,5 +5339,68 @@ mod tests {
         // The configured dialect is Vastbase and stays Vastbase: it is the
         // formatter's fallback, not the badge.
         assert_eq!(state["dialect"], "Vastbase");
+    }
+
+    /// D-21 (T-对齐原版 W3-11): pausing holds the list where it is and nothing
+    /// else. The status line — the health segment above all — is rebuilt on
+    /// every push, so a paused panel is not a blind one.
+    #[test]
+    fn a_paused_list_freezes_its_rows_while_the_status_line_keeps_updating() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let frozen = state_of(&host)["counts"]["total"].clone();
+        assert_ne!(frozen, json!(0), "statements before the pause");
+        assert_eq!(
+            state_of(&host)["status"]["paused"],
+            json!(false),
+            "the panel is live by default"
+        );
+
+        handle_panel_message(&host, "{\"op\":\"toggle-pause\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(state["status"]["paused"], json!(true), "the switch landed");
+        assert_eq!(
+            state["counts"]["total"], frozen,
+            "the frame that reports the pause still shows the same rows"
+        );
+
+        // A rule that catches the statement arriving while paused: the list
+        // must not move, and the diagnosis count in the status line must.
+        assert_eq!(
+            suppress::add_rule("SELECT 99 FROM extra"),
+            suppress::AddOutcome::Added
+        );
+        append_text("==>  Preparing: SELECT 99 FROM extra\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(
+            state["counts"]["total"], frozen,
+            "the list is frozen while paused: {}",
+            state["counts"]
+        );
+        assert!(
+            !state["rows"].to_string().contains("SELECT 99"),
+            "the row that arrived during the pause is not shown: {}",
+            state["rows"]
+        );
+        assert_eq!(
+            state["status"]["suppressedCount"],
+            json!(1),
+            "the status line kept updating: {}",
+            state["status"]
+        );
+        assert!(suppress::clear_rules());
+
+        // Resuming shows what arrived in the meantime — the store never stopped
+        // capturing, only the projection was held.
+        handle_panel_message(&host, "{\"op\":\"toggle-pause\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(state["status"]["paused"], json!(false));
+        assert!(
+            state["rows"].to_string().contains("SELECT 99"),
+            "the row captured during the pause shows again: {}",
+            state["rows"]
+        );
     }
 }

@@ -767,15 +767,24 @@
          NOTICE), inlined because the package only ships files a manifest entry
          names and the toolbar SVGs are not (docs/registration/L19.md). Ink goes
          through the host variables so light and dark themes both read right.
-         The capture-pause action is in the reference group but its `update()`
-         sets `isVisible = false` unconditionally (AgentPauseAction, 方案 B), so
-         there is no pause button here either. -->
+         The reference's capture-pause slot (AgentPauseAction, 方案 B) is here as
+         of D-21: the host-side pause freezes the list where it is while the
+         status line keeps updating, so this is not a second stop button. -->
     <button id="captureBtn" class="iconbtn" type="button">
       <svg id="captureRunIcon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
         <path d="M13.5 7.13397C14.1667 7.51888 14.1667 8.48112 13.5 8.86602L4.5 14.0622C3.83333 14.4471 3 13.966 3 13.1962L3 2.80385C3 2.03405 3.83333 1.55292 4.5 1.93782L13.5 7.13397Z" fill="var(--openidea-success)" fill-opacity="0.12" stroke="var(--openidea-success)"/>
       </svg>
       <svg id="captureStopIcon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden>
         <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" fill="var(--openidea-danger)" fill-opacity="0.12" stroke="var(--openidea-danger)"/>
+      </svg>
+    </button>
+    <!-- D-21: pause / resume the list's refresh (`toggle-pause`). The rows stay
+         where they were, the status line (health segment, capture state) keeps
+         updating, and the button shows which of the two it will do next. -->
+    <button id="pauseBtn" class="iconbtn" type="button">
+      <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <rect x="4" y="2.5" width="3" height="11" rx="1" fill="currentColor"/>
+        <rect x="9" y="2.5" width="3" height="11" rx="1" fill="currentColor"/>
       </svg>
     </button>
     <button id="clearBtn" class="iconbtn" type="button">
@@ -1666,6 +1675,13 @@
 
       function updateLabels() {
         labelIconButton($('clearBtn'), L.clear || 'Clear');
+        // D-21: the pause button says what the next press does, and shows when
+        // the list is currently held.
+        var pausedNow = !!(current && current.status && current.status.paused);
+        $('pauseBtn').classList.toggle('on', pausedNow);
+        labelIconButton($('pauseBtn'), pausedNow
+          ? (L.paused || 'Paused')
+          : (L.pause || 'Pause'));
         // Capture (L26): the icon follows "capture is on", not the socket.
         var status = (current && current.status) || {};
         var active = captureActive(status);
@@ -3732,6 +3748,13 @@
       // cancels the start instead of dialing again, and a click on the console
       // channel posts `capture-stop` (it used to post `capture-start` forever,
       // which is the second half of the 2026-12-10 report).
+      // D-21: one press holds the list where it is, the next releases it. The
+      // host owns the flag (`toggle-pause`), so the button and the status line
+      // can never disagree about whether the list is frozen.
+      $('pauseBtn').addEventListener('click', function () {
+        post({ op: 'toggle-pause' });
+      });
+
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
         var active = captureActive(s);
