@@ -86,10 +86,10 @@ statement you choose…rendering, checking and generation keep working without t
 | 车道 | 位置 | 内容 |
 | --- | --- | --- |
 | L-A / L-C | `src/core/xml/script.rs:181` | 注释「the reference implementation reports "Unknown element" instead」已过期：原版 2026-12-12（D330）起同样先摘除再建树。建议改成「原版对非法位另给失败档警告（计划 C-57），本仓一律静默摘除」 |
-| L-E | `src/settings.rs` | 见 §E（G1 的 `PREVIOUSLY_UNNAMED` 差额）与 §D（G4 死键） |
+| L-E | `src/settings.rs` | 见 §D1（G1 的 `PREVIOUSLY_UNNAMED` 差额）与 §D2（G4 死键） |
 | L-D | `src/commands/explain.rs` | 见 §B3（光标处标识符回落） |
 | L-B | `src/analyze/sources.rs` | 见 §G（A-32 Wrapper 锚点形态） |
-| L-A | `src/core/xml/mod.rs` `find_statement` | 见 §C3（`database_id` 参数） |
+| L-A | `src/core/xml/mod.rs` `find_statement` | 见 §E（`database_id` 参数） |
 
 ## B 触发面补齐（计划 §4.1 的 A-34 / A-35 / A-36 / D-24，波次 W3-1）
 
@@ -336,5 +336,41 @@ A-03 的选择框标题现在借用现成的 `view.workbench.statement`（"State
 但 `src/i18n.rs` 是 L-E 的地盘，车道没有加。要加的话在 `src/i18n.rs` 的 `TABLE` 里加一行，
 并把 `src/commands/preview_sql.rs` 的 `pick_annotation` 里那行 `crate::i18n::t("view.workbench.statement")`
 换掉。
+
+## E A-31 / C-54：`find_statement` 的 `database_id` 参数 `[跨车道·L-A]`
+
+A-03 在命令侧做完了「按光标定位语句 + 多候选 `host::pick`」，但**方言变体的分发**
+要 `find_statement` 收一个 `database_id: Option<&str>`（A-31 / C-54，L-A 正在做）。
+本车道在 `src/commands/preview_sql.rs` 的调用点预留了一处注释（`statement_id_at`
+之后那条路由：`Input::Mapper { statement: Some(id) }`），合并后把 `databaseId` 传下去
+即可，签名以 L-A 的 registration 为准。
+
+## F A-38：平台没有 `references` provider kind（只读核实，未实施）
+
+计划 A-38 判「部分」，要求先读 SDK README 确认平台是否提供 `references` 这类
+provider。核实结果：**没有**。
+
+- `plugins/README.md:2016` 的 provider kinds 列表与该节的大表里，可声明的 kind 是
+  `definition` / `line-markers` / `completion` / `inline-completion` / `code-actions` /
+  `semantic-tokens` / `hover` / `inlay-hints` / `diagnostics` / `folding` / `colors` /
+  `document-links` / `code-lenses` / `selection-ranges` / `document-symbols` /
+  `implementation` / `type-definition` / `gutter-actions` / `hover-actions` / `rename` /
+  `injections`——**没有 `references`**；
+- 平台侧能拿到「引用」的只有两条路：① `Project::lsp_references`（`plugins/README.md:380`，
+  API 1.21、`code.semantics` 能力、问宿主的语言服务器）；② `documentIndexers` 发边
+  （本仓已在发语句/方法级关联，`src/indexer/mod.rs`）。
+
+结论：维持现状（`definition` 跳转 + 索引图），**不新增 kind**；Find Usages 仍由宿主
+的语言服务器回答。若将来宿主加 `references` kind，`tests/lg_provider_kinds.rs` 的
+`SDK_KINDS` 表要同步加一行。
+
+## G A-32：Wrapper 锚点形态 `[跨车道·L-B]`
+
+计划 A-32 的可做部分在 `src/analyze/sources.rs`（L-B 的地盘），本车道没有实施。
+需求原样转达：`chain_token_at` 的 token 表（现只有 `new …Wrapper` / `Wrappers.` /
+四个类型声明）缺三类锚点——Service 层写法（`service.lambdaQuery()`）、批量写法
+（`updateBatchById` 族）、空 Wrapper 写法（`mapper.delete(null)` / `service.remove(null)`
+/ `update(entity, null)`）。这三类整行不亮图标，而 Service 层写法是 MyBatis-Plus 最常见
+的用法。L-B 的任务书里已有 C-48 的 `CHAIN_TOKENS`，若未覆盖这三类，主控合并后另派。
 
 <!-- REGISTRATION:APPEND -->
