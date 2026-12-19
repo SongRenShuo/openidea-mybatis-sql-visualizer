@@ -30,8 +30,33 @@ fn demo_root() -> PathBuf {
     panic!("找不到 mybatis-plus-sql-visualizer-demo（多级回退都失败）；检查是否已 clone");
 }
 
+/// Resolve a path inside the demo repo.
+///
+/// The demo repo regrouped its modules into family directories on 2026-12-18
+/// (`refactor(struct)`: `orm/`, `legacy/`, `jpa/`, `framework/`, `runtime/`,
+/// `repro/`), so a module path written `mybatis-plus-demo/...` first tries
+/// `<root>/mybatis-plus-demo/...` and then one family level down
+/// (`<root>/orm/mybatis-plus-demo/...`). Both layouts resolve; if neither
+/// exists the direct path is returned so the panic names the path it tried.
+fn resolve(rel: &str) -> PathBuf {
+    let root = demo_root();
+    let direct = root.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+    }
+    direct
+}
+
 fn read(rel: &str) -> String {
-    let path = demo_root().join(rel);
+    let path = resolve(rel);
     fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("夹具缺失/不可读: {} ({e})", path.display()))
 }
