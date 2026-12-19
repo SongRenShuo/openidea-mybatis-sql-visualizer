@@ -24,6 +24,7 @@ pub mod intercept;
 pub mod ognl;
 pub mod param;
 pub mod render;
+pub mod result_map;
 pub mod script;
 pub mod token;
 pub mod xmltree;
@@ -923,6 +924,19 @@ impl MapperSet {
         };
         by_id.into_iter().map(|e| e.database_id.clone()).collect()
     }
+
+    /// Every `<resultMap>` of every loaded document, in load order (C-58).
+    ///
+    /// The column ↔ property knowledge a mapper file carries, for a caller
+    /// that has to answer "which column is `createdAt`" — see
+    /// [`result_map`]. Computed on demand: nothing in the render needs it, so
+    /// loading does not pay for it.
+    pub fn result_maps(&self) -> Vec<result_map::ResultMap> {
+        self.files
+            .iter()
+            .flat_map(|file| result_map::collect_result_maps(&file.root))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1363,5 +1377,30 @@ mod tests {
         );
         // The first `oracle` variant stays the one that renders.
         assert_eq!(set2.render_for("a.s", Some("oracle"), &json!({})).sql, "1");
+    }
+
+    // C-58: the `<resultMap>` index -----------------------------------------
+
+    #[test]
+    fn a_mapper_set_exposes_the_result_maps_of_every_loaded_file() {
+        let a = r#"<mapper namespace="a">
+            <resultMap id="Base" type="com.x.Base"><id column="id" property="id"/></resultMap>
+            <select id="s">SELECT 1</select>
+        </mapper>"#;
+        let b = r#"<mapper namespace="b">
+            <resultMap id="UserMap" type="com.x.User" extends="Base">
+                <result column="created_at" property="createdAt"/>
+            </resultMap>
+        </mapper>"#;
+        let (set, issues) = MapperSet::load(&[("a.xml", a), ("b.xml", b)]);
+        assert!(issues.is_empty(), "{issues:?}");
+        let maps = set.result_maps();
+        assert_eq!(maps.len(), 2);
+        let user = result_map::find_result_map(&maps, "b.UserMap").expect("b.UserMap");
+        assert_eq!(user.column_for_property("createdAt"), Some("created_at"));
+        assert_eq!(user.namespace.as_deref(), Some("b"));
+        // A bare id still resolves; another namespace's map does not.
+        assert!(result_map::find_result_map(&maps, "Base").is_some());
+        assert!(result_map::find_result_map(&maps, "a.UserMap").is_none());
     }
 }
