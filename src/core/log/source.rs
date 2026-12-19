@@ -108,11 +108,55 @@ pub struct LineSource {
     /// Correlation id printed next to the row (`traceId=`, `requestId:`, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// Request tag the **capture agent's** MDC carried (`rt`, E-21): the same
+    /// request-level label as [`Self::request_id`] but a different source — the
+    /// agent reads it off the JVM's MDC, the field above is read off the log
+    /// prefix. They are kept apart so neither can overwrite the other; the
+    /// display rule is "the prefix wins, the agent's tag fills a gap"
+    /// ([`Self::request_label`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_tag: Option<String>,
 }
 
 impl LineSource {
     pub fn is_empty(&self) -> bool {
-        self.source.is_none() && self.thread.is_none() && self.request_id.is_none()
+        self.source.is_none()
+            && self.thread.is_none()
+            && self.request_id.is_none()
+            && self.request_tag.is_none()
+    }
+
+    /// The request-level label this row shows: the correlation id the log
+    /// prefix stated, or the agent's `rt` when the prefix stated none.
+    ///
+    /// One value, two sources, one order — the panel row's `request_id`, the
+    /// history row and the contract's `requestTag` all read this, so the two
+    /// channels can never disagree about which tag a row belongs to.
+    pub fn request_label(&self) -> Option<&str> {
+        self.request_id
+            .as_deref()
+            .or(self.request_tag.as_deref())
+            .filter(|label| !label.is_empty())
+    }
+
+    /// Fills the fields this row did not state from `patch` (a capture event's
+    /// own facts, E-19 / E-21). The text-read value wins: a logger prefix that
+    /// names the thread is a fact about the log line, while the event's `th` is
+    /// the agent's report — the two agree in practice and the line's own text
+    /// is the more specific of the two.
+    pub fn fill_from(&mut self, patch: &Self) {
+        if self.source.is_none() {
+            self.source.clone_from(&patch.source);
+        }
+        if self.thread.is_none() {
+            self.thread.clone_from(&patch.thread);
+        }
+        if self.request_id.is_none() {
+            self.request_id.clone_from(&patch.request_id);
+        }
+        if self.request_tag.is_none() {
+            self.request_tag.clone_from(&patch.request_tag);
+        }
     }
 }
 
@@ -138,6 +182,26 @@ impl LogSources {
     /// Logger-derived class/method of the entry at `line_no`.
     pub fn source(&self, line_no: usize) -> Option<&SourceRef> {
         self.get(line_no)?.source.as_ref()
+    }
+
+    /// Folds `patch` into the provenance of `line_no`, keeping the order of
+    /// `items` (the map stays addressable by binary search).
+    ///
+    /// Fields the row's own text already stated are kept
+    /// ([`LineSource::fill_from`]); a patch that states nothing is not stored,
+    /// so the "rows that stated nothing are absent" invariant of this type
+    /// still holds.
+    pub fn merge(&mut self, line_no: usize, patch: &LineSource) {
+        match self.items.binary_search_by_key(&line_no, |(line, _)| *line) {
+            Ok(index) => self.items[index].1.fill_from(patch),
+            Err(index) => {
+                let mut source = LineSource::default();
+                source.fill_from(patch);
+                if !source.is_empty() {
+                    self.items.insert(index, (line_no, source));
+                }
+            }
+        }
     }
 
     /// `(line_no, provenance)` pairs in ascending order.
@@ -376,6 +440,7 @@ pub fn source_of_line(line: &str) -> LineSource {
         source: start.and_then(|_| logger_of(prefix)),
         thread: thread_of(line),
         request_id: request_id_of(prefix),
+        request_tag: None,
     }
 }
 

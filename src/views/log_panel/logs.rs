@@ -33,6 +33,10 @@ use super::{VIEW_ID, format_epoch_ms, message_line, push_state};
 /// window is 20 s: shorter would race the first beat and cry wolf.
 const SILENT_TICKS_BEFORE_REPORT: u32 = 40;
 
+/// The machine marker a jar-only frame click leaves in Output (E-08a). The
+/// sentence above it is localized; this token is not.
+const KEY_FRAME_JAR_ONLY: &str = "view.logs.stack.jar_only";
+
 thread_local! {
     /// The health line last written to Output, so a tick that sees the same
     /// counters stays quiet.
@@ -819,6 +823,161 @@ pub(super) fn jump_xml_op(message: &Value, ctx: &Invocation) -> Result<(), Error
         jump_xml(ctx, line)?;
     }
     Ok(())
+}
+
+/// `jump-frame`: one frame of the row's call stack (E-08).
+///
+/// The page sends the **row's** line number and the 0-based index of the frame
+/// it clicked; it never sends a path or a line of its own. The frame is read
+/// back out of the row's `stackDigest` here, so the page cannot make the host
+/// open a file the agent never named.
+///
+/// A frame the memory index cannot place is retried from disk once
+/// ([`locate_java_source`], the same path the row jump uses): an empty index
+/// right after a restart is the ordinary case, and "not indexed (yet)" is not
+/// "no source". A frame that survives the retry is a JAR frame (E-08a), and the
+/// click states that instead of doing nothing.
+pub(super) fn jump_frame_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    let index = message.get("frame").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let Some(digest) = row_stack_digest(line) else {
+        return report_miss(JumpMiss::NoSource);
+    };
+    let Some(frame) = crate::views::log_panel::stack_frames(&digest)
+        .into_iter()
+        .nth(index)
+    else {
+        return report_miss(JumpMiss::NoSource);
+    };
+    let source = SourceRef {
+        class_name: frame.class_name.clone(),
+        class_simple: frame
+            .class_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(frame.class_name.as_str())
+            .to_string(),
+        method: frame.method.clone(),
+    };
+    // The frame's own line is where execution was (1-based in the digest);
+    // `open_location` takes 0-based lines, and the method's declaration line is
+    // the fallback when the frame stated no position.
+    let open = |file: &str, declaration: u32| {
+        if frame.line > 0 {
+            reveal(file, frame.line - 1)
+        } else {
+            reveal(file, declaration)
+        }
+    };
+    match locate_java_source(ctx, &source) {
+        Some((file, declaration)) => open(&file, declaration),
+        // E-08a: the frame's class is not in this project — its source sits in
+        // a JAR (or nowhere). Said out loud, so "the click did nothing" cannot
+        // be mistaken for a broken bridge.
+        None => {
+            common::emit(&format!(
+                "-- {} ({}) [{KEY_FRAME_JAR_ONLY}]\n",
+                t("view.logs.stack.jar_only"),
+                frame.class_method
+            ))?;
+            Ok(())
+        }
+    }
+}
+
+/// `jump-candidate`: one of the agent's source candidates (E-21).
+///
+/// `source_candidates` is what the agent read off the *real* call stack, so it
+/// is the fallback when the index resolves no `jump_file` for the row. The page
+/// again sends only the row line and the 0-based candidate index; the path comes
+/// from the row's own facts, never from the page.
+///
+/// The candidate's line is `0` when the agent did not know one; the file is then
+/// opened at its top rather than at an invented position.
+pub(super) fn jump_candidate_op(message: &Value, ctx: &Invocation) -> Result<(), Error> {
+    let Some(line) = message_line(message) else {
+        return Ok(());
+    };
+    let index = message
+        .get("candidate")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let Some(candidate) = row_candidates(line).into_iter().nth(index) else {
+        return report_miss(JumpMiss::NoSource);
+    };
+    if candidate.file.trim().is_empty() {
+        return report_miss(JumpMiss::NoSource);
+    }
+    let zero_based = candidate.line.saturating_sub(1) as u32;
+    // The agent's `cands` path is relative to the project root; `open_location`
+    // wants the path the host handed in. The declaration lookup is therefore
+    // tried first (`class#method` → the indexed file), and the candidate's own
+    // path is the fallback — `reveal` puts the position on the clipboard when
+    // the host refuses it, so the reader still gets somewhere.
+    let source = SourceRef {
+        class_name: candidate.class_name.clone().unwrap_or_default(),
+        class_simple: candidate
+            .class_name
+            .as_deref()
+            .map(|name| name.rsplit('.').next().unwrap_or(name))
+            .unwrap_or_default()
+            .to_string(),
+        method: candidate.method.clone().unwrap_or_default(),
+    };
+    if !source.class_name.is_empty()
+        && !source.method.is_empty()
+        && let Some((file, _)) = locate_java_source(ctx, &source)
+    {
+        return reveal(&file, zero_based);
+    }
+    reveal(&candidate.file, zero_based)
+}
+
+/// The row's call-stack digest: the capture event's `sd` (`row_db`'s side
+/// channel) first, then whatever the parsed entry states (the buffer is parsed
+/// lazily, so this goes through [`ensure_parsed`]).
+fn row_stack_digest(line_no: usize) -> Option<String> {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let from_event = state
+        .row_db
+        .facts(line_no)
+        .and_then(|facts| facts.stack_digest.clone());
+    let from_entry = state
+        .analysis
+        .entries
+        .iter()
+        .find(|entry| entry.line_no == line_no)
+        .and_then(|entry| entry.stack_digest.clone());
+    let digest = from_event.or(from_entry);
+    drop(state);
+    digest
+}
+
+/// The row's agent-reported source candidates, the event's own order first.
+fn row_candidates(line_no: usize) -> Vec<crate::core::log::SourceCandidate> {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let from_event = state
+        .row_db
+        .facts(line_no)
+        .map(|facts| facts.source_candidates.clone())
+        .unwrap_or_default();
+    if !from_event.is_empty() {
+        drop(state);
+        return from_event;
+    }
+    let from_entry = state
+        .analysis
+        .entries
+        .iter()
+        .find(|entry| entry.line_no == line_no)
+        .map(|entry| entry.source_candidates.clone())
+        .unwrap_or_default();
+    drop(state);
+    from_entry
 }
 
 /// `delete-line`: drops one line from the displayed rows.
@@ -2833,5 +2992,164 @@ mod tests {
         let copied = host.clipboard().expect("the copy reached the clipboard");
         assert!(!copied.contains("zhang.san@corp.example.com"), "{copied}");
         assert!(copied.contains("'***'"), "{copied}");
+    }
+
+    // ------------------------------------------------------------------
+    // 调用栈帧与源码候选（R-A / E-08 / E-08a / E-21）
+    // ------------------------------------------------------------------
+
+    use crate::core::log::SourceCandidate;
+    use crate::views::log_panel::{RowFacts, append_text_meta_facts_in};
+
+    /// One captured statement with the agent's seven keys, as the bridge lands
+    /// it: the text carries the SQL, the facts ride the side channel.
+    fn append_captured_with_facts(facts: RowFacts) -> usize {
+        let key = crate::capture::bridge::WaitKey::here();
+        append_text_meta_facts_in(
+            &key,
+            "==>  Preparing: SELECT id FROM users WHERE id = ?\n==> Parameters: 1(Long)\n",
+            &[],
+            &[(0, facts)],
+        );
+        let mut state = store();
+        ensure_parsed(&mut state);
+        let line = state.analysis.entries[0].line_no;
+        drop(state);
+        line
+    }
+
+    #[test]
+    fn the_agent_facts_reach_the_row_json() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            stack_digest: Some("com.example.UserMapper#selectById:42".to_string()),
+            source_candidates: vec![SourceCandidate {
+                file: "src/main/java/com/example/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            }],
+            method_key: Some("UserMapper#selectById".to_string()),
+            thread: Some("http-nio-8080-exec-1".to_string()),
+            request_tag: Some("req-7".to_string()),
+            aggregated: 4,
+        });
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let row = row_of_line(&state, line);
+        assert_eq!(row["thread"], "http-nio-8080-exec-1", "th → thread");
+        assert_eq!(row["request_tag"], "req-7", "rt 原样透出");
+        assert_eq!(
+            row["request_id"], "req-7",
+            "日志前缀没给 id 时，行标签用 agent 的 rt"
+        );
+        assert_eq!(row["method_key"], "UserMapper#selectById");
+        assert_eq!(row["stack_digest"], "com.example.UserMapper#selectById:42");
+        let frames = row["stack_frames"].as_array().expect("frames");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["text"], "com.example.UserMapper#selectById");
+        assert_eq!(
+            frames[0]["jar_only"], true,
+            "索引里没有这个类 → E-08a 标无源码"
+        );
+        let candidates = row["source_candidates"].as_array().expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(
+            candidates[0]["file"],
+            "src/main/java/com/example/UserMapper.java"
+        );
+        assert_eq!(candidates[0]["line"], 42);
+        assert_eq!(candidates[0]["class"], "UserMapper");
+        // E-19：聚合帧的 c 累加进 ⨉N 计数，不被当成一条
+        assert_eq!(row["dedupe_count"], 4, "c = 4 → ⨉4");
+    }
+
+    #[test]
+    fn a_frame_click_opens_the_source_the_index_resolves() {
+        let (host, _guard) = test_host();
+        crate::indexer::index_source(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        let line = append_captured_with_facts(RowFacts {
+            stack_digest: Some("com.example.myapp.mapper.UserMapper#selectById:42".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"jump-frame\",\"line\":{line},\"frame\":0}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                41,
+                0
+            )],
+            "帧自己的 1-based 行 42 → open_location 的 0-based 41"
+        );
+    }
+
+    #[test]
+    fn a_frame_outside_the_project_states_itself_instead_of_jumping() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            stack_digest: Some("org.springframework.Foo#bar:7".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"jump-frame\",\"line\":{line},\"frame\":0}}"),
+        )
+        .unwrap();
+        assert!(host.opened_locations().is_empty(), "E-08a：无源码的帧不跳");
+    }
+
+    #[test]
+    fn a_candidate_click_opens_the_file_the_agent_reported() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![SourceCandidate {
+                file: "/project/src/main/java/com/example/OrderService.java".to_string(),
+                line: 9,
+                class_name: Some("OrderService".to_string()),
+                method: Some("load".to_string()),
+            }],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"jump-candidate\",\"line\":{line},\"candidate\":0}}"),
+        )
+        .unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/OrderService.java".to_string(),
+                8,
+                0
+            )],
+            "候选自己的 1-based 行 9 → 0-based 8"
+        );
+    }
+
+    /// 一条没有七键的行：JSON 里这些字段是空的，页面就不画栈、不画候选。
+    #[test]
+    fn a_row_without_the_agent_keys_states_no_stack() {
+        let (host, _guard) = test_host();
+        set_log_text("==>  Preparing: SELECT 1 FROM t\n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let row = &state["rows"][0];
+        assert_eq!(row["stack_digest"], "");
+        assert_eq!(row["stack_frames"], json!([]));
+        assert_eq!(row["source_candidates"], json!([]));
+        assert_eq!(row["method_key"], "");
+        assert_eq!(row["request_tag"], Value::Null);
+        assert_eq!(row["dedupe_count"], 1, "普通行仍是 1 次");
     }
 }

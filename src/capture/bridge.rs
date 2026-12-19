@@ -662,7 +662,12 @@ fn absorb_handshake(session: &mut Session, handshake: Handshake) {
             // The session's own project, not the calling window's: the socket
             // belongs to whoever dialled it, and the call that got here is the
             // one the host picked (lane multiwindow-isolation).
-            log_panel::append_text_meta_in(&session.key, &chunk.text, &chunk.metas);
+            log_panel::append_text_meta_facts_in(
+                &session.key,
+                &chunk.text,
+                &chunk.metas,
+                &chunk.facts,
+            );
         }
     }
 }
@@ -2356,17 +2361,24 @@ pub(crate) fn test_guard() -> crate::views::StateLockGuard {
 // ---------------------------------------------------------------------------
 
 /// One drained batch: the panel text of every event plus the connection facts
-/// that belong to their first lines (T-SqlLogDbTypeBadge).
+/// that belong to their first lines (T-SqlLogDbTypeBadge) and, for the same
+/// rows, the capture event's seven-key facts (E-08 / E-19 / E-21).
 ///
 /// The URL is not part of the log text — embedding it would pollute the raw
 /// text, the exports and the unparsed-line count — so the badge rides beside the
-/// text and the panel attaches it to the row by line number.
+/// text and the panel attaches it to the row by line number. The stack digest,
+/// the source candidates, `mk`, `th`, `rt` and `c` ride the same way, for the
+/// same reason.
 pub struct CapturedChunk {
     pub text: String,
     /// `(0-based line offset in text, badge)` per captured event that stated a
     /// usable URL. Events without one contribute nothing, and their rows show
     /// no badge.
     pub metas: Vec<(usize, log_panel::RowBadge)>,
+    /// `(0-based line offset in text, facts)` per captured event that stated
+    /// any of the seven keys. An ordinary frame states none of them and
+    /// contributes nothing.
+    pub facts: Vec<(usize, log_panel::RowFacts)>,
 }
 
 /// Drains up to [`MAX_QUEUED_FRAMES`] queued frames, appends their log text to
@@ -2432,7 +2444,10 @@ fn poll_inner(
     let options = parse_options();
     let mut entries = 0usize;
     for event in &outcome.events {
-        entries += parse(&event_text(event), &options).entries.len();
+        // E-19: a frame the agent aggregated stands for `event_count()` events
+        // (its `c` key), so one frame must never be counted as one execution.
+        let parsed = parse(&event_text(event), &options).entries.len();
+        entries += parsed * event.event_count() as usize;
     }
     let chunk = events_chunk(&outcome.events);
     if !chunk.text.is_empty() {
@@ -2475,7 +2490,7 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
         .as_ref()
         .map_or(WaitKey::NONE, |session| session.key.clone());
     let report = poll_inner(now_ms, &mut |chunk| {
-        log_panel::append_text_meta_in(&key, &chunk.text, &chunk.metas)
+        log_panel::append_text_meta_facts_in(&key, &chunk.text, &chunk.metas, &chunk.facts)
     })?;
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
@@ -2693,13 +2708,58 @@ pub fn on_websocket_ready(_ctx: &Invocation) -> Result<(), Error> {
 // Frame → panel text → LogEntry
 // ---------------------------------------------------------------------------
 
-/// Parses one event's panel text the same way the panel does. This is the
+/// Parses one event's panel text the same way the panel does, then folds the
+/// event's own seven keys into the entry (E-08 / E-19 / E-21). This is the
 /// contract the acceptance tests pin; `poll` uses it per frame to count entries.
+///
+/// The log text always wins: a value the parsed row already states is kept and
+/// the event field only fills a gap (`thread` a text-less frame left `None`,
+/// say). Nothing is overwritten and nothing is invented — a version-1 agent
+/// that sends none of the keys yields exactly the entry the text parses to.
 pub fn event_log_entry(event: &CaptureEvent) -> Option<LogEntry> {
-    parse(&event_text(event), &parse_options())
+    let entry = parse(&event_text(event), &parse_options())
         .entries
         .into_iter()
-        .next()
+        .next()?;
+    Some(merge_event_into_entry(entry, event))
+}
+
+/// Folds a frame's seven keys into the entry its text parsed to.
+///
+/// `affected_rows` (`u`) is the one scalar that also comes off the text
+/// (`<== Updates:`), and the text value wins there too; `stack_digest` (`sd`),
+/// `source_candidates` (`cands`) and `method_key` (`mk`) have no textual
+/// counterpart at all, so they are taken whenever the frame stated them.
+/// `aggregated_count` is **not** an entry field: it is a count of events, and it
+/// is accounted for by the callers that count (`poll_inner`'s entry tally, the
+/// panel row's ⨉N) instead of by rewriting the statement.
+pub fn merge_event_into_entry(mut entry: LogEntry, event: &CaptureEvent) -> LogEntry {
+    if entry.affected_rows.is_none() {
+        // `u` is `Option<i64>` on the wire and `Option<u64>` on the entry: a
+        // negative count is not a row count, so it stays unknown rather than
+        // wrapping around.
+        entry.affected_rows = event
+            .affected_rows
+            .filter(|rows| *rows >= 0)
+            .map(|r| r as u64);
+    }
+    if entry.thread.is_none() {
+        entry.thread = non_empty(&event.thread_name);
+    }
+    if entry.stack_digest.is_none() {
+        entry.stack_digest = non_empty(&event.stack_digest);
+    }
+    if entry.method_key.is_none() {
+        entry.method_key = non_empty(&event.method_key);
+    }
+    if entry.source_candidates.is_empty() {
+        entry.source_candidates = event
+            .source_candidates
+            .iter()
+            .map(candidate_of_event)
+            .collect();
+    }
+    entry
 }
 
 /// The log-family text one frame becomes.
@@ -2765,7 +2825,8 @@ pub fn event_badge(event: &CaptureEvent) -> Option<log_panel::RowBadge> {
 
 /// Every event of one drain turned into one panel chunk: the concatenated text
 /// plus, for each event that stated a URL, the 0-based line offset of that
-/// event's first line and its badge.
+/// event's first line and its badge; plus, for each event that stated any of
+/// the seven agent keys, the same offset and those facts (E-08 / E-19 / E-21).
 ///
 /// The offset is accumulated over the **non-empty** chunks only: an event that
 /// produces no text (a statement with no SQL, no parameters and no error) would
@@ -2773,20 +2834,69 @@ pub fn event_badge(event: &CaptureEvent) -> Option<log_panel::RowBadge> {
 pub fn events_chunk(events: &[CaptureEvent]) -> CapturedChunk {
     let mut text = String::new();
     let mut metas: Vec<(usize, log_panel::RowBadge)> = Vec::new();
+    let mut facts: Vec<(usize, log_panel::RowFacts)> = Vec::new();
     for event in events {
         let chunk = event_text(event);
         if chunk.is_empty() {
             continue;
         }
+        // The statement's row is the first line of its own chunk: the
+        // `Preparing:` / `Executing:` / p6spy line the parser anchors on.
+        let offset = text.matches('\n').count();
         if let Some(badge) = event_badge(event) {
-            // The statement's row is the first line of its own chunk: the
-            // `Preparing:` / `Executing:` / p6spy line the parser anchors on.
-            let offset = text.matches('\n').count();
             metas.push((offset, badge));
+        }
+        let row_facts = event_facts(event);
+        if !row_facts.is_empty() {
+            facts.push((offset, row_facts));
         }
         text.push_str(&chunk);
     }
-    CapturedChunk { text, metas }
+    CapturedChunk { text, metas, facts }
+}
+
+/// The seven-key facts one frame contributes to its row (E-08 / E-19 / E-21).
+///
+/// `aggregated` goes through [`CaptureEvent::event_count`], so it is always
+/// `≥ 1`: the agent writes `c` only when it aggregated, and `0` on the wire
+/// means one event, never zero.
+pub fn event_facts(event: &CaptureEvent) -> log_panel::RowFacts {
+    log_panel::RowFacts {
+        stack_digest: non_empty(&event.stack_digest),
+        source_candidates: event
+            .source_candidates
+            .iter()
+            .map(candidate_of_event)
+            .collect(),
+        method_key: non_empty(&event.method_key),
+        thread: non_empty(&event.thread_name),
+        request_tag: non_empty(&event.request_tag),
+        aggregated: event.event_count(),
+    }
+}
+
+/// One wire candidate → the core model (`cands` 4-column row).
+///
+/// The class/method columns stay `None` when the agent sent none (an older
+/// agent's 2-column entry) — the file and line are copied verbatim, `0` line
+/// and all.
+fn candidate_of_event(
+    candidate: &crate::capture::ws::SourceCandidate,
+) -> crate::core::log::SourceCandidate {
+    crate::core::log::SourceCandidate {
+        file: candidate.file.clone(),
+        line: candidate.line,
+        class_name: candidate.class_name.clone(),
+        method: candidate.method.clone(),
+    }
+}
+
+/// `Some` for a non-blank text, `None` otherwise: an agent that writes `""`
+/// stated no value, and an empty string must never look like one.
+fn non_empty(text: &Option<String>) -> Option<String> {
+    text.as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// Appends the `elapsed N ms` line the panel reads as the statement's duration.
@@ -3373,6 +3483,134 @@ mod tests {
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].0, 0);
         assert_eq!(metas[0].1.badge, "PostgreSQL \u{00B7} orders@10.0.0.5:5432");
+    }
+
+    // -- the seven agent keys (R-A / E-19 / E-21) ---------------------------
+
+    /// A frame that carried the agent's own facts folds them into the entry its
+    /// text parsed to (`event_log_entry`), and the log text wins wherever it
+    /// stated the same thing.
+    #[test]
+    fn the_seven_agent_keys_are_folded_into_the_parsed_entry() {
+        let _host = MockHost::install();
+        let event = CaptureEvent {
+            sql: "select * from user where id = ?".to_string(),
+            params: vec![json!([1, "42", "Long"])],
+            duration_ms: Some(1.5),
+            affected_rows: Some(3),
+            source_candidates: vec![crate::capture::ws::SourceCandidate {
+                file: "src/main/java/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            }],
+            method_key: Some("UserMapper#selectById".to_string()),
+            stack_digest: Some("UserMapper#selectById:42\nOrderService#load:88".to_string()),
+            thread_name: Some("http-nio-8080-exec-1".to_string()),
+            request_tag: Some("req-7".to_string()),
+            aggregated_count: 4,
+            ..CaptureEvent::default()
+        };
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.affected_rows, Some(3), "u → affectedRows");
+        assert_eq!(entry.thread.as_deref(), Some("http-nio-8080-exec-1"));
+        assert_eq!(
+            entry.stack_digest.as_deref(),
+            Some("UserMapper#selectById:42\nOrderService#load:88")
+        );
+        assert_eq!(entry.method_key.as_deref(), Some("UserMapper#selectById"));
+        assert_eq!(entry.source_candidates.len(), 1);
+        assert_eq!(entry.source_candidates[0].line, 42);
+        assert_eq!(
+            entry.source_candidates[0].class_name.as_deref(),
+            Some("UserMapper")
+        );
+        // `c` 不是语句字段：它数事件，由计数方与面板的 ⨉N 处理，不改写语句
+        assert_eq!(4, event.event_count());
+
+        // 文本已给的优先：`<== Updates: 9` 压过帧里的 `u = 3`
+        let with_text = CaptureEvent {
+            sql: "update t set a = 1".to_string(),
+            affected_rows: Some(3),
+            ..CaptureEvent::default()
+        };
+        let parsed = merge_event_into_entry(
+            parse(
+                &format!("{}<==    Updates: 9", event_text(&with_text)),
+                &parse_options(),
+            )
+            .entries
+            .into_iter()
+            .next()
+            .expect("an entry"),
+            &with_text,
+        );
+        assert_eq!(
+            parsed.affected_rows,
+            Some(9),
+            "文本的 Updates 行优先，事件只填空位"
+        );
+    }
+
+    /// A frame that states none of the keys leaves the entry exactly as the text
+    /// parsed it — the pre-existing behaviour, byte for byte.
+    #[test]
+    fn a_frame_without_the_seven_keys_leaves_the_entry_alone() {
+        let _host = MockHost::install();
+        let event = event(
+            "select * from user where id = ?",
+            json!([[1, "42", "Long"]]),
+            1_700_000_000_000,
+            Some(1.0),
+            None,
+        );
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.affected_rows, None);
+        assert_eq!(entry.stack_digest, None);
+        assert_eq!(entry.method_key, None);
+        assert!(entry.source_candidates.is_empty());
+    }
+
+    /// The chunk carries the seven-key facts beside the text, on the same line
+    /// offset as the badge — the panel's side channel (E-08 / E-19 / E-21).
+    #[test]
+    fn the_chunk_carries_the_facts_of_the_rows_that_state_them() {
+        let _host = MockHost::install();
+        let plain = event("select * from a", json!([]), 1, Some(1.0), None);
+        let rich = CaptureEvent {
+            stack_digest: Some("Foo#bar:12".to_string()),
+            thread_name: Some("pool-1".to_string()),
+            request_tag: Some("req-9".to_string()),
+            method_key: Some("Foo#bar".to_string()),
+            aggregated_count: 3,
+            ..event("select * from c", json!([]), 2, Some(1.0), None)
+        };
+        let chunk = events_chunk(&[plain, rich]);
+        assert_eq!(chunk.facts.len(), 1, "the plain frame states nothing");
+        let (offset, facts) = &chunk.facts[0];
+        // `select * from c` is one `Executing:` + one `elapsed` line = 2 lines.
+        assert_eq!(*offset, 2, "offsets: {:?}", chunk.facts);
+        assert_eq!(facts.stack_digest.as_deref(), Some("Foo#bar:12"));
+        assert_eq!(facts.thread.as_deref(), Some("pool-1"));
+        assert_eq!(facts.request_tag.as_deref(), Some("req-9"));
+        assert_eq!(facts.method_key.as_deref(), Some("Foo#bar"));
+        assert_eq!(facts.aggregated, 3, "c → event_count（≥ 1）");
+    }
+
+    /// E-19: an aggregated frame must not be counted as one execution.
+    #[test]
+    fn an_aggregated_frame_is_counted_as_the_events_it_stands_for() {
+        let _host = MockHost::install();
+        let aggregated = CaptureEvent {
+            aggregated_count: 5,
+            ..event("select * from a", json!([]), 1, Some(1.0), None)
+        };
+        assert_eq!(5, event_facts(&aggregated).aggregated.max(1));
+        // 一个普通帧仍然是 1（`c` 没写 = 一次执行），不是 0
+        assert_eq!(
+            1,
+            event_facts(&event("select 1", json!([]), 1, None, None)).aggregated
+        );
     }
 
     // -- duration reachability ---------------------------------------------

@@ -180,6 +180,9 @@ impl<'a> Emitter<'a> {
             error_text: pending.error_text,
             actual_sql: pending.actual_sql,
             param_types: pending.param_types,
+            stack_digest: None,
+            source_candidates: Vec::new(),
+            method_key: None,
             thread: (!thread_key.is_empty()).then(|| thread_key.clone()),
         };
         self.entries.push(entry);
@@ -215,6 +218,9 @@ impl<'a> Emitter<'a> {
             error_text: None,
             actual_sql: None,
             param_types: Vec::new(),
+            stack_digest: None,
+            source_candidates: Vec::new(),
+            method_key: None,
             thread: self.current_thread.clone(),
         };
         self.entries.push(entry);
