@@ -165,7 +165,9 @@ fn facts_from_symbols(fqn: &str, simple: &str, symbols: &[SymbolInfo]) -> Option
         let kind = type_kind_of(&symbol.kind)?;
         (symbol.name == simple && symbol.container.is_none()).then_some((symbol, kind))
     })?;
-    let path = type_symbol.location.path.clone();
+    // The language server spells a Windows path its own way; the index keys on
+    // `/` (see `super::canonical`), so fold it before it becomes the facts path.
+    let path = super::canonical(&type_symbol.location.path).into_owned();
     // A class inside a jar comes back as a read-only `jdt://` document. The
     // location index holds project `.java` paths and the jump opens project
     // files, so there is nothing to enter and nowhere to land: refusing here is

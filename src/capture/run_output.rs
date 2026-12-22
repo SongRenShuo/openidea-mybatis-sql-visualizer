@@ -266,11 +266,86 @@ impl Reassembler {
         } else {
             lines
         };
+        // Spring Boot colours its console when it thinks a terminal is attached
+        // (`\x1b[2m2026-…` around the timestamp, `\x1b[32mDEBUG\x1b[0;39m`
+        // around the level). Those escapes sit in front of the logger name, so
+        // `source_of_line` reads `2m2026-…` as the token before the logger and
+        // the row gets no `class#method` — and with no `focus_key` the panel's
+        // "jump to Java / Mapper XML" and focus items are all disabled. The
+        // escapes carry no log data; strip them before the parser sees a line.
+        let lines = if lines.contains('\u{1b}') {
+            strip_ansi(&lines)
+        } else {
+            lines
+        };
         Some(Feed {
             lines,
             flushed_long_line: flushed,
         })
     }
+}
+
+/// Removes ANSI/VT escape sequences from a console line.
+///
+/// Spring Boot's coloured console wraps the timestamp, level and thread in CSI
+/// sequences (`ESC [ 2 m … ESC [ 0 ; 39 m`). They are terminal control bytes,
+/// not log content, and left in place they break the logger-name read that
+/// gives a row its `class#method` (`focus_key`) — the panel's jump items stay
+/// disabled for every coloured console row.
+///
+/// Handles the two shapes a console emits:
+///
+/// * **CSI** — `ESC [` then parameter/intermediate bytes (`0x20..=0x3F`), then a
+///   final byte in `0x40..=0x7E` (covers `m` colours, `K` erase, `H` cursor).
+/// * **OSC** — `ESC ]` then anything up to `BEL` or `ESC \` (terminal title and
+///   hyperlink sequences), dropped whole.
+///
+/// An `ESC` that starts neither shape is dropped on its own (and its next byte
+/// left alone), so a stray control byte can never swallow the text after it.
+pub fn strip_ansi(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            // Copy the whole UTF-8 char the byte starts (never split one).
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+            continue;
+        }
+        match bytes.get(i + 1) {
+            Some(b'[') => {
+                // CSI: skip until the final byte (0x40..=0x7E), inclusive.
+                let mut j = i + 2;
+                while j < bytes.len() && !(0x40..=0x7E).contains(&bytes[j]) {
+                    j += 1;
+                }
+                i = if j < bytes.len() { j + 1 } else { bytes.len() };
+            }
+            Some(b']') => {
+                // OSC: ends at BEL, or at ESC \ (string terminator).
+                let mut j = i + 2;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        j += 1;
+                        break;
+                    }
+                    if bytes[j] == 0x1b && bytes.get(j + 1) == Some(&b'\\') {
+                        j += 2;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    out
 }
 
 /// Why the channel is (not) feeding the panel.
@@ -1063,6 +1138,58 @@ mod tests {
             .accept(&event("run-1", Stream::Stdout, "Preparing: SELECT 1\r\n"))
             .expect("the line is complete");
         assert_eq!(out.lines, "Preparing: SELECT 1\n");
+    }
+
+    #[test]
+    fn a_coloured_console_line_loses_its_ansi_escapes_before_the_parser() {
+        // Spring Boot's coloured console prefix, as the demo app's run console
+        // prints it (ESC as `\u{1b}` here). Left in, the logger read gets
+        // `2m2026-…` as the token before `c.s.m.mapper.UserMapper.selectById`
+        // and the row has no `focus_key` at all.
+        let coloured = "\u{1b}[2m2026-12-22 17:02:33.989\u{1b}[0;39m \u{1b}[32mDEBUG\u{1b}[0;39m \
+                        \u{1b}[35m2496\u{1b}[0;39m \u{1b}[2m---\u{1b}[0;39m \
+                        \u{1b}[2m[   scheduling-1]\u{1b}[0;39m \u{1b}[36mc.s.m.mapper.UserMapper.selectById\u{1b}[0;39m \
+                        : ==>  Preparing: SELECT id FROM user WHERE id = ?\n";
+        let mut reassembler = Reassembler::new();
+        let out = reassembler
+            .accept(&event("run-1", Stream::Stdout, coloured))
+            .expect("the line is complete");
+        assert!(
+            !out.lines.contains('\u{1b}'),
+            "no escape survives: {:?}",
+            out.lines
+        );
+        assert!(
+            out.lines
+                .starts_with("2026-12-22 17:02:33.989 DEBUG 2496 --- [   scheduling-1]"),
+            "the plain text is byte-identical to the uncoloured line: {:?}",
+            out.lines
+        );
+        assert!(
+            out.lines
+                .contains("c.s.m.mapper.UserMapper.selectById : ==>  Preparing:")
+        );
+        // And the parser reads the logger out of the stripped line.
+        let parsed = crate::core::log::parse_with_sources(
+            &out.lines,
+            &crate::core::log::ParseOptions::default(),
+        );
+        let source = parsed
+            .sources
+            .get(1)
+            .and_then(|line| line.source.as_ref())
+            .expect("the logger name survives the colour codes");
+        assert_eq!(source.class_simple, "UserMapper");
+        assert_eq!(source.method, "selectById");
+    }
+
+    #[test]
+    fn ansi_stripping_keeps_utf8_and_drops_stray_escapes_only() {
+        // A CJK message stays intact; OSC (title/hyperlink) goes whole; a bare
+        // ESC that starts no sequence is dropped without eating its follower.
+        let text = "\u{1b}[31m错误\u{1b}[0m \u{1b}]0;title\u{07}end \u{1b}x";
+        assert_eq!(strip_ansi(text), "错误 end x");
+        assert_eq!(strip_ansi("No escapes here"), "No escapes here");
     }
 
     #[test]

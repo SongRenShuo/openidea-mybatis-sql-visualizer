@@ -126,13 +126,30 @@ pub fn index_source(path: &str, text: &str) -> usize {
 
 /// The location index a path belongs to, parsed from its text.
 fn index_text(path: &str, text: &str) -> usize {
+    let path = canonical(path);
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") {
-        java_methods().add_file(path, text)
+        java_methods().add_file(&path, text)
     } else if lower.ends_with(".xml") {
-        xml_statements().add_file(path, text)
+        xml_statements().add_file(&path, text)
     } else {
         0
+    }
+}
+
+/// One spelling of a path before it enters a location index.
+///
+/// The host's document feed and a folder glob each print the same file with a
+/// different separator on Windows (`F:\a\B.java` / `F:/a/B.java`). The indexes
+/// key files by path string, so both spellings would look like two files: the
+/// duplicate rows made `lookup_unique` answer "ambiguous" and every panel jump
+/// said the method was not indexed, and `index-stats` counted each file twice.
+/// Folding `\` to `/` on the way in keeps one entry per file.
+pub(crate) fn canonical(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
     }
 }
 
@@ -491,6 +508,10 @@ pub fn prepare_facts(path: &str, text: &str) -> Option<Facts> {
     if excluded_path(path) {
         return None;
     }
+    // The facts' own `path` becomes the index key (`add_facts_slice`), so it is
+    // the same canonical spelling `index_text` uses (see [`canonical`]).
+    let path = canonical(path);
+    let path = path.as_ref();
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".xml") {
         if !head_names_mapper(text) {
@@ -1121,6 +1142,35 @@ public interface UserMapper {
             java_methods()
                 .lookup_unique("com.acme.UserMapper#findById")
                 .is_none()
+        );
+        clear_indexes();
+    }
+
+    /// The real-machine defect (V-10b): the document feed and the folder glob
+    /// each spell the same Windows file differently (`C:\a\B.java` /
+    /// `C:/a/B.java`). Both reached the index as separate keys, every method
+    /// answered twice, and `lookup_unique` refused the jump — the panel said
+    /// "not indexed" for a file that was indexed twice.
+    #[test]
+    fn one_windows_file_two_separator_spellings_stay_one_entry() {
+        let _guard = crate::views::test_state_lock();
+        clear_indexes();
+        let text =
+            "package com.acme;\npublic interface UserMapper {\n  int findById(Long id);\n}\n";
+        let slash = "/p/src/main/java/com/acme/UserMapper.java";
+        let backslash = slash.replace('/', "\\");
+        index_source(slash, text);
+        index_source(&backslash, text);
+        assert_eq!(
+            java_methods().file_count(),
+            1,
+            "the same file under two spellings is one entry"
+        );
+        assert!(
+            java_methods()
+                .lookup_unique("com.acme.UserMapper#findById")
+                .is_some(),
+            "and the lookup stays unambiguous"
         );
         clear_indexes();
     }
