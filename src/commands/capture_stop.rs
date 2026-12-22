@@ -34,6 +34,10 @@ pub fn run(ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error
     // this project's decision, and it used to close the console gate for every
     // open window.
     let key = bridge::WaitKey::of_ctx(ctx);
+    // W2-14: a followed log's host beat belongs to the capture session, so the
+    // stop ends it too — otherwise the beat would keep re-reading the file after
+    // the user stopped.
+    crate::capture::follow::stop_in(&key);
     crate::commands::capture_start::note_user_stop_in(&key);
     let was_waiting = bridge::waiting_in(&key).is_some();
     let outcome = bridge::disconnect(&key);
