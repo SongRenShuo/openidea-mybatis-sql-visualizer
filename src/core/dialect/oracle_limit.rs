@@ -7,14 +7,20 @@
 //! `FETCH FIRST` syntax at all. Only 6.x on 12c+ speaks `OFFSET … FETCH`, which
 //! is what [`super::PaginationStyle::OracleFetch`] already renders.
 //!
-//! ## Why this is not a `PaginationStyle` variant
+//! ## How this sits next to `PaginationStyle`
 //!
-//! `PaginationStyle` is matched exhaustively in `src/core/xml/intercept.rs`
-//! (a file this lane does not own), so a fifth variant would stop that file
-//! compiling. The shape is therefore a **decision** carried next to the dialect
-//! — [`OracleLimitShape`] — and the wrapper is a render entry of its own
-//! ([`super::Dialect::render_limit_wrapped`]), exactly like the reference's
-//! `renderWrappedLimit` beside `renderLimit`.
+//! The `ROWNUM` wrapper is **not** a tail clause, so it is not a dialect's static
+//! [`super::PaginationStyle`] capability — Oracle keeps
+//! [`super::PaginationStyle::OracleFetch`] as its default. The shape is a
+//! **decision** carried next to the dialect — [`OracleLimitShape`] — and the
+//! wrapper is a render entry of its own ([`super::Dialect::render_limit_wrapped`]),
+//! exactly like the reference's `renderWrappedLimit` beside `renderLimit`.
+//!
+//! The fifth [`super::PaginationStyle::OracleRownum`] variant exists so
+//! `core/xml/intercept.rs`'s `pagination_clause` can **recognise** the shape and
+//! route it to that wrapper; the shape decision (below) is still what decides
+//! *whether* the wrapper is used, and it is fail-closed — nothing probed means
+//! the `FETCH` tail plus a hint, never a guessed wrapper.
 //!
 //! ## How the shape is picked (documented, fail-closed)
 //!
@@ -189,6 +195,51 @@ mod tests {
             hibernate: Some(HibernateMajor::H5),
             oracle: None,
         }
+    }
+
+    #[test]
+    fn the_dialect_entry_renders_the_wrapper_only_for_a_rownum_shape() {
+        // `Dialect::render_limit_wrapped` is the wrapper-aware sibling of
+        // `render_limit` (C-63): it routes the shape decision to this module.
+        let wrapped = oracle()
+            .render_limit_wrapped(
+                "SELECT id FROM t",
+                LimitValue::Rows(10),
+                None,
+                rownum(),
+                " ",
+            )
+            .expect("ROWNUM wrapper");
+        assert_eq!(
+            wrapped.sql,
+            "SELECT * FROM ( SELECT id FROM t ) WHERE ROWNUM <= 10"
+        );
+        // An unprobed / FETCH shape answers `None`: the caller keeps the FETCH
+        // tail and never guesses a wrapper.
+        assert!(
+            oracle()
+                .render_limit_wrapped(
+                    "SELECT id FROM t",
+                    LimitValue::Rows(10),
+                    None,
+                    OracleLimitShape::UNKNOWN,
+                    " ",
+                )
+                .is_none()
+        );
+        // A non-Oracle dialect never wraps, whatever the shape says.
+        assert!(
+            by_name("MySQL")
+                .unwrap()
+                .render_limit_wrapped(
+                    "SELECT id FROM t",
+                    LimitValue::Rows(10),
+                    None,
+                    rownum(),
+                    " ",
+                )
+                .is_none()
+        );
     }
 
     #[test]

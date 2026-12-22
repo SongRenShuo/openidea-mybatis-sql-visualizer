@@ -1399,6 +1399,10 @@ fn intercept_config() -> InterceptConfig {
         table_suffix: table_rule("table.suffix"),
         remove_prefix: table_rule("table.removePrefix"),
         remove_suffix: table_rule("table.removeSuffix"),
+        // C-63: nothing probes the Hibernate major or the Oracle version, so
+        // the Oracle pagination shape is unprobed — the render keeps the `FETCH`
+        // tail and hints rather than guessing a `ROWNUM` wrapper.
+        oracle_shape: crate::core::dialect::oracle_limit::OracleLimitShape::UNKNOWN,
     }
 }
 
