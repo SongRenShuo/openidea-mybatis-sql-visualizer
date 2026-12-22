@@ -1599,6 +1599,32 @@
         return ms > 0 ? ms : 0;
       }
 
+      // Lane V15: a wait the bar is showing is a promise of a beat within
+      // `retryMs`, and a live host keeps it by pushing a fresh frame on every
+      // beat. A plugin restart clears the host's waiting table **without**
+      // pushing anything — there is no wait left to arm a beat for — so a bar
+      // that last read 「10 秒后重试」 stayed on screen forever (the reported
+      // V-15 stale status). Watch the promise: if one tier plus a short grace
+      // passes with no frame while the page still believes it is waiting, ask
+      // the host for its state. A live host answers with the same wait
+      // (harmless, and it re-arms this), a restarted one answers with no wait,
+      // which is what clears the stale tier from the bar.
+      var captureWaitWatchdog = null;
+      var CAPTURE_WAIT_GRACE_MS = 3000;
+      function armCaptureWaitWatchdog(waiting) {
+        if (captureWaitWatchdog) {
+          clearTimeout(captureWaitWatchdog);
+          captureWaitWatchdog = null;
+        }
+        if (!waiting) { return; }
+        var ms = captureRetryDelayMs(waiting);
+        if (ms <= 0) { ms = 10000; }
+        captureWaitWatchdog = setTimeout(function () {
+          captureWaitWatchdog = null;
+          post({ op: 'refresh-state' });
+        }, ms + CAPTURE_WAIT_GRACE_MS);
+      }
+
       // The Stop click's own frame: drop the wait locally first, so the button
       // stops claiming capture is on, then say what is happening. The host's
       // `capture-stop` cancels the pending retry beat itself. Every part of this
@@ -3041,6 +3067,10 @@
           consoleTitle = runConsoleReason(consoleState.reason);
         }
         rightNode.title = consoleTitle;
+        // Lane V15: every frame re-arms or drops the wait watchdog — a null
+        // `capture_waiting` clears it, so a bar that has moved on to idle /
+        // connected / given-up is never pulled back by a stale timer.
+        armCaptureWaitWatchdog(s.capture_waiting);
       }
 
       // Tabs ----------------------------------------------------------------
