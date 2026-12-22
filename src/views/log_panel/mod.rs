@@ -2889,6 +2889,23 @@ mod tests {
                 && !live_line(page, "if (historyTab.preview) {"),
             "the click still gates the preview post behind `if (historyTab.preview)`"
         );
+        // 历史右键菜单的回归：右键一个条目会先发 `history-preview`，后端的 state
+        // 推回来 `applyHistory` 把整列重建并把 `histSelected` 清空，于是紧接着点
+        // 菜单项时 `!histSelected` 直接 return——菜单看着能点、点下去什么都不发生。
+        // 菜单作用的行必须记在菜单自己身上（`histMenuLine`），由 `openHistoryMenu`
+        // 写入，不能读那个会被重建清掉的 `histSelected`。
+        assert!(
+            live_line(page, "histMenuLine = entry.line;"),
+            "the history menu does not remember the entry it was opened on"
+        );
+        assert!(
+            live_line(page, "if (!item || histMenuLine == null) { return; }"),
+            "the history menu click still depends on the rebuilt-away selection"
+        );
+        assert!(
+            !live_line(page, "if (!item || !histSelected) { return; }"),
+            "the history menu click is still gated on histSelected"
+        );
         // The preview tab's ops carry the `preview-` prefix (lane L23), so the
         // log panel can route them without colliding with its own names. Lane
         // L42 moved the workbench into `web/preview.js`, so most of them live

@@ -750,6 +750,13 @@ mod tests {
                 .is_none(),
             "a namespace whose segments differ is not a match"
         );
+        // Logback also shortens the class segment to its capital once the
+        // logger name is long: a real console printed `c.s.m.m.U` for
+        // `cn.song.mybatisplusdemo.mapper.UserMapper`.
+        assert!(
+            index.lookup_unique("c.e.m.U", "findById").is_some(),
+            "a capital single-letter class shortening matches the namespace"
+        );
     }
 
     #[test]

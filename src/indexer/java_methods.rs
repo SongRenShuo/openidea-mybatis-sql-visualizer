@@ -1065,14 +1065,17 @@ pub(crate) fn dotted_suffix_matches(written: &str, real: &str) -> bool {
             continue;
         }
         // `c` for `com`, `e` for `example`: only a single letter shortens, and
-        // only to a longer segment it starts.
+        // only to a longer segment it starts. Logback shortens the class-name
+        // segment the same way, keeping its capital (`c.s.m.m.U` for
+        // `cn.song.mybatisplusdemo.mapper.UserMapper`), so the letter is
+        // matched whatever its case.
         let mut chars = segment.chars();
         let only = chars.next();
         if chars.next().is_some() || only.is_none() {
             return false;
         }
         let only = only.unwrap_or('\0');
-        if only.is_lowercase() && candidate.starts_with(only) && candidate.len() > 1 {
+        if only.is_alphabetic() && candidate.starts_with(only) && candidate.len() > 1 {
             continue;
         }
         return false;
@@ -2268,6 +2271,28 @@ public interface GoldenDbDeviceMapper extends BaseMapper<GoldenDbDevice> {
         let location = found.expect("缩写包名按段匹配");
         assert_eq!(location.file, MAPPER_PATH);
         assert_eq!(location.method, "selectById");
+    }
+
+    /// Logback also shortens the *class* segment to its capital (`c.e.m.m.U`)
+    /// once the logger name is long enough — the shape a real console printed
+    /// for `cn.song.mybatisplusdemo.mapper.UserMapper.selectByMultiParamXml`.
+    /// The single capital has to shorten a class name just like `c` does a
+    /// package.
+    #[test]
+    fn an_abbreviated_class_name_with_its_capital_still_resolves() {
+        let index = mapper_index();
+        let line = "2026-12-22 18:21:58 DEBUG 1 --- [nio-8081-exec-1] c.e.m.m.U.selectById : ==>  Preparing: SELECT 1";
+        let source = crate::core::log::source_of_line(line)
+            .source
+            .expect("logger 来源");
+        assert_eq!(source.class_name, "c.e.m.m.U");
+        let location = index
+            .lookup_source_unique(&source)
+            .expect("大写单字母的类名缩写也要按段匹配");
+        assert_eq!(location.file, MAPPER_PATH);
+        assert_eq!(location.method, "selectById");
+        // The capital only shortens a segment it starts: `X` names nothing here.
+        assert!(index.lookup("c.e.m.m.X#selectById").is_empty());
     }
 
     #[test]

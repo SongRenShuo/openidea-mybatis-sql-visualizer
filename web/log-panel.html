@@ -3352,6 +3352,12 @@
       // Level 1 lists saved log files; opening one shows its statements.
       var historyTab = {};
       var histSelected = null;
+      // The entry line the open context menu acts on. `histSelected` is rebuilt
+      // away by every state push (`applyHistory` clears it while re-creating the
+      // rows), so a right-click -> state push -> menu click used to leave the
+      // click handler's `!histSelected` guard returning early and nothing
+      // happened. The line lives here from the moment the menu opens instead.
+      var histMenuLine = null;
 
       function fmtBytes(bytes) {
         if (!bytes) { return '0 KB'; }
@@ -3440,6 +3446,7 @@
 
       function openHistoryMenu(event, entry) {
         var menu = $('histMenu');
+        histMenuLine = entry.line;
         var items = menu.querySelectorAll('[data-hact]');
         for (var i = 0; i < items.length; i++) {
           var act = items[i].getAttribute('data-hact');
@@ -3455,7 +3462,7 @@
         menu.style.top = Math.max(4, y) + 'px';
       }
 
-      function closeHistoryMenu() { $('histMenu').hidden = true; }
+      function closeHistoryMenu() { $('histMenu').hidden = true; histMenuLine = null; }
 
       function historyEmptyText(tab) {
         if (tab.ran && tab.keyword) { return L.tabHistoryNoMatch || ''; }
@@ -3941,8 +3948,8 @@
       });
       $('histMenu').addEventListener('click', function (event) {
         var item = event.target.closest('[data-hact]');
-        if (!item || !histSelected) { return; }
-        var line = parseInt(histSelected.dataset.line, 10);
+        if (!item || histMenuLine == null) { return; }
+        var line = histMenuLine;
         var act = item.getAttribute('data-hact');
         if (act === 'copy') { post({ op: 'history-copy', line: line }); }
         else if (act === 'copy-time') { post({ op: 'history-copy-time', line: line }); }
