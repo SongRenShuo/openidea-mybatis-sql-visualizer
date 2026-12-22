@@ -253,7 +253,7 @@ fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, Strin
             } else {
                 notes.push(
                     t("view.logs.diag.attach_no_weave")
-                        .replace("{matched}", &health.matched.to_string())
+                        .replace("{matched}", &matched_total.to_string())
                         .replace("{weavable}", &health.weavable.to_string())
                         .replace("{woven}", &health.woven.to_string()),
                 );
@@ -5057,7 +5057,7 @@ mod tests {
         };
         assert_eq!(
             note(&no_weave),
-            Vec::from(["attach 命中 4 个驱动但未织入（可织 9 / 已织 0）"])
+            Vec::from(["attach 命中 9 个驱动但未织入（可织 9 / 已织 0）"])
         );
         // `attachSkippedVersion` + `attachFailed` + `attachCatchAllKilled`:
         // three hard reasons for "matched but not woven", each its own note.
@@ -5072,7 +5072,7 @@ mod tests {
         assert_eq!(
             note(&gated),
             Vec::from([
-                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "attach 命中 9 个驱动但未织入（可织 9 / 已织 0）",
                 "3 个类因类文件版本过高被跳过",
                 "attach 失败 2 个类（JVM 拒绝重转换）",
                 "接口兜底已熔断（连续失败后整体退回白名单）",
@@ -5228,7 +5228,7 @@ mod tests {
         assert_eq!(
             diag["notes"],
             json!([
-                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "attach 命中 9 个驱动但未织入（可织 9 / 已织 0）",
                 "3 个类因类文件版本过高被跳过",
             ]),
             "{diag}"

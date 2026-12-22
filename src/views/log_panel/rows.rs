@@ -948,10 +948,16 @@ pub fn build_rows_with(
         if removed.contains(&entry.line_no) {
             continue;
         }
-        let source = sources
+        let mut source = sources
             .and_then(|sources| sources.get(entry.line_no))
             .cloned()
             .unwrap_or_default();
+        let facts = facts_of(row_db, entry.line_no);
+        // A1: a logger-less row's source comes from the agent's own facts, so
+        // the blocked-method filter has to see the same key the row's
+        // `focus_key` shows — otherwise "屏蔽此方法" on an enhanced row would
+        // be enabled but hide nothing.
+        source.fill_from(&facts.line_source());
         if source
             .source
             .as_ref()
@@ -964,7 +970,6 @@ pub fn build_rows_with(
         let category = categorize(entry, n_plus_one, slow_threshold_ms);
         let sql_type = sql_type_of(entry);
         let badge = badge_of(row_db, entry.line_no);
-        let facts = facts_of(row_db, entry.line_no);
         let frame_fallback = frame_fallback_of(row_db, entry.line_no);
 
         if dedupe && let Some(group) = duplicate {

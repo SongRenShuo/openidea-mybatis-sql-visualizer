@@ -121,10 +121,31 @@ fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
             return reveal(&file, line);
         }
     }
+    // A3: no logger and no candidates — the agent's `mk` (`Simple#method`) is
+    // the only source the row has (the key its `focus_key` shows). Try it
+    // before saying the row has no source.
+    if let Some(source) = row_facts_source(line_no)
+        && let Some((file, line)) = locate_java_source(ctx, &source)
+    {
+        return reveal(&file, line);
+    }
     match source {
         Some(source) => report_miss(JumpMiss::NotIndexed(source.key())),
         None => report_miss(JumpMiss::NoSource),
     }
+}
+
+/// The class/method the capture facts name (A1) — the source the row's
+/// `focus_key` shows when the log text carries no logger.
+fn row_facts_source(line_no: usize) -> Option<SourceRef> {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let source = state
+        .row_db
+        .facts(line_no)
+        .and_then(|facts| facts.derived_source());
+    drop(state);
+    source
 }
 
 /// Jumps to the row's mapper XML statement (see [`jump_java`]).
@@ -152,11 +173,25 @@ fn remove_line(line_no: usize) {
 
 /// Blocks the row's `class_name#method` for this session (`屏蔽此方法`).
 ///
-/// Returns the key that was blocked, if the row had a source.
+/// Returns the key that was blocked, if the row had a source. A row without a
+/// logger (the enhanced channel) states its source only on the capture facts
+/// (A1) — the same key its `focus_key` shows — so that key is read too: the
+/// page enables the item off `focus_key`, and a click that hid nothing would
+/// be a dead button.
 fn block_line(line_no: usize) -> Option<String> {
     let mut state = store();
     ensure_parsed(&mut state);
-    let key = state.sources.source(line_no).map(SourceRef::key);
+    let key = state
+        .sources
+        .source(line_no)
+        .map(SourceRef::key)
+        .or_else(|| {
+            state
+                .row_db
+                .facts(line_no)
+                .and_then(|facts| facts.derived_source())
+                .map(|source| source.key())
+        });
     if let Some(key) = &key {
         state.blocked.insert(key.clone());
     }
@@ -3358,6 +3393,70 @@ mod tests {
                 0
             )],
             "logger 来源优先，候选不插队（0-based 3 是 selectById 的声明行）"
+        );
+    }
+
+    /// A1 之后增强行也有 `focus_key`（来自 facts 的派生来源），页面「屏蔽此方法」
+    /// 随之启用。屏蔽必须真的把这行滤掉——否则点了没反应，是死按钮。
+    #[test]
+    fn muting_an_enhanced_row_hides_it_by_its_derived_source() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![SourceCandidate {
+                file: "src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("com.example.myapp.mapper.UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            }],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"block-method\",\"line\":{line}}}"),
+        )
+        .unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["blocked"], 1, "{state}");
+        assert!(
+            state["rows"].as_array().unwrap().is_empty(),
+            "被屏蔽方法的那一行必须被隐藏：{state}"
+        );
+        assert_eq!(
+            state["filter"]["blocked"][0],
+            "com.example.myapp.mapper.UserMapper#selectById"
+        );
+
+        handle_panel_message(&host, "{\"op\":\"clear-blocked\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["counts"]["blocked"], 0);
+        assert_eq!(state["rows"].as_array().unwrap().len(), 1);
+    }
+
+    /// A3: 无 logger、无候选，只有 `mk`（`Simple#method`）的行也能「跳转到 Java」。
+    #[test]
+    fn a_row_with_only_a_method_key_jumps_through_it() {
+        let (host, _guard) = test_host();
+        crate::indexer::index_source(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        let line = append_captured_with_facts(RowFacts {
+            method_key: Some("UserMapper#selectById".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert!(row_source(line).is_none(), "无 logger 来源");
+        assert!(row_candidates(line).is_empty(), "无候选");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                3,
+                0
+            )],
+            "mk 的 Simple#method 按索引唯一命中即可跳（0-based 3 是声明行）"
         );
     }
 }
