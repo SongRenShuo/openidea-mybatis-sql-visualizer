@@ -662,11 +662,12 @@ fn absorb_handshake(session: &mut Session, handshake: Handshake) {
             // The session's own project, not the calling window's: the socket
             // belongs to whoever dialled it, and the call that got here is the
             // one the host picked (lane multiwindow-isolation).
-            log_panel::append_text_meta_facts_in(
+            log_panel::append_text_meta_ff_in(
                 &session.key,
                 &chunk.text,
                 &chunk.metas,
                 &chunk.facts,
+                &chunk.fallback,
             );
         }
     }
@@ -2379,6 +2380,10 @@ pub struct CapturedChunk {
     /// any of the seven keys. An ordinary frame states none of them and
     /// contributes nothing.
     pub facts: Vec<(usize, log_panel::RowFacts)>,
+    /// 0-based line offsets of the events whose frame is the one the agent
+    /// **fell back to** (`ff`, A8). An event without the key — the ordinary case
+    /// — contributes nothing, and its row is unmarked.
+    pub fallback: Vec<usize>,
 }
 
 /// Drains up to [`MAX_QUEUED_FRAMES`] queued frames, appends their log text to
@@ -2490,7 +2495,13 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
         .as_ref()
         .map_or(WaitKey::NONE, |session| session.key.clone());
     let report = poll_inner(now_ms, &mut |chunk| {
-        log_panel::append_text_meta_facts_in(&key, &chunk.text, &chunk.metas, &chunk.facts)
+        log_panel::append_text_meta_ff_in(
+            &key,
+            &chunk.text,
+            &chunk.metas,
+            &chunk.facts,
+            &chunk.fallback,
+        )
     })?;
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
@@ -2835,6 +2846,7 @@ pub fn events_chunk(events: &[CaptureEvent]) -> CapturedChunk {
     let mut text = String::new();
     let mut metas: Vec<(usize, log_panel::RowBadge)> = Vec::new();
     let mut facts: Vec<(usize, log_panel::RowFacts)> = Vec::new();
+    let mut fallback: Vec<usize> = Vec::new();
     for event in events {
         let chunk = event_text(event);
         if chunk.is_empty() {
@@ -2850,9 +2862,19 @@ pub fn events_chunk(events: &[CaptureEvent]) -> CapturedChunk {
         if !row_facts.is_empty() {
             facts.push((offset, row_facts));
         }
+        // A8: the agent's `ff`. A mark on the position, so it rides the chunk
+        // beside the facts rather than inside them.
+        if event.frame_fallback {
+            fallback.push(offset);
+        }
         text.push_str(&chunk);
     }
-    CapturedChunk { text, metas, facts }
+    CapturedChunk {
+        text,
+        metas,
+        facts,
+        fallback,
+    }
 }
 
 /// The seven-key facts one frame contributes to its row (E-08 / E-19 / E-21).
@@ -3595,6 +3617,30 @@ mod tests {
         assert_eq!(facts.request_tag.as_deref(), Some("req-9"));
         assert_eq!(facts.method_key.as_deref(), Some("Foo#bar"));
         assert_eq!(facts.aggregated, 3, "c → event_count（≥ 1）");
+    }
+
+    /// A8: the chunk carries the `ff` marks on the same offsets as the facts, so
+    /// the panel can mark the row the agent fell back to. Only the marked frame
+    /// appears: an ordinary frame contributes nothing and its row stays
+    /// unmarked.
+    #[test]
+    fn the_chunk_carries_the_frame_fallback_marks() {
+        let _host = MockHost::install();
+        let plain = event("select * from a", json!([]), 1, Some(1.0), None);
+        let marked = CaptureEvent {
+            frame_fallback: true,
+            ..event("select * from c", json!([]), 2, Some(1.0), None)
+        };
+        let chunk = events_chunk(&[plain, marked]);
+        assert_eq!(chunk.fallback, vec![2], "the marked frame's first line");
+        // `select * from a` is one `Executing:` + one `elapsed` line.
+        assert!(
+            !chunk.fallback.contains(&0),
+            "the unmarked frame is not marked"
+        );
+        // No mark means no entry at all — the shape before this existed.
+        let plain_chunk = events_chunk(&[event("select 1", json!([]), 1, Some(1.0), None)]);
+        assert!(plain_chunk.fallback.is_empty());
     }
 
     /// E-19: an aggregated frame must not be counted as one execution.

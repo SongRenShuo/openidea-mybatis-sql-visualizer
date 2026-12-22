@@ -53,9 +53,9 @@ pub use self::rows::{
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in,
-    append_text_meta_facts_in, append_text_meta_in, buffer_truncated, buffered_len,
-    buffered_len_in, clear, display_mode, is_paused, set_filter, set_log_text, set_log_text_in,
-    set_paused, snapshot, snapshot_in, text_limit_bytes, toggle_pause,
+    append_text_meta_facts_in, append_text_meta_ff_in, append_text_meta_in, buffer_truncated,
+    buffered_len, buffered_len_in, clear, display_mode, is_paused, set_filter, set_log_text,
+    set_log_text_in, set_paused, snapshot, snapshot_in, text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -534,6 +534,11 @@ fn build_state(key: &WaitKey) -> Value {
                 "request_tag": row.source.request_tag,
                 // E-21: `mk`, the agent's `{SimpleClass}#{method}`.
                 "method_key": row.method_key(),
+                // A8: the agent's `ff` — this row's position is the frame it
+                // fell back to after the user's registered frame-prefix filter
+                // blanked the primary one. `false` for a console row, an older
+                // agent and every frame the filter never touched.
+                "frame_fallback": row.frame_fallback(),
                 // E-08: the call stack, as `类#方法:行` lines and as resolved
                 // frames for the hover layer (`file` null = jar-only frame).
                 // Empty for a console log — the page then draws no stack at all.
@@ -5456,11 +5461,12 @@ mod tests {
     /// connection badge and the seven-key facts, through the one entry point.
     fn append_captured(event: &crate::capture::ws::CaptureEvent) {
         let chunk = crate::capture::bridge::events_chunk(std::slice::from_ref(event));
-        append_text_meta_facts_in(
+        append_text_meta_ff_in(
             &crate::capture::bridge::WaitKey::here(),
             &chunk.text,
             &chunk.metas,
             &chunk.facts,
+            &chunk.fallback,
         );
     }
 
@@ -5700,6 +5706,132 @@ mod tests {
                     .is_some_and(|text| !text.is_empty()),
                 "labels.{key} missing from the push"
             );
+        }
+    }
+
+    /// A1（增强捕获独立立项）: an enhanced-channel row's `focus_key` is non-empty,
+    /// and it comes off the agent's own facts — the agent's text carries no
+    /// logger, so `source_of_line` finds nothing there.
+    #[test]
+    fn an_enhanced_row_pushes_the_source_the_agent_named() {
+        let (host, _guard) = test_host();
+        let body = json!({
+            "sql": "select id from users where id = ?",
+            "ts": 1_700_000_000_123u64,
+            "dn": 4_000_000,
+            "p": [[1, "42", "Long"]],
+            "cands": [["cn/song/WrapperExtController.java", 145,
+                       "cn.song.mybatisplus.visualizer.demo.WrapperExtController", "xmlPage"]],
+            "mk": "WrapperExtServiceImpl#selectX",
+            "th": "http-nio-8080-exec-1",
+        });
+        let frame = json!({
+            "cmd": crate::capture::ws::CMD_EVENT,
+            "body": body.to_string(),
+        })
+        .to_string();
+        let crate::capture::ws::FrameDecode::Event(event) =
+            crate::capture::ws::decode_frame(&frame)
+        else {
+            panic!("expected an event");
+        };
+        append_captured(&event);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let row = &state["rows"][0];
+        assert_eq!(
+            row["focus_key"], "cn.song.mybatisplus.visualizer.demo.WrapperExtController#xmlPage",
+            "cands' first class+method pair is the row's focus_key: {row:?}"
+        );
+        assert_eq!(row["class_simple"], "WrapperExtController");
+        assert_eq!(row["method"], "xmlPage");
+        assert_eq!(
+            row["method_key"], "WrapperExtServiceImpl#selectX",
+            "mk 原样透出"
+        );
+        // A8: no `ff` on this frame → the mark is off.
+        assert_eq!(row["frame_fallback"], false);
+    }
+
+    /// A1: with no usable candidate the `mk` fallback supplies the source, and a
+    /// row whose facts name neither keeps `focus_key: null` (never a guess).
+    #[test]
+    fn a_row_without_source_facts_pushes_a_null_focus_key() {
+        let (host, _guard) = test_host();
+        append_captured(&captured_frame("select 1 from dual", None));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let row = &state["rows"][0];
+        assert!(row["focus_key"].is_null(), "{row:?}");
+        assert_eq!(row["frame_fallback"], false);
+
+        let mk_only = json!({
+            "sql": "select name from accounts where id = ?",
+            "ts": 1_700_000_000_123u64,
+            "dn": 1_000_000,
+            "p": [[1, "7", "Long"]],
+            "mk": "WrapperExtServiceImpl#selectX",
+        });
+        let frame = json!({
+            "cmd": crate::capture::ws::CMD_EVENT,
+            "body": mk_only.to_string(),
+        })
+        .to_string();
+        let crate::capture::ws::FrameDecode::Event(event) =
+            crate::capture::ws::decode_frame(&frame)
+        else {
+            panic!("expected an event");
+        };
+        append_captured(&event);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let rows = state["rows"].as_array().expect("rows");
+        let last = rows.last().expect("a row");
+        assert_eq!(
+            last["focus_key"], "WrapperExtServiceImpl#selectX",
+            "mk is the fallback source: {last:?}"
+        );
+    }
+
+    /// A8: the agent's `ff` reaches the state row JSON — `true` for the frame it
+    /// fell back to, `false` for every other row of the same push.
+    #[test]
+    fn the_frame_fallback_mark_reaches_the_row_json() {
+        let (host, _guard) = test_host();
+        let marked = json!({
+            "sql": "select id from users where id = ?",
+            "ts": 1_700_000_000_123u64,
+            "dn": 4_000_000,
+            "p": [[1, "42", "Long"]],
+            "sf": "cn/song/WrapperExtController.java",
+            "sl": 145,
+            "ff": 1,
+        });
+        let frame = json!({
+            "cmd": crate::capture::ws::CMD_EVENT,
+            "body": marked.to_string(),
+        })
+        .to_string();
+        let crate::capture::ws::FrameDecode::Event(event) =
+            crate::capture::ws::decode_frame(&frame)
+        else {
+            panic!("expected an event");
+        };
+        append_captured(&event);
+        // A second, unmarked frame in the same session.
+        append_captured(&captured_frame("select 1 from dual", None));
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let rows = state["rows"].as_array().expect("rows");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0]["frame_fallback"], true, "ff=1 → 标记");
+        assert_eq!(rows[1]["frame_fallback"], false, "无 ff → 不标记");
+        // The console channel has no agent frame at all.
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        for row in state["rows"].as_array().expect("rows") {
+            assert_eq!(row["frame_fallback"], false, "{row:?}");
         }
     }
 }

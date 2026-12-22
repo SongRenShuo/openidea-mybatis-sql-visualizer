@@ -545,6 +545,26 @@ pub fn append_text_meta_facts_in(
     metas: &[(usize, RowBadge)],
     facts: &[(usize, RowFacts)],
 ) {
+    append_text_meta_ff_in(key, text, metas, facts, &[]);
+}
+
+/// [`append_text_meta_facts_in`] plus the frames the agent marked `ff` (A8).
+///
+/// `fallback` holds the same 0-based line offsets as `metas` / `facts`: the
+/// events whose reported position is the frame the agent **fell back to** after
+/// the user's registered frame-prefix filter blanked the primary one. The mark
+/// is not one of the seven-key facts (it qualifies the *position*, not the
+/// text), so it rides its own slice and lands in [`RowDb::insert_frame_fallback`].
+///
+/// An empty slice is the ordinary case: an older agent writes no `ff`, a console
+/// row has no agent frame at all, and neither row is marked.
+pub fn append_text_meta_ff_in(
+    key: &WaitKey,
+    text: &str,
+    metas: &[(usize, RowBadge)],
+    facts: &[(usize, RowFacts)],
+    fallback: &[usize],
+) {
     if text.is_empty() {
         return;
     }
@@ -564,6 +584,9 @@ pub fn append_text_meta_facts_in(
         state
             .row_db
             .insert_facts(first_line + offset, facts.clone());
+    }
+    for offset in fallback {
+        state.row_db.insert_frame_fallback(first_line + offset);
     }
     // The `capture` clock of `log.timestampSource`: this chunk's lines all
     // reached the plugin now. Recorded before the head trim so the shift below

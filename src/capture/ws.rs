@@ -326,6 +326,18 @@ pub struct CaptureEvent {
     /// without it is **one** event, not zero.
     #[serde(default)]
     pub aggregated_count: u32,
+    /// `ff` — the agent's **frame-fallback** mark (A8): this frame's main
+    /// position is not the primary one, but the frame the agent fell back to
+    /// after the user's registered frame-prefix filter blanked the primary
+    /// (`SqlEvent.frameFallback`, written as `ff: 1` only when true —
+    /// `Jsons.writeEvent`; the reference reads `(ff as number ?: 0) > 0`,
+    /// `AgentEvent.kt:98-100`).
+    ///
+    /// `false` for a frame without the key (an older agent, a console log) and
+    /// for a malformed value: the mark is an annotation on the position, never a
+    /// reason to drop the statement.
+    #[serde(default)]
+    pub frame_fallback: bool,
 }
 
 impl CaptureEvent {
@@ -640,6 +652,7 @@ fn decode_canonical(value: &Value) -> FrameDecode {
         thread_name: decode_text(object, "th", "thread_name"),
         request_tag: decode_text(object, "rt", "request_tag"),
         aggregated_count: decode_aggregated_count(object),
+        frame_fallback: decode_frame_fallback(object),
     })
 }
 
@@ -735,6 +748,30 @@ fn decode_aggregated_count(object: &serde_json::Map<String, Value>) -> u32 {
             .and_then(|count| u32::try_from(count).ok())
             .unwrap_or(0),
         _ => 0,
+    }
+}
+
+/// `ff` / `frame_fallback`: whether this frame's position is the one the agent
+/// **fell back to** after the user's registered frame-prefix filter blanked the
+/// primary position (`SqlEvent.frameFallback`).
+///
+/// The reference's read is `(o["ff"] as number ?: 0) > 0`
+/// (`AgentEvent.kt:98-100`): the agent writes `ff: 1` only when true, so an
+/// absent key is `false`, and so is a value that is not a number (`"yes"`,
+/// `null`, a string) — a malformed mark must not turn into a claim about the
+/// position. A `0` and a negative read `false` too, the same way `> 0` does.
+fn decode_frame_fallback(object: &serde_json::Map<String, Value>) -> bool {
+    let value = object.get("frame_fallback").or_else(|| object.get("ff"));
+    match value {
+        // `as_i64` covers every integer the agent writes; the float fallback
+        // keeps a `1.0` (a JSON number that is not stored as an integer) from
+        // reading as "malformed".
+        Some(Value::Number(number)) => number
+            .as_i64()
+            .map(|flag| flag > 0)
+            .or_else(|| number.as_f64().map(|flag| flag > 0.0))
+            .unwrap_or(false),
+        _ => false,
     }
 }
 
@@ -1536,6 +1573,44 @@ mod tests {
         assert_eq!(event.request_tag, None);
         assert_eq!(event.aggregated_count, 0);
         assert_eq!(event.event_count(), 1, "an ordinary event is one event");
+    }
+
+    /// A8: `ff` — the agent's frame-fallback mark. It writes the key as `1` only
+    /// when the reported position is the frame it fell back to after the user's
+    /// registered frame-prefix filter blanked the primary one, so a missing key
+    /// is `false` and so is `0`.
+    #[test]
+    fn the_frame_fallback_mark_reaches_the_decoded_event() {
+        let marked = json!({"sql": "select 1", "sf": "a/B.java", "sl": 9, "ff": 1});
+        let FrameDecode::Event(event) = decode_frame(&marked.to_string()) else {
+            panic!("expected an event");
+        };
+        assert!(event.frame_fallback, "ff > 0 is the mark");
+
+        for body in [
+            json!({"sql": "select 1", "sf": "a/B.java", "sl": 9}),
+            json!({"sql": "select 1", "sf": "a/B.java", "sl": 9, "ff": 0}),
+            // A malformed value is *not* a mark: the reference reads
+            // `(ff as number ?: 0) > 0`, and the row must not claim a fallback
+            // the agent never stated.
+            json!({"sql": "select 1", "ff": "yes"}),
+            json!({"sql": "select 1", "ff": null}),
+            json!({"sql": "select 1", "ff": true}),
+            json!({"sql": "select 1", "ff": -1}),
+        ] {
+            let FrameDecode::Event(event) = decode_frame(&body.to_string()) else {
+                panic!("expected an event: {body}");
+            };
+            assert!(!event.frame_fallback, "{body}");
+        }
+
+        // The canonical long key is read too, and the short agent key wins no
+        // special treatment over it — both name one fact.
+        let long = json!({"sql": "select 1", "frame_fallback": 1});
+        let FrameDecode::Event(event) = decode_frame(&long.to_string()) else {
+            panic!("expected an event");
+        };
+        assert!(event.frame_fallback);
     }
 
     /// A value this side cannot read is "not reported", not a measurement: a
