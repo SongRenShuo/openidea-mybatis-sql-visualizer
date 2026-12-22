@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.17"
+version = "2026.12.22"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
@@ -10,7 +10,31 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.17 — SQL 日志面板的行角标改为来自 agent 捕获事件的 JDBC URL（jdbc:postgresql: → [PostgreSQL]、jdbc:vastbase: → [Vastbase] 等），对齐 IntelliJ 原版；没有 URL 的行不显示角标，也不回落到设置里的方言
+change-notes = """2026.12.22 — 能力基线抬到插件 API 1.24：需要 OpenIDEA 0.1.61 或更高版本；能力清单未变，升级不需要重新授权
+
+2026.12.22 — mapper XML 编辑器补全 `#{}` 参数名 / SQL 关键字 / 实体列，多行语句可折叠，`<if test>` 等属性值里的 OGNL 单独着色，另加 `cd` / `co` 两个 Live Template
+
+2026.12.22 — 编辑器右键补 SQL→Java、打开 SQL 预览工作台、选中表名 EXPLAIN / COUNT / 抽样；`open-workbench` 绑 `Alt+Shift+P`
+
+2026.12.22 — Wrapper 渲染补齐：IfExists / IfNotEmpty 族、`allEqStr`、集合字面量展开成 IN 列表、`@Param(Constants.WRAPPER)` 与注解模板 `${ew.customSqlSegment}`、同文件 helper 方法里的条件；联表别名改 `t1` / `t2` / …，`LambdaUpdateWrapper` 出完整 UPDATE 骨架，Service 层写法也出图标
+
+2026.12.22 — 日志行出调用栈：`[调用栈 N]` 悬停列帧、可逐帧跳转，无源码的 JAR 帧变灰不可点
+
+2026.12.22 — 捕获可暂停 / 恢复（工具栏按钮 + `capture-pause` / `capture-resume` 命令，保留连接只停采集），重连超上限后明确报「已放弃」
+
+2026.12.22 — 日志解析补 iBatis 2.x 与 ShardingSphere（`Logic SQL` / `Actual SQL`），错误文本回绑到对应 SQL 行，N+1 改双阈值 + 同线程 60 秒窗
+
+2026.12.22 — 预览参数区：参数命名方案、参数历史召回、多值粘贴对话框、批量 INSERT 列勾选
+
+2026.12.22 — 预览可分享四档格式（Markdown 代码块 / 表格 / 可执行 SQL / HTML），页签出执行计划树与回滚计划，并可一键「在 Query Console 打开」
+
+2026.12.22 — 设置可导出 / 导入：导出全部 143 个声明键为 JSON，导入校验后列出待改清单（平台不提供写设置接口，不写回）
+
+2026.12.22 — 首次使用三条一次性提示（首次可预览 / 方言未配 / 首次捕获成功）与 `feedback` 反馈入口
+
+2026.12.22 — 修复：MyBatis 空字符串参数不再被还原成 `NULL`
+
+2026.12.17 — SQL 日志面板的行角标改为来自 agent 捕获事件的 JDBC URL（jdbc:postgresql: → [PostgreSQL]、jdbc:vastbase: → [Vastbase] 等），对齐 IntelliJ 原版；没有 URL 的行不显示角标，也不回落到设置里的方言
 
 2026.12.17 — 设置 log.dataSourceBadgeDetail 从「未实现」移出并接线：默认关闭只显示方言，打开后显示「方言 · 库名@host:port」，URL 里的凭据会被剔除
 

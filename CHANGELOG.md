@@ -3,6 +3,49 @@
 发行说明的唯一来源，`.oiplugin` 的 change notes 由它生成。
 每条一行：用户在升级弹窗里能一眼看完。条数不设硬上限（2026-12-06 定），但一条只说一件事。
 
+## [2026.12.22] - 2026-12-22
+
+本版把能力基线抬到插件 API 1.24（`engines.openidea` 由 `^1.21` 改为 `^1.24`），需要 OpenIDEA 0.1.61 或更高版本；能力清单（required / optional）未变，升级不需要重新授权。
+
+### 新增
+
+- mapper XML 编辑器补齐三件：`#{}` 参数名 / SQL 关键字 / 实体列补全，多行语句折叠，`<if test>`、`<bind>` 等属性值里的 OGNL 按 SQL 着色；另加 `cd`（CDATA 包裹）与 `co`（foreach 骨架）两个 Live Template。
+- 编辑器右键菜单补三项：SQL→Java、打开 SQL 预览工作台、选中表名 EXPLAIN / COUNT / 抽样 10 行；`open-workbench` 绑 `Alt+Shift+P`；没写 XML 也没写注解的接口方法不再亮一枚点了必空的预览图标。
+- `Alt+Shift+Q` 在 mapper XML 里按光标只渲染光标所在的那条语句，多个候选时弹选择框（此前拿到的是整份文件的语句列表）。
+- Wrapper 渲染补齐：`eqIfExists` / `inIfNotEmpty` 等 IfExists / IfNotEmpty 族与 `allEqStr`、`clear()` 与三个 MP 开关方法；集合字面量展开成 `IN (…)`；`@Param(Constants.WRAPPER)` 常量引用与注解模板 `${ew.customSqlSegment}`；条件写在同文件 helper 方法里也会展开。
+- 联表（MPJ）默认别名改 `t1` / `t2` / …，支持字符串版构造入口与自定义关键字 `join`；`LambdaUpdateWrapper` 出完整 `UPDATE … SET … WHERE …` 骨架；Service 层写法 `service.lambdaQuery()` / `service.lambdaUpdate()` 也出图标，链上 `count()` 出 `SELECT COUNT(*)`。
+- 实体识别：读 `@TableId(type = IdType.AUTO)`，自增主键列不再进 INSERT / UPDATE SET 列清单；JPA 的 `@Table` / `@Column` / `@Transient` / `@Id` 当别名读。
+- 预览参数区：参数命名方案（保存 / 重命名 / 删除 / 按方法绑定）、参数历史召回、多值粘贴对话框、批量 INSERT 列勾选。
+- 预览可分享四档格式（Markdown 代码块 / 表格 / 可执行 SQL / HTML 落盘）并附诊断信息；页签新增执行计划树与回滚计划弹框，还能一键「在 Query Console 打开」（只预填，不执行）。
+- 日志面板：捕获可暂停 / 恢复（工具栏按钮 + `capture-pause` / `capture-resume` 两条命令，保留连接只停采集），暂停只冻结列表不冻状态行；重连超过上限后明确报「已放弃」，面板状态行也透出暂停 / 已放弃。
+- 日志行出调用栈：行头 `[调用栈 N]` 悬停列出帧、可逐帧跳转，无源码的 JAR 帧变灰不可点；agent 事件的影响行数、线程名、请求标签、方法键与参数类型一并接进面板与契约，批量合并计数不再低估。
+- 日志解析补 iBatis 2.x 日志族（`{pstm-N}` / `{stmt-N}` / `{conn-N}`）与 ShardingSphere `Logic SQL` / `Actual SQL`，错误文本回绑到对应 SQL 行；N+1 改双阈值 + 同线程 60 秒窗判定，诊断原因段列出 attach 覆盖与屏蔽 / 丢弃计数。
+- 历史页搜索加正则 / 大小写 / `#行号` 三档开关，采集期间按节流落盘；导出补 TSV 与 TXT 两种格式。
+- 第二轮新增四条命令：数据库表节点右键 EXPLAIN / COUNT（只预填 Query Console，不执行）、设置导出 / 导入（导出 143 个声明键为 JSON；导入校验后列待改清单，平台没有写设置的接口，不写回）。
+- 首次使用三条一次性提示（首次遇到可预览文件、方言未配、首次捕获成功），About 页与命令面板新增 `feedback` 反馈入口（预填版本 / MPV-Build / 方言设置，不含工程内容）。
+- 新规则 `param_limit_exceeded`：IN 列表项数超方言硬限（Oracle 1000 / SQL Server 2100 / PostgreSQL 65535）报错；预览方言按已连接数据源的 driver 与语句 `databaseId` 变体自动推断；Oracle 语句带行限且分页形态未探测时给出提示；再次打开同一份捕获日志改为增量追加（文件被轮转时回退整读）。
+
+### 修复
+
+- MyBatis 日志里的空字符串参数不再被还原成 `NULL`（`name = (String)` 现在渲染 `name = ''`）。
+- 多线程交错打日志时 `Preparing:` / `Parameters:` 不再配错对（按线程分桶解析）。
+- 日志面板几个设置存了不生效：CRUD 四色（填 `#RRGGBB` 后色条与类型弹窗真的变色）、时间列开关 / 格式 / 来源、「显示方法名」（该开关默认关闭，来源段的 `[类名#方法名]` 不再恒打印）；引擎 Java 路径填了也能起引擎。
+- 执行前的只读闸补齐锁读（`FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE` …）、`SELECT … INTO`、可写 CTE 与 MySQL 可执行注释 `/*!`；`--` 注释的词法盲区也修了，`SELECT 1 --\r; DELETE FROM t` 现在被认成两条语句并被拒。
+- 嵌套 lambda / 子查询与 OGNL 嵌套过深不再把渲染打崩，改报「嵌套过深」；`<bind>` 解析失败只让该值为 null，不中断整条语句。
+- 脱敏此前只在 MCP 出口生效，现在面板行 / 复制 / 导出 / `render-log` 四个出口一致；采集设置（脱敏、栈帧数、来源帧前缀）也真的下发到 agent。
+- 普通 `UPDATE` 里 `setIncrBy` / `setDecrBy` 的 SET 片段多带主别名前缀（`t.age = t.age + 1`），现在渲染成 `age = age + 1`。
+- iBatis 条件按 `<parameterMap>` 声明的 `jdbcType` 换算比较；`<selectKey>` 子语句单独渲染，写在 DTD 不允许的位置会出提示。
+
+### 优化
+
+- 接入插件 API 1.22–1.24：7 条带参数的管线命令不再出现在 Search Everywhere / Keymap / 工具栏选择器（gutter 图标、右键菜单、控制台链接照常可点）；SQL 预览与生成 CRUD 弹窗改为非模态，弹窗开着也能继续编辑（弹窗内 Escape 与筛选框需先点一下页面）；「构建号」除 Output 外再弹一个带 OK 的信息框。
+- 设置页文案与实现对齐：ShardingSphere 开关、栈帧数上限、来源帧跳过 / 业务 JAR 前缀、引擎 Java 路径、三条引导开关与日志时间列 / 方法名四键从「未实现（本版）」移出；MCP 与表前缀的过期说明改正，禁用工具名填错会报校验。
+- 本地化：英文界面下预览工作台与提示的 50 条文案补齐英文；插件详情页长描述改为中文。
+- 预览交互：长 SQL 按视口软折行；「全不选」不再关掉固定条件，并加「含固定」作用域复选；「与上次对比」改为上次渲染 vs 本次。
+- 警示横幅多条时显示「共 N 条」并悬停看全文；复制按钮按内容三态切换（错误 / 诊断 / 只有性能建议时也能复制建议原文）。
+- 日志右键新增「复制 SQL（按显示模式）」三档，历史右键补四项（比较两条 / 导出 / 复制时间戳 / 按模板聚焦）。
+- MCP：`mapper_check` / `crud_sql` 支持 `file_path` 入参，新增 `mcp-audit` 命令列出最近调用；`history_search` 被裁剪时报 `partial`，`check_sql` / `perf_advice` / `mapper_check` 加总量上限；错误信封统一为 camelCase（`code` / `messageKey` / `detail`）并归一 8 个错误码，`perf_advice` 对未登记方言回落到 MySQL 口径并回显解析后的方言名。
+
 ## [2026.12.17] - 2026-12-17
 
 本版不抬能力基线（`engines.openidea` 仍是 `^1.21`，能力清单未变），升级不需要重新授权。
