@@ -161,3 +161,98 @@ node scripts/cdp-e2e.mjs                       # 已开着 9222 时直接连
 | 设置键漂移 | 清单 schema 的键和代码里 `host::setting_string` 的键必须同名；写探针（改一个值看命令输出里的 `dialect:`）才能证伪 |
 | MCP stdio 钉定 | `openidea --mcp-stdio --project <path>` 是**连接级**钉定；去掉 `--project` 就按客户端 cwd 解析，cwd 必须在受信任位置/后台服务的项目里 |
 | 桌面输入 | 中文路径/命令行会乱码；PowerShell 5.1 读无 BOM UTF-8 脚本会炸，含中文一律 `pwsh` |
+## 8 安装态包验收与 state 取证（2026-12-22 实测）
+
+### 8.1 安装态 vs 链接态：判据不是 iframe URL
+
+包页 iframe 的 URL 前缀（`dev-1a29…-2` / `44d1b87…`）**不能**说明加载的是哪一份；两种形态都长这样。
+
+| 形态 | `plugins/links.json` | `plugins/<id>/` |
+| --- | --- | --- |
+| 链接态 | `paths: ["<仓库或快照目录>"]` | 目录不存在 / 或 `active` 不指向 |
+| 安装态 | `paths: []` | `<version>/` 解压好的包 + `active` 文件写着版本号 |
+
+装一个本地包（只为安装态验收，正式包仍由 CI 出）：
+
+```python
+import zipfile, os, shutil
+dest = os.path.join(os.environ['APPDATA'], 'ai.l0ng.openidea', 'plugins', 'songrenshuo.mybatis-sql-visualizer')
+z = zipfile.ZipFile('dist/<id>-<ver>.oiplugin')
+ver_dir = os.path.join(dest, '<ver>')
+if os.path.exists(ver_dir): shutil.rmtree(ver_dir)
+os.makedirs(ver_dir, exist_ok=True)
+for n in z.namelist():
+    if n.endswith('/'): continue
+    t = os.path.join(ver_dir, n); os.makedirs(os.path.dirname(t), exist_ok=True)
+    open(t, 'wb').write(z.read(n))
+open(os.path.join(dest, 'active'), 'w', encoding='utf-8').write('<ver>')
+```
+
+验完收尾（缺一条下次就串味）：`links.json` / `grants.json` 从备份拷回 → `rm -rf plugins/<id>/` →
+`settings.toml` 从备份拷回 → demo 仓 `git checkout -- <被改的文件>` → 停 demo 的 java 进程与 IDE → 删快照目录。
+
+### 8.2 读面板 `state` 才是正解，别从 DOM 猜
+
+DOM 上**看不到** `focus_key` / `jump_file` / `request_id` 这些字段（只表现为右键菜单项的 `disabled`）。
+挂第二个 `onMessage` 监听器 + 发 `refresh-state` 立刻拿一整帧：
+
+```js
+window.__st = null;
+window.openidea.onMessage(function (raw) {
+  try { var m = JSON.parse(raw); if (m && m.op === 'state') window.__st = m; } catch (e) {}
+});
+window.openidea.postMessage(JSON.stringify({ op: 'refresh-state' }));
+// 1 秒后：window.__st.rows[].focus_key / .jump_file / .xml_file / .method_key / .request_id
+```
+
+- 面板是 sandboxed iframe（没有 `allow-same-origin`）：`sessionStorage` 会抛 `SecurityError`，存变量只能用 `window.*`。
+- `state.rows[]` 的 `focus_key` 是「跳转到 Java / 跳转到 Mapper XML / 按方法聚焦」的启用条件；
+  `request_id` 是「按请求聚焦」，`n_plus_one_key` 是「按模板聚焦」——行本身没有该维度时置灰属**设计**，不是缺陷。
+- 行菜单：`#ctxMenu [data-act]` 读 `disabled`；历史菜单：`#histMenu [data-hact]`；导出菜单：`#exportMenu [data-exp]`（6 种格式）。
+
+### 8.3 导出内容取证：走 state 的 `exportFile`，别想 patch `saveFile`
+
+`window.openidea.saveFile` 是宿主的原生保存对话框，CDP 看不到，也**覆盖不了**（写 `window.openidea.saveFile = …`
+不生效，读回还是原函数）。正解：监听 `state` 推送里的 `exportFile`（一次性，谁 take 谁得）：
+
+```js
+window.__exp = [];
+window.openidea.onMessage(function (raw) {
+  try { var m = JSON.parse(raw); if (m && m.op === 'state' && m.exportFile) window.__exp.push(m.exportFile); } catch (e) {}
+});
+// 右键行 → 「导出可见行集」→ 点一个格式 → window.__exp[0] = {name, rows, format, text}
+```
+
+逐格式判据：`format`、`rows`、`text.length`、表头/首行（`time,duration_ms,…` / `| # | time |` / `[ { "class":`）。
+六种：`.sql` / `.csv` / `.tsv` / `.txt` / `.md` / `.json`。落盘那一步（对话框确认）仍是人工动作，如实写「未落盘取证」。
+
+### 8.4 右键菜单 / 工程树菜单的真实点击
+
+- 面板行右键：`Input.dispatchMouseEvent` 右键（`mousePressed` + `mouseReleased`，button right）→
+  用 JS 找菜单项 rect → 真实左键点击。行坐标要从 `getBoundingClientRect()` 现取（行高随内容变）。
+- 历史页签：**双击**文件行（`dispatchEvent(new MouseEvent('dblclick',{bubbles:true}))`）才进 entries；
+  单击只 selected + 发 `history-preview`。右键条目的菜单点击走 `histMenuLine`（见 2026-12-22 修的 bug：
+  `history-preview` 的 state 推送会把 `histSelected` 清掉）。
+- 工程树（D 菜单）：树是虚拟化滚动容器（`[class*=_tree_]`，改 `scrollTop` 滚）；节点是 `[role=treeitem]`。
+  每次右键前 **先 Escape + 左键选中**，否则子菜单 DOM 会残留上一种文件类型的项。子菜单在最后一个 `[role=menu]`。
+- 落点判读：主窗 `document.title`（`… – UserMapper.java`）+ 状态栏尾部（`body.innerText` 末尾的 `174:1` 行列），
+  或截图。跳转失败会写 Output：`view.logs.history.jump.not_indexed`。
+
+### 8.5 通道与设置
+
+- 控制台通道（`run_console`）行带 logger 名 → 有 `focus_key`；**增强捕获（agent 通道）开着时控制台行被 suppressed**。
+  要验控制台通道：`settings.toml` 的 `plugins = { "<id>" = { "log.enhancedCapture" = false, … } }` 改完**重启 IDE**，
+  状态栏读 `status.capture_channel` = `run_console` / `agent`。验完改回 `true`。
+- 全局设置文件在 `%APPDATA%\ai.l0ng.openidea\settings.toml`（第一行是 `plugins = { … }` inline table），
+  **不在** `plugins/` 目录下；改完要重启 IDE 才生效。
+- 想要更多语句行：直接 `curl` demo 的 HTTP 端点（如 `:8081/user/ext/xmlMultiParam?...`）就能让应用打一条
+  `Preparing:` 日志，不用改代码/重跑。
+- 复验前先确认包里有修复：`zipfile` 读包内 `web/log-panel.html` grep 关键符号；`dist/plugin.wasm` 是编译产物，
+  web 页面是**包内独立文件**（`web = "web/log-panel.html"`），不在 wasm 里。
+
+### 8.6 真机「还是不通」时：多半是多层根因叠着
+
+V-10b 面板跳转在真机上连修三层才通：控制台行 ANSI 颜色码（`source_of_line` 读不到 logger）→
+索引路径 `\` 与 `/` 各索引一次（`lookup_unique` 判歧义）→ Logback 类名缩写 `c.s.m.m.U`
+（只认小写单字母）→ 历史页签菜单被 state 推送清空选中。每层都在真机上有独立的「未索引」读数，
+修一层复验一次；别在第一层读数变了就宣告通过，也别把「单测绿」当成真机过。
