@@ -163,15 +163,102 @@ impl RowFacts {
             && self.aggregated <= 1
     }
 
-    /// The provenance patch this row's facts contribute: the thread and the
-    /// request tag, as [`LineSource`] carries them.
+    /// The provenance patch this row's facts contribute: the source the agent's
+    /// own facts name (A1), the thread and the request tag, as [`LineSource`]
+    /// carries them.
     pub fn line_source(&self) -> LineSource {
         LineSource {
+            source: self.derived_source(),
             thread: self.thread.clone(),
             request_tag: self.request_tag.clone(),
             ..LineSource::default()
         }
     }
+
+    /// The class/method the agent's own facts name, or `None` when they name
+    /// none (A1).
+    ///
+    /// This is the enhanced channel's whole provenance: its `event_text` is
+    /// `Preparing:` / `Executing:` and carries no logger, so the parser's
+    /// `source_of_line` finds nothing and the row's
+    /// [`PanelRow::focus_key`] stayed empty for every agent row. The agent does
+    /// say where the statement came from, just on the side channel:
+    ///
+    /// 1. **`cands` first**: the first candidate that states both a class and a
+    ///    method. That is the frame the agent read off the *real* call stack
+    ///    (`class` is usually the fully qualified name, `method` the Java
+    ///    method), which is the reference's `EntryJumpResolver.resolveCandidates`
+    ///    order.
+    /// 2. **otherwise `mk`**: the `{SimpleClass}#{method}` the agent attributed
+    ///    the statement to. No package, so the class name is the simple name it
+    ///    wrote (`source_candidates` is gone into `cands`, this is the fallback).
+    /// 3. **otherwise nothing**: a candidate with a file but no class or no
+    ///    method, and an `sf`/`sl` pair, name a position without naming a
+    ///    method — a `SourceRef` built from either would be invented, so both
+    ///    yield `None`. The panel's jump items then stay disabled, exactly like
+    ///    the reference's menu for an entry whose resolver finds nothing.
+    pub fn derived_source(&self) -> Option<SourceRef> {
+        self.candidate_source()
+            .or_else(|| self.method_key.as_deref().and_then(method_key_source))
+    }
+
+    /// The first candidate that states both a class and a method, as a
+    /// [`SourceRef`]. A candidate missing either column names no method and is
+    /// skipped rather than filling the row with a half-source.
+    fn candidate_source(&self) -> Option<SourceRef> {
+        self.source_candidates.iter().find_map(|candidate| {
+            let class_name = candidate
+                .class_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            let method = candidate
+                .method
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())?;
+            Some(SourceRef {
+                class_name: class_name.to_string(),
+                class_simple: simple_class_name(class_name),
+                method: method.to_string(),
+            })
+        })
+    }
+}
+
+/// A class name's last segment: `com.example.UserMapper` → `UserMapper`, the
+/// simple name a Java file declares. A name without a package is its own simple
+/// name.
+fn simple_class_name(class_name: &str) -> String {
+    class_name
+        .rsplit('.')
+        .next()
+        .unwrap_or(class_name)
+        .to_string()
+}
+
+/// `{Class}#{method}` → the [`SourceRef`] it names (`mk`, the agent's own
+/// attribution key).
+///
+/// The class part is kept **as written**: the agent's `mk` is
+/// `{SimpleClass}#{method}` with no package (`StackLocator.simpleMethodKey`), so
+/// `class_name` is that simple name and `class_simple` is its last segment
+/// anyway — a fully qualified key (a canonical producer, a hand-written event)
+/// keeps its package in `class_name` and still yields a simple name, which is
+/// what the Java index matches on. A key with no `#`, an empty class or an empty
+/// method names nothing and returns `None`.
+fn method_key_source(method_key: &str) -> Option<SourceRef> {
+    let (class_name, method) = method_key.split_once('#')?;
+    let class_name = class_name.trim();
+    let method = method.trim();
+    if class_name.is_empty() || method.is_empty() {
+        return None;
+    }
+    Some(SourceRef {
+        class_name: class_name.to_string(),
+        class_simple: simple_class_name(class_name),
+        method: method.to_string(),
+    })
 }
 
 /// Per-statement connection facts, addressable by the entry's `line_no`.
@@ -184,6 +271,16 @@ impl RowFacts {
 pub struct RowDb {
     by_line: HashMap<usize, RowBadge>,
     facts: HashMap<usize, RowFacts>,
+    /// The lines whose captured frame carries the agent's `ff` mark (A8): the
+    /// frame's position is the one the agent **fell back to** after the user's
+    /// registered frame-prefix filter blanked the primary position.
+    ///
+    /// A separate set rather than a [`RowFacts`] field because the mark is not a
+    /// text fact like the seven keys: it is a property of the *position*, and the
+    /// seven-key patch is also built by callers outside this module. A line with
+    /// no entry here simply has no mark — the ordinary case (an older agent, a
+    /// console row, a frame the prefix filter never touched).
+    frame_fallback: BTreeSet<usize>,
 }
 
 impl RowDb {
@@ -195,6 +292,16 @@ impl RowDb {
     /// The capture event's seven-key facts of the row at `line_no`.
     pub fn facts(&self, line_no: usize) -> Option<&RowFacts> {
         self.facts.get(&line_no)
+    }
+
+    /// Whether the frame at `line_no` is one the agent fell back to (`ff`).
+    pub fn frame_fallback(&self, line_no: usize) -> bool {
+        self.frame_fallback.contains(&line_no)
+    }
+
+    /// Marks the frame at `line_no` as a fallback position (the agent's `ff`).
+    pub fn insert_frame_fallback(&mut self, line_no: usize) {
+        self.frame_fallback.insert(line_no);
     }
 
     /// Records the seven-key facts for `line_no` (1-based, the statement's
@@ -236,15 +343,23 @@ impl RowDb {
             .filter(|(line, _)| **line > dropped)
             .map(|(line, facts)| (line - dropped, facts.clone()))
             .collect();
+        // The `ff` marks ride the same absolute line numbers, so they move too.
+        self.frame_fallback = self
+            .frame_fallback
+            .iter()
+            .filter(|line| **line > dropped)
+            .map(|line| line - dropped)
+            .collect();
     }
 
     pub fn clear(&mut self) {
         self.by_line.clear();
         self.facts.clear();
+        self.frame_fallback.clear();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.by_line.is_empty() && self.facts.is_empty()
+        self.by_line.is_empty() && self.facts.is_empty() && self.frame_fallback.is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -322,6 +437,10 @@ pub struct PanelRow {
     /// E-21); empty when the frame carried none. A display key, not a resolved
     /// location — it is never jumped to by itself.
     pub method_key: String,
+    /// `ff` — the agent fell back to this frame's position after the user's
+    /// registered frame-prefix filter blanked the primary position (A8).
+    /// `false` for a console row, an older agent and the ordinary case.
+    pub frame_fallback: bool,
 }
 
 impl PanelRow {
@@ -381,6 +500,13 @@ impl PanelRow {
     /// `mk` — the agent's `{SimpleClass}#{method}`, empty when it stated none.
     pub fn method_key(&self) -> &str {
         self.method_key.as_str()
+    }
+
+    /// `ff` — whether this row's position is the frame the agent **fell back
+    /// to** (A8), i.e. the primary position was blanked by the user's
+    /// registered frame-prefix filter. `false` for every ordinary row.
+    pub fn frame_fallback(&self) -> bool {
+        self.frame_fallback
     }
 
     pub fn time_text(&self) -> String {
@@ -839,6 +965,7 @@ pub fn build_rows_with(
         let sql_type = sql_type_of(entry);
         let badge = badge_of(row_db, entry.line_no);
         let facts = facts_of(row_db, entry.line_no);
+        let frame_fallback = frame_fallback_of(row_db, entry.line_no);
 
         if dedupe && let Some(group) = duplicate {
             if !folded_groups.insert(group.key.clone()) {
@@ -858,6 +985,7 @@ pub fn build_rows_with(
                     .unwrap_or_default(),
                 badge,
                 facts,
+                frame_fallback,
             ));
             continue;
         }
@@ -876,6 +1004,7 @@ pub fn build_rows_with(
                 .unwrap_or_default(),
             badge,
             facts,
+            frame_fallback,
         ));
     }
     rows
@@ -903,6 +1032,13 @@ fn facts_of(row_db: Option<&RowDb>, line_no: usize) -> RowFacts {
         .and_then(|row_db| row_db.facts(line_no))
         .cloned()
         .unwrap_or_default()
+}
+
+/// Whether the line at `line_no` is the frame the agent **fell back to** (`ff`,
+/// A8). A row with no such mark — a console row, an older agent, a frame the
+/// prefix filter never touched — answers `false`.
+fn frame_fallback_of(row_db: Option<&RowDb>, line_no: usize) -> bool {
+    row_db.is_some_and(|row_db| row_db.frame_fallback(line_no))
 }
 
 /// The rows the panel shows: the folded rows, with the groups the user
@@ -1006,6 +1142,7 @@ pub(super) fn display_rows(
                 row.n_plus_one_key.clone(),
                 badge_of(Some(row_db), *line),
                 facts_of(Some(row_db), *line),
+                frame_fallback_of(Some(row_db), *line),
             );
             out.push(member);
         }
@@ -1087,6 +1224,7 @@ fn row_of(
     n_plus_one_key: String,
     badge: RowBadge,
     facts: RowFacts,
+    frame_fallback: bool,
 ) -> PanelRow {
     // E-19: a frame the agent aggregated stands for `c` events, so the ⨉N
     // badge has to count them — a `c > 1` event must never read as one row of
@@ -1136,6 +1274,10 @@ fn row_of(
             .clone()
             .or_else(|| entry.method_key.clone())
             .unwrap_or_default(),
+        // A8: the agent's `ff`. Only the capture side channel states it — a
+        // console row has no frame for the agent to fall back to, and the
+        // parser has no text to read a mark from.
+        frame_fallback,
     }
 }
 
@@ -2120,5 +2262,302 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(stack_frames(&lines).len(), STACK_FRAME_LIMIT);
+    }
+
+    // A1（增强捕获独立立项）: the enhanced channel's rows state where they came
+    // from, off the agent's own facts
+    // -----------------------------------------------------------------------
+
+    /// The agent's `cands` row that states both a class and a method.
+    fn candidate(class: Option<&str>, method: Option<&str>) -> crate::core::log::SourceCandidate {
+        crate::core::log::SourceCandidate {
+            file: "src/main/java/cn/song/WrapperExtController.java".to_string(),
+            line: 145,
+            class_name: class.map(str::to_string),
+            method: method.map(str::to_string),
+        }
+    }
+
+    /// One enhanced-channel statement with the given facts: the text is the
+    /// agent's own (`Preparing:` / `Parameters:`, no logger anywhere), so the
+    /// parser states no source and the row's provenance can only come from the
+    /// side channel.
+    fn enhanced_row(facts: RowFacts) -> PanelRow {
+        const TEXT: &str = "==>  Preparing: SELECT id FROM users WHERE id = ?\n\
+==> Parameters: 1(Long)\n";
+        let analysis = analysis_of(TEXT);
+        let mut row_db = RowDb::default();
+        for entry in &analysis.entries {
+            row_db.insert_facts(entry.line_no, facts.clone());
+        }
+        build_rows_with(
+            &analysis,
+            None,
+            Some(&row_db),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            1000.0,
+        )
+        .into_iter()
+        .next()
+        .expect("one row")
+    }
+
+    /// A1: `cands` names the frame off the real call stack, so the enhanced row
+    /// gets a `focus_key` — the fully qualified class and the method, with the
+    /// simple name for the row header. Before this the row had none at all: the
+    /// agent's text carries no logger, so `source_of_line` found nothing.
+    #[test]
+    fn an_enhanced_row_takes_its_source_from_the_agent_candidates() {
+        let row = enhanced_row(RowFacts {
+            source_candidates: vec![candidate(
+                Some("cn.song.mybatisplus.visualizer.demo.WrapperExtController"),
+                Some("xmlPage"),
+            )],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            row.focus_key().as_deref(),
+            Some("cn.song.mybatisplus.visualizer.demo.WrapperExtController#xmlPage"),
+            "cands' first class+method pair is the row's source"
+        );
+        assert_eq!(
+            row.class_simple(),
+            "WrapperExtController",
+            "the header shows the simple name"
+        );
+        assert_eq!(row.method(), "xmlPage");
+        assert_eq!(
+            row.class_name(),
+            "cn.song.mybatisplus.visualizer.demo.WrapperExtController",
+            "the class name is kept as the agent wrote it"
+        );
+        let source = row.source_ref().expect("a source");
+        assert_eq!(source.key(), row.focus_key().unwrap());
+    }
+
+    /// A candidate with a file but no class or no method names no method, so it
+    /// is skipped: the *next* candidate that does state both wins, and a list of
+    /// half-candidates yields nothing rather than a made-up source.
+    #[test]
+    fn candidates_missing_a_class_or_a_method_are_skipped_not_guessed() {
+        let only_files = enhanced_row(RowFacts {
+            source_candidates: vec![
+                candidate(None, None),
+                candidate(Some("  "), Some("xmlPage")),
+                candidate(Some("cn.song.WrapperExtController"), None),
+            ],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            only_files.focus_key(),
+            None,
+            "no candidate states a class *and* a method"
+        );
+
+        let mixed = enhanced_row(RowFacts {
+            source_candidates: vec![
+                candidate(None, None),
+                candidate(Some("cn.song.WrapperExtController"), Some("xmlPage")),
+            ],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            mixed.focus_key().as_deref(),
+            Some("cn.song.WrapperExtController#xmlPage"),
+            "the first usable candidate wins: {mixed:?}"
+        );
+    }
+
+    /// A1: with no usable candidate the agent's `mk` is the fallback. It is
+    /// `{SimpleClass}#{method}` with no package, so the source's class name is
+    /// exactly what the agent wrote and the simple name is the same.
+    #[test]
+    fn an_enhanced_row_falls_back_to_the_agent_method_key() {
+        let row = enhanced_row(RowFacts {
+            method_key: Some("WrapperExtServiceImpl#selectX".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            row.focus_key().as_deref(),
+            Some("WrapperExtServiceImpl#selectX")
+        );
+        assert_eq!(row.class_simple(), "WrapperExtServiceImpl");
+        assert_eq!(row.class_name(), "WrapperExtServiceImpl");
+        assert_eq!(row.method(), "selectX");
+    }
+
+    /// The two sources have one order: a usable candidate beats `mk` (it names
+    /// the real call-stack frame, `mk` is the agent's own attribution), and `mk`
+    /// still fills the gap an unusable candidate list leaves.
+    #[test]
+    fn the_candidate_wins_over_the_method_key() {
+        let row = enhanced_row(RowFacts {
+            source_candidates: vec![candidate(
+                Some("cn.song.WrapperExtController"),
+                Some("xmlPage"),
+            )],
+            method_key: Some("WrapperExtServiceImpl#selectX".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            row.focus_key().as_deref(),
+            Some("cn.song.WrapperExtController#xmlPage")
+        );
+    }
+
+    /// A row whose facts name no class/method at all stays empty: no candidate,
+    /// no `mk`, no source. Console rows and older agents are this case, and the
+    /// panel's jump items must stay disabled for them (never a guess).
+    #[test]
+    fn a_row_without_source_facts_still_states_no_source() {
+        let plain = enhanced_row(RowFacts {
+            thread: Some("http-nio-8080-exec-1".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(plain.focus_key(), None, "no cands, no mk → no source");
+        assert_eq!(plain.source_ref(), None);
+
+        // A malformed `mk` names nothing either.
+        for bad in [
+            "WrapperExtController",
+            "WrapperExtController#",
+            "#xmlPage",
+            "  ",
+        ] {
+            let row = enhanced_row(RowFacts {
+                method_key: Some(bad.to_string()),
+                aggregated: 1,
+                ..RowFacts::default()
+            });
+            assert_eq!(row.focus_key(), None, "mk {bad:?} names no class#method");
+        }
+    }
+
+    /// The console channel's own reading is untouched: a row whose *text* states
+    /// a logger keeps it, whatever the agent's facts say, because
+    /// `LineSource::fill_from` only fills a field the line left `None`. This is
+    /// the "既有控制台行为不能变" half of A1.
+    #[test]
+    fn a_console_row_keeps_its_logger_source_over_the_agent_facts() {
+        const TEXT: &str = "2026-11-25 21:00:01.001 DEBUG 4242 --- [nio-8080-exec-1] \
+c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n\
+2026-11-25 21:00:01.002 DEBUG 4242 --- [nio-8080-exec-1] \
+c.e.m.mapper.UserMapper.selectById : ==> Parameters: 1(Long)\n";
+        let parsed =
+            crate::core::log::parse_with_sources(TEXT, &crate::core::log::ParseOptions::default());
+        // With no facts the logger alone names the source.
+        let plain = build_rows_with(
+            &parsed.analysis,
+            Some(&parsed.sources),
+            None,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            1000.0,
+        );
+        assert_eq!(
+            plain[0].focus_key().as_deref(),
+            Some("c.e.m.mapper.UserMapper#selectById"),
+            "the console reading is unchanged"
+        );
+
+        // And the facts of the same line cannot overwrite it.
+        let mut row_db = RowDb::default();
+        for entry in &parsed.analysis.entries {
+            row_db.insert_facts(
+                entry.line_no,
+                RowFacts {
+                    source_candidates: vec![candidate(
+                        Some("cn.song.WrapperExtController"),
+                        Some("xmlPage"),
+                    )],
+                    method_key: Some("WrapperExtServiceImpl#selectX".to_string()),
+                    aggregated: 1,
+                    ..RowFacts::default()
+                },
+            );
+        }
+        let rows = build_rows_with(
+            &parsed.analysis,
+            Some(&parsed.sources),
+            Some(&row_db),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            1000.0,
+        );
+        assert_eq!(
+            rows[0].focus_key().as_deref(),
+            Some("c.e.m.mapper.UserMapper#selectById"),
+            "the logger the line printed wins: {}",
+            rows[0].focus_key().unwrap_or_default()
+        );
+    }
+
+    /// A8: the agent's `ff` mark reaches the row, and only the marked frame
+    /// carries it.
+    #[test]
+    fn a_frame_the_agent_fell_back_to_is_marked_on_the_row() {
+        const TEXT: &str = "==>  Preparing: SELECT id FROM users WHERE id = ?\n\
+==> Parameters: 1(Long)\n\
+==>  Preparing: SELECT 1 FROM dual\n\
+==> Parameters: \n";
+        let analysis = analysis_of(TEXT);
+        let marked_line = analysis.entries[0].line_no;
+        let plain_line = analysis.entries[1].line_no;
+        let mut row_db = RowDb::default();
+        row_db.insert_frame_fallback(marked_line);
+        let rows = build_rows_with(
+            &analysis,
+            None,
+            Some(&row_db),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            1000.0,
+        );
+        let marked = rows
+            .iter()
+            .find(|row| row.line_no == marked_line)
+            .expect("the marked row");
+        let plain = rows
+            .iter()
+            .find(|row| row.line_no == plain_line)
+            .expect("the plain row");
+        assert!(marked.frame_fallback(), "ff marks the row it came with");
+        assert!(!plain.frame_fallback(), "an unmarked frame stays ordinary");
+        // Without the side channel nothing is marked.
+        let rows = build_rows(&analysis, false, 1000.0);
+        assert!(rows.iter().all(|row| !row.frame_fallback()));
+    }
+
+    /// A8: the mark follows its line when the buffer drops its head — the same
+    /// shift the badges and the seven-key facts go through.
+    #[test]
+    fn the_frame_fallback_mark_moves_with_a_head_trim() {
+        let mut db = RowDb::default();
+        db.insert_frame_fallback(3);
+        db.insert_frame_fallback(9);
+        db.shift(2);
+        assert!(db.frame_fallback(1), "3 → 1: the mark moved down by two");
+        assert!(db.frame_fallback(7), "9 → 7");
+        assert!(
+            !db.frame_fallback(3),
+            "the old line number is not left behind"
+        );
+        // A mark inside the dropped head goes with it.
+        let mut db = RowDb::default();
+        db.insert_frame_fallback(1);
+        db.shift(4);
+        assert!(!db.frame_fallback(1));
+        assert!(db.is_empty(), "nothing is left to remember");
     }
 }
