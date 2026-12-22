@@ -251,10 +251,14 @@ impl Plugin for Main {
                 // API 1.21: our own `host::schedule` beats. The ladder owns the
                 // dial and the re-arm (lane L1); the console's deferred refresh
                 // owns the beat that flushes a merged batch (see
-                // `run_output::on_timer`). Each answers whether the id was
-                // its own, so the first unhandled id still reaches the ladder.
+                // `run_output::on_timer`); the follow beat re-reads an opened
+                // capture log (W2-14, `follow::on_timer`). Each answers whether
+                // the id was its own, so an unhandled id still reaches the
+                // ladder.
                 openidea_plugin::Event::Timer(id) => {
-                    if !crate::capture::run_output::on_timer(id) {
+                    if !crate::capture::follow::on_timer(ctx, id)
+                        && !crate::capture::run_output::on_timer(id)
+                    {
                         let _ = crate::capture::retry::on_timer(ctx, id);
                     }
                 }

@@ -752,9 +752,28 @@ pub fn snapshot() -> LogAnalysis {
     state.analysis.clone()
 }
 
+/// [`snapshot`] for `key`'s project (the follow beat, W2-14).
+///
+/// A bare timer serves no window ([`WaitKey::here`] would read the sentinel), so
+/// the follow beat's tests and diagnostics read the store of the project the
+/// follower belongs to.
+pub fn snapshot_in(key: &WaitKey) -> LogAnalysis {
+    let mut state = store_in(key);
+    ensure_parsed(&mut state);
+    state.analysis.clone()
+}
+
 /// Number of buffered characters (for status lines and diagnostics).
 pub fn buffered_len() -> usize {
     store().text.len()
+}
+
+/// [`buffered_len`] for `key`'s project (the follow byte-count guard, W2-14).
+///
+/// Same reason as [`snapshot_in`]: the follow beat has no window of its own, so
+/// it reads the store of the follower's project rather than the sentinel.
+pub fn buffered_len_in(key: &WaitKey) -> usize {
+    store_in(key).text.len()
 }
 
 /// The byte ceiling [`append_text`] / [`set_log_text`] enforce. Public so

@@ -15,24 +15,27 @@
 //! the buffer, so the panel keeps its rows and no snapshot is written.
 //!
 //! **Follow mode (W2-14).** The first call in a window reads the whole file, as
-//! it always did. Calling the command again on the *same* path while the panel
-//! still holds what this command left there appends only what appeared since:
+//! it always did. A later read on the *same* path while the panel still holds
+//! what this command left there appends only what appeared since:
 //! [`crate::capture::file_tail::TailState`] keeps the byte offset of the last
-//! complete line, so a second call on a grown file hands the panel the new lines
-//! instead of re-reading (and re-parsing) the whole log. A file that shrank
-//! (rotation) says `reset` and the whole text is loaded again. The host's
-//! `read_file` has no incremental form, so the read itself is still the whole
-//! file — what follow mode saves is the panel replace plus the panel's re-parse
-//! of everything already there, not the I/O.
+//! complete line, so a grown file hands the
+//! panel the new lines instead of re-reading (and re-parsing) the whole log. A
+//! file that shrank (rotation) says `reset` and the whole text is loaded again.
+//!
+//! The later read is driven by the host's `schedule` beat
+//! ([`crate::capture::follow`]), not by calling the command again: opening a log
+//! arms a timer that re-reads the file on a fixed cadence, appends the new lines
+//! and pushes the panel. The page only consumes pushes and starts no timer of its
+//! own. The host's `read_file` has no incremental form, so the read itself is
+//! still the whole file — what follow mode saves is the panel replace plus the
+//! panel's re-parse of everything already there, not the I/O.
 
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::{Mutex, OnceLock};
 
 use openidea_plugin::{Error, Invocation, host};
 
 use crate::capture::bridge;
-use crate::capture::file_tail::{LineSink, TailChunk, TailState};
+use crate::capture::follow::{self, Step};
 use crate::commands::common::{self, CliError};
 use crate::core::log::{parse, source_file};
 use crate::views::log_panel;
@@ -77,91 +80,6 @@ fn not_a_log(path: &str, text: &str) -> Option<String> {
     source_file::source_tell(path, text)
 }
 
-/// The file one window's panel is following (W2-14).
-struct Follower {
-    /// The path the panel was filled from; a different path starts over.
-    path: String,
-    /// Where the next incremental read starts (byte offset + next line).
-    state: TailState,
-    /// Bytes the panel held right after this command left it. A panel that no
-    /// longer holds that many was replaced by another writer (the live capture
-    /// feed, `render-log`), so the next call loads the whole file instead of
-    /// appending onto somebody else's log. Wrong in the safe direction only.
-    held_bytes: usize,
-}
-
-/// What one call should do to the panel.
-enum Step {
-    /// Read the whole file into the panel (first call, another path, another
-    /// writer's rows, or a file that shrank).
-    Whole,
-    /// The file has not grown since the last call: leave the panel alone.
-    Unchanged,
-    /// Append exactly these new complete lines.
-    Append(TailChunk),
-}
-
-/// The sink `read_increment` insists on. The appended text itself comes back in
-/// [`TailChunk::appended`], so this only has to exist.
-struct NoLines;
-
-impl LineSink for NoLines {
-    fn push_line(&mut self, _line_no: u32, _line: &str) {}
-}
-
-/// The per-window follow table. Keyed like the panel store itself
-/// ([`bridge::WaitKey`]), so window B following a file never touches window A's
-/// offsets (lane multiwindow-isolation).
-fn followers() -> &'static Mutex<BTreeMap<bridge::WaitKey, Follower>> {
-    static FOLLOW: OnceLock<Mutex<BTreeMap<bridge::WaitKey, Follower>>> = OnceLock::new();
-    FOLLOW.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-/// Follows `path` for `key` when the panel still holds what this command left
-/// there, and says what the caller must do.
-fn follow_step(key: &bridge::WaitKey, path: &str, held_bytes: usize, text: &str) -> Step {
-    if held_bytes == 0 {
-        return Step::Whole;
-    }
-    let mut table = followers()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    let Some(entry) = table.get_mut(key) else {
-        return Step::Whole;
-    };
-    if entry.path != path || entry.held_bytes != held_bytes {
-        return Step::Whole;
-    }
-    let chunk = entry.state.read_increment(text, &mut NoLines);
-    if chunk.reset {
-        // The file shrank (rotation/truncation): the offset is meaningless now,
-        // so the whole text is loaded and a fresh tail state is recorded.
-        table.remove(key);
-        return Step::Whole;
-    }
-    if chunk.lines_emitted == 0 {
-        return Step::Unchanged;
-    }
-    Step::Append(chunk)
-}
-
-/// Records `state` as the tail position of `path` in `key`'s window, together
-/// with the byte count the panel holds now (the guard [`step`] reads back).
-fn remember(key: &bridge::WaitKey, path: &str, state: TailState) {
-    let held_bytes = log_panel::buffered_len();
-    let mut table = followers()
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    table.insert(
-        key.clone(),
-        Follower {
-            path: path.to_owned(),
-            state,
-            held_bytes,
-        },
-    );
-}
-
 fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let arg = common::arg_or_selected(ctx, arg, USAGE)?;
     let path = arg.strip_prefix('@').unwrap_or(&arg).trim();
@@ -191,9 +109,10 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     let options = bridge::parse_options();
     // Follow mode (W2-14): the same window calling the command again on the same
     // path while the panel still holds what this command left there only hands
-    // the panel the lines that appeared since (`file_tail::TailState`).
+    // the panel the lines that appeared since (`file_tail::TailState`). The beat
+    // that re-reads the file on its own lives in `capture::follow`.
     let key = bridge::WaitKey::of_ctx(ctx);
-    let step = follow_step(&key, path, log_panel::buffered_len(), &text);
+    let step = follow::advance(&key, path, &text);
     let (summary_text, followed) = match &step {
         Step::Whole | Step::Unchanged => (text.as_str(), None),
         Step::Append(chunk) => (chunk.appended.as_str(), Some(chunk)),
@@ -207,26 +126,16 @@ fn open_log(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
     match &step {
         Step::Whole => {
             log_panel::set_log_text_in(&key, &text);
-            let mut state = TailState::new();
-            let _ = state.read_increment(&text, &mut NoLines);
-            remember(&key, path, state);
+            follow::remember(&key, path, &text);
         }
         // Nothing new: the panel keeps its rows and no snapshot is rewritten.
         Step::Unchanged => {}
-        Step::Append(chunk) => {
-            log_panel::append_text_in(&key, &chunk.appended);
-            // `step` already advanced the stored offset/line; the byte count the
-            // panel holds now is the guard the next call reads back.
-            let held_bytes = log_panel::buffered_len();
-            if let Some(entry) = followers()
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .get_mut(&key)
-            {
-                entry.held_bytes = held_bytes;
-            }
-        }
+        Step::Append(chunk) => follow::append(&key, chunk),
     }
+    // Arm the host beat that catches the file up while it grows (W2-14): the page
+    // consumes pushes and starts no timer of its own. Re-arming on every call
+    // also revives a beat that died with its window (a webview reload).
+    follow::arm(&key);
     task.report(2, Some(3), None);
     // A loaded log becomes a history file (the reference's auto-saver); the
     // file stem names it so the history list is readable.
@@ -312,6 +221,9 @@ Parameters: 2(Long)
         // order for the same reason (lane multiwindow-isolation).
         let host = MockHost::install();
         crate::views::log_panel::reset_for_tests();
+        // The follow table is process-wide too (W2-14): a follower left by
+        // whichever test held the lock last must not arm this one's beat.
+        crate::capture::follow::reset_for_tests();
         (host, guard)
     }
 
@@ -656,6 +568,96 @@ Parameters: 2(Long)
         let out = host.output()[common::CHANNEL].clone();
         assert!(!out.contains("-- followed:"), "{out}");
         assert_eq!(log_panel::snapshot().entries.len(), 1);
+    }
+
+    /// W2-14, the beat: opening a log arms the host's `schedule` timer, and one
+    /// beat later the lines the application appended are in the panel — no second
+    /// command call, no page timer. This is the "定时跟随" the previous lane left
+    /// undone; it drives the real command's follower state through `follow::on_timer`.
+    #[test]
+    fn commands_capture_open_log_arms_a_host_beat_that_catches_a_growing_file() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        assert_eq!(log_panel::snapshot().entries.len(), 2);
+        assert_eq!(
+            host.timers().get(crate::capture::follow::TIMER_ID),
+            Some(&crate::capture::follow::FOLLOW_MS),
+            "opening a log did not arm the follow beat: {:?}",
+            host.timers()
+        );
+
+        // The application appends another statement while the panel is open.
+        let grown = format!(
+            "{LOG}Preparing: UPDATE user SET name = ? WHERE id = ?\nParameters: 3(String), 4(Long)\n"
+        );
+        host.add_file("/project/app.log", &grown);
+        let event = host
+            .fire_timer(crate::capture::follow::TIMER_ID)
+            .expect("the follow beat is pending");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        assert!(
+            crate::capture::follow::on_timer(&host.invocation(), &id),
+            "the beat is the follow's own"
+        );
+        assert_eq!(
+            log_panel::snapshot().entries.len(),
+            3,
+            "the beat did not catch the appended statement"
+        );
+        assert!(
+            host.timers().contains_key(crate::capture::follow::TIMER_ID),
+            "the beat re-armed for the next rhythm"
+        );
+    }
+
+    /// W2-14, the rotation branch through the beat: a file that shrank is read
+    /// whole again rather than appended onto the old rows.
+    #[test]
+    fn commands_capture_open_log_beat_reads_a_rotated_file_whole() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        assert_eq!(log_panel::snapshot().entries.len(), 2);
+
+        // Rotation: the log is replaced with a shorter, different file.
+        host.add_file(
+            "/project/app.log",
+            "Preparing: SELECT 1\nParameters: 9(Long)\n",
+        );
+        let event = host
+            .fire_timer(crate::capture::follow::TIMER_ID)
+            .expect("pending");
+        let openidea_plugin::Event::Timer(id) = event else {
+            panic!("fire_timer returned {event:?}");
+        };
+        assert!(crate::capture::follow::on_timer(&host.invocation(), &id));
+        assert_eq!(
+            log_panel::snapshot().entries.len(),
+            1,
+            "the rotated file was read whole (one row), not appended (three)"
+        );
+    }
+
+    /// W2-14, the stop path: `capture-stop` must take the follow beat with it —
+    /// a beat left armed would re-read the file after the user stopped.
+    #[test]
+    fn commands_capture_open_log_stop_cancels_the_follow_beat() {
+        let (host, _guard) = host_with_store_lock();
+        host.add_file("/project/app.log", LOG);
+        run(&host.invocation(), Some("/project/app.log")).unwrap();
+        assert!(
+            host.timers().contains_key(crate::capture::follow::TIMER_ID),
+            "the follow beat was armed"
+        );
+        crate::commands::capture_stop::run(&host.invocation(), None).unwrap();
+        assert!(
+            !host.timers().contains_key(crate::capture::follow::TIMER_ID),
+            "capture-stop left the follow beat armed: {:?}",
+            host.timers()
+        );
     }
 
     #[test]

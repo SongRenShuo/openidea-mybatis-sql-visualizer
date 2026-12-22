@@ -19,6 +19,10 @@
 //! [`retry`] (lane L1 / API 1.21) paces the retry of a refused capture start on
 //! the host's `schedule` instead of a page `setTimeout`.
 //!
+//! [`follow`] (W2-14) paces the incremental re-read of an opened capture log on
+//! the host's `schedule`: the same beat that `retry` uses, so the page starts no
+//! timer and the file is caught up on screen while it grows.
+//!
 //! Precedence between the sources is `agent > run console > log file`: while the
 //! agent socket is up, [`run_output`] counts its chunks instead of feeding them,
 //! because the agent already reports the same statements with real parameters
@@ -26,6 +30,7 @@
 
 pub mod bridge;
 pub mod file_tail;
+pub mod follow;
 pub mod refresh;
 pub mod retry;
 pub mod run_output;

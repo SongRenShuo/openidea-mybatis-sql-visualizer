@@ -53,9 +53,9 @@ pub use self::rows::{
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in,
-    append_text_meta_facts_in, append_text_meta_in, buffer_truncated, buffered_len, clear,
-    display_mode, is_paused, set_filter, set_log_text, set_log_text_in, set_paused, snapshot,
-    text_limit_bytes, toggle_pause,
+    append_text_meta_facts_in, append_text_meta_in, buffer_truncated, buffered_len,
+    buffered_len_in, clear, display_mode, is_paused, set_filter, set_log_text, set_log_text_in,
+    set_paused, snapshot, snapshot_in, text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -1556,6 +1556,11 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
             let token = message.get("token").and_then(Value::as_str).unwrap_or("");
             let _ = post_identify(token, &key);
             crate::capture::retry::ensure_armed();
+            // W2-14: a webview reload drops the host's timers, so the follow beat
+            // that catches an opened log up dies with it. `ready` is the one proof
+            // the page is back; re-arm a beat that was lost (a fresh one is left
+            // alone).
+            crate::capture::follow::ensure_armed(ctx);
             crate::commands::capture_start::rearm_after_view_rebuild(ctx);
             let _ = push_state_for(&key);
             // The page only runs when the tool window is on screen, so this is
@@ -1933,6 +1938,9 @@ pub(crate) mod test_support {
         // The capture session and its waiting state are process-wide (lane A):
         // a leftover wait would make `status.capture_waiting` non-null.
         crate::capture::bridge::reset_capture_for_tests();
+        // The follow table is process-wide too (W2-14): a leftover follower would
+        // arm a beat in the next test's host.
+        crate::capture::follow::reset_for_tests();
         // The preview tab's model is process-wide too (lane L23).
         crate::views::workbench::clear();
         crate::views::workbench::note_page_tab();
