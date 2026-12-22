@@ -233,12 +233,22 @@ fn agent_health_json() -> Value {
 /// were skipped by the version gate" are never collapsed into one sentence.
 fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, String) {
     let mut notes = Vec::new();
+    // Zero-match is `max(matched, weavable) <= 0`, the reference's `matchedTotal`
+    // (`AgentAttachStats.kt:96`, `zeroMatched` `:99`). `matched` is only
+    // accumulated while attaching, over the classes loaded *at that moment*
+    // (agent `AgentMain.java:206-208`), while `weavable`/`woven` are counted by
+    // the transformer as classes load (`SqlHookTransformer.java:112-119`) — so
+    // a premain/late-loaded driver gives `matched = 0` with `weavable > 0` as
+    // the normal state. Reading `matched` alone called a channel that was
+    // producing events "not one driver matched" (real reading: agent_events
+    // 451, weavable 14, woven 13, matched 0).
+    let matched_total = health.matched.max(health.weavable);
     let hint = if health.gate > 0 {
         notes.push(t("view.logs.status.agent_gate"));
         t("view.logs.diag.hint.gate")
     } else {
         if health.woven == 0 {
-            if health.matched == 0 {
+            if matched_total == 0 {
                 notes.push(t("view.logs.diag.attach_zero"));
             } else {
                 notes.push(
@@ -268,7 +278,7 @@ fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, Strin
                     .replace("{n}", &health.interface_woven.to_string()),
             );
         }
-        if health.matched == 0 {
+        if matched_total == 0 {
             t("view.logs.diag.hint.no_source")
         } else if health.woven > 0 {
             t("view.logs.diag.hint.no_sql")
@@ -5115,6 +5125,33 @@ mod tests {
                 ..Default::default()
             }),
             "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行"
+        );
+        // A5（增强捕获独立立项）：零命中判据是 `max(matched, weavable)`，不是
+        // `matched` 本身。真机读数就是这一组（agent_events 451 / weavable 14 /
+        // woven 13 / matched 0）：`matched` 只在 attach 那一刻遍历已加载类时
+        // 累加，premain/驱动晚加载时它是 0 而织入照常发生，判成「一个驱动都没
+        // 命中」是误导。
+        let premain = AgentHealth {
+            matched: 0,
+            weavable: 14,
+            woven: 13,
+            ..Default::default()
+        };
+        assert_ne!(
+            hint(&premain),
+            "下一步：agent 一个驱动都没命中——确认 JDBC 驱动在 agent 白名单里，再带 agent 重启应用",
+            "weavable 14 / woven 13 说明驱动命中了：不得报零命中"
+        );
+        assert_eq!(
+            hint(&premain),
+            "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行",
+            "织入了就是「已装好」那一支（woven > 0 → no_sql）"
+        );
+        // 同一口径的 note 侧：attach 命中过（weavable>0）就不说「没命中任何驱动」。
+        let (notes, _) = health_notes(&premain);
+        assert!(
+            !notes.iter().any(|note| note.contains("未命中任何驱动")),
+            "weavable>0 不算零命中：{notes:?}"
         );
         assert_eq!(
             hint(&AgentHealth {
