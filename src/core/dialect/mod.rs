@@ -54,16 +54,28 @@ pub enum PaginationStyle {
     MySql,
     /// `LIMIT count OFFSET offset` — PostgreSQL family / H2 / SQLite.
     Pg,
-    /// Oracle: `OFFSET n ROWS FETCH NEXT m ROWS ONLY` / `FETCH FIRST m ROWS ONLY`.
+    /// Oracle 12c+: `OFFSET n ROWS FETCH NEXT m ROWS ONLY` / `FETCH FIRST m ROWS ONLY`.
     ///
-    /// C-63: Oracle has a **second** pagination shape — the `ROWNUM` wrapper —
-    /// which is not a tail clause but a wrapper around the whole statement. It is
-    /// deliberately *not* a fifth variant of this enum: `PaginationStyle` is
-    /// matched exhaustively by `src/core/xml/intercept.rs:347`, a file this lane
-    /// does not own, so a new variant would stop that file compiling. The shape
-    /// is therefore a separate decision ([`OracleLimitShape`]) carried by the
-    /// renderer that has the SQL text: see [`Dialect::render_limit_wrapped`].
+    /// This is Oracle's **static** capability and therefore its default shape.
+    /// Its other pagination shape — the `ROWNUM` wrapper — is [`Self::OracleRownum`]
+    /// (see there for why the two are distinct).
     OracleFetch,
+    /// Oracle `ROWNUM` wrapper (C-63): `SELECT * FROM (<sql>) WHERE ROWNUM <= ?`,
+    /// the shape Hibernate 5.x sends for **every** page and 6.x still sends on a
+    /// server at 11g or older. Unlike the other arms this is **not** a tail
+    /// clause appended after the statement — it wraps the whole statement — so it
+    /// is never a dialect's static [`Capabilities::pagination`]; it is selected at
+    /// render time by the [`oracle_limit::OracleLimitShape`] decision, and
+    /// rendered by [`Dialect::render_limit_wrapped`].
+    ///
+    /// The earlier edition of this module avoided the variant because
+    /// `pagination_clause` (`core/xml/intercept.rs`) matched `PaginationStyle`
+    /// exhaustively and that file belonged to another lane. Both files are now in
+    /// one lane, so the fifth variant is real: `pagination_clause` recognises it
+    /// and `Dialect::render_limit`/`render_limit_params` express its **max-only**
+    /// tail form, while the full wrapper (a page with an offset) goes through
+    /// [`Dialect::render_limit_wrapped`].
+    OracleRownum,
     /// SQL Server: `OFFSET n ROWS FETCH NEXT m ROWS ONLY` (offset defaults to 0).
     SqlServerOffsetFetch,
 }
@@ -476,6 +488,12 @@ impl Dialect {
                 Some(o) => format!("OFFSET {o} ROWS FETCH NEXT {limit} ROWS ONLY"),
                 None => format!("FETCH FIRST {limit} ROWS ONLY"),
             },
+            // Max-only: `ROWNUM` is a whole-statement wrapper, so a tail can only
+            // express the offset-free page (`SELECT … WHERE ROWNUM <= n`). A page
+            // with an offset must go through [`Dialect::render_limit_wrapped`].
+            // No dialect declares `OracleRownum` as its static capability, so this
+            // arm is reached only through the Oracle shape decision.
+            PaginationStyle::OracleRownum => format!("WHERE ROWNUM <= {limit}"),
             PaginationStyle::SqlServerOffsetFetch => {
                 let o = offset.unwrap_or(0);
                 format!("OFFSET {o} ROWS FETCH NEXT {limit} ROWS ONLY")
@@ -525,12 +543,40 @@ impl Dialect {
                 }
                 None => format!("FETCH FIRST {limit_text} ROWS ONLY"),
             },
+            // Max-only tail, mirroring [`Dialect::render_limit`]: the full
+            // `ROWNUM` wrapper (a page with an offset) is
+            // [`Dialect::render_limit_wrapped`]'s job.
+            PaginationStyle::OracleRownum => format!("WHERE ROWNUM <= {limit_text}"),
             PaginationStyle::SqlServerOffsetFetch => {
                 let offset_text = render(offset.unwrap_or(LimitValue::Rows(0)), &mut params);
                 format!("OFFSET {offset_text} ROWS FETCH NEXT {limit_text} ROWS ONLY")
             }
         };
         RenderedLimit { sql, params }
+    }
+
+    /// Render a page as a whole-statement `ROWNUM` wrapper around `sql` — C-63.
+    ///
+    /// This is the wrapper-aware sibling of [`Dialect::render_limit`]: `ROWNUM`
+    /// is not a tail clause but a `SELECT * FROM (<sql>) WHERE ROWNUM <= n`
+    /// wrapper (two layers once there is an offset), so it cannot be expressed by
+    /// the tail-only `render_limit`. The shape decision lives in
+    /// [`oracle_limit::OracleLimitShape`]; this entry just routes it to
+    /// [`oracle_limit::render`] so the Oracle wrapper is reachable from the
+    /// render path (the reference's `renderWrappedLimit` beside `renderLimit`).
+    ///
+    /// `None` for every dialect but Oracle and whenever the shape says `FETCH`
+    /// (including [`oracle_limit::OracleLimitShape::UNKNOWN`]) — the caller then
+    /// keeps the `FETCH` tail it already renders, and never guesses a wrapper.
+    pub fn render_limit_wrapped(
+        &self,
+        sql: &str,
+        limit: LimitValue,
+        offset: Option<LimitValue>,
+        shape: oracle_limit::OracleLimitShape,
+        separator: &str,
+    ) -> Option<RenderedLimit> {
+        oracle_limit::render(self, sql, limit, offset, shape, separator)
     }
 
     /// Render the upsert conflict suffix (entity case source). `None` when the
@@ -830,6 +876,9 @@ fn limit_param_order(style: PaginationStyle) -> LimitParamOrder {
         PaginationStyle::OracleFetch | PaginationStyle::SqlServerOffsetFetch => {
             LimitParamOrder::OffsetThenCount
         }
+        // A max-only `ROWNUM <= ?` tail carries the count alone (the wrapper's
+        // two-layer form has its own bind order, out of this tail-only enum).
+        PaginationStyle::OracleRownum => LimitParamOrder::CountOnly,
     }
 }
 

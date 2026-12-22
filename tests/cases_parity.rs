@@ -1283,6 +1283,41 @@ fn wrapper_entity(value: &Value, case: &Case) -> Result<EntityColumns, String> {
     Ok(columns)
 }
 
+/// The wrapper chain a `kind = "wrapper"` case renders.
+///
+/// Most cases write the chain directly as `input.text`. C-44 cases instead write
+/// the **Java document** (`input.java`) and a caret, so the chain is read by
+/// [`sources::wrapper_chain_at`] — the same call the IDE preview makes — and the
+/// same-file helper expansion (`bbf30cc`) is exercised end to end. `caret` is
+/// either a byte offset or a substring of `java` whose first occurrence is used.
+fn wrapper_chain_text(input: &Value, id: &str) -> Result<String, String> {
+    if let Some(java) = input.get("java").and_then(Value::as_str) {
+        let caret = match input.get("caret") {
+            Some(Value::Number(number)) => number.as_u64().map(|n| n as usize),
+            Some(Value::String(marker)) => {
+                let offset = java.find(marker.as_str()).ok_or_else(|| {
+                    format!("case {id}: caret marker {marker:?} is not in `java`")
+                })?;
+                Some(offset)
+            }
+            None => None,
+            Some(other) => {
+                return Err(format!(
+                    "case {id}: `caret` must be a byte offset or a substring, got {other}"
+                ));
+            }
+        };
+        let caret = caret.ok_or_else(|| format!("case {id}: `caret` is required with `java`"))?;
+        return sources::wrapper_chain_at(java, caret)
+            .ok_or_else(|| format!("case {id}: no wrapper chain at caret {caret}"));
+    }
+    input
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| missing("text", id))
+}
+
 /// `kind = "wrapper"`: a wrapper chain rendered by
 /// [`sources::wrapper_render_detailed`] — the same call behind
 /// `sqlv_render_sql(kind = "wrapper")` and behind the IDE preview.
@@ -1305,11 +1340,7 @@ fn wrapper_entity(value: &Value, case: &Case) -> Result<EntityColumns, String> {
 /// - `notes_contains` — substrings, at least one note each;
 /// - `unsupported` — the exact list of methods the chain recorded as unrendered.
 fn wrapper_case(case: &Case) -> Result<Vec<String>, String> {
-    let text = case
-        .input
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| missing("text", &case.id))?;
+    let text = wrapper_chain_text(&case.input, &case.id)?;
     let entity = case
         .input
         .get("entity")
@@ -1334,7 +1365,7 @@ fn wrapper_case(case: &Case) -> Result<Vec<String>, String> {
         .ok_or_else(|| format!("case {}: unknown dialect {dialect_name:?}", case.id))?;
     // Every mapping above was declared by the case, so nothing is derived and
     // nothing downgrades for a guessed column.
-    let rendered = sources::wrapper_render_detailed(text, &columns, false, dialect);
+    let rendered = sources::wrapper_render_detailed(&text, &columns, false, dialect);
     let output = &rendered.output;
 
     let mut diffs = Vec::new();

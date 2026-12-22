@@ -27,7 +27,8 @@
 //! column list through the entity's fields (`BatchOperationConverter`), and
 //! aligning a column list with its value list from text alone would be guesswork.
 
-use crate::core::dialect::{Dialect, PaginationStyle};
+use crate::core::dialect::oracle_limit::{OracleLimitShape, hint_key as oracle_limit_hint_key};
+use crate::core::dialect::{Dialect, LimitValue, PaginationStyle};
 
 pub const KEY_LOGIC_DELETE: &str = "preview.intercept.logicDelete";
 pub const KEY_TENANT: &str = "preview.intercept.tenant";
@@ -74,6 +75,13 @@ pub struct InterceptConfig {
     pub remove_prefix: Option<String>,
     /// `;`-separated: the first entry a table name ends with is removed.
     pub remove_suffix: Option<String>,
+    /// C-63: which Oracle pagination shape the runtime is believed to use.
+    ///
+    /// Nothing in this edition probes the Hibernate major or the Oracle server
+    /// version, so production always passes [`OracleLimitShape::UNKNOWN`], which
+    /// keeps the `FETCH` tail and never guesses a `ROWNUM` wrapper. A future
+    /// version probe — or a test — fills it in to select the wrapper.
+    pub oracle_shape: OracleLimitShape,
 }
 
 impl InterceptConfig {
@@ -296,26 +304,59 @@ pub fn apply(sql: &str, dialect: Option<&Dialect>, config: &InterceptConfig) -> 
     if kind == StatementKind::Select
         && let Some(page) = config.pagination
     {
-        if has_top_level(&text, &["LIMIT", "OFFSET", "FETCH"]) {
+        // A statement that already paginates itself (`ROWNUM` included) is left
+        // alone, exactly like one that already has a `LIMIT`.
+        if has_top_level(&text, &["LIMIT", "OFFSET", "FETCH", "ROWNUM"]) {
             out.notes.push(InterceptNote {
                 message_key: KEY_SKIP_EXISTING,
                 detail: "LIMIT".to_string(),
             });
         } else {
+            let shape = config.oracle_shape;
             let style = dialect
                 .map(|dialect| dialect.capabilities.pagination)
                 .unwrap_or(PaginationStyle::Pg);
-            let (clause, params) = pagination_clause(style, page);
+            // C-63: Oracle's `ROWNUM` shape is a whole-statement wrapper, not a
+            // tail. It is selected only when the shape decision says so; an
+            // unprobed shape keeps the `FETCH` tail (fail-closed) and hints.
+            let effective = if style == PaginationStyle::OracleFetch && shape.uses_rownum_wrapper()
+            {
+                PaginationStyle::OracleRownum
+            } else {
+                style
+            };
             // SQL Server's OFFSET/FETCH needs an ORDER BY; without one the
             // simulated statement would not run there.
-            let order_by_missing =
-                style == PaginationStyle::SqlServerOffsetFetch && !has_top_level(&text, &["ORDER"]);
-            text = append_clause(&text, &clause);
-            out.params.extend(params);
-            out.notes.push(InterceptNote {
-                message_key: KEY_PAGINATION,
-                detail: clause,
-            });
+            let order_by_missing = effective == PaginationStyle::SqlServerOffsetFetch
+                && !has_top_level(&text, &["ORDER"]);
+            match pagination_clause(effective, shape, page, &text, dialect) {
+                PaginationClause::Tail { clause, params } => {
+                    text = append_clause(&text, &clause);
+                    out.params.extend(params);
+                    out.notes.push(InterceptNote {
+                        message_key: KEY_PAGINATION,
+                        detail: clause,
+                    });
+                }
+                PaginationClause::Wrapper { sql, params } => {
+                    text = sql;
+                    out.params.extend(params);
+                    out.notes.push(InterceptNote {
+                        message_key: KEY_PAGINATION,
+                        detail: rownum_detail(page),
+                    });
+                }
+            }
+            // Oracle's shape is unprobed: say the page is `FETCH`-shaped and
+            // never claim the runtime's `ROWNUM` wrapper (C-63, fail-closed).
+            if style == PaginationStyle::OracleFetch
+                && let Some(key) = oracle_limit_hint_key(shape)
+            {
+                out.notes.push(InterceptNote {
+                    message_key: key,
+                    detail: String::new(),
+                });
+            }
             if order_by_missing {
                 out.partial = true;
                 out.notes.push(InterceptNote {
@@ -330,9 +371,35 @@ pub fn apply(sql: &str, dialect: Option<&Dialect>, config: &InterceptConfig) -> 
     out
 }
 
-/// The pagination clause with placeholders, in the dialect's shape, plus the
-/// values in the order the placeholders appear.
-fn pagination_clause(style: PaginationStyle, page: Page) -> (String, Vec<InjectedParam>) {
+/// What a pagination simulation adds to a statement.
+enum PaginationClause {
+    /// A tail clause appended after the statement (every style but `ROWNUM`).
+    Tail {
+        clause: String,
+        params: Vec<InjectedParam>,
+    },
+    /// A whole-statement wrapper (Oracle `ROWNUM`): it replaces the text.
+    Wrapper {
+        sql: String,
+        params: Vec<InjectedParam>,
+    },
+}
+
+/// The pagination clause in the dialect's shape, plus the values in the order
+/// the placeholders appear.
+///
+/// Every style but [`PaginationStyle::OracleRownum`] renders a tail clause;
+/// `OracleRownum` is the wrapper the reference's `renderWrappedLimit` builds, so
+/// it goes through [`Dialect::render_limit_wrapped`] (the one `ROWNUM` renderer)
+/// with the page's concrete numbers. `dialect` is only read for that wrapper; an
+/// unknown dialect never reaches `OracleRownum`.
+fn pagination_clause(
+    style: PaginationStyle,
+    shape: OracleLimitShape,
+    page: Page,
+    sql: &str,
+    dialect: Option<&Dialect>,
+) -> PaginationClause {
     let offset = page.offset();
     let size = page.size.max(0);
     let offset_param = || InjectedParam {
@@ -343,21 +410,54 @@ fn pagination_clause(style: PaginationStyle, page: Page) -> (String, Vec<Injecte
         name: "page.size".to_string(),
         value: size.to_string(),
     };
+    let tail = |clause: &str, params: Vec<InjectedParam>| PaginationClause::Tail {
+        clause: clause.to_string(),
+        params,
+    };
     match style {
-        PaginationStyle::MySql => ("LIMIT ?, ?".to_string(), vec![offset_param(), size_param()]),
-        PaginationStyle::Pg => (
-            "LIMIT ? OFFSET ?".to_string(),
-            vec![size_param(), offset_param()],
-        ),
-        PaginationStyle::OracleFetch => (
-            "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY".to_string(),
+        PaginationStyle::MySql => tail("LIMIT ?, ?", vec![offset_param(), size_param()]),
+        PaginationStyle::Pg => tail("LIMIT ? OFFSET ?", vec![size_param(), offset_param()]),
+        PaginationStyle::OracleFetch => tail(
+            "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
             vec![offset_param(), size_param()],
         ),
-        PaginationStyle::SqlServerOffsetFetch => (
-            "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY".to_string(),
+        PaginationStyle::SqlServerOffsetFetch => tail(
+            "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
             vec![offset_param(), size_param()],
         ),
+        PaginationStyle::OracleRownum => {
+            let offset_value = (offset > 0).then_some(LimitValue::Rows(offset as u64));
+            if let Some(dialect) = dialect
+                && let Some(rendered) = dialect.render_limit_wrapped(
+                    sql,
+                    LimitValue::Rows(size as u64),
+                    offset_value,
+                    shape,
+                    "\n",
+                )
+            {
+                return PaginationClause::Wrapper {
+                    sql: rendered.sql,
+                    params: Vec::new(),
+                };
+            }
+            // Only reached when the shape says `FETCH` after all (or the dialect
+            // is not Oracle): keep the honest `FETCH` tail instead of guessing.
+            tail(
+                "OFFSET ? ROWS FETCH NEXT ? ROWS ONLY",
+                vec![offset_param(), size_param()],
+            )
+        }
     }
+}
+
+/// The note detail for a simulated `ROWNUM` page.
+fn rownum_detail(page: Page) -> String {
+    format!(
+        "ROWNUM wrapper (offset {}, size {})",
+        page.offset(),
+        page.size.max(0)
+    )
 }
 
 /// The statement's own literal: a number stays bare, anything else is quoted.
@@ -701,6 +801,7 @@ fn is_word_char(byte: u8) -> bool {
 mod tests {
     use super::*;
     use crate::core::dialect;
+    use crate::core::dialect::oracle_limit::{HibernateMajor, OracleServerVersion};
 
     fn config() -> InterceptConfig {
         InterceptConfig::default()
@@ -840,6 +941,108 @@ mod tests {
             compact(&out.sql),
             "SELECT id FROM user OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
         );
+    }
+
+    /// C-63: with a known Hibernate 5.x / ≤11g shape the Oracle page renders the
+    /// `ROWNUM` wrapper (the fifth variant) instead of the `FETCH` tail.
+    #[test]
+    fn an_oracle_page_uses_the_rownum_wrapper_when_the_shape_is_known() {
+        let oracle = dialect::by_name("Oracle").expect("Oracle");
+        let mut cfg = config();
+        cfg.pagination = Some(Page {
+            current: 1,
+            size: 10,
+        });
+        cfg.oracle_shape = OracleLimitShape {
+            hibernate: Some(HibernateMajor::H5),
+            oracle: None,
+        };
+        // Max-only: a single wrapper layer.
+        let out = apply("SELECT id FROM user", Some(oracle), &cfg);
+        assert_eq!(
+            compact(&out.sql),
+            "SELECT * FROM ( SELECT id FROM user ) WHERE ROWNUM <= 10"
+        );
+        assert!(!out.sql.contains("FETCH"), "no FETCH tail: {}", out.sql);
+        assert_eq!(out.output_notes(), vec![KEY_PAGINATION]);
+        assert!(
+            out.notes[0].detail.contains("ROWNUM"),
+            "{}",
+            out.notes[0].detail
+        );
+        // The wrapper binds no `?`: the page's numbers are literal.
+        assert!(out.params.is_empty());
+
+        // An offset adds the second layer and sums the inner bound (10 + 10).
+        cfg.pagination = Some(Page {
+            current: 2,
+            size: 10,
+        });
+        let out = apply("SELECT id FROM user", Some(oracle), &cfg);
+        assert_eq!(
+            compact(&out.sql),
+            "SELECT * FROM ( SELECT row_.*, ROWNUM rownum_ FROM ( SELECT id FROM user ) row_ \
+             WHERE ROWNUM <= 20 ) WHERE rownum_ > 10"
+        );
+    }
+
+    /// C-63 negative: an unprobed shape keeps the `FETCH` tail and only hints —
+    /// it never guesses the `ROWNUM` wrapper (the round-two criterion).
+    #[test]
+    fn an_unprobed_oracle_shape_keeps_the_fetch_tail_and_only_hints() {
+        let oracle = dialect::by_name("Oracle").expect("Oracle");
+        let mut cfg = config();
+        cfg.pagination = Some(Page {
+            current: 1,
+            size: 10,
+        });
+        // The default shape is UNKNOWN: fail-closed.
+        let out = apply("SELECT id FROM user", Some(oracle), &cfg);
+        assert_eq!(
+            compact(&out.sql),
+            "SELECT id FROM user OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        );
+        assert!(
+            !out.sql.to_ascii_uppercase().contains("ROWNUM"),
+            "the wrapper is never guessed: {}",
+            out.sql
+        );
+        assert_eq!(
+            out.output_notes(),
+            vec![KEY_PAGINATION, "dialect.oracle_limit_rownum_unprobed"]
+        );
+
+        // A known 6.x + 12c shape also keeps the FETCH tail, but without a hint.
+        cfg.oracle_shape = OracleLimitShape {
+            hibernate: Some(HibernateMajor::H6),
+            oracle: Some(OracleServerVersion::AtLeast12c),
+        };
+        let out = apply("SELECT id FROM user", Some(oracle), &cfg);
+        assert_eq!(
+            compact(&out.sql),
+            "SELECT id FROM user OFFSET ? ROWS FETCH NEXT ? ROWS ONLY"
+        );
+        assert_eq!(out.output_notes(), vec![KEY_PAGINATION]);
+    }
+
+    /// C-63: a statement that already carries `ROWNUM` is left alone, so the
+    /// wrapper is never nested on top of an existing page.
+    #[test]
+    fn an_existing_rownum_is_not_wrapped_again() {
+        let oracle = dialect::by_name("Oracle").expect("Oracle");
+        let mut cfg = config();
+        cfg.pagination = Some(Page {
+            current: 1,
+            size: 10,
+        });
+        cfg.oracle_shape = OracleLimitShape {
+            hibernate: Some(HibernateMajor::H5),
+            oracle: None,
+        };
+        let sql = "SELECT id FROM user WHERE ROWNUM <= 5";
+        let out = apply(sql, Some(oracle), &cfg);
+        assert_eq!(out.sql, sql);
+        assert_eq!(out.output_notes(), vec![KEY_SKIP_EXISTING]);
     }
 
     /// Whitespace-insensitive comparison for the clause-append tests.
