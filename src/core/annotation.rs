@@ -28,9 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::xml::RenderOutput;
-use super::xml::render_nodes;
+use super::xml::render_nodes_detailed;
 use super::xml::script::{SqlNode, build_script};
 use super::xml::token::contains_token;
+use super::xml::{ConditionSwitches, DetailedRender};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -275,10 +276,33 @@ fn advance_line(text: &str, cursor: &mut usize, line: &mut usize, to: usize) {
 
 /// Renders an extracted annotation statement.
 pub fn render_annotated(statement: &AnnotatedStatement, params: &Value) -> RenderOutput {
+    render_annotated_with(statement, params).output
+}
+
+/// [`render_annotated`] with the placeholder and condition lists (C-40).
+///
+/// The annotation's SQL becomes the same node tree a mapper's text does and
+/// goes through the same [`render_nodes_detailed`], so `${…}` (in particular
+/// the `${ew.customSqlSegment}` a Wrapper argument fills in, C-41) resolves,
+/// refuses and notes exactly as it does on the XML chain. A caller that has the
+/// Wrapper fragment for this method — `params.ew = {"customSqlSegment": "WHERE
+/// …"}` — hands it in here and gets the SQL the running application would build
+/// instead of the raw placeholder.
+pub fn render_annotated_with(statement: &AnnotatedStatement, params: &Value) -> DetailedRender {
     if statement.is_script {
         return match build_script(&statement.sql) {
-            Ok(node) => render_nodes(&node, params, false, Vec::new()),
-            Err(e) => RenderOutput::unresolved(e.message_key, e.detail),
+            Ok(node) => render_nodes_detailed(
+                &node,
+                params,
+                false,
+                Vec::new(),
+                ConditionSwitches::Evaluate,
+            ),
+            Err(e) => DetailedRender {
+                output: RenderOutput::unresolved(e.message_key, e.detail),
+                params: Vec::new(),
+                conditions: Vec::new(),
+            },
         };
     }
     let node = if contains_token(&statement.sql, "${", "}") {
@@ -286,7 +310,13 @@ pub fn render_annotated(statement: &AnnotatedStatement, params: &Value) -> Rende
     } else {
         SqlNode::Mixed(vec![SqlNode::StaticText(statement.sql.clone())])
     };
-    render_nodes(&node, params, false, Vec::new())
+    render_nodes_detailed(
+        &node,
+        params,
+        false,
+        Vec::new(),
+        ConditionSwitches::Evaluate,
+    )
 }
 
 fn is_identifier_byte(b: u8) -> bool {
@@ -740,5 +770,66 @@ public interface UserMapper {
         let statements = parse_annotations(java);
         assert_eq!(statements.len(), 1);
         assert_eq!(statements[0].sql, "ok");
+    }
+
+    // C-40: the Wrapper fragment in an annotation template -------------------
+
+    #[test]
+    fn an_annotation_template_resolves_the_wrapper_fragment() {
+        // The annotation chain runs the same node tree as a mapper's text, so
+        // `${ew.customSqlSegment}` is filled from the call site's fragment
+        // instead of showing the raw placeholder.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew);
+        }"#;
+        let statements = parse_annotations(java);
+        let params = json!({"ew": {"customSqlSegment": "WHERE (age > 3)"}});
+        let out = render_annotated(&statements[0], &params);
+        assert_eq!(out.sql, "SELECT * FROM user WHERE (age > 3)");
+        assert_eq!(out.confidence, Confidence::Exact);
+        assert!(out.message_keys.is_empty(), "{:?}", out.message_keys);
+    }
+
+    #[test]
+    fn an_annotation_template_without_the_fragment_says_so() {
+        // Reverse: no fragment handed in, so the placeholder resolves to
+        // nothing — and the note names the missing segment rather than leaving
+        // a silently shorter WHERE clause.
+        let java = r#"interface M {
+            @Select("SELECT * FROM user ${ew.customSqlSegment}")
+            List<User> list(@Param(Constants.WRAPPER) Wrapper<User> ew);
+        }"#;
+        let statements = parse_annotations(java);
+        let out = render_annotated(&statements[0], &json!({}));
+        assert_eq!(out.sql, "SELECT * FROM user");
+        assert_eq!(out.confidence, Confidence::Partial);
+        assert!(
+            out.message_keys
+                .iter()
+                .any(|key| key == crate::core::xml::render::KEY_EW_MISSING),
+            "{:?}",
+            out.message_keys
+        );
+    }
+
+    #[test]
+    fn the_detailed_annotation_render_carries_the_placeholders_and_branches() {
+        // `render_annotated_with` is the same render with the two lists the
+        // preview pane draws (C06/C07) — a `<script>` annotation is a real
+        // node tree, so it has both.
+        let java = r#"interface M {
+            @Select("<script>SELECT * FROM user <where><if test='id != null'>id = #{id}</if></where></script>")
+            User find(@Param("id") Long id);
+        }"#;
+        let statements = parse_annotations(java);
+        let detailed = render_annotated_with(&statements[0], &json!({"id": 7}));
+        assert_eq!(
+            detailed.output.sql,
+            render_annotated(&statements[0], &json!({"id": 7})).sql
+        );
+        assert_eq!(detailed.params.len(), 1);
+        assert_eq!(detailed.params[0].name, "id");
+        assert_eq!(detailed.conditions.len(), 1);
     }
 }

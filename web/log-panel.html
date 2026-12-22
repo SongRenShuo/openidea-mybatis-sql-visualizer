@@ -222,6 +222,41 @@
     /* A row that belongs to an expanded group (lane L26): indented under its
        head, each occurrence showing its own time and duration. */
     .row .content.member { padding-left: 22px; }
+
+    /* Call-stack hover layer (R-A / E-08 / E-08a).
+       A fixed-position card beside the row it describes: one line per frame
+       (`类#方法:行`, monospaced so a long FQN lines up), the frames that resolve
+       to no project source muted and not clickable (E-08a), and the agent's
+       source candidates under a separator as the fallback. */
+    .stackhover {
+      position: fixed; z-index: 55; min-width: 240px; max-width: 620px;
+      padding: 6px; border-radius: 4px;
+      background: var(--openidea-bg-input);
+      border: 1px solid var(--openidea-border);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+      color: var(--openidea-fg); font-size: 11px;
+    }
+    .stackhover .stackhead {
+      padding: 0 2px 4px; color: var(--openidea-fg-muted);
+      font-size: 11px; white-space: nowrap;
+    }
+    .stackhover .frame {
+      display: block; width: 100%; text-align: left;
+      background: none; border: none; border-radius: 3px;
+      padding: 1px 4px; cursor: pointer;
+      color: var(--openidea-fg); font: 11px/1.6 var(--openidea-font-mono, monospace);
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .stackhover .frame:hover { background: var(--openidea-bg-hover); }
+    .stackhover .frame.jaronly {
+      color: var(--openidea-fg-muted); cursor: default;
+    }
+    .stackhover .frame.jaronly:hover { background: none; }
+    .stackhover .stacksep { height: 1px; background: var(--openidea-border); margin: 4px 0; }
+    .stackhover .stackhint { padding: 2px; color: var(--openidea-fg-muted); font-size: 10px; }
+    /* The row's own entry into that layer: a chip on the meta line. It is a
+       real focusable control, so the stack is reachable without a mouse. */
+    .meta .part.stack { cursor: help; }
     .row .content.member .meta { color: var(--openidea-fg-muted); }
     /* Right-aligned counter capsule in the filter row. */
     .pill {
@@ -324,6 +359,13 @@
     .err {
       margin-top: 2px; font-family: var(--openidea-font-mono, monospace);
       font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--openidea-danger);
+    }
+    /* E-05: the ShardingSphere `Actual SQL:` routing note — muted, so it reads
+       as an annotation on the Logic SQL rather than as a second statement. */
+    .actualSql {
+      margin-top: 2px; font-family: var(--openidea-font-mono, monospace);
+      font-size: 12px; white-space: pre-wrap; word-break: break-word;
+      color: var(--openidea-fg-muted);
     }
     /* Empty state: the platform draws a JList's `StatusText` as muted, plain,
        centred text; lane A matches that (grey ink, no italic, no bold) and keeps
@@ -767,15 +809,24 @@
          NOTICE), inlined because the package only ships files a manifest entry
          names and the toolbar SVGs are not (docs/registration/L19.md). Ink goes
          through the host variables so light and dark themes both read right.
-         The capture-pause action is in the reference group but its `update()`
-         sets `isVisible = false` unconditionally (AgentPauseAction, 方案 B), so
-         there is no pause button here either. -->
+         The reference's capture-pause slot (AgentPauseAction, 方案 B) is here as
+         of D-21: the host-side pause freezes the list where it is while the
+         status line keeps updating, so this is not a second stop button. -->
     <button id="captureBtn" class="iconbtn" type="button">
       <svg id="captureRunIcon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
         <path d="M13.5 7.13397C14.1667 7.51888 14.1667 8.48112 13.5 8.86602L4.5 14.0622C3.83333 14.4471 3 13.966 3 13.1962L3 2.80385C3 2.03405 3.83333 1.55292 4.5 1.93782L13.5 7.13397Z" fill="var(--openidea-success)" fill-opacity="0.12" stroke="var(--openidea-success)"/>
       </svg>
       <svg id="captureStopIcon" viewBox="0 0 16 16" aria-hidden="true" focusable="false" hidden>
         <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" fill="var(--openidea-danger)" fill-opacity="0.12" stroke="var(--openidea-danger)"/>
+      </svg>
+    </button>
+    <!-- D-21: pause / resume the list's refresh (`toggle-pause`). The rows stay
+         where they were, the status line (health segment, capture state) keeps
+         updating, and the button shows which of the two it will do next. -->
+    <button id="pauseBtn" class="iconbtn" type="button">
+      <svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+        <rect x="4" y="2.5" width="3" height="11" rx="1" fill="currentColor"/>
+        <rect x="9" y="2.5" width="3" height="11" rx="1" fill="currentColor"/>
       </svg>
     </button>
     <button id="clearBtn" class="iconbtn" type="button">
@@ -1073,6 +1124,11 @@
 <rect x="8" y="7.5" width="4" height="1" rx="0.5" fill="currentColor"/>
 <rect x="8" y="10" width="4" height="1" rx="0.5" fill="currentColor"/></svg><span data-btnlabel></span></button>
         <input id="histKw" class="kw" type="text" autocomplete="off" spellcheck="false">
+        <!-- E-14: the two switches the list's own search has (case / regular
+             expression), so the history search is the same search. `#N` is a
+             line number in both. -->
+        <button id="histCaseBtn" class="tog" type="button"></button>
+        <button id="histRegexBtn" class="tog" type="button"></button>
         <button id="histSearchBtn" class="btn" type="button"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><circle cx="7" cy="7" r="4.5" stroke="currentColor"/>
 <path d="M10.1992 10.2002L13.4992 13.4961" stroke="currentColor" stroke-linecap="round"/></svg><span data-btnlabel></span></button>
         <span id="histCount" class="muted"></span>
@@ -1086,9 +1142,15 @@
     </div>
     <div class="menu histmenu" id="histMenu" hidden>
       <button class="pv-more-item" type="button" data-hact="copy"></button>
+      <button class="pv-more-item" type="button" data-hact="copy-time"></button>
       <button class="pv-more-item" type="button" data-hact="preview"></button>
       <button class="pv-more-item" type="button" data-hact="jump-java"></button>
       <button class="pv-more-item" type="button" data-hact="jump-xml"></button>
+      <!-- E-13: the four actions the reference's history list has on top
+           (HistorySqlLogPanel.kt:933-1155). -->
+      <button class="pv-more-item" type="button" data-hact="compare"></button>
+      <button class="pv-more-item" type="button" data-hact="focus-template"></button>
+      <button class="pv-more-item" type="button" data-hact="export"></button>
     </div>
   </div>
 
@@ -1097,12 +1159,25 @@
        tab and the (API 1.18) dialog share one implementation. -->
   <div class="panel" id="panelPreview" hidden></div>
 
+  <!-- R-A / E-08: the call-stack hover layer. One card, repositioned for the
+       row it describes; `hidden` is the whole state, so hovering never leaves a
+       stale card behind. -->
+  <div id="stackHover" class="stackhover" hidden>
+    <div class="stackhead" id="stackHoverTitle"></div>
+    <div id="stackHoverFrames"></div>
+    <div class="stackhint" id="stackHoverHint"></div>
+  </div>
+
   <div id="ctxMenu" class="ctxmenu" hidden>
     <!-- The reference's twelve row actions, in its order (lane L32):
          复制 SQL / 复制时间戳 / 删除 / 屏蔽 / 发送到 SQL→Java / 发送到 日志→SQL /
          跳转源码 / 跳转 Mapper XML / 按方法聚焦 / 按请求聚焦 / 按模板聚焦 /
          导出可见行集. -->
     <button type="button" data-act="copy-sql"></button>
+    <!-- E-11: the 14th row action — the statement in one of the three display
+         shapes. The three entries live in their own popup (like the export
+         one), so the row menu keeps one line per action. -->
+    <button type="button" data-act="copy-sql-mode"></button>
     <button type="button" data-act="copy-time"></button>
     <button type="button" data-act="delete-line"></button>
     <button type="button" data-act="block-method"></button>
@@ -1117,12 +1192,25 @@
     <button type="button" data-act="export"></button>
   </div>
 
-  <!-- B-13: the four shapes the export entry offers. A real popup (not a
-       disabled item): each entry asks the host for that format and the host
-       hands the file to the platform's save dialog. -->
+  <!-- B-13 + E-17: the six shapes the export entry offers — the four this
+       panel had and the two the reference's menu has on top (TSV / TXT). A
+       real popup (not a disabled item): each entry asks the host for that
+       format and the host hands the file to the platform's save dialog. -->
+  <!-- E-11: "复制 SQL（按显示模式）" — the three shapes the list itself can
+       render (single / keyword wrap / formatted). Each entry asks the host for
+       that one transform, so the copy is the row as shown, not a fourth
+       formatting of it. -->
+  <div id="copyModeMenu" class="ctxmenu" hidden aria-label="">
+    <button type="button" data-cmode="single"></button>
+    <button type="button" data-cmode="keyword_wrap"></button>
+    <button type="button" data-cmode="formatted"></button>
+  </div>
+
   <div id="exportMenu" class="ctxmenu" hidden aria-label="">
     <button type="button" data-exp="sql"></button>
     <button type="button" data-exp="csv"></button>
+    <button type="button" data-exp="tsv"></button>
+    <button type="button" data-exp="txt"></button>
     <button type="button" data-exp="md"></button>
     <button type="button" data-exp="json"></button>
   </div>
@@ -1156,16 +1244,69 @@
       // the muted `(+N)` tail next to it, so the page only colours and lays
       // out what it is given — there is no second folding implementation here.
       var showDuration = true;
-      var TYPE_COLORS = {
+      // T-对齐原版 W3-12: `log.timestampEnabled` / `log.showMethodName` arrive
+      // as `state.showTimestamp` / `state.showMethodName`. The time is on and
+      // the method segment off unless the state says otherwise, so a host that
+      // predates the keys keeps the page exactly as it was.
+      var showTimestamp = true;
+      var showMethodName = false;
+      // E-07 (T-对齐原版 W2-10): the count a template group needs before the
+      // list prints its amber `同结构 N 条` badge. The reference's
+      // `TEMPLATE_BADGE_MIN_COUNT` is 3; the list used to badge every pair.
+      // The host owns the number (`state.nPlusOneAmberMin`) so the Rust side's
+      // threshold and the page's can never drift; a host that does not send it
+      // gets the reference's 3. A group below it still folds and still expands
+      // through the row menu — only the badge waits.
+      var nPlusOneAmberMin = 3;
+      // The threshold a state frame carries, or the reference's 3.
+      function amberMinOf(state) {
+        var value = Number(state && state.nPlusOneAmberMin);
+        return value > 0 ? value : 3;
+      }
+      // The theme variables are the fallback for the four types the settings
+      // page owns (`logs.crud.select/insert/update/delete`, B-24): the host
+      // pushes the configured ones as `state.typeColors` on every state, and
+      // `applyTypeColors` writes them over these four slots. A slot the user
+      // left blank arrives as `null`, which keeps the theme variable.
+      var THEME_TYPE_COLORS = {
         select: 'var(--openidea-link)',
         insert: 'var(--openidea-success)',
         update: 'var(--openidea-warning)',
-        delete: 'var(--openidea-danger)',
+        delete: 'var(--openidea-danger)'
+      };
+      var TYPE_COLORS = {
         create: 'var(--openidea-info)',
         drop: 'var(--openidea-accent)',
         error: 'var(--openidea-danger)',
         other: 'var(--openidea-fg-muted)'
       };
+      for (var slot in THEME_TYPE_COLORS) { TYPE_COLORS[slot] = THEME_TYPE_COLORS[slot]; }
+      // The colours the list was last drawn with, so a change re-renders the
+      // rows even when no new row was captured.
+      var typeColorsKey = '';
+      // `state.typeColors` → `TYPE_COLORS`. Only a non-blank string is a
+      // colour; anything else (a missing key on an older host, `null` for a
+      // blank row) restores that type's theme variable.
+      function applyTypeColors(colors) {
+        var key = '';
+        for (var type in THEME_TYPE_COLORS) {
+          if (!Object.prototype.hasOwnProperty.call(THEME_TYPE_COLORS, type)) { continue; }
+          var value = colors && colors[type];
+          var color = (typeof value === 'string' && value.trim()) ? value.trim() : THEME_TYPE_COLORS[type];
+          TYPE_COLORS[type] = color;
+          key += type + '=' + color + ';';
+        }
+        typeColorsKey = key;
+        // The type popup's swatches were painted once, from the colours that
+        // were in force then; re-paint them so the menu cannot disagree with
+        // the list.
+        var swatches = $('typeList').querySelectorAll('input[data-token]');
+        for (var i = 0; i < swatches.length; i++) {
+          var token = swatches[i].getAttribute('data-token');
+          var swatch = swatches[i].parentNode.querySelector('.swatch');
+          if (swatch) { swatch.style.background = TYPE_COLORS[token] || 'var(--openidea-fg-muted)'; }
+        }
+      }
 
       var L = {};
       var current = null;
@@ -1585,6 +1726,13 @@
 
       function updateLabels() {
         labelIconButton($('clearBtn'), L.clear || 'Clear');
+        // D-21: the pause button says what the next press does, and shows when
+        // the list is currently held.
+        var pausedNow = !!(current && current.status && current.status.paused);
+        $('pauseBtn').classList.toggle('on', pausedNow);
+        labelIconButton($('pauseBtn'), pausedNow
+          ? (L.paused || 'Paused')
+          : (L.pause || 'Pause'));
         // Capture (L26): the icon follows "capture is on", not the socket.
         var status = (current && current.status) || {};
         var active = captureActive(status);
@@ -1643,13 +1791,27 @@
         $('regexBtn').title = L.regexTitle || '';
         $('kw').placeholder = L.keywordPlaceholder || '';
         setText($('ctxMenu').querySelector('[data-act="copy-sql"]'), L.menuCopySql);
+        setText($('ctxMenu').querySelector('[data-act="copy-sql-mode"]'), L.menuCopySqlMode);
         setText($('ctxMenu').querySelector('[data-act="copy-time"]'), L.menuCopyTime);
         setText($('ctxMenu').querySelector('[data-act="export"]'), L.menuExport);
         var expItems = $('exportMenu').querySelectorAll('[data-exp]');
-        var expLabels = { sql: L.exportSql, csv: L.exportCsv, md: L.exportMd, json: L.exportJson };
+        var expLabels = {
+          sql: L.exportSql, csv: L.exportCsv, tsv: L.exportTsv, txt: L.exportTxt,
+          md: L.exportMd, json: L.exportJson
+        };
         for (var ei = 0; ei < expItems.length; ei++) {
           setText(expItems[ei], expLabels[expItems[ei].getAttribute('data-exp')] || '');
         }
+        // E-11: the three copy-mode entries and their popup's own label.
+        var cmodeItems = $('copyModeMenu').querySelectorAll('[data-cmode]');
+        var cmodeLabels = {
+          single: L.copyModeSingle, keyword_wrap: L.copyModeKeywordWrap,
+          formatted: L.copyModeFormatted
+        };
+        for (var ci = 0; ci < cmodeItems.length; ci++) {
+          setText(cmodeItems[ci], cmodeLabels[cmodeItems[ci].getAttribute('data-cmode')] || '');
+        }
+        $('copyModeMenu').setAttribute('aria-label', L.menuCopySqlMode || '');
         $('exportMenu').setAttribute('aria-label', L.exportTitle || '');
         setText($('ctxMenu').querySelector('[data-act="jump-java"]'), L.menuJumpJava);
         setText($('ctxMenu').querySelector('[data-act="jump-xml"]'), L.menuJumpXml);
@@ -1678,6 +1840,8 @@
       var EXPORT_FILTERS = {
         sql: [{ name: 'SQL', extensions: ['sql'] }],
         csv: [{ name: 'CSV', extensions: ['csv'] }],
+        tsv: [{ name: 'TSV', extensions: ['tsv'] }],
+        txt: [{ name: 'Text', extensions: ['txt'] }],
         md: [{ name: 'Markdown', extensions: ['md'] }],
         json: [{ name: 'JSON', extensions: ['json'] }]
       };
@@ -1701,6 +1865,27 @@
       }
 
       function closeExportMenu() { $('exportMenu').hidden = true; }
+
+      // E-13: which list the export popup is exporting — the visible row set
+      // (`logs`) or the statements of the open history file (`history`). The
+      // popup is shared, so the format list cannot drift between the two.
+      var exportSource = 'logs';
+
+      // E-11: the copy-mode popup opens at the row menu's anchor, exactly like
+      // the export popup, and replaces it.
+      function openCopyModeMenu() {
+        var menu = $('copyModeMenu');
+        var ctx = $('ctxMenu');
+        var rect = ctx ? ctx.getBoundingClientRect() : { left: 8, top: 8 };
+        closeCtx();
+        menu.hidden = false;
+        var width = menu.offsetWidth || 180;
+        var height = menu.offsetHeight || 90;
+        menu.style.left = Math.max(4, Math.min(rect.left, window.innerWidth - width - 8)) + 'px';
+        menu.style.top = Math.max(4, Math.min(rect.top, window.innerHeight - height - 8)) + 'px';
+      }
+
+      function closeCopyModeMenu() { $('copyModeMenu').hidden = true; }
 
       // The one-shot file the host parked in the state push.
       function applyExportFile(file) {
@@ -1837,15 +2022,24 @@
         setText($('s2jReturnLabel'), L.tabSqlToJavaReturnLabel);
         $('s2jReturnType').placeholder = L.tabSqlToJavaReturnHint || '';
         setText($('histSearchBtn'), L.tabHistorySearch);
+        // E-14: the history search's two switches carry the list's own words.
+        setText($('histCaseBtn'), L.matchCase);
+        $('histCaseBtn').title = L.matchCaseTitle || '';
+        setText($('histRegexBtn'), L.regex);
+        $('histRegexBtn').title = L.regexTitle || '';
         setText($('histBackBtn'), L.tabHistoryBack);
         setText($('histRefreshBtn'), L.tabHistoryRefresh);
         setText($('histScrollBtn'), L.tabHistoryScrollEnd);
         setText($('histPreviewBtn'), L.tabHistoryPreviewToggle);
         var histActs = {
           'copy': L.tabHistoryCopy,
+          'copy-time': L.tabHistoryCopyTime,
           'preview': L.tabHistoryOpenPreview,
           'jump-java': L.tabHistoryJumpJava,
-          'jump-xml': L.tabHistoryJumpXml
+          'jump-xml': L.tabHistoryJumpXml,
+          'compare': L.tabHistoryCompare,
+          'focus-template': L.tabHistoryFocusTemplate,
+          'export': L.tabHistoryExport
         };
         var histItems = $('histMenu').querySelectorAll('[data-hact]');
         for (var hi = 0; hi < histItems.length; hi++) {
@@ -1968,7 +2162,11 @@
         // (L32): the sequence bare, the timestamp bracketed, the duration with
         // its unit, and the database badge right after it.
         meta.appendChild(makePart('seq', '#' + row.seq));
-        meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'));
+        // T-对齐原版 W3-12: `log.timestampEnabled` off drops the whole time
+        // segment — the duration and every other part keep their place.
+        if (showTimestamp) {
+          meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'));
+        }
         // Lane L34: `log.showDuration` off drops the whole segment, and with it
         // the slow tint that lives on it — the row still states its category,
         // so nothing else breaks.
@@ -2000,7 +2198,7 @@
             meta.appendChild(makePart('badge dedupe', dedupeText));
           }
         }
-        if (row.group_count > 1) {
+        if (row.group_count >= nPlusOneAmberMin) {
           // The reference's phrase form (`同结构 N 条`); the old `×N` prefix
           // stays as the fallback for a label set that predates the key.
           var groupText = L.groupBadge
@@ -2037,7 +2235,12 @@
         if (row.jump_file && row.jump_line) {
           meta.appendChild(makePart('part src', '[' + baseName(row.jump_file) + ':' + row.jump_line + ']'));
         }
-        if (row.class_simple && row.method) {
+        // T-对齐原版 W3-12 (E-22): the method segment is gated by
+        // `log.showMethodName`, which ships off like the reference's
+        // `showMethodInLogList` — it used to print unconditionally, so the
+        // page's switch was dead. The row menu's "focus by method" and the
+        // method chip keep working with the segment hidden.
+        if (showMethodName && row.class_simple && row.method) {
           var methodPart = makePart('part method focusable', '[' + row.class_simple + '#' + row.method + ']');
           if (ui.focus && ui.focus.kind === 'method' && ui.focus.value === row.focus_key) {
             methodPart.classList.add('on');
@@ -2060,6 +2263,30 @@
             setFocus('request', row.request_id);
           });
           meta.appendChild(reqPart);
+        }
+        // R-A / E-08: the call stack's entry point. `[栈 N]` states how many
+        // frames the agent captured, and is both the hover target and a
+        // keyboard-reachable toggle (`tabindex` + Enter/Space). A row without a
+        // stack (a console log) simply has no such part.
+        if (row.stack_frames && row.stack_frames.length) {
+          var stackPart = makePart(
+            'part stack focusable',
+            '[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'
+          );
+          stackPart.title = L.stackHint || '';
+          stackPart.setAttribute('tabindex', '0');
+          stackPart.setAttribute('role', 'button');
+          stackPart.addEventListener('click', function (event) {
+            event.stopPropagation();
+            toggleStackHover(row, el);
+          });
+          stackPart.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              toggleStackHover(row, el);
+            }
+          });
+          meta.appendChild(stackPart);
         }
         content.appendChild(meta);
 
@@ -2091,6 +2318,16 @@
           err.textContent = '⛔ ' + row.error_text;
           content.appendChild(err);
         }
+        if (row.actual_sql) {
+          // E-05: the ShardingSphere routing copy is a read-only note under the
+          // Logic SQL — it is never substituted into `row.sql`, because the
+          // physical parameters are pagination-rewritten.
+          var actual = document.createElement('div');
+          actual.className = 'actualSql';
+          actual.textContent = '↳ ' + (L.actualSql || 'Actual SQL') + ': ' + row.actual_sql;
+          actual.title = row.actual_sql;
+          content.appendChild(actual);
+        }
 
         content.addEventListener('click', function () { selectLine(row.line); });
         el.addEventListener('click', function () { selectLine(row.line); });
@@ -2098,6 +2335,13 @@
           selectLine(row.line);
           if (row.sql) { post({ op: 'open-line', line: row.line }); }
         });
+        // R-A / E-08: hovering a row that carries a call stack opens the hover
+        // layer. The card is a sibling of the list (fixed positioning), so it
+        // can overhang the row without being clipped by the scroller.
+        if (row.stack_frames && row.stack_frames.length) {
+          el.addEventListener('mouseenter', function () { showStackHover(row, el); });
+          el.addEventListener('mouseleave', hideStackHoverSoon);
+        }
         el.addEventListener('contextmenu', function (event) {
           event.preventDefault();
           selectLine(row.line);
@@ -2108,6 +2352,120 @@
         el.appendChild(content);
         return el;
       }
+
+      /* ---------------------------------------------------------------------
+         Call-stack hover layer (R-A / E-08 / E-08a / E-21)
+
+         What the host pushes per row:
+           `stack_frames`     — `{text, class, method, line, file, jump_line,
+                                 jar_only}` per frame, newest first, already
+                                 resolved against the project index;
+           `source_candidates` — `{file, line, class, method}` from the agent's
+                                 own call stack, the fallback when the index
+                                 could not place the statement.
+
+         The page never decides a target: it posts the row's line plus the
+         0-based frame / candidate index and the host reads the frame back out
+         of the row's own facts (`jump-frame` / `jump-candidate`). A frame with
+         `jar_only` is drawn muted and is not clickable — that is E-08a's
+         「无源码，不可跳转」, stated instead of a click that does nothing.
+         ------------------------------------------------------------------- */
+      var stackHoverTimer = null;
+      var stackHoverFor = null;
+
+      function hideStackHover() {
+        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
+        stackHoverFor = null;
+        $('stackHover').hidden = true;
+      }
+
+      /* Leave the card open for a moment, so the pointer can travel from the
+         row into the card (where the frames are clicked) without it vanishing. */
+      function hideStackHoverSoon() {
+        if (stackHoverTimer) { clearTimeout(stackHoverTimer); }
+        stackHoverTimer = setTimeout(hideStackHover, 220);
+      }
+
+      function toggleStackHover(row, anchor) {
+        if (stackHoverFor === row.line && !$('stackHover').hidden) { hideStackHover(); }
+        else { showStackHover(row, anchor); }
+      }
+
+      function showStackHover(row, anchor) {
+        var card = $('stackHover');
+        var frames = $('stackHoverFrames');
+        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
+        stackHoverFor = row.line;
+        setText($('stackHoverTitle'), L.stackTitle || 'Call stack');
+        frames.textContent = '';
+        for (var i = 0; i < row.stack_frames.length; i++) {
+          (function (frame, index) {
+            var line = document.createElement('button');
+            line.type = 'button';
+            line.className = 'frame' + (frame.jar_only ? ' jaronly' : '');
+            line.textContent = frame.text;
+            if (frame.jar_only) {
+              // E-08a: no source in this project — said, not left silent.
+              line.title = L.stackJarOnly || '';
+              line.disabled = false;
+              line.setAttribute('aria-disabled', 'true');
+            } else {
+              line.title = (frame.file || '') + (frame.jump_line ? ':' + frame.jump_line : '');
+              line.addEventListener('click', function (event) {
+                event.stopPropagation();
+                post({ op: 'jump-frame', line: row.line, frame: index });
+                hideStackHover();
+              });
+            }
+            frames.appendChild(line);
+          })(row.stack_frames[i], i);
+        }
+        // The candidates are the fallback the index cannot always offer: only a
+        // row the host resolved no `jump_file` for has them shown here.
+        var candidates = row.source_candidates || [];
+        if (!row.jump_file && candidates.length) {
+          var sep = document.createElement('div');
+          sep.className = 'stacksep';
+          frames.appendChild(sep);
+          var head = document.createElement('div');
+          head.className = 'stackhead';
+          head.textContent = L.stackCandidates || '';
+          frames.appendChild(head);
+          for (var c = 0; c < candidates.length; c++) {
+            (function (candidate, index) {
+              var button = document.createElement('button');
+              button.type = 'button';
+              button.className = 'frame';
+              button.textContent = candidate.file + (candidate.line ? ':' + candidate.line : '');
+              button.title = candidate.file;
+              button.addEventListener('click', function (event) {
+                event.stopPropagation();
+                post({ op: 'jump-candidate', line: row.line, candidate: index });
+                hideStackHover();
+              });
+              frames.appendChild(button);
+            })(candidates[c], c);
+          }
+          setText($('stackHoverHint'), L.stackCandidatesHint || '');
+        } else {
+          setText($('stackHoverHint'), L.stackHint || '');
+        }
+        card.hidden = false;
+        // Beside the row, never off the window: the card is `position: fixed`,
+        // so the viewport is the only bound that matters.
+        var box = anchor.getBoundingClientRect();
+        var width = card.offsetWidth || 320;
+        var height = card.offsetHeight || 200;
+        var left = Math.min(box.left + 24, window.innerWidth - width - 6);
+        var top = Math.min(box.bottom + 2, window.innerHeight - height - 6);
+        card.style.left = Math.max(4, left) + 'px';
+        card.style.top = Math.max(4, top) + 'px';
+      }
+      // Hovering the card itself must not close it: the frame buttons live in it.
+      $('stackHover').addEventListener('mouseenter', function () {
+        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
+      });
+      $('stackHover').addEventListener('mouseleave', hideStackHoverSoon);
 
       function formatMs(ms) {
         // Sub-millisecond durations are real measurements (the agent times with
@@ -2301,6 +2659,9 @@
         // here moved to the host (`rows::list_display_sql`), so the page renders
         // the prepared text and the row's own tail.
         showDuration = state.showDuration !== false;
+        showTimestamp = state.showTimestamp !== false;
+        showMethodName = state.showMethodName === true;
+        nPlusOneAmberMin = amberMinOf(state);
         // The cell padding follows the mode (single-line rows are 8px, not 12px);
         // CSS keys off this attribute so no per-row class has to be set.
         list.dataset.mode = state.displayMode || 'keyword_wrap';
@@ -2309,6 +2670,10 @@
         list.dataset.crud = state.crudStyle || 'bar';
         var wasAtBottom = atBottom();
 
+        // R-A / E-08: the hover card points at a row that is about to be
+        // rebuilt, so it goes with it — a stale card would describe a row that
+        // no longer exists.
+        hideStackHover();
         while (list.firstChild) { list.removeChild(list.firstChild); }
         if (rows.length === 0) {
           list.hidden = true;
@@ -2397,13 +2762,56 @@
         $('filterBar').hidden = !hasChips;
       }
 
-      // B-14: the diagnosis segment. A healthy socket with an empty list has
-      // three very different causes — the hooks never wove, they wove but never
-      // fired, or the agent stopped itself — and only the agent's own heartbeat
-      // counters can tell them apart. The lead clause names the cause and the
-      // rest of the segment is the counter template the host localises
-      // (`labels.statusHealthWhy`); without a template or a health body the
-      // segment stays empty rather than inventing numbers.
+      // B-14 + E-16 (T-对齐原版 W2-10): the diagnosis segment. A healthy socket
+      // with an empty list has many different causes — the hooks never wove,
+      // they wove but were stopped by the class-file version gate, the user's
+      // own suppression rule caught every row — and only the agent's own
+      // heartbeat counters (plus the plugin's own suppression count) can tell
+      // them apart.
+      //
+      // The host decides which causes the counters prove and localises them
+      // (`status.agent_diag` = `{notes, hint}`, see `health_notes` in
+      // `mod.rs`), so each cause is unit-tested there and this only
+      // concatenates. What is appended here is what that decision cannot see
+      // yet: the suppression count, and lane L-D's optional heartbeat counters
+      // (`unreg` / `blind` / `nestStale` / `assembleFailures`) — absent on a
+      // host that does not send them, so a missing key adds nothing.
+      function healthVerdict(s) {
+        var h = (s && s.agent_health) || {};
+        var diag = (s && s.agent_diag) || {};
+        var notes = Array.isArray(diag.notes) ? diag.notes.slice() : [];
+        // Without a verdict from the host (a host that predates the key) the
+        // three causes the page could always name still stand.
+        if (!notes.length) {
+          notes.push(Number(h.gate) > 0
+            ? (L.statusAgentGate || 'agent stopped itself (no CONFIG)')
+            : (!Number(h.woven)
+              ? (L.statusAgentNoHooks || 'no hooks woven')
+              : (!Number(h.matched) ? (L.statusAgentIdle || 'hooks woven, nothing fired') : '')));
+        }
+        if (h.unreg && h.unreg.length) {
+          notes.push((L.diagAttachUnregistered || '').replace('{names}', h.unreg.slice(0, 8).join(', ')));
+        }
+        if (h.blind && h.blind.length) {
+          notes.push((L.diagBlind || '').replace('{names}', h.blind.slice(0, 8).join(', ')));
+        }
+        if (Number(h.nestStale) > 0) {
+          notes.push((L.diagNestStale || '').replace('{n}', String(h.nestStale)));
+        }
+        if (h.assembleFailures && h.assembleFailures.length) {
+          notes.push((L.diagAssembleFailed || '').replace('{n}', String(h.assembleFailures.length)));
+        }
+        // "Connected, rows arrived, and the list is still empty" has one cause
+        // the heartbeat cannot see: the plugin's own suppression rules. The
+        // host counts the hits (`status.suppressedCount`, lane E), so the note
+        // is stated instead of leaving the reader to find it in the rule list.
+        var suppressed = Number(s && s.suppressedCount);
+        if (suppressed > 0) {
+          notes.push((L.diagSuppressed || '').replace('{n}', String(suppressed)));
+        }
+        return { notes: notes.filter(Boolean), hint: diag.hint || '' };
+      }
+
       function renderHealthSegment(s) {
         var node = $('statusWhy');
         if (!node) { return; }
@@ -2414,11 +2822,8 @@
           node.title = '';
           return;
         }
-        var lead = h.gate
-          ? (L.statusAgentGate || 'agent stopped itself (no CONFIG)')
-          : (!h.woven
-            ? (L.statusAgentNoHooks || 'no hooks woven')
-            : (!h.matched ? (L.statusAgentIdle || 'hooks woven, nothing fired') : ''));
+        var verdict = healthVerdict(s);
+        var lead = verdict.notes.join(' · ');
         var counters = L.statusHealthWhy || '';
         counters = counters
           .replace('{weavable}', String(h.weavable || 0))
@@ -2426,9 +2831,15 @@
           .replace('{failed}', String(h.failed || 0))
           .replace('{matched}', String(h.matched || 0))
           .replace('{unmodifiable}', String(h.unmodifiable || 0))
+          .replace('{skipped}', String(h.skippedByVersion || 0))
+          .replace('{interface}', String(h.interfaceWoven || 0))
           .replace('{gate}', String(h.gate || 0))
           .replace('{dropped}', String(h.dropped || 0));
         var text = lead && counters ? (lead + ' · ' + counters) : (lead || counters);
+        // The next step goes last and in full: the status bar clips at its
+        // right edge, and the actionable sentence is the one that used to be
+        // cut (the reference folds its empty-state text for the same reason).
+        if (verdict.hint) { text = text ? (text + ' · ' + verdict.hint) : verdict.hint; }
         setText(node, text);
         node.title = text;
       }
@@ -2589,6 +3000,22 @@
           setCaptureStopping(false);
         }
         var channel = s.capture_channel || 'log';
+        // Lane L-D §2.2 (D-21 / D-04): the capture itself can be paused (the
+        // agent is told to stop and in-flight events dropped; socket kept) or
+        // have given up after its reconnect budget ran out. Both are distinct
+        // from the panel list freeze (`s.paused`) and are stated first.
+        var captureFlags = [];
+        if (s.capture_paused) {
+          captureFlags.push(L.statusCapturePaused || '');
+        }
+        if (s.capture_given_up) {
+          var givenRounds = Number(s.capture_given_up.rounds || 0);
+          captureFlags.push((L.statusCaptureGivenUp || '')
+            .replace('{rounds}', String(givenRounds)));
+        }
+        if (captureFlags.length) {
+          right = right ? (captureFlags.join(' · ') + ' · ' + right) : captureFlags.join(' · ');
+        }
         var channelLabel = channel === 'agent'
           ? (L.statusChannelAgent || '')
           : (channel === 'run_console'
@@ -2768,7 +3195,17 @@
         return (state.displayMode || 'keyword_wrap') + '/' +
           (state.showDuration === false ? '0' : '1') + '/' +
           (state.crudStyle || 'bar') + '/' +
-          (state.badgeDetail ? '1' : '0');
+          (state.badgeDetail ? '1' : '0') + '/' +
+          // T-对齐原版 W3-12: both gates change what every header prints.
+          (state.showTimestamp === false ? '0' : '1') + '/' +
+          (state.showMethodName === true ? '1' : '0') + '/' +
+          // E-07: the badge threshold decides which rows carry a badge. Read
+          // off the state (not the module variable) so the frame that changes
+          // it is the frame that redraws.
+          amberMinOf(state) + '/' +
+          // B-24: the four configured CRUD colours change what every row's bar
+          // and the type popup's swatches print, so a change has to redraw.
+          typeColorsKey;
       }
 
       // "Log → SQL" (L33) ---------------------------------------------------
@@ -3008,6 +3445,10 @@
         $('histKw').placeholder = level === 'files'
           ? (L.tabHistorySearchFiles || '')
           : (L.tabHistorySearchEntries || '');
+        // E-14: the switches are part of the search, so they are restored from
+        // the tab (a reopened history tab keeps the search it was left with).
+        $('histCaseBtn').classList.toggle('on', !!tab.matchCase);
+        $('histRegexBtn').classList.toggle('on', !!tab.regex);
 
         var target = level === 'files' ? $('histFiles') : $('histEntries');
         var items = level === 'files' ? (tab.files || []) : (tab.entries || []);
@@ -3036,6 +3477,12 @@
         if (tab.truncated) {
           count += (count ? ' · ' : '') + (L.tabHistoryTruncated || '');
         }
+        // E-13: "按模板聚焦" is a filter, so the count has to say it is on —
+        // and how to switch it off (click the same row's action again).
+        if (tab.focusTemplate) {
+          count += (count ? ' · ' : '') +
+            (L.tabHistoryFocusChip || '').replace('{template}', tab.focusTemplate);
+        }
         setText($('histCount'), count.replace(/\s+/g, ' ').trim());
 
         var pane = $('histPreviewPane');
@@ -3047,6 +3494,20 @@
             for (var j = 0; j < items.length; j++) {
               if (items[j].line === line) { body = items[j].sql || ''; break; }
             }
+          }
+          // E-13: a comparison takes the preview pane over — both statements in
+          // full, in the order they were picked, and whether their structure
+          // templates agree (the one fact the reader opened it for).
+          if (tab.compare) {
+            var cmp = tab.compare;
+            var verdict = cmp.sameTemplate
+              ? (L.tabHistoryCompareSame || '')
+              : (L.tabHistoryCompareDiff || '');
+            body = '--- #' + cmp.left + ' (' + (cmp.leftTime || '-') + ')\n' +
+              (cmp.leftSql || '') +
+              '\n\n--- #' + cmp.right + ' (' + (cmp.rightTime || '-') + ')\n' +
+              (cmp.rightSql || '') +
+              (verdict ? ('\n\n' + verdict) : '');
           }
           $('histPreviewBody').textContent = body || (L.tabHistoryPreviewEmpty || '');
         }
@@ -3060,6 +3521,10 @@
       function applyState(state) {
         current = state;
         L = state.labels || L;
+        // B-24: the configured CRUD colours go in before the first row and the
+        // first swatch are drawn from them (and before the list identity is
+        // taken, so a colour change alone redraws the list).
+        applyTypeColors(state.typeColors);
         buildTypeMenu();
         updateLabels();
         syncFromState(state);
@@ -3407,7 +3872,26 @@
       bindEditorSplitter('l2sSplitter', 'panelLogToSql', '.p-top');
       bindEditorSplitter('s2jSplitter', 'panelSqlToJava', '.p-top');
       $('histSearchBtn').addEventListener('click', function () {
-        post({ op: 'history', keyword: $('histKw').value });
+        postHistorySearch();
+      });
+      // E-14: the two switches the list's own search has. They travel with the
+      // search, so the host's matcher is the one that decides (a regular
+      // expression that does not compile matches nothing instead of panicking).
+      function postHistorySearch() {
+        post({
+          op: 'history',
+          keyword: $('histKw').value,
+          match_case: $('histCaseBtn').classList.contains('on'),
+          regex: $('histRegexBtn').classList.contains('on')
+        });
+      }
+      $('histCaseBtn').addEventListener('click', function () {
+        this.classList.toggle('on');
+        postHistorySearch();
+      });
+      $('histRegexBtn').addEventListener('click', function () {
+        this.classList.toggle('on');
+        postHistorySearch();
       });
       $('histKw').addEventListener('keydown', function (event) {
         if (event.key === 'Enter') { event.preventDefault(); $('histSearchBtn').click(); }
@@ -3431,9 +3915,21 @@
         var line = parseInt(histSelected.dataset.line, 10);
         var act = item.getAttribute('data-hact');
         if (act === 'copy') { post({ op: 'history-copy', line: line }); }
+        else if (act === 'copy-time') { post({ op: 'history-copy-time', line: line }); }
         else if (act === 'preview') { post({ op: 'history-open', line: line }); }
         else if (act === 'jump-java') { post({ op: 'history-jump-java', line: line }); }
         else if (act === 'jump-xml') { post({ op: 'history-jump-xml', line: line }); }
+        // E-13: compare / focus-by-template post straight away; export opens the
+        // same format popup the row menu uses, with the history list as source.
+        else if (act === 'compare') { post({ op: 'history-compare', line: line }); }
+        else if (act === 'focus-template') { post({ op: 'history-focus-template', line: line }); }
+        else if (act === 'export') {
+          closeHistoryMenu();
+          event.stopPropagation();
+          exportSource = 'history';
+          openExportMenu();
+          return;
+        }
         closeHistoryMenu();
       });
       document.addEventListener('click', function (event) {
@@ -3478,6 +3974,13 @@
       // cancels the start instead of dialing again, and a click on the console
       // channel posts `capture-stop` (it used to post `capture-start` forever,
       // which is the second half of the 2026-12-10 report).
+      // D-21: one press holds the list where it is, the next releases it. The
+      // host owns the flag (`toggle-pause`), so the button and the status line
+      // can never disagree about whether the list is frozen.
+      $('pauseBtn').addEventListener('click', function () {
+        post({ op: 'toggle-pause' });
+      });
+
       $('captureBtn').addEventListener('click', function () {
         var s = (current && current.status) || {};
         var active = captureActive(s);
@@ -3632,14 +4135,27 @@
         post({ op: 'n-plus-one-summary', clear: true });
       });
 
+      $('copyModeMenu').addEventListener('click', function (event) {
+        event.stopPropagation();
+        var item = event.target && event.target.closest ? event.target.closest('[data-cmode]') : null;
+        if (!item) { return; }
+        var mode = item.getAttribute('data-cmode');
+        closeCopyModeMenu();
+        post({ op: 'copy-line-mode', line: ctxLine, mode: mode });
+      });
+
       $('exportMenu').addEventListener('click', function (event) {
         event.stopPropagation();
         var item = event.target && event.target.closest ? event.target.closest('[data-exp]') : null;
         if (!item) { return; }
         var format = item.getAttribute('data-exp');
         closeExportMenu();
+        // E-13: the history list exports its own statements; the row menu's
+        // entry exports the visible row set. Both go through the one popup.
+        var exportOp = exportSource === 'history' ? 'history-export' : 'export';
+        exportSource = 'logs';
         if (canSaveFile()) {
-          post({ op: 'export', format: format });
+          post({ op: exportOp, format: format });
         } else {
           // No dialog on this host: the Output-channel form still exports.
           post({ op: 'export-output' });
@@ -3653,6 +4169,13 @@
         if (target.disabled) { return; }
         var row = ctxRow;
         if (act === 'copy-sql') { post({ op: 'copy-line', line: ctxLine }); }
+        else if (act === 'copy-sql-mode') {
+          // E-11: the three display shapes open under this very click; the
+          // document-level "close every layer" handler would shut the popup on
+          // the same bubble (see the export entry below).
+          event.stopPropagation();
+          openCopyModeMenu();
+        }
         else if (act === 'copy-time') { post({ op: 'copy-time', line: ctxLine }); }
         else if (act === 'export') {
           // The format popup opens under this very click; the document-level
@@ -3660,6 +4183,7 @@
           // so the menu died before a format could be picked (2026-12-07
           // acceptance: `#exportMenu.hidden` was true right after the click).
           event.stopPropagation();
+          exportSource = 'logs';
           openExportMenu();
           return;
         }
@@ -3678,6 +4202,7 @@
 
       document.addEventListener('click', function () {
         openTypeMenu(false); openSortMenu(false); closeCtx(); closeExportMenu();
+        closeCopyModeMenu();
         openTabMore(false);
       });
       document.addEventListener('keydown', function (event) {
@@ -3701,6 +4226,7 @@
         if (event.key === 'Escape') {
           if (!$('sheet').hidden) { closeSheet(); return; }
           if (!$('exportMenu').hidden) { closeExportMenu(); return; }
+          if (!$('copyModeMenu').hidden) { closeCopyModeMenu(); return; }
           if (!$('tabMoreMenu').hidden) { openTabMore(false); $('tabMore').focus(); return; }
           if (!$('ctxMenu').hidden) { closeCtx(); return; }
           if (!$('sortMenu').hidden) { openSortMenu(false); return; }

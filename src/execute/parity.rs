@@ -171,7 +171,10 @@ fn category2_wrapper_degradation() {
             "wrapper.not_a_wrapper",
         ),
         (
-            r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList("A", "B"))"#,
+            // W2-2 (C-43) turned `Arrays.asList("A", "B")` into `IN ('A', 'B')`
+            // and an exact render; what still degrades is a collection holding
+            // a runtime element — its length is unknown, so it stays one `?`.
+            r#"new LambdaQueryWrapper<User>().in(User::getStatus, Arrays.asList(statusVar, "B"))"#,
             Confidence::Partial,
             Some("SELECT * FROM sys_user WHERE status IN (?)"),
             "wrapper.param_value",

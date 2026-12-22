@@ -8,7 +8,9 @@
 //! - unknown elements are a build error (`xml.unknown_element`) — MyBatis
 //!   raises "Unknown element" for `<include>`/`<sql>` inside a `<script>`;
 //! - `<selectKey>` is the one exception: MyBatis strips it while building the
-//!   statement, so it becomes a [`SqlNode::SelectKey`] marker the render skips;
+//!   statement, so it becomes a [`SqlNode::SelectKey`] marker the render skips
+//!   — and the marker remembers its parent element, because the mapper DTD
+//!   allows the element only directly under `<insert>` / `<update>` (C-57);
 //! - comments are ignored.
 //!
 //! `where` and `set` are trims with MyBatis' exact built-in overrides,
@@ -59,7 +61,17 @@ pub enum SqlNode {
     /// insert's SQL never contains it. Keeping the marker (instead of
     /// discarding it here) lets the render report the skip instead of
     /// silently shortening the statement.
-    SelectKey,
+    SelectKey {
+        /// The element it was written inside, when that element is not one the
+        /// mapper DTD allows it in (C-57).
+        ///
+        /// The DTD admits `<selectKey>` only as a direct child of `<insert>` /
+        /// `<update>`; in `<sql>`, `<select>`, `<if>`, `<foreach>` and the rest
+        /// the whole mapper file fails to load at runtime. `None` is the legal
+        /// position — the ordinary skip note is enough there — and `Some(tag)`
+        /// is the parent that makes it a defect.
+        illegal_in: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,13 +112,17 @@ fn parse_children(element: &Element) -> Result<Vec<SqlNode>, BuildError> {
                     contents.push(SqlNode::StaticText(text.clone()));
                 }
             }
-            XmlNode::Element(child) => parse_element(child, &mut contents)?,
+            XmlNode::Element(child) => parse_element(child, &element.name, &mut contents)?,
         }
     }
     Ok(contents)
 }
 
-fn parse_element(child: &Element, contents: &mut Vec<SqlNode>) -> Result<(), BuildError> {
+fn parse_element(
+    child: &Element,
+    parent: &str,
+    contents: &mut Vec<SqlNode>,
+) -> Result<(), BuildError> {
     match child.name.as_str() {
         "trim" => {
             contents.push(SqlNode::Trim(TrimNode {
@@ -181,7 +197,15 @@ fn parse_element(child: &Element, contents: &mut Vec<SqlNode>) -> Result<(), Bui
         // separate round trip). Its subtree is dropped here and the render
         // leaves a note, so the insert stays previewable (the reference
         // implementation reports "Unknown element" instead).
-        "selectKey" => contents.push(SqlNode::SelectKey),
+        //
+        // C-57: where it was written decides which note. The mapper DTD admits
+        // `<selectKey>` only directly under `<insert>` / `<update>`, so
+        // anywhere else the *whole file* fails to load at runtime — a fact the
+        // skip note alone does not tell the reader.
+        "selectKey" => {
+            let illegal_in = (!matches!(parent, "insert" | "update")).then(|| parent.to_string());
+            contents.push(SqlNode::SelectKey { illegal_in });
+        }
         other => return Err(BuildError::unknown(other)),
     }
     Ok(())

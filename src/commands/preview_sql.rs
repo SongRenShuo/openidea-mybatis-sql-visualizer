@@ -52,6 +52,7 @@ use crate::analyze::{EntityColumns, entity};
 use crate::capture::bridge;
 use crate::commands::class_lookup::{ClassHint, MAX_PARENT_LEVELS, resolve_class_path};
 use crate::commands::common::{self, CliError};
+use crate::core::dialect::infer;
 use crate::core::xml::{Confidence, MapperSet, RenderOutput};
 use crate::settings;
 use crate::views::{log_panel, workbench};
@@ -97,14 +98,13 @@ pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error>
 /// (`preview-sql-diff`), and — for a wrapper chain — the projection the preview
 /// keeps so the page can re-render without the host re-reading the entity.
 pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliError> {
-    let dialect = dialect_name();
-    match resolve(ctx, arg)? {
+    let (mut model, detail, raw, context) = match resolve(ctx, arg)? {
         Input::Mapper {
             path,
             xml,
             statement,
         } => {
-            let (model, rendered) = mapper_model(&path, &xml, statement.as_deref(), &dialect)?;
+            let (model, rendered) = mapper_model(ctx, &path, &xml, statement.as_deref())?;
             let detail = format!(
                 "{path}#{} (statements: {}, confidence: {}, sql: {} chars)",
                 model.source,
@@ -119,6 +119,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             xml,
             statement,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, source) = ibatis_model(&path, &xml, statement.as_deref(), &dialect);
             let detail = format!(
                 "{source} (kind: {}, confidence: {}, sql: {} chars)",
@@ -134,6 +135,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             method,
             caret,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, source) =
                 annotation_model(&path, &java, method.as_deref(), caret, &dialect);
             let detail = format!(
@@ -150,6 +152,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             class,
             projection,
         } => {
+            let dialect = dialect_name(ctx, None);
             let (model, label, context) = wrapper_model(
                 &text,
                 source.as_deref(),
@@ -166,6 +169,7 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             Ok((model, detail, text, context))
         }
         Input::Text { text, source } => {
+            let dialect = dialect_name(ctx, None);
             let mut model = workbench::render_input(&text, "", &dialect);
             if let Some(source) = &source {
                 model.source = source.clone();
@@ -179,7 +183,89 @@ pub fn model_for(ctx: &Invocation, arg: Option<&str>) -> Result<ModelFor, CliErr
             );
             Ok((model, detail, text, None))
         }
+    }?;
+    // C-63: an Oracle page has two shapes — the 12c+ `OFFSET…FETCH` this build
+    // renders and the `ROWNUM` wrapper Hibernate 5.x sends — and nothing in this
+    // edition probes which one runs (see `core::dialect::oracle_limit`). The
+    // render therefore keeps the `FETCH` tail and says so, the way the
+    // reference's `oracleLimitShapeWarning` does: the reader must not take the
+    // preview for the only truth the runtime has.
+    if let Some(note) = oracle_limit_note(&model.dialect, &model.sql) {
+        if model.notes.is_empty() {
+            model.notes = note;
+        } else {
+            model.notes.push('\n');
+            model.notes.push_str(&note);
+        }
     }
+    Ok((model, detail, raw, context))
+}
+
+/// The C-63 note: an Oracle statement that carries a row-limit clause and says
+/// nothing about which pagination shape the runtime uses.
+///
+/// `None` for every other dialect and for a statement with no limit — the note
+/// is about the shape of a page, so it only appears where there is a page.
+fn oracle_limit_note(dialect: &str, sql: &str) -> Option<String> {
+    let entry = crate::core::dialect::resolve(dialect)?;
+    if entry.capabilities.pagination != crate::core::dialect::PaginationStyle::OracleFetch {
+        return None;
+    }
+    let key = crate::core::dialect::oracle_limit::hint_key(
+        crate::core::dialect::oracle_limit::OracleLimitShape::UNKNOWN,
+    )?;
+    if !has_row_limit(sql) {
+        return None;
+    }
+    Some(format!("[{key}] {}", crate::i18n::t(key)))
+}
+
+/// Does `sql` carry a top-level row limit — `LIMIT`, `OFFSET`, `FETCH` or
+/// `ROWNUM` — at paren depth zero, outside string literals?
+fn has_row_limit(sql: &str) -> bool {
+    let mut depth = 0i32;
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut out = false;
+    let flush = |word: &mut String, depth: i32, out: &mut bool| {
+        if depth == 0 {
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "LIMIT" | "OFFSET" | "FETCH" | "ROWNUM"
+            )
+            .then(|| *out = true);
+        }
+        word.clear();
+    };
+    for c in sql.chars() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                flush(&mut word, depth, &mut out);
+                quote = Some(c);
+            }
+            '(' => {
+                flush(&mut word, depth, &mut out);
+                depth += 1;
+            }
+            ')' => {
+                flush(&mut word, depth, &mut out);
+                depth -= 1;
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => word.push(c),
+            _ => flush(&mut word, depth, &mut out),
+        }
+        if out {
+            return true;
+        }
+    }
+    flush(&mut word, depth, &mut out);
+    out
 }
 
 /// One resolved input: the model, its one-line summary, the raw text the diff
@@ -240,13 +326,81 @@ fn preview(ctx: &Invocation, arg: Option<&str>) -> Result<String, CliError> {
 }
 
 /// The dialect the settings page declares, or [`FALLBACK_DIALECT`].
-fn dialect_name() -> String {
+fn configured_dialect() -> String {
     let configured = common::configured_dialect();
     if configured.trim().is_empty() {
+        // 方言没配 → 用兜底方言渲染，同时给一次「去设置里选方言」的提示（R-C / G1，
+        // 只提示一次；用户关掉 `ui.dialectTip` 就不再提）。
+        crate::onboarding::note_dialect_gap();
         FALLBACK_DIALECT.to_string()
     } else {
         configured
     }
+}
+
+/// The dialect a preview renders in: **evidence first, the setting last** (C-62).
+///
+/// Rungs, strongest first — each one answers `None` when it states nothing, and
+/// the last rung is the configured setting *unchanged*, so a project with no
+/// evidence behaves exactly as before:
+///
+/// 1. the driver of a **connected project data source**
+///    (`Project::connected_data_sources`, API 1.21 — the host states the driver
+///    id, never the URL, so no credential is ever read here). Several sources
+///    that disagree are not evidence for either and fall through;
+/// 2. the **`databaseId` attribute** of the statement being previewed, and only
+///    when the statement leaves no choice (see [`statement_database_id`]);
+/// 3. `dialect.default` (legacy `sql.dialect`), then [`FALLBACK_DIALECT`].
+///
+/// A host that denies `database.schema`, an untrusted project, a driver this
+/// edition has no rendering dialect for (`clickhouse`, `db2`) and two sources
+/// that disagree are all "no evidence", never an error and never a guess — the
+/// setting decides, exactly as it did before this function grew evidence.
+///
+/// The captured-URL evidence the IntelliJ edition puts first
+/// (`PreviewDialectResolver.kt`) is applied *before* this point: a captured row
+/// carries its own dialect badge (`log_panel::row_dialect`) and the row
+/// hand-off already renders with it.
+fn dialect_name(ctx: &Invocation, statement_database_id: Option<&str>) -> String {
+    project_dialect(ctx)
+        .or_else(|| statement_database_id.and_then(infer::from_database_id))
+        .map_or_else(configured_dialect, str::to_string)
+}
+
+/// The dialect the invoking window's connected data sources state, when they
+/// state one ([`infer`] for the mapping and the disagreement rule).
+fn project_dialect(ctx: &Invocation) -> Option<&'static str> {
+    let sources = common::project(ctx)
+        .ok()
+        .and_then(|project| project.connected_data_sources().ok())
+        .unwrap_or_default();
+    infer::consensus(
+        sources
+            .iter()
+            .map(|source| infer::from_driver(&source.driver)),
+    )
+}
+
+/// The `databaseId` a mapper statement's variants agree on, when they leave no
+/// choice.
+///
+/// A statement that exists only as `databaseId="oracle"` says the project runs
+/// Oracle. One that exists both with and without a `databaseId` (or with two
+/// different ones) says the file supports several databases — that is not
+/// evidence for any of them, so it answers `None` and the setting decides.
+fn statement_database_id(set: &MapperSet, id: &str) -> Option<String> {
+    let variants = set.statement_variants(id);
+    if variants.is_empty() || variants.iter().any(Option::is_none) {
+        return None;
+    }
+    let names: Vec<Option<&'static str>> = variants
+        .iter()
+        .map(|variant| variant.as_deref().and_then(infer::from_database_id))
+        .collect();
+    // `consensus` is `Some` only when every variant named the same dialect, so
+    // the first variant's raw attribute is the one to ask the render for.
+    infer::consensus(names)?;
+    variants.into_iter().next().flatten()
 }
 
 /// What the command resolved its input to.
@@ -346,7 +500,7 @@ fn resolve_argument(ctx: &Invocation, raw: &str) -> Result<Input, CliError> {
     let (text, source) = common::sql_arg(ctx, Some(raw))?;
     Ok(match source {
         // A whole file: its type decides before its content does.
-        Some(path) => document_input(ctx, &path, text),
+        Some(path) => document_input(ctx, &path, text, None),
         None => text_input(ctx, text, None),
     })
 }
@@ -531,7 +685,15 @@ fn text_input(ctx: &Invocation, text: String, source: Option<String>) -> Input {
 }
 
 /// A whole file: its type decides first, its content second.
-fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
+///
+/// `caret` is the editor's cursor as a byte offset, when the caller has one
+/// (`editor_input` does; a bare path argument does not). A-03: inside a mapper
+/// XML the caret picks the statement — the reference's
+/// `ConvertToSqlAction.kt:806-860` dispatches a document on "no statement / one
+/// statement / several", and "the caret is in one" is the case that made
+/// `Alt+Shift+Q` in a long mapper render the whole file instead of the statement
+/// the user was looking at.
+fn document_input(ctx: &Invocation, path: &str, text: String, caret: Option<usize>) -> Input {
     let lower = path.to_ascii_lowercase();
     if lower.ends_with(".java") {
         // Even a Java file with no annotation goes to the annotation model: it
@@ -549,7 +711,7 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
             path: path.to_string(),
             java: text,
             method: None,
-            caret: None,
+            caret,
         };
     }
     if lower.ends_with(".xml") && !looks_like_mapper(&text) && !sources::looks_like_ibatis(&text) {
@@ -560,7 +722,59 @@ fn document_input(ctx: &Invocation, path: &str, text: String) -> Input {
             source: Some(path.to_string()),
         };
     }
+    // A-03: the caret's statement, when it is in one. `<mapper>` and `<sqlMap>`
+    // both answer the same way — one statement element contains the caret.
+    if let Some(id) = caret.and_then(|caret| statement_id_at(&text, caret)) {
+        if sources::looks_like_ibatis(&text) {
+            return Input::Ibatis {
+                path: path.to_string(),
+                xml: text,
+                statement: Some(id),
+            };
+        }
+        if looks_like_mapper(&text) {
+            return Input::Mapper {
+                path: path.to_string(),
+                xml: text,
+                statement: Some(id),
+            };
+        }
+    }
     text_input(ctx, text, Some(path.to_string()))
+}
+
+/// The `id` of the statement whose element contains `offset` (A-03).
+///
+/// The innermost match wins: a `<select>` nested in nothing is the common case,
+/// and a `<selectKey>` inside an `<insert>` must answer with its own id. Only
+/// elements that carry an `id` count — a `<if>`/`<where>` has none, so the walk
+/// lands on the statement that holds it.
+fn statement_id_at(text: &str, offset: usize) -> Option<String> {
+    let elements = crate::indexer::scan::elements(text);
+    let root = elements
+        .iter()
+        .position(|element| element.parent.is_none())?;
+    if !matches!(elements[root].name, "mapper" | "sqlMap") {
+        return None;
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (index, element) in elements.iter().enumerate() {
+        if index == root || !(element.start..element.end).contains(&offset) {
+            continue;
+        }
+        let Some(id) = element
+            .attr("id")
+            .map(|attr| attr.value.trim())
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let width = element.end - element.start;
+        if best.as_ref().is_none_or(|(known, _)| width < *known) {
+            best = Some((width, id.to_string()));
+        }
+    }
+    best.map(|(_, id)| id)
 }
 
 /// What the project said about a wrapper's entity class.
@@ -621,7 +835,7 @@ pub(crate) fn wrapper_model_from(
     ctx: &Invocation,
     text: &str,
 ) -> (workbench::WorkbenchModel, Option<workbench::WrapperContext>) {
-    let dialect = dialect_name();
+    let dialect = dialect_name(ctx, None);
     let (class, projection) = wrapper_projection(ctx, text, None);
     let (model, _label, context) =
         wrapper_model(text, None, class.as_deref(), &projection, &dialect);
@@ -823,8 +1037,8 @@ fn editor_input(ctx: &Invocation) -> Result<Input, CliError> {
     // annotation in it, the annotation model reports `preview.no_sql` — no
     // wrapper chain and no statement annotation — rather than blaming a missing
     // `@Select` value the file never had.
+    let caret = caret_offset(&document, &selections);
     if path.to_ascii_lowercase().ends_with(".java") {
-        let caret = caret_offset(&document, &selections);
         // A wrapper chain is read at the caret (or as the document's only
         // chain), never as the whole file: every `.method(…)` in the file is
         // not one statement.
@@ -840,7 +1054,9 @@ fn editor_input(ctx: &Invocation) -> Result<Input, CliError> {
             caret,
         });
     }
-    Ok(document_input(ctx, &path, document.text))
+    // A-03: the caret is handed to the document route as well, so a mapper XML
+    // opened in the editor renders the statement the caret is in.
+    Ok(document_input(ctx, &path, document.text, caret))
 }
 
 /// The caret as a byte offset into `document`, when the selection is empty.
@@ -887,10 +1103,10 @@ type MapperRender = (workbench::WorkbenchModel, Vec<RenderedStatement>);
 /// chosen one (`statement`), so the preview page can switch between them without
 /// the host shipping the file again.
 fn mapper_model(
+    ctx: &Invocation,
     path: &str,
     xml: &str,
     statement: Option<&str>,
-    dialect: &str,
 ) -> Result<MapperRender, CliError> {
     let (set, issues) = MapperSet::load(&[(path, xml)]);
     let all_ids = unique_statement_ids(&set);
@@ -904,6 +1120,11 @@ fn mapper_model(
             format!("{path}: no <select>/<insert>/<update>/<delete> statement found"),
         ));
     }
+    // C-62: a statement whose variants all carry the same `databaseId` names the
+    // database this file is for, so the render uses it as dialect evidence — and
+    // asks for that variant, which is the one that runs there.
+    let database_id = ids.iter().find_map(|id| statement_database_id(&set, id));
+    let dialect = dialect_name(ctx, database_id.as_deref());
 
     let rendered: Vec<(String, crate::core::xml::DetailedRender)> = ids
         .into_iter()
@@ -912,8 +1133,9 @@ fn mapper_model(
             // and condition switches the workbench page shows. `Defaults` is the
             // preview's own profile — commands and MCP keep `Evaluate`, so a
             // shared render never changes meaning under them.
-            let detailed = set.render_detailed(
+            let detailed = set.render_detailed_for(
                 &id,
+                database_id.as_deref(),
                 &json!({}),
                 crate::core::xml::ConditionSwitches::Defaults,
             );
@@ -922,6 +1144,7 @@ fn mapper_model(
         .collect();
     let (first_id, detailed) = &rendered[0];
     let out = &detailed.output;
+    let dialect = dialect.as_str();
 
     // Reuse the workbench's own plain-SQL path for the model shell (advice and
     // the formatted tab), then put the mapper fields back on top.
@@ -1080,6 +1303,16 @@ fn ibatis_model(
 }
 
 /// Render the statement annotation on one Java method into the model.
+///
+/// A-03: when the file has several annotated statements and neither the method
+/// argument nor the caret picks one, the command asks instead of answering
+/// `unresolved` with a list of ids. The reference's `ConvertToSqlAction` opens
+/// a chooser for exactly this case (`:806-860`, the "several" arm); before this
+/// the user had to read the list, find a method name and retype the command.
+///
+/// A dismissed chooser keeps the old answer — the `unresolved` render listing
+/// what the file offers — so nothing is lost when the host refuses or the user
+/// presses Escape.
 fn annotation_model(
     path: &str,
     java: &str,
@@ -1088,16 +1321,84 @@ fn annotation_model(
     dialect: &str,
 ) -> (workbench::WorkbenchModel, String) {
     let statements = sources::annotation_statements(java);
-    match sources::annotation_pick(java, &statements, method, caret, path) {
+    // A dismissed chooser keeps the old answer: the `Err` still carries the
+    // `unresolved` render that lists what the file offers.
+    let picked = match sources::annotation_pick(java, &statements, method, caret, path) {
+        Ok(statement) => Ok(statement),
+        Err(out) => match pick_annotation(&statements, method, &out) {
+            Some(statement) => Ok(statement),
+            None => Err(out),
+        },
+    };
+    match picked {
         Ok(statement) => {
             let label = match &statement.method_name {
                 Some(name) => format!("{path}#{name}"),
                 None => format!("{path}#L{}", statement.line),
             };
-            let out = sources::render_annotation(statement, &json!({}));
+            let out = sources::render_annotation_in(java, statement, &json!({}));
             (output_model(&out, java, &label, dialect), label)
         }
         Err(out) => (output_model(&out, java, path, dialect), path.to_string()),
+    }
+}
+
+/// Asks which annotated statement to preview, when the answer is "several"
+/// (A-03). `None` when the failure is a different one (no annotation at all, a
+/// named method that does not exist) or the user dismissed the chooser.
+fn pick_annotation<'a>(
+    statements: &'a [crate::core::annotation::AnnotatedStatement],
+    method: Option<&str>,
+    out: &RenderOutput,
+) -> Option<&'a crate::core::annotation::AnnotatedStatement> {
+    let several = out.message_keys.iter().any(|key| {
+        key == sources::KEY_ANNOTATION_METHOD_REQUIRED
+            || key == sources::KEY_ANNOTATION_METHOD_AMBIGUOUS
+    });
+    if !several {
+        return None;
+    }
+    // An ambiguous `path#method` only offers that method's overloads; the
+    // "several statements" case offers every statement of the file.
+    let wanted = method.map(str::trim).filter(|name| !name.is_empty());
+    let candidates: Vec<(usize, &crate::core::annotation::AnnotatedStatement)> = statements
+        .iter()
+        .enumerate()
+        .filter(|(_, statement)| match wanted {
+            Some(name) => statement.method_name.as_deref() == Some(name),
+            None => true,
+        })
+        .collect();
+    if candidates.len() < 2 {
+        return None;
+    }
+    let items: Vec<openidea_plugin::PickItem> = candidates
+        .iter()
+        .map(|(index, statement)| {
+            let label = match &statement.method_name {
+                Some(name) => format!("{name} (line {})", statement.line),
+                None => format!("line {}", statement.line),
+            };
+            let mut item = openidea_plugin::PickItem::new(&index.to_string(), &label);
+            item.description = statement
+                .sql
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.chars().take(80).collect());
+            item
+        })
+        .collect();
+    // The picker's title: the workbench's own "Statement" label. A dedicated
+    // key (`preview.pick.title`) belongs in `src/i18n.rs`, which this lane does
+    // not own — registered in docs/registration/L-G-trigger-nav-docs.md §D.
+    let title = crate::i18n::t("view.workbench.statement");
+    match host::pick(&title, &items) {
+        Ok(Some(key)) => key
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| statements.get(index)),
+        _ => None,
     }
 }
 
@@ -1296,6 +1597,191 @@ mod tests {
     /// compare the whitespace-normalised form (same rule as `render_xml`).
     fn compact(text: &str) -> String {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    /// C-62: a connected project data source states the dialect the preview
+    /// renders in, ahead of the configured setting.
+    ///
+    /// The setting says MySQL; one connected source says Oracle, so the render
+    /// the command produces is Oracle's — the model's dialect field is what
+    /// every downstream use of the dialect (advice, formatting, capabilities)
+    /// reads.
+    #[test]
+    fn dialect_evidence_from_a_connected_data_source_wins_over_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            host.set_connected_data_sources("/project", vec![connected_source("db1", "oracle")]);
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "Oracle");
+        });
+    }
+
+    /// …and with no evidence at all the configured setting is left exactly as it
+    /// was: a project that connects nothing behaves as it did before C-62.
+    #[test]
+    fn dialect_evidence_absent_keeps_the_configured_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"PostgreSQL\"");
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "PostgreSQL");
+        });
+    }
+
+    /// A denied `database.schema` capability and a driver with no rendering
+    /// dialect are both "no evidence" — the setting decides, the preview still
+    /// renders.
+    #[test]
+    fn dialect_evidence_denied_or_unusable_falls_back_to_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            // A driver this edition has no rendering dialect for.
+            host.set_connected_data_sources(
+                "/project",
+                vec![connected_source("db1", "clickhouse")],
+            );
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+
+        with_model_restore(|| {
+            // `database.schema` is not among the granted capabilities: the host
+            // refuses `connected_data_sources`, which must read as no evidence.
+            let host = MockHost::install().with_capabilities(&["project.read", "editor.read"]);
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"PostgreSQL\"");
+            host.set_connected_data_sources("/project", vec![connected_source("db1", "oracle")]);
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "PostgreSQL");
+        });
+    }
+
+    /// Two connected sources on different databases are not evidence for either:
+    /// the setting decides, rather than the first source in the list.
+    #[test]
+    fn dialect_evidence_disagreement_falls_back_to_the_setting() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            host.set_connected_data_sources(
+                "/project",
+                vec![
+                    connected_source("db1", "oracle"),
+                    connected_source("db2", "postgres"),
+                ],
+            );
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.touch"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+    }
+
+    /// A statement that exists only under one `databaseId` names the database the
+    /// file is for, so the preview renders in that dialect and asks for that
+    /// variant. A statement that exists both with and without one says the file
+    /// supports several databases — no evidence, the setting decides.
+    #[test]
+    fn database_id_variant_is_evidence_and_routes_the_render_to_that_variant() {
+        const VARIANT_MAPPER: &str = r#"<mapper namespace="com.example.UserMapper">
+    <select id="all" databaseId="oracle">SELECT id FROM users WHERE ROWNUM &lt;= 10</select>
+    <select id="mixed">SELECT id FROM users</select>
+    <select id="mixed" databaseId="oracle">SELECT id FROM users WHERE ROWNUM &lt;= 10</select>
+</mapper>"#;
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", VARIANT_MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.all"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "Oracle");
+            assert!(compact(&model.sql).contains("ROWNUM"));
+        });
+
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.add_file("/project/UserMapper.xml", VARIANT_MAPPER);
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+
+            // `mixed` has both a plain and an `oracle` variant: the file supports
+            // several databases, so the attribute is not evidence.
+            let (model, _, _, _) = model_for(
+                &host.invocation(),
+                Some("/project/UserMapper.xml#com.example.UserMapper.mixed"),
+            )
+            .unwrap();
+            assert_eq!(model.dialect, "MySQL");
+        });
+    }
+
+    /// C-63: an Oracle page keeps the `FETCH` tail and says that the runtime may
+    /// wrap it in `ROWNUM` instead — the note appears only on a statement that
+    /// carries a row limit, and only on Oracle.
+    #[test]
+    fn an_oracle_page_carries_the_limit_shape_note() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting(common::DIALECT_SETTING, "\"Oracle\"");
+
+            let (model, _, _, _) =
+                model_for(&host.invocation(), Some("SELECT id FROM t LIMIT 10")).unwrap();
+            assert!(
+                model.notes.contains("dialect.oracle_limit_rownum_unprobed"),
+                "{}",
+                model.notes
+            );
+
+            // A statement with no row limit has no page, so no note.
+            let (model, _, _, _) = model_for(&host.invocation(), Some("SELECT id FROM t")).unwrap();
+            assert!(model.notes.is_empty(), "{}", model.notes);
+        });
+
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.set_setting(common::DIALECT_SETTING, "\"MySQL\"");
+            let (model, _, _, _) =
+                model_for(&host.invocation(), Some("SELECT id FROM t LIMIT 10")).unwrap();
+            assert!(model.notes.is_empty(), "{}", model.notes);
+        });
+    }
+
+    fn connected_source(id: &str, driver: &str) -> openidea_plugin::ConnectedDataSource {
+        openidea_plugin::ConnectedDataSource {
+            source_id: id.to_string(),
+            name: format!("DB {id}"),
+            driver: driver.to_string(),
+            database: None,
+        }
     }
 
     #[test]
@@ -2113,7 +2599,7 @@ public class Car extends CarBase {
             // `CarBase`.
             assert!(sql.contains("FROM `user` t"), "{model}");
             assert!(
-                sql.contains("LEFT JOIN car car ON car.user_id = t.id"),
+                sql.contains("LEFT JOIN car t1 ON t1.user_id = t.id"),
                 "{model}"
             );
             assert!(sql.contains("t.device_id = 1"), "{model}");
@@ -2819,5 +3305,131 @@ public class User {
             offset += line.len();
         }
         out
+    }
+
+    // --- A-03: the caret picks the statement --------------------------------
+
+    /// The innermost `id`-carrying element around an offset.
+    #[test]
+    fn the_statement_at_an_offset_is_the_innermost_one_with_an_id() {
+        let text = "<mapper namespace=\"n\">\n\
+  <select id=\"outer\">select <include refid=\"cols\"/> from t\n\
+    <selectKey id=\"inner\">select 1</selectKey>\n\
+  </select>\n\
+</mapper>";
+        let outer = text.find("select <include").unwrap();
+        assert_eq!(statement_id_at(text, outer).as_deref(), Some("outer"));
+        let inner = text.find("select 1").unwrap();
+        assert_eq!(
+            statement_id_at(text, inner).as_deref(),
+            Some("inner"),
+            "the innermost element with an id wins"
+        );
+        // Between two statements there is no statement: the `<mapper>` root has
+        // no id either.
+        let between = text.find("</select>\n</mapper>").unwrap() + 10;
+        assert_eq!(statement_id_at(text, between), None);
+        assert_eq!(
+            statement_id_at("<beans><select id=\"x\">1</select></beans>", 20),
+            None
+        );
+    }
+
+    #[test]
+    fn commands_preview_sql_renders_only_the_statement_under_the_caret() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            // The caret sits inside the `<update>`; before A-03 the whole file
+            // was rendered and the tab showed the first statement instead.
+            host.open_editor("/project/UserMapper.xml", "xml", MAPPER, &[(3, 40, 3, 40)]);
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "com.example.UserMapper.touch");
+            assert!(
+                compact(model["sql"].as_str().unwrap_or("")).contains("UPDATE users SET name = ?"),
+                "{model}"
+            );
+            assert!(
+                !model["sql"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("FROM users WHERE id"),
+                "only the statement under the caret is rendered: {model}"
+            );
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_outside_a_statement_still_renders_the_document() {
+        with_model_restore(|| {
+            let host = MockHost::install();
+            // The caret is on the `<mapper>` line, outside every statement: the
+            // document route is what it was before A-03 — every statement is
+            // rendered and the tab shows the document's first one.
+            host.open_editor("/project/UserMapper.xml", "xml", MAPPER, &[(0, 3, 0, 3)]);
+            run(&host.invocation(), None).unwrap();
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "com.example.UserMapper.findById");
+            let statements = model["statements"].as_array().cloned().unwrap_or_default();
+            assert!(
+                statements.len() > 1,
+                "the whole document is offered, not one statement: {model}"
+            );
+        });
+    }
+
+    /// A-03: several annotated statements and no caret → the command asks
+    /// (`host::pick`) instead of answering with a list of ids.
+    #[test]
+    fn commands_preview_sql_asks_which_annotated_statement_to_render() {
+        const JAVA: &str = "package com.example;\n\
+public interface UserMapper {\n\
+    @Select(\"SELECT id FROM users WHERE id = #{id}\")\n\
+    User findById(Long id);\n\
+    @Update(\"UPDATE users SET name = #{name}\")\n\
+    int rename(String name);\n\
+}\n";
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.open_editor("/project/UserMapper.java", "java", JAVA, &[(0, 0, 0, 0)]);
+            // Pick the second entry (`rename`, index 1).
+            host.answer_next_prompt(Some(&["1"]));
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["source"], "/project/UserMapper.java#rename");
+            assert!(
+                compact(model["sql"].as_str().unwrap_or("")).contains("UPDATE users SET name = ?"),
+                "{model}"
+            );
+        });
+    }
+
+    /// A dismissed chooser keeps the previous answer: the `unresolved` render
+    /// that lists what the file offers.
+    #[test]
+    fn a_dismissed_chooser_keeps_the_unresolved_listing() {
+        const JAVA: &str = "package com.example;\n\
+public interface UserMapper {\n\
+    @Select(\"SELECT 1\")\n\
+    int one();\n\
+    @Select(\"SELECT 2\")\n\
+    int two();\n\
+}\n";
+        with_model_restore(|| {
+            let host = MockHost::install();
+            host.open_editor("/project/UserMapper.java", "java", JAVA, &[(0, 0, 0, 0)]);
+            // No scripted answer: the mock dismisses the prompt.
+            run(&host.invocation(), None).unwrap();
+
+            let model = model_of(&preview_state(&host));
+            assert_eq!(model["confidence"], "unresolved");
+            let reason = model["reason"].as_str().unwrap_or("").to_string();
+            assert!(
+                reason.contains("annotation.method.required"),
+                "the listing that names the candidates: {model}"
+            );
+        });
     }
 }

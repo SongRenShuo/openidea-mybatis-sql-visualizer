@@ -29,10 +29,11 @@
 //!
 //! [`resolve_java`] is the plugin's answer and [`resolve_java_native`] the
 //! real-process test's, but both are one line over the same
-//! [`resolve_java_with`]: `MPSV_ENGINE_JAVA` → `JAVA_HOME/bin/java[.exe]`
-//! (only when that file exists) → `java` on `PATH`. A JVM too old for the jar
-//! degrades as [`DegradeReason::JavaUnsupportedVersion`], not as a spawn
-//! failure — the process ran, it just refused the bytecode.
+//! [`resolve_java_with`]: `MPSV_ENGINE_JAVA` → `engine.javaPath` →
+//! `JAVA_HOME/bin/java[.exe]` (only when that file exists) → `java` on `PATH`.
+//! A JVM too old for the jar degrades as
+//! [`DegradeReason::JavaUnsupportedVersion`], not as a spawn failure — the
+//! process ran, it just refused the bytecode.
 //!
 //! ## The jar-side entry point is not present yet
 //!
@@ -530,11 +531,24 @@ fn non_blank(value: Option<String>) -> Option<String> {
 ///    value then fails as "cannot start <that path>", naming what the user
 ///    wrote; falling through to `PATH` instead would run a different JVM and
 ///    turn a typo into a confusing "your JDK is too old".
-/// 2. `JAVA_HOME/bin/java[.exe]` — only when that file really exists, so a
+/// 2. `engine.javaPath` (the `java_path` argument) — the setting the user fills
+///    in on the Engine page, also used **as given** for the same reason. Blank
+///    or whitespace-only counts as unset. (D-03: this tier existed as a
+///    declared setting with no reader, so filling it in did nothing.)
+/// 3. `JAVA_HOME/bin/java[.exe]` — only when that file really exists, so a
 ///    stale `JAVA_HOME` cannot point the engine at nothing.
-/// 3. [`PATH_JAVA`] — the host resolves it against the login-shell `PATH`.
-pub fn resolve_java_with(env: &dyn JavaEnv) -> String {
+/// 4. [`PATH_JAVA`] — the host resolves it against the login-shell `PATH`.
+///
+/// The environment tier stays above the setting on purpose: `MPSV_ENGINE_JAVA`
+/// is a debugging override for the native harness (the sandboxed plugin cannot
+/// read the environment at all, so in the product the setting *is* the first
+/// tier that can fire), and an override that the ambient configuration could
+/// silently beat would be no override.
+pub fn resolve_java_with(env: &dyn JavaEnv, java_path: Option<&str>) -> String {
     if let Some(path) = non_blank(env.var(ENV_ENGINE_JAVA)) {
+        return path;
+    }
+    if let Some(path) = non_blank(java_path.map(str::to_string)) {
         return path;
     }
     if let Some(home) = non_blank(env.var(ENV_JAVA_HOME)) {
@@ -546,6 +560,11 @@ pub fn resolve_java_with(env: &dyn JavaEnv) -> String {
     }
     PATH_JAVA.to_string()
 }
+
+/// The setting key the `java_path` tier reads: a full path to `java` /
+/// `java.exe`. Declared in `settings/engine.json`; read here through the
+/// generic accessor, so no per-setting accessor is needed for it.
+pub const ENGINE_JAVA_PATH_SETTING: &str = "engine.javaPath";
 
 /// The plugin's view: a real filesystem, no environment.
 ///
@@ -568,8 +587,12 @@ impl JavaEnv for HostJavaEnv {
 }
 
 /// The `java` this plugin will launch (host-backed).
+///
+/// The `engine.javaPath` tier is read here: the plugin cannot see the
+/// environment, so the setting is the only user-facing lever this side has.
 pub fn resolve_java() -> String {
-    resolve_java_with(&HostJavaEnv)
+    let configured = crate::settings::string_setting(ENGINE_JAVA_PATH_SETTING);
+    resolve_java_with(&HostJavaEnv, Some(configured.as_str()))
 }
 
 /// The native view: the real process environment and filesystem.
@@ -593,7 +616,7 @@ impl JavaEnv for NativeJavaEnv {
 /// [`resolve_java`] against the real environment (tests / e2e harness).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn resolve_java_native() -> String {
-    resolve_java_with(&NativeJavaEnv)
+    resolve_java_with(&NativeJavaEnv, None)
 }
 
 /// The two class-file versions in a JVM's `UnsupportedClassVersionError`.
@@ -1062,7 +1085,7 @@ mod tests {
             (ENV_JAVA_HOME, jdk.path()),
         ]);
         assert_eq!(
-            resolve_java_with(&env),
+            resolve_java_with(&env, None),
             "D:/tools/jdk-21/bin/java.exe",
             "an explicit override is used as given"
         );
@@ -1077,14 +1100,17 @@ mod tests {
             ENV_ENGINE_JAVA,
             "D:/nope/does-not-exist/java.exe".to_string(),
         )]);
-        assert_eq!(resolve_java_with(&env), "D:/nope/does-not-exist/java.exe");
+        assert_eq!(
+            resolve_java_with(&env, None),
+            "D:/nope/does-not-exist/java.exe"
+        );
     }
 
     #[test]
     fn java_tier2_java_home_bin_java_when_it_exists() {
         let jdk = FakeJdk::new("home");
         let env = FsEnv::new(vec![(ENV_JAVA_HOME, jdk.path())]);
-        let got = resolve_java_with(&env);
+        let got = resolve_java_with(&env, None);
         assert_eq!(
             got,
             format!("{}/bin/java.exe", jdk.path()),
@@ -1103,7 +1129,7 @@ mod tests {
             "D:/uninstalled/jdk-11".to_string(), // no bin/java there
         )]);
         assert_eq!(
-            resolve_java_with(&env),
+            resolve_java_with(&env, None),
             PATH_JAVA,
             "a JAVA_HOME pointing at nothing must not become the program name"
         );
@@ -1111,14 +1137,58 @@ mod tests {
 
     #[test]
     fn java_tier3_path_is_the_last_resort() {
-        assert_eq!(resolve_java_with(&FsEnv::new(vec![])), "java");
+        assert_eq!(resolve_java_with(&FsEnv::new(vec![]), None), "java");
         // A blank value counts as unset: `MPSV_ENGINE_JAVA=` in a shell profile
         // must not become the empty program name.
         let blank = FsEnv::new(vec![
             (ENV_ENGINE_JAVA, "   ".to_string()),
             (ENV_JAVA_HOME, String::new()),
         ]);
-        assert_eq!(resolve_java_with(&blank), PATH_JAVA);
+        assert_eq!(resolve_java_with(&blank, None), PATH_JAVA);
+    }
+
+    /// D-03: `engine.javaPath` is a real tier now. The plugin cannot read the
+    /// environment (`HostJavaEnv::var` is always `None`), so this setting was
+    /// the one lever the user had — and it did nothing, because nothing read
+    /// it. Filled in, it wins over `JAVA_HOME` and `PATH`; blank, it is
+    /// skipped as if unset.
+    #[test]
+    fn java_setting_tier_wins_over_java_home_and_path() {
+        let jdk = FakeJdk::new("setting");
+        let env = FsEnv::new(vec![(ENV_JAVA_HOME, jdk.path())]);
+        assert_eq!(
+            resolve_java_with(&env, Some("D:/tools/jdk-21/bin/java.exe")),
+            "D:/tools/jdk-21/bin/java.exe",
+            "the setting is used as given, above JAVA_HOME and PATH"
+        );
+        // An empty or whitespace-only setting is "not configured": the next
+        // tier answers exactly as it did before the setting existed.
+        for blank in ["", "   ", "\t"] {
+            assert_eq!(
+                resolve_java_with(&env, Some(blank)),
+                format!("{}/bin/java.exe", jdk.path()),
+                "a blank setting ({blank:?}) must be skipped"
+            );
+        }
+        assert_eq!(
+            resolve_java_with(&env, None),
+            format!("{}/bin/java.exe", jdk.path())
+        );
+    }
+
+    /// The environment override still beats the setting: `MPSV_ENGINE_JAVA` is
+    /// the native harness's debugging lever, and a tier the ambient
+    /// configuration could silently beat would be no override.
+    #[test]
+    fn the_env_override_stays_above_the_java_path_setting() {
+        let env = FsEnv::new(vec![(
+            ENV_ENGINE_JAVA,
+            "D:/override/bin/java.exe".to_string(),
+        )]);
+        assert_eq!(
+            resolve_java_with(&env, Some("D:/setting/bin/java.exe")),
+            "D:/override/bin/java.exe"
+        );
     }
 
     #[test]
@@ -1192,7 +1262,7 @@ mod tests {
         // and the reason reported have to be the same JVM.
         let jdk8 = "D:/HuanJing/Java/jdk1.8.0_181/bin/java.exe";
         let env = FsEnv::new(vec![(ENV_ENGINE_JAVA, jdk8.to_string())]);
-        let java = resolve_java_with(&env);
+        let java = resolve_java_with(&env, None);
         let (program, args) = engine_command(&java, "engine/mpsv-engine-0.1.0.jar");
         assert_eq!(
             program, jdk8,

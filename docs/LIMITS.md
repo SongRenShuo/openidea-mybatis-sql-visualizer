@@ -1,8 +1,13 @@
 # 本平台不支持的功能
 
-下面 19 项来自 IntelliJ 版，在 OpenIDEA 的插件模型上做不到——不是没做，
-是平台根本没有对应扩展点。每条都写了替代做法，能用的功能都还在，只是入口换了地方。
+下面第一节列的是 IntelliJ 版有、而在 OpenIDEA 的插件模型上做不到或只做到一部分的项——不是没做，
+是平台没有对应扩展点。每条都写了替代做法，能用的功能都还在，只是入口换了地方。
 编号沿用调研清单（F 编号），便于和两个仓的发行说明对照。
+
+**怎么数（2026-12-19 订正）**：第一节 23 条（其中第 22 条已划掉，现行 22 条），第二节「本版实现边界」41 条
+（划掉 4 条，现行 37 条），两节合计现行 **59 条**。两节各自从 1 编号，所以引用时必须带节名
+（「第一节第 6 条」≠「第二节第 6 条」）。旧文写「19 项」是首版读数，后补了第 20–23 条没同步。
+划线（`~~…~~`）表示**该限制已解除**，保留原文只为让老读者对得上号。
 
 **源码结构类**
 
@@ -133,7 +138,9 @@
    要到运行期才知道。字面量 `true`/`false` 分别标「恒真」/「恒假」，`false` 不参与渲染。
 4. **EXPLAIN 可经宿主已连接数据源执行（API 1.21）**：平台 `database` 自 1.21 起有
    `execute-query`（仅作用于已连接源、需高风险 `database.query` 授权、max-rows 钳在 1..=1000），
-   执行面不再只有 sidecar 的 JVM。宿主路径复用 `validate_live_sql` 只读闸，**先 gate 再包装**：
+   执行面不再只有 sidecar 的 JVM。宿主路径复用 `validate_live_sql` 只读闸，**先 gate 再包装**
+   （2026-12-19，L-D：只读闸现在显式拒绝锁读 `FOR UPDATE/SHARE`、`SELECT … INTO`、可写 CTE 与 MySQL
+   可执行注释 `/*! … */`，并修了分句器 `--\r` 与 `--`+非 ASCII 空白两个词法盲区）：
    MySQL/MariaDB 发 `EXPLAIN <sql>`，PostgreSQL 发 `EXPLAIN (FORMAT JSON) <sql>`，
    永不 `EXPLAIN ANALYZE`（会真执行）；Oracle / SQL Server 结构化拒绝——宿主单次
    `execute-query` 拿不到它们的计划（Oracle 要再读 `PLAN_TABLE`，SQL Server 计划在第二结果集），
@@ -147,14 +154,20 @@
    `sqlv_schema_context` 只格式化调用方给的结构；`sqlv_explain` 缺结果时返回 `unresolved`。
 5. **schema 由调用方提供**：`sqlv_schema_context` 格式化入参里的表/列/索引，不做数据库自省；
    诊断与 inlay 在没有列清单时一律不出结果（宁可不报，也不误报）。
-6. **MCP `sqlv_history_search` 只搜入参文本**：UI 的「SQL 历史」页会把快照按项目存进插件 storage
-   （每个项目最多 10 个、单文件 512 KB，打开/捕获日志时自动保存），但 MCP 工具不读这份存储，
-   只对本次调用传入的日志文本做字面量搜索；平台也没有供插件跨工具读取历史记录的统一 API。
+6. **MCP `sqlv_history_search` 默认只搜入参文本；`source="storage"` 可搜已存的历史**（2026-12-19 订正）：
+   UI 的「SQL 历史」页会把快照按项目存进插件 storage（每个项目最多 10 个、单文件 512 KB，打开/捕获日志时
+   自动保存）。MCP 工具按 `source` 分两路：`text`（默认）只对本次调用传入的日志文本做字面量搜索；
+   `storage` 读本插件为**调用方项目**存下的历史快照（`src/mcp/handlers/history_search.rs`），响应里带
+   `source` 与 `scanned_sources`，不会把「我传的文本里没有」说成「历史里没有」。仍然做不到的只有一件：
+   读 IDE **全局**的 SQL 历史——平台没有供插件跨工具读取那份记录的 API。
 7. **捕获只覆盖三类运行配置**：`[[contributes.javaAgents]]` 只注入 Application / Spring Boot /
    JAR Application（Run 与 Debug）；JUnit、Maven/Gradle goal、应用服务器、远程目标不注入。
    没有 agent 时用 `capture-open-log` 读工程内导出的日志文件；项目外路径需要额外文件授权。
-8. **捕获端口是固定的**：manifest 的 agent `args` 是静态串，装不下运行期协商的临时端口；
-   本版用 `port=<固定端口>`，`capture-start` 显式传端口。端口冲突时换端口并重启目标应用。
+8. **agent 的端口是静态钉的，但扫描会顺延**（2026-12-19 订正）：manifest 的 agent `args` 是静态串，
+   装不下运行期协商的临时端口，所以 agent 永远绑在钉死的 `17890` 上（`DEFAULT_PORT`）。插件侧
+   **不是**只拨这一个口：`capture-start` 先拨 `17890`，拨不上再扫设置项 `capture.port` 起的
+   10 个端口的窗口（`src/capture/bridge.rs` 的 `probe_ports`）。也就是说设置项挪动端口**不会**让
+   agent 跟着挪——`17890` 被别的进程占用时，仍要改 manifest 的 agent 参数并重启目标应用。
    另注：宿主的 WebSocket 是**纯二进制通道**（`crates/ide-host/src/plugins/websocket.rs` 把
    `websocket.send(bytes)` 一律封成 `Message::Binary`，且只把收到的 `Message::Binary` 转给插件），
    而 agent 的 WS 编解码原本只认 RFC 6455 文本帧。两边都不报错、只静默丢帧，症状是「连上了但
@@ -181,13 +194,20 @@
    切换数据源只在原版的「执行 + EXPLAIN」链里有意义，本版执行面走 sidecar 的只读 EXPLAIN，
    预览页不持有数据源，因此不设该入口。用 EXPLAIN 时请用 `sqlv_explain` 并给出连接参数。
 13. **预览「更多」不提供「AI 上下文」**：本仓与 AI 的通道只有平台标准 MCP 工具（`sqlv_*`，供 AI 客户端
-   主动调用），没有「把当前预览整理成脱敏上下文块」的出口——既没有脱敏器（原版会遮蔽敏感字面量），
-   也没有宿主侧 AI 会话接口。要用 AI 就调 MCP 工具；要把当前 SQL 交给外部服务请用「分享（复制）」，
-   复制的是**未脱敏**的可执行 SQL，粘贴前请自行确认内容。
-14. **预览「更多」的「分享」退化为本地复制**：没有分享服务；联网能力只有 `net:127.0.0.1`
-   （连本机 agent 的采集端口，出不了本机），没有对外 HTTP 客户端，所以该入口不联网、
-   不写文件、不上传，只把渲染出的 SQL 放进剪贴板，由用户自行发送。
-   需要成文报告时用「更多」→「导出」写进 Output 面板再自行保存。
+   主动调用），没有「把当前预览整理成脱敏上下文块」的出口。**订正（2026-12-19，L-E）**：本仓的
+   脱敏器 `settings::mask_text()`（手机号 / 身份证 / 银行卡 / 邮箱打码，开关 `mcp.mask` /
+   `log.desensitize` / `log.displayMask`）已覆盖**四个出口**——MCP 出口（`src/mcp/mod.rs`）、
+   面板行、复制/六种导出（`src/views/log_panel/logs.rs`）与 `render-log` 输出；对齐计划 N-3 / W1-2 已收。
+   宿主侧也没有 AI 会话接口。要用 AI 就调 MCP 工具。
+14. **预览「更多」的「分享」不联网（四档本地格式）**：没有分享服务；联网能力只有 `net:127.0.0.1`
+   （连本机 agent 的采集端口，出不了本机），没有对外 HTTP 客户端。**订正（2026-12-19，L-F）**：
+   分享不再只是复制——四档格式（Markdown 代码块 / Markdown 表格 / 可执行 SQL / HTML）由插件本地
+   生成，可选「附诊断信息」（置信度、方言、警示与性能建议）；复制走剪贴板，HTML 那档走平台的标准
+   保存对话框（`host::save_file`）由用户选路径落盘，不写文件系统路径。需要成文报告时用「更多」→
+   「导出」写进 Output 面板再自行保存。
+   同页的「执行计划」页签与「回滚计划」（2026-12-19，L-F + 主控接线）：执行计划页签调 `explain`
+   命令，有 host 计划时画 `ExplainPlan.tree`，没有时显示「计划不可用 + messageKey + 下一步」，
+   从不编造计划；回滚弹框只出计划、不执行（`rollback-plan` 只读）。
 15. **屏蔽规则是「显示时过滤」，不是入队即丢**：原版在 SQL 进缓冲时就把命中行丢掉，本版在
    展示层过滤——命中行仍在缓冲文本与 SQL 历史快照里。删掉规则当场恢复显示，但「屏蔽期间
    新产生的 SQL」在历史快照里依然存在，不会凭空消失。规则按**当前项目**存（原版是应用级、
@@ -229,12 +249,15 @@
    控件，CRUD 四色因此是 `#RRGGBB` 文本框（带校验与默认值），没有原版的颜色选择器。
 20. **预览 SQL 区是只读展示**：原版预览编辑器可直接改 SQL；本版 web 编辑器做行号 + 高亮 + 复制，
    编辑走输入区（页签模式下）或重新从源码发起预览，保证复制与渲染始终对应同一份产物。
-21. **不会自动扫描运行控制台，权限被拒的捕获不会等待**：原版持有 IDE 侧 `ServerSocket` 并能读
-   运行控制台文本；本平台插件读不到控制台（状态栏的「控制台：已扫描 N 行」只在增强捕获回填时
-   增长），SQL 来源只有两条——agent 增强捕获（需 `java.agent` 与 `net:127.0.0.1`）或把控制台
-   日志粘进「日志转 SQL」页签（无需任何权限）。因此点「捕捉」后要先启动应用（agent 由平台注入）
-   插件才能拨上；若安装时拒授了捕获相关权限，`capture-start` 当场报「增强捕获不可用」并指向
-   粘贴兜底，不会显示成「等待目标应用启动」让用户干等。
+21. **读不到「任意」控制台，但 Run / Debug 控制台能订阅；权限被拒的捕获不会等待**（2026-12-19 订正）：
+   旧文说「本平台插件读不到控制台」，那句是 API 1.20 时的口径。API 1.21 起平台给 `run.output`
+   事件（中风险，仅受信工程）：宿主把每个 Run / Debug 配置的 stdout / stderr 推给插件，本仓在
+   `src/capture/run_output.rs` 订阅并在激活时就挂上——**这是第一条零配置的捕获通道**，不需要 agent，
+   也不需要导出日志文件。所以 SQL 来源其实是三条：`run.output` 订阅（零配置）、agent 增强捕获
+   （需 `java.agent` 与 `net:127.0.0.1`，多出真实参数与耗时）、把控制台日志粘进「日志转 SQL」页签
+   （无需任何权限）。仍然做不到的：读**不是 Run 配置**的控制台（Terminal、数据库控制台、服务窗口），
+   以及在不受信的工程里订阅（宿主静默不发）。若安装时拒授了捕获相关权限，`capture-start` 当场报
+   「增强捕获不可用」并指向粘贴兜底，不会显示成「等待目标应用启动」让用户干等。
 22. ~~**详情页描述只有一整段纯文本，设置子页顺序也不受清单控制**~~ → **已支持（2026-11-30，OpenIDEA
     0.1.56）**：平台 #6776（Markdown 描述 + `description-file`，提交 `10242d2e5`）与 #6828（子页按
     manifest 数组序，`04e68f6a1`）随 0.1.56 到货。长描述现在在 `description.md`（英文为基）与
@@ -280,13 +303,16 @@
    改为 fail-open：出 SQL + `partial` + 告警行）；出现在 `${}` / `<bind>` 值槽时一律不出 SQL，
    因为那两处直接改 SQL 文本，猜错会产出伪 SQL。替代做法：把常量写成字面量，或先用 `<bind>`
    赋一个字面量再引用。
-28. **增强捕获、脱敏、栈帧数等 6 项设置暂不单独生效**（2026-12-01 登记，计划 D-07）：
-   `log.enhancedCapture`、`log.stackMaxFrames`、`log.sourceFrameSkipPrefixes`、
-   `log.sourceFrameBizJarPrefixes`、`log.desensitize`、`log.displayMask` 都声明在 SQL 日志设置页，
-   但捕获行为实际由 `capture-start` 与 manifest 的 `javaAgents.args`（`plugin.toml` 里
-   `args = "port=17890,stackFrames=24"`）直接决定——改设置页的值暂时不改变捕获与展示结果。
-   要改栈帧数就改 agent 参数并重启目标 JVM；要脱敏请先用 MCP 之外的通道处理，或等这 6 项接线
-   （计划 §五 S-25 与 W3 波次）。设置页这些项的描述已按「仅存储」口径改过，不再承诺行为。
+28. **栈帧数等 3 项设置已接线；脱敏四出口已补**（2026-12-01 登记，计划 D-07；2026-12-19 二次订正）：
+   旧文把 6 项一并写成「暂不生效」，今天全部已接线——
+   - **已接线且是真开关**：`log.enhancedCapture`（`src/capture/bridge.rs`、`capture-start`：关掉即走
+     日志文件回落、不注入 agent）。
+   - **已接线（四出口统一打码）**：`log.desensitize`、`log.displayMask`（`settings::mask_text`）——
+     面板行、`copy-line` / `copy-all`、六种导出与 `render-log` 均已打码（对齐计划 N-3 / W1-2，L-E 完成）。
+   - **已接线（随 CONFIG 帧下发）**：`log.stackMaxFrames`、`log.sourceFrameSkipPrefixes`、
+     `log.sourceFrameBizJarPrefixes` 由 `capture::bridge::AgentConfig` 读设置并写进 CONFIG 帧
+     （`stackFrames` / `skipPrefixes` / `bizJarPrefixes`）；栈帧数钳在 12–64。这几项只对增强捕获
+     （agent 通道）生效——日志文件通道不采集调用栈。
 29. ~~**ShardingSphere 日志族未实现**~~ → **已支持（2026-12-17，T-PluginMiddleware P1 D-a）**：`core/log/shardingsphere.rs`
    解析 ShardingSphere 双段日志——`Logic SQL:` 起条目、`Actual SQL:` 只消费不作回填（参数/物理 SQL 不回填），
    下一条 `Logic SQL:` 或刷新结束条；开关 `log.shardingSphereEnabled`（默认开）已真实生效（关闭后这两类行按未识别行处理）。
@@ -295,8 +321,12 @@
    MyBatis 3.5.19 在构建语句时就把 `<selectKey>` 摘掉：它是一次**独立**的往返（insert 前取序列，
    或 insert 后取自增主键），数据库收到的这条语句里没有它。本版按 MyBatis 行为剔除，insert 照常
    渲染出 SQL，另给一条 `xml.select_key.skipped` 说明「这里少了一次额外查询」并降 `partial`；
-   IntelliJ 版会把它当未知标签直接报错（不出 SQL）。预览的承诺是「数据库会收到什么」，所以这里
-   选择比原版更贴 MyBatis——**这是有意偏离，不是遗漏**。
+   **订正（2026-12-19）**：上面「IntelliJ 版会当未知标签报错」一句已过期。原版 2026-12-12 起
+   （`3e6eb1d29`，D330）同样先摘除再建树：`XmlSelectKey.stripSelectKeys` 对 `<insert>`/`<update>` 的
+   直接子级按合法位摘除，对 `<sql>`/`<select>` 等非法位也摘除并另给一条「真机会整份加载失败」的
+   警告。所以两版在「主语句照常出 SQL」上已一致，本条不再是有意偏离。**仍剩的差别**：原版对
+   非法位给失败档警告，本版一律静默摘除、只留 `xml.select_key.skipped` 一条说明（对齐计划 C-57）。
+   预览的承诺仍是「数据库会收到什么」。
 31. **OGNL 静态引用 `@类@字段` / `@类@方法` 不支持**：`test="@com.x.Const@ENABLED"` 这类写法在
    `test` 里按「求值失败」展开为成立（`partial` + `ognl.test.unresolved`），在 `${…}` / `<bind>` 里
    直接 `unresolved`（`ognl.unsupported`）。原因是平台没有「这个常量类里那个字段等于什么」的来源：
@@ -310,10 +340,16 @@
    路径能解析到 `jdt://` 开头的依赖 jar 内条目（路径可读），但**位置索引只收工程内的 `.java`**，
    jar 里的 mapper 接口与 XML 不在索引范围内，跳转与预览都拿不到。替代做法：把依赖 jar 的源码解出来
    作为工程的一部分，或直接把 XML 路径喂给 `render-xml`。
-34. **`sqlv_explain` 的成功路径仍 blocked**（2026-12-06 登记）：三个已知堵点——① 命令入口不接受
-   数据库连接参数，引擎拿不到 JDBC 连接；② 在命令内起 JVM 会被宿主 5 s 看门狗杀掉
-   （`crashed (1), restarting in 1s: timed out after 5s`），已撤回；③ 设置项 `engine.javaPath`
-   声明了但未接线。当前只有 MCP 的 `sqlv_explain`（由调用方自带连接参数）能走通。
+34. **EXPLAIN 能跑了；仍开着的只剩 `engine.javaPath` 未接线**（2026-12-06 登记，2026-12-19 订正）：
+   旧文说「成功路径仍 blocked」，其中两条已不成立——
+   ① **命令入口已接**：`explain` 命令（Find Action）读选区或光标处的语句，经宿主 `database_execute_query`
+   发到**已连接**的数据源（API 1.21，需高风险 `database.query`），结果写 Output；没连数据源时给
+   「不可用」的结构化说明，不假装拿到计划。Oracle / SQL Server 的宿主路径仍拿不到计划（见第二节第 4 条）。
+   ② **在命令内起 JVM 已不需要**：走宿主路径不启进程；只有调用方自带 `connection` 的 MCP
+   `sqlv_explain` 才起 sidecar（引擎 jar），而它由 MCP 调用（预算 60 s），不受命令的 5 s 看门狗约束。
+   ③ ~~**`engine.javaPath` 仍零读取**~~ → **已接线（2026-12-19，L-D）**：`sidecar::lifecycle::resolve_java`
+   读该项，解析顺序为 `MPSV_ENGINE_JAVA`（仅原生测试）→ `engine.javaPath`（按填写内容原样使用，不留白）→
+   `JAVA_HOME` → `PATH`（对齐计划 D-03 / W1-9 已收）。
 35. **inlay 列提示与列级诊断在生产不可达**（2026-12-06 登记）：`src/providers/inlay.rs` 的列提示与
    `src/providers/diag.rs` 的列诊断都要经 `providers::set_column_lookup` 拿到「表 → 列」，
    而该函数**没有任何生产调用方**——全仓只有 `inlay.rs:185` 的测试复位会调 `set_column_lookup(None)`。
@@ -370,3 +406,8 @@
      `[Vastbase]`。想纠正请显式改设置里的方言（角标不变），或另行立项（见
      `docs/开发计划/20261216-2145-T-SqlLogDbTypeBadge-…-开发计划.md` §1.7/T6）。
    - 不展示连接名（agent 协议里没有）；Oracle TNS 长描述形态不猜。
+42. **插件改不了自己的设置（2026-12-19，B-49）**：平台的 `settings` 接口只有 `get` / `open` /
+   `open-permissions`（`sdk/rust/openidea-plugin/wit/views.wit`），没有写入 API；`project.write`
+   写的是工程文件，不是全局设置存储。所以 `settings-import` 只校验一份 JSON 并输出
+   「键: 当前值 → 导入值」的待改清单（`settings-export` 可全量导出 143 个声明键），改值必须
+   在 设置 › 插件 › MyBatis SQL Visualizer 的对应页手工进行——不要在别处找「一键导入」。

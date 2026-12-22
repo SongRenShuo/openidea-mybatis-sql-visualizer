@@ -45,16 +45,17 @@ pub use self::logs::visible_sql;
 // resolving it from a row: the store and the `SendToTab` payload live in
 // [`tabs`], and the command is the only caller outside this module.
 pub use self::rows::{
-    PanelRow, RowBadge, RowCategory, RowDb, SqlType, build_rows, build_rows_with, filter_row_refs,
-    filter_rows, regex_is_invalid, row_matches,
+    PanelRow, RowBadge, RowCategory, RowDb, RowFacts, SqlType, StackFrame, build_rows,
+    build_rows_with, filter_row_refs, filter_rows, frame_target, regex_is_invalid, row_matches,
+    stack_frames,
 };
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
 pub use self::state::{
     Filter, Focus, FocusKind, SortMode, TypeFilter, append_text, append_text_in,
-    append_text_meta_in, buffer_truncated, buffered_len, clear, display_mode, is_paused,
-    set_filter, set_log_text, set_log_text_in, set_paused, snapshot, text_limit_bytes,
-    toggle_pause,
+    append_text_meta_facts_in, append_text_meta_in, buffer_truncated, buffered_len, clear,
+    display_mode, is_paused, set_filter, set_log_text, set_log_text_in, set_paused, snapshot,
+    text_limit_bytes, toggle_pause,
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
@@ -83,6 +84,18 @@ pub const VIEW_ID: &str = "sqlv-logs";
 
 /// Default refresh interval for pushed rows (also the parse throttle window).
 pub const DEFAULT_REFRESH_MS: u64 = 250;
+
+/// E-07 (T-对齐原版 W2-10): how many statements a template group needs before
+/// the list prints its amber `同结构 N 条` badge — the reference's
+/// `TEMPLATE_BADGE_MIN_COUNT` (`LogSqlModels.kt:477`). The page used to badge
+/// every pair (`group_count > 1`), so two identical statements read as a
+/// pattern.
+///
+/// Pushed as `state.nPlusOneAmberMin` so the page and this side cannot drift.
+/// Lane L-C is constantising the same number on the parser side; when it
+/// lands, this re-export becomes a re-export of that constant and the value is
+/// named once (see `docs/registration/L-E-logpanel-settings.md`).
+pub const N_PLUS_ONE_AMBER_MIN: u64 = 3;
 /// The default SQL characters shown before truncation — the value the settings
 /// schema declares for `render.truncateSql` (the full statement is kept in the
 /// store and copied/exported in full). The value actually in force is
@@ -114,7 +127,15 @@ pub(super) fn sql_display_chars() -> usize {
 /// `None` when the focused template has no row in the current view: a rule, a
 /// filter or a cleared buffer can all take them away, and an empty strip would
 /// claim a group that is not on screen.
-fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
+///
+/// `time_text` is the push's own time formatter (the shape and the clock the
+/// three `log.timestamp*` keys select), so the strip's first / last times read
+/// exactly like the row headers it describes.
+fn n_plus_one_summary_json(
+    rows: &[&PanelRow],
+    key: &str,
+    time_text: &dyn Fn(&PanelRow) -> String,
+) -> Option<Value> {
     let members: Vec<&&PanelRow> = rows
         .iter()
         .filter(|row| row.n_plus_one_key == key)
@@ -126,12 +147,9 @@ fn n_plus_one_summary_json(rows: &[&PanelRow], key: &str) -> Option<Value> {
     // the earliest statement of the group and "last" the newest.
     let first = members
         .first()
-        .map(|row| row.time_text())
+        .map(|row| time_text(row))
         .unwrap_or_default();
-    let last = members
-        .last()
-        .map(|row| row.time_text())
-        .unwrap_or_default();
+    let last = members.last().map(|row| time_text(row)).unwrap_or_default();
     let mut threads: Vec<String> = Vec::new();
     for row in &members {
         let thread = row.thread();
@@ -178,11 +196,87 @@ fn agent_health_json() -> Value {
             "unmodifiable": health.unmodifiable,
             "skippedByVersion": health.skipped_by_version,
             "catchAll": health.catch_all,
+            // E-16: the targets woven through the interface fallback. It was in
+            // the heartbeat and never reached the page, so the one *positive*
+            // attach fact (the reference's `log.diag.attachInterface`) could not
+            // be stated.
+            "interfaceWoven": health.interface_woven,
             "gate": health.gate,
             "dropped": health.dropped,
+            // D-06b: the heartbeat keys that used to be dropped on arrival.
+            // `unreg` non-empty is "the driver is not on the agent's whitelist"
+            // and `nestStale > 0` is "a nested depth leak" — the two shapes of
+            // 「连上了却一条没有」 this bar has to tell apart. The wording for
+            // both is L-E's (see docs/registration/L-D-capture-mcp.md §2.2).
+            "matchedByInterface": health.matched_by_interface,
+            "unreg": health.unreg,
+            "blind": health.blind,
+            "nestStale": health.nest_stale,
+            "assembleFailures": health.assemble_failures,
         }),
         None => Value::Null,
     }
+}
+
+/// Why the enhanced channel produced nothing while its socket was up: every
+/// fact the agent's heartbeat counters prove, as already-localised notes, plus
+/// the one next step that fits (E-16 / D-06b, T-对齐原版 W2-10).
+///
+/// This is the reference's `attachCoverageNotes` (`CaptureDiagnostics.kt:78-107`)
+/// with its `log.diag.*` wording, decided here rather than in the page so that
+/// each cause has a unit test and the page only concatenates. A note is stated
+/// only when its counter proves it — the common case states nothing.
+///
+/// Order is the reference's: the lead names the first cause that holds
+/// (`gate`, then "matched nothing", then "matched but wove nothing"), and every
+/// other fact that still holds follows, so "nothing wove" and "three classes
+/// were skipped by the version gate" are never collapsed into one sentence.
+fn health_notes(health: &crate::capture::ws::AgentHealth) -> (Vec<String>, String) {
+    let mut notes = Vec::new();
+    let hint = if health.gate > 0 {
+        notes.push(t("view.logs.status.agent_gate"));
+        t("view.logs.diag.hint.gate")
+    } else {
+        if health.woven == 0 {
+            if health.matched == 0 {
+                notes.push(t("view.logs.diag.attach_zero"));
+            } else {
+                notes.push(
+                    t("view.logs.diag.attach_no_weave")
+                        .replace("{matched}", &health.matched.to_string())
+                        .replace("{weavable}", &health.weavable.to_string())
+                        .replace("{woven}", &health.woven.to_string()),
+                );
+            }
+        }
+        if health.skipped_by_version > 0 {
+            notes.push(
+                t("view.logs.diag.attach_skipped_version")
+                    .replace("{n}", &health.skipped_by_version.to_string()),
+            );
+        }
+        if health.failed > 0 {
+            notes
+                .push(t("view.logs.diag.attach_failed").replace("{n}", &health.failed.to_string()));
+        }
+        if health.catch_all > 0 {
+            notes.push(t("view.logs.diag.attach_catch_all_killed"));
+        }
+        if health.interface_woven > 0 {
+            notes.push(
+                t("view.logs.diag.attach_interface")
+                    .replace("{n}", &health.interface_woven.to_string()),
+            );
+        }
+        if health.matched == 0 {
+            t("view.logs.diag.hint.no_source")
+        } else if health.woven > 0 {
+            t("view.logs.diag.hint.no_sql")
+        } else {
+            t("view.logs.diag.hint.no_weave")
+        }
+    };
+    (notes, hint)
 }
 
 /// The Run-console source, as the page reads it (API 1.21 `run.output`).
@@ -284,6 +378,30 @@ fn build_state(key: &WaitKey) -> Value {
         .count();
     let n_plus_one = filtered.iter().filter(|row| row.n_plus_one).count();
     let blocked = state.blocked.len();
+    // T-对齐原版 W3-12 (E-22 / B-75): the three time keys and the method gate,
+    // read once per push so a change lands with the next frame.
+    let timestamp_enabled = settings::timestamp_enabled();
+    let timestamp_shape = settings::timestamp_format();
+    let show_method_name = settings::show_method_name();
+    // `log.timestampSource`: `capture` takes the moment the line reached the
+    // plugin from the store's arrival table; `log` keeps the time the log line
+    // states (for an agent event that is the agent's own execution time).
+    let use_arrival = settings::timestamp_source() == settings::TimestampSource::Capture;
+    // The time a row's header prints, or `None` when the chosen clock has no
+    // reading for it (a line with no timestamp under `log`, an empty table
+    // under `capture`).
+    let row_time = |row: &PanelRow| -> Option<i64> {
+        if use_arrival {
+            state::arrival_of(&state.arrivals, row.line_no)
+        } else {
+            row.timestamp_ms
+        }
+    };
+    let time_text = |row: &PanelRow| -> String {
+        row_time(row)
+            .map(|ms| format_epoch_ms_as(ms, timestamp_shape))
+            .unwrap_or_else(|| "-".to_string())
+    };
     // B-15: the summary strip an `⨉N` badge opens. Computed over the filtered
     // rows — the buffer cap below only shortens the list, it does not change
     // what the group is — and `null` when the group has no row left, so a stale
@@ -291,7 +409,7 @@ fn build_state(key: &WaitKey) -> Value {
     let n1_summary = state
         .n1_focus
         .as_deref()
-        .and_then(|key| n_plus_one_summary_json(&filtered, key));
+        .and_then(|key| n_plus_one_summary_json(&filtered, key, &time_text));
 
     // The buffer cap keeps the newest `cap` rows in capture order, then the
     // display order sorts that window. Sorting before the cap would let a
@@ -332,11 +450,31 @@ fn build_state(key: &WaitKey) -> Value {
         let xml = indexer::xml_statements();
         shown.iter().map(|row| xml_target(row, &xml)).collect()
     };
+    // E-08 / E-08a: the call-stack frames of the rows that carry a stack
+    // digest, resolved against the same in-memory index as the row jump. A frame
+    // that resolves to nothing in this project is a **jar-only** frame: the
+    // page then states「无源码，不可跳转」instead of offering a dead click.
+    // Computed only for rows that have a digest, so a console-only session pays
+    // nothing for it.
+    let stack_targets: Vec<Vec<Value>> = {
+        let java = indexer::java_methods();
+        shown
+            .iter()
+            .map(|row| stack_frames_json(row.stack_digest(), &java))
+            .collect()
+    };
 
     // `render.truncateSql`: one character budget for the whole list, read once
     // per push. It is applied after the display mode has prepared the text, so
     // the cap is the same in every mode.
     let display_budget = sql_display_chars();
+    // N-3 / D-11 (T-对齐原版 W1-2): with a masking switch on, the text the page
+    // is handed for each row goes through `settings::mask_text` — the statement
+    // (and therefore its display form and the docked preview that reads it), the
+    // raw line under an error row and the parameters the search runs over. The
+    // store keeps the original, so this is a projection and not a rewrite; the
+    // read is one host call per push, never per row.
+    let mask_display = settings::mask_enabled();
 
     let rows_json: Vec<Value> = shown
         .iter()
@@ -344,6 +482,12 @@ fn build_state(key: &WaitKey) -> Value {
         .map(|(index, row)| {
             let jump = java_targets.get(index).and_then(Option::as_ref);
             let xml = xml_targets.get(index).and_then(Option::as_ref);
+            let stack = stack_targets.get(index).cloned().unwrap_or_default();
+            // N-3: the masked projection, only while a masking switch is on.
+            // The formatted text is then derived from the masked statement, so
+            // neither the display cache nor the frame ever holds the original.
+            let masked = mask_display.then(|| self::logs::mask_row((*row).clone()));
+            let row = masked.as_ref().unwrap_or(*row);
             // `logs.displayMode`: the display text for this row and the muted
             // `(+N)` tail (empty outside the folded keyword-wrap mode). The full
             // statement stays in the store — copy, export and the row actions
@@ -362,7 +506,9 @@ fn build_state(key: &WaitKey) -> Value {
             json!({
                 "line": row.line_no,
                 "seq": start + index + 1,
-                "time": row.time_text(),
+                // The header's time, in the shape and from the clock the three
+                // `log.timestamp*` keys select (`-` when the clock has none).
+                "time": time_text(row),
                 "duration_ms": row.duration_ms,
                 // T-SqlLogDbTypeBadge: the row's own target-database badge, the
                 // full string from the agent's `url`. Empty means "no URL" —
@@ -382,6 +528,29 @@ fn build_state(key: &WaitKey) -> Value {
                 "focus_key": row.focus_key(),
                 "thread": row.thread(),
                 "request_id": row.request_id(),
+                // E-21: the agent's own request tag (`rt`). `request_id` above
+                // is the *display* label (prefix id, else this), so the page can
+                // tell "the line said so" from "the agent said so".
+                "request_tag": row.source.request_tag,
+                // E-21: `mk`, the agent's `{SimpleClass}#{method}`.
+                "method_key": row.method_key(),
+                // E-08: the call stack, as `类#方法:行` lines and as resolved
+                // frames for the hover layer (`file` null = jar-only frame).
+                // Empty for a console log — the page then draws no stack at all.
+                "stack_digest": row.stack_digest(),
+                "stack_frames": stack,
+                // E-21: the agent's source candidates, in its own stack order,
+                // used as the fallback when the index resolves no `jump_file`.
+                "source_candidates": row
+                    .source_candidates
+                    .iter()
+                    .map(|candidate| json!({
+                        "file": candidate.file,
+                        "line": candidate.line,
+                        "class": candidate.class_name,
+                        "method": candidate.method,
+                    }))
+                    .collect::<Vec<_>>(),
                 // Only a unique resolution is offered; a multi-candidate row
                 // states nothing rather than picking one (1-based lines).
                 "jump_file": jump.map(|(file, _)| file.clone()),
@@ -391,6 +560,8 @@ fn build_state(key: &WaitKey) -> Value {
                 "sql": sql_text,
                 "sqlTail": sql_tail,
                 "error_text": row.error_text(),
+                // E-05: ShardingSphere `Actual SQL:` note (empty = none).
+                "actual_sql": row.actual_sql,
                 "category": row.category.token(),
                 "sql_type": row.sql_type.token(),
                 // Group expansion (lane L26): the keys the ⨉N / ×N badges
@@ -474,6 +645,12 @@ fn build_state(key: &WaitKey) -> Value {
     // effective value, so a switch that is on without the grant reads as
     // `denied` here and the status bar never claims the enhanced channel is up.
     let capture_channel = crate::capture::bridge::channel().token();
+    // E-16: the cause notes and the next step the heartbeat counters prove,
+    // already localised (see [`health_notes`]). `null` before a heartbeat.
+    let agent_diag = crate::capture::bridge::agent_health().map(|health| {
+        let (notes, hint) = health_notes(&health);
+        json!({ "notes": notes, "hint": hint })
+    });
     // `key`'s own entry, not the calling window's: the wait a frame describes is
     // the one of the project the frame is about (lane multiwindow-isolation —
     // the table is already keyed, so this is the read that matches the write).
@@ -524,7 +701,7 @@ fn build_state(key: &WaitKey) -> Value {
         })
         .unwrap_or(Value::Null);
 
-    json!({
+    let mut out = json!({
         "op": "state",
         // Which project this frame describes (lane multiwindow-isolation). The
         // host's `views.post-message` has no window parameter — it broadcasts —
@@ -617,6 +794,19 @@ fn build_state(key: &WaitKey) -> Value {
             // Non-null while a refused capture start waits for the target
             // application; `null` once it connected or capture stopped.
             "capture_waiting": capture_waiting,
+            // Lane L-D §2.2 (D-21): the capture itself is paused (agent told
+            // to stop, socket kept) — NOT the panel list freeze (`paused`).
+            "capture_paused": crate::capture::bridge::paused(),
+            // Lane L-D §2.2 (D-04): `null` normally; `{rounds, key}` once the
+            // reconnect budget ran out. The page says so and offers a restart
+            // (`capture-start`).
+            "capture_given_up": match crate::capture::bridge::given_up() {
+                Some(given_up) => json!({
+                    "rounds": given_up.rounds,
+                    "key": given_up.message_key,
+                }),
+                None => Value::Null,
+            },
             // Lane capture-port-range: the port the session is really on and the
             // window's first port, so the bar can say "moved to 17891 (17890 was
             // taken)" instead of silently showing a number nobody asked for.
@@ -642,12 +832,30 @@ fn build_state(key: &WaitKey) -> Value {
             // way to tell "hooks never fired" from "the agent stopped itself"
             // when the panel is empty while the socket is up.
             "agent_health": agent_health_json(),
+            // E-16: `{notes: [...], hint: "..."}` — the cause notes and the
+            // next step for the heartbeat above, decided and localised here.
+            "agent_diag": agent_diag,
+            // E-16: how many rows the project's own suppression rules took so
+            // far (the reference's `log.diag.suppressed`). "Connected, events
+            // arrived, list still empty" has exactly one cause the heartbeat
+            // cannot see, and it used to take a trip to the rule list to find.
+            "suppressedCount": suppress::rules().iter().map(|rule| rule.hits).sum::<u64>(),
         },
+        // E-07: the count a template group needs before the list prints its
+        // amber badge (the reference's `TEMPLATE_BADGE_MIN_COUNT = 3`). Lane
+        // L-C owns the Rust-side constant; until it lands the page reads the
+        // reference's 3 from its own default, so the two agree either way.
+        "nPlusOneAmberMin": N_PLUS_ONE_AMBER_MIN,
         "sort": sort.token(),
         "slow_threshold_ms": slow_threshold_ms,
         // Lane L34: `logs.displayMode` / `log.showDuration`.
         "displayMode": display,
         "showDuration": show_duration,
+        // T-对齐原版 W3-12: `log.timestampEnabled` drops the header's time
+        // segment; `log.showMethodName` (off by default, like the reference)
+        // gates the `Class#method` segment the page used to print unconditionally.
+        "showTimestamp": timestamp_enabled,
+        "showMethodName": show_method_name,
         // Lane L2: `logs.crud.style` (bar / background / off).
         "crudStyle": crud,
         // Lane W9: `logs.crud.select/insert/update/delete` as the row's type
@@ -655,7 +863,45 @@ fn build_state(key: &WaitKey) -> Value {
         // settings page, so the page keeps its own colours for those.
         "typeColors": type_colors,
         "labels": labels_json(),
-    })
+    });
+    // D-21 (T-对齐原版 W3-11): what "pause" means on this panel — the list is
+    // frozen where it was, and the status line is not. While `paused`, the
+    // rows and their counts are served from the frame the list was paused at,
+    // so a reader who pauses to inspect a statement is not scrolled away from
+    // it; everything else in this frame (the health segment, the capture
+    // status, the history tab) is rebuilt fresh on every push, so "paused"
+    // never means "blind". The store keeps capturing: the rows reappear the
+    // moment the button is pressed again.
+    if paused {
+        let frozen = FROZEN_LIST.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            match slot.clone() {
+                Some(frozen) => Some(frozen),
+                None => {
+                    let rows = out["rows"].clone();
+                    let counts = out["counts"].clone();
+                    *slot = Some((rows, counts));
+                    None
+                }
+            }
+        });
+        if let Some((rows, counts)) = frozen {
+            out["rows"] = rows;
+            out["counts"] = counts;
+        }
+    } else {
+        FROZEN_LIST.with(|cell| *cell.borrow_mut() = None);
+    }
+    out
+}
+
+// The `(rows, counts)` pair a paused list is frozen at (D-21).
+//
+// One thread-local rather than a store field: it is a projection of the last
+// push, not captured state — a restart rebuilds it, and nothing else reads it.
+thread_local! {
+    static FROZEN_LIST: std::cell::RefCell<Option<(Value, Value)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Posts the full state to the packaged page.
@@ -691,6 +937,12 @@ pub fn push_state_for(key: &WaitKey) -> Result<(), Error> {
     #[cfg(test)]
     crate::views::assert_state_lock_held("log_panel::push_state");
     crate::mem::sample();
+    // E-15 (T-对齐原版 W3-13): the throttled history snapshot. Every captured
+    // row reaches the page through this push, so this is the one hook the panel
+    // owns — `capture::bridge` is lane L-D's file. Throttled to one write per
+    // 20 s, and content-hashed inside `save_history`, so a quiet session costs
+    // one integer compare and writes nothing.
+    history::auto_save_tick();
     // `serde_json::Error` has no `From` into the host's `Error`, and this push
     // has always been infallible apart from the host call itself (the previous
     // form was `(&state).to_string()`, which cannot fail). A `Value` built by
@@ -765,6 +1017,47 @@ fn type_color(value: &str) -> Value {
     }
 }
 
+/// One row's call-stack frames, resolved for the hover layer (E-08 / E-08a).
+///
+/// Each entry is `{text, class, method, line, file, jump_line, jar_only}`:
+///
+/// - `text` is the frame as the agent wrote it (`类#方法:行`), so the page can
+///   show the stack verbatim even for a frame this side cannot resolve;
+/// - `file` / `jump_line` are the resolved target (`null` when there is none);
+///   `jump_line` is **1-based** for the page, like the row's own `jump_line`;
+/// - `jar_only` is E-08a's flag: the frame resolved to nothing in this project,
+///   so its source lives in a JAR (or nowhere) and the page states
+///   「无源码，不可跳转」instead of offering a click that does nothing.
+///
+/// An empty digest answers an empty list, so a console row's JSON is unchanged.
+fn stack_frames_json(digest: &str, java: &indexer::JavaMethodIndex) -> Vec<Value> {
+    if digest.trim().is_empty() {
+        return Vec::new();
+    }
+    rows::stack_frames(digest)
+        .into_iter()
+        .map(|frame| {
+            let target = rows::frame_target(&frame, java);
+            // The frame's own 1-based line wins; the index's declaration line is
+            // the fallback when the frame stated none (`0`/absent).
+            let jump_line = if frame.line > 0 {
+                Some(frame.line)
+            } else {
+                target.as_ref().map(|(_, line)| line + 1)
+            };
+            json!({
+                "text": frame.class_method,
+                "class": frame.class_name,
+                "method": frame.method,
+                "line": frame.line,
+                "file": target.as_ref().map(|(file, _)| file.clone()),
+                "jump_line": jump_line,
+                "jar_only": target.is_none(),
+            })
+        })
+        .collect()
+}
+
 /// The label map the page binds (see [`labels_base`] and [`labels_actions`]).
 ///
 /// The two halves are separate `json!` objects because one object literal of
@@ -794,6 +1087,14 @@ fn labels_base() -> Value {
         // suffix the reference prints as `12ms` and `(3 rows)`.
         "durationUnit": t("view.logs.row.duration_suffix"),
         "rowsSuffix": t("view.logs.row.rows_suffix"),
+        // R-A / E-08 / E-08a / E-21: the call-stack hover layer's five strings.
+        "stackTitle": t("view.logs.stack.title"),
+        "stackHint": t("view.logs.stack.hint"),
+        "stackJarOnly": t("view.logs.stack.jar_only"),
+        "stackCandidates": t("view.logs.stack.candidates"),
+        "stackCandidatesHint": t("view.logs.stack.candidates_hint"),
+        // 页签过多时的「全部页签」入口（页读 `L.tabMore`，此前从没下发）。
+        "tabMore": t("view.logs.tab.more"),
         // The page draws its own action row: a packaged view gets no host toolbar.
         "pause": t("view.logs.button.pause"),
         "resume": t("view.logs.button.resume"),
@@ -825,6 +1126,9 @@ fn labels_base() -> Value {
         // Lane A: the status line names a refused capture start while the
         // plugin keeps dialling; `{port}` is filled in by the page.
         "statusCaptureWaiting": t("view.logs.status.capture_waiting"),
+        "statusCapturePaused": t("view.logs.status.capture_paused"),
+        "statusCaptureGivenUp": t("view.logs.status.capture_given_up"),
+        "statusCaptureRestart": t("view.logs.status.capture_restart"),
         // Lane capture-retry-backoff: the tier the retry ladder is on, appended
         // to the sentence above; `{secs}` is filled in by the page.
         "statusCaptureRetryNext": t("view.logs.status.capture_retry_next"),
@@ -879,6 +1183,15 @@ fn labels_base() -> Value {
         "statusAgentGate": t("view.logs.status.agent_gate"),
         "statusAgentNoHooks": t("view.logs.status.agent_no_hooks"),
         "statusAgentIdle": t("view.logs.status.agent_idle"),
+        // E-16: the notes the page appends itself — the suppression count and
+        // lane L-D's optional heartbeat counters, which the host's verdict
+        // cannot see until those keys reach `AgentHealth`. The causes the
+        // counters already prove are localised in `health_notes` instead.
+        "diagAttachUnregistered": t("view.logs.diag.attach_unregistered"),
+        "diagBlind": t("view.logs.diag.blind"),
+        "diagNestStale": t("view.logs.diag.nest_stale"),
+        "diagAssembleFailed": t("view.logs.diag.assemble_failed"),
+        "diagSuppressed": t("view.logs.diag.suppressed"),
         // B-14: the diagnosis segment's counter template. `{weavable}`,
         // `{woven}`, `{failed}`, `{matched}`, `{unmodifiable}`, `{gate}` and
         // `{dropped}` are filled by the page from `status.agent_health`.
@@ -898,16 +1211,27 @@ fn labels_base() -> Value {
         // wording travels ready-made in `nPlusOne.text`.
         "n1Back": t("view.logs.n1.back"),
         "n1Expand": t("view.logs.n1.expand"),
+        // E-05: the ShardingSphere `Actual SQL:` note's own label.
+        "actualSql": t("view.logs.row.actual_sql"),
         "dedupeBadgePrefix": t("view.logs.badge.dedupe_prefix"),
         "groupBadgePrefix": t("view.logs.badge.group_prefix"),
         "menuCopySql": t("view.logs.menu.copy_sql"),
+        // E-11: the 14th row action — copy the statement in one of the three
+        // display shapes (single / keyword wrap / formatted).
+        "menuCopySqlMode": t("view.logs.menu.copy_sql_mode"),
+        "copyModeSingle": t("view.logs.copy_mode.single"),
+        "copyModeKeywordWrap": t("view.logs.copy_mode.keyword_wrap"),
+        "copyModeFormatted": t("view.logs.copy_mode.formatted"),
         "menuCopyTime": t("view.logs.menu.copy_time"),
         "menuExport": t("view.logs.menu.export"),
-        // B-13: the four shapes the export entry offers. The labels live here
-        // so the popup is translated with the rest of the page.
+        // B-13: the shapes the export entry offers. The labels live here
+        // so the popup is translated with the rest of the page. E-17 added
+        // `tsv` / `txt`, the two the reference's menu has on top.
         "exportTitle": t("view.logs.export.menu"),
         "exportSql": t("view.logs.export.sql"),
         "exportCsv": t("view.logs.export.csv"),
+        "exportTsv": t("view.logs.export.tsv"),
+        "exportTxt": t("view.logs.export.txt"),
         "exportMd": t("view.logs.export.md"),
         "exportJson": t("view.logs.export.json"),
         // Row actions (lane L28).
@@ -1065,6 +1389,16 @@ fn labels_tabs() -> Value {
         "tabHistoryJumpJava": t("view.logs.tab.history.jump_java"),
         "tabHistoryJumpXml": t("view.logs.tab.history.jump_xml"),
         "tabHistoryOpenPreview": t("view.logs.tab.history.open_preview"),
+        // E-13: the four history row actions added on top (compare / export /
+        // copy time / focus by template), and the compare pane's own words.
+        "tabHistoryCompare": t("view.logs.tab.history.compare"),
+        "tabHistoryExport": t("view.logs.tab.history.export"),
+        "tabHistoryCopyTime": t("view.logs.tab.history.copy_time"),
+        "tabHistoryFocusTemplate": t("view.logs.tab.history.focus_template"),
+        "tabHistoryCompareSame": t("view.logs.tab.history.compare_same"),
+        "tabHistoryCompareDiff": t("view.logs.tab.history.compare_diff"),
+        "tabHistoryFocusChip": t("view.logs.tab.history.focus_chip"),
+        "tabHistoryExportEmpty": t("view.logs.tab.history.export_empty"),
     })
 }
 
@@ -1117,9 +1451,11 @@ fn labels_actions() -> Value {
 /// stays: the live capture path (`refresh_view`) has no other way to reach the
 /// page.
 pub fn render_panel() -> View {
-    if !store().paused {
-        let _ = push_state();
-    }
+    // D-21: the push happens whether or not refresh is paused. A paused list
+    // serves the rows it froze at (`build_state`), while the status line — the
+    // health segment, the capture state — keeps updating; skipping the push
+    // outright made "paused" indistinguishable from "the channel died".
+    let _ = push_state();
     View::new(Body::Html(String::new()))
 }
 
@@ -1236,6 +1572,9 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "clear" => logs::clear_op()?,
         "copy-all" => logs::copy_all()?,
         "copy-line" => logs::copy_line(&message)?,
+        // E-11: "copy SQL by display mode" — `single` / `keyword_wrap` /
+        // `formatted`, through the list's own transform.
+        "copy-line-mode" => logs::copy_line_mode(&message)?,
         "copy-time" => logs::copy_time(&message)?,
         // B-18: the empty state's "copy a sample log" entry — the third path
         // into data that costs no permission at all.
@@ -1286,6 +1625,12 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         "history" => history::run(&message)?,
         "history-open" => history::open(&message, ctx)?,
         "history-copy" => history::copy(&message)?,
+        // E-13: the four history row actions the reference's history list has
+        // on top of copy / preview / jump (HistorySqlLogPanel.kt:933-1155).
+        "history-copy-time" => history::copy_time(&message)?,
+        "history-compare" => history::compare(&message)?,
+        "history-export" => history::export(&message)?,
+        "history-focus-template" => history::focus_template(&message)?,
         // Both jumps carry `ctx`: a miss in the index is retried from disk
         // (`indexer::locate`), and only a miss that survives that is reported
         // (lane P28).
@@ -1301,6 +1646,12 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
         // stated in Output instead of doing nothing.
         "jump-java" => logs::jump_java_op(&message, ctx)?,
         "jump-xml" => logs::jump_xml_op(&message, ctx)?,
+        // E-08 / E-21: one frame of the row's call stack, and one of the
+        // agent's source candidates. Both carry `ctx` (a miss is retried from
+        // disk) and both re-read the target from the row's own facts: the page
+        // never names a file.
+        "jump-frame" => logs::jump_frame_op(&message, ctx)?,
+        "jump-candidate" => logs::jump_candidate_op(&message, ctx)?,
         "delete-line" => logs::delete_line(&message)?,
         "block-method" => logs::block_method(&message)?,
         // The reference's row action of the same name: a rule from the row's
@@ -1427,6 +1778,36 @@ pub(crate) fn format_epoch_ms(ms: i64) -> String {
     let minute = (seconds_of_day % 3600) / 60;
     let second = seconds_of_day % 60;
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{millis:03}")
+}
+
+/// An epoch timestamp in one of the shapes `log.timestampFormat` whitelists
+/// (T-对齐原版 W3-12, E-22 / B-75).
+///
+/// The stored format string is never parsed here: [`settings::timestamp_format`]
+/// has already matched it against the whitelist, and this only lays the fields
+/// out. Same UTC clock as [`format_epoch_ms`]; `log.timestampOffsetMinutes`
+/// is applied by the parser to the log's own time, not to this display.
+pub(super) fn format_epoch_ms_as(ms: i64, shape: settings::TimestampFormat) -> String {
+    use settings::TimestampFormat;
+    let seconds = ms.div_euclid(1000);
+    let millis = ms.rem_euclid(1000);
+    let days = seconds.div_euclid(86_400);
+    let seconds_of_day = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = seconds_of_day / 3600;
+    let minute = (seconds_of_day % 3600) / 60;
+    let second = seconds_of_day % 60;
+    match shape {
+        TimestampFormat::DateTime => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+        }
+        TimestampFormat::DateTimeMillis => format_epoch_ms(ms),
+        TimestampFormat::TimeOfDay => format!("{hour:02}:{minute:02}:{second:02}"),
+        TimestampFormat::TimeOfDayMillis => {
+            format!("{hour:02}:{minute:02}:{second:02}.{millis:03}")
+        }
+        TimestampFormat::Date => format!("{year:04}-{month:02}-{day:02}"),
+    }
 }
 
 /// Howard Hinnant's civil-from-days (UTC).
@@ -1923,6 +2304,74 @@ mod tests {
         assert_eq!(type_color("#abc"), "#abc");
     }
 
+    // B-24 (T-对齐原版 W1-3): the host computed `typeColors` and the page never
+    // read it — `TYPE_COLORS` was a hard-coded table, so a colour the user set
+    // on the settings page changed nothing, with no hint. This pins the three
+    // links of the chain on the page side: the push is applied, both consumers
+    // read the applied table, and a colour change is part of the list identity.
+    // Deleting any one of them turns this red.
+    #[test]
+    fn the_page_consumes_the_pushed_crud_colours() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        // 1. The push reaches the table, before the first row or swatch is drawn.
+        let applied = page
+            .find("applyTypeColors(state.typeColors);")
+            .expect("the page applies state.typeColors");
+        let list_sig = page
+            .find("rowsSignature(state.rows || [])")
+            .expect("the list identity is taken in applyState");
+        assert!(
+            applied < list_sig,
+            "the colours must be applied before the list identity is taken, or a \
+             colour-only change redraws nothing"
+        );
+        // 2. A blank slot (pushed as `null`) falls back to the theme variable,
+        //    and only the four owned slots are overwritten.
+        assert!(
+            page.contains("var THEME_TYPE_COLORS = {"),
+            "the four theme fallbacks are named once"
+        );
+        assert!(
+            page.contains(
+                "var color = (typeof value === 'string' && value.trim()) ? value.trim() : THEME_TYPE_COLORS[type];"
+            ),
+            "only a non-blank string is a colour; a blank or missing slot keeps the theme"
+        );
+        assert!(
+            page.contains("TYPE_COLORS[type] = color;"),
+            "the applied value overwrites the slot"
+        );
+        // 3. Both consumers read the table — the row's bar and the type popup's
+        //    swatch. A literal colour here would be the old hard-coded table.
+        assert!(
+            page.contains(
+                "el.style.setProperty('--row-type', TYPE_COLORS[row.sql_type] || TYPE_COLORS.other);"
+            ),
+            "the row bar reads the applied table"
+        );
+        assert!(
+            page.contains(
+                "sw.style.background = TYPE_COLORS[token] || 'var(--openidea-fg-muted)';"
+            ),
+            "the type popup's swatch reads the applied table"
+        );
+        // 4. A colour change is part of the list identity, so it redraws even
+        //    when the captured rows did not move.
+        assert!(
+            page.contains("(state.badgeDetail ? '1' : '0') + '/' +")
+                && page.contains("typeColorsKey;"),
+            "typeColorsKey is appended to displayKey"
+        );
+        // And the four configured slots are exactly the ones the page owns.
+        for slot in ["select", "insert", "update", "delete"] {
+            assert!(
+                page.contains(&format!("{slot}: 'var(--openidea-")),
+                "{slot} has a theme fallback"
+            );
+        }
+    }
+
     #[test]
     fn the_page_applies_the_display_mode_and_the_duration_flag() {
         let (_host, _guard) = test_host();
@@ -1982,10 +2431,12 @@ mod tests {
         let bar_end = page.find("class=\"filterbar\"").expect("filter row");
         let actionbar = &page[bar_start..bar_end];
 
-        // The reference's `agentPauseAction` sits in the group but its `update()`
-        // hides it unconditionally (方案 B), so the port draws no pause button.
+        // The reference's `agentPauseAction` sits second in the group. It was
+        // left out (its `update()` hides it in the reference, 方案 B) until
+        // D-21 gave the slot a job: freeze the list, keep the status line live.
         let order = [
             "captureBtn",
+            "pauseBtn",
             "clearBtn",
             "settingsBtn",
             "blockedBtn",
@@ -2013,9 +2464,11 @@ mod tests {
             !actionbar.contains("class=\"btn\""),
             "the action row has no text buttons"
         );
+        // D-21: the pause button is there and posts the host's own switch — the
+        // one press that freezes the list without freezing the status line.
         assert!(
-            !page.contains("id=\"pauseBtn\""),
-            "the reference hides its capture-pause action; no pause button"
+            page.contains("post({ op: 'toggle-pause' })"),
+            "the pause button posts the host's pause switch"
         );
         // The ops the entries post. The settings gear opens a popup whose items
         // post the L26 `settings` / `help` ops; "copy SQL" is not a toolbar
@@ -2259,8 +2712,12 @@ mod tests {
         assert!(sql.ends_with('…'), "the clipped text says so: {sql}");
     }
 
+    /// D-21: a paused panel is pushed too. What "paused" freezes is the list
+    /// (`build_state` serves the rows it held), not the frame — skipping the
+    /// push outright froze the status line and the health segment with it, so
+    /// "paused" read exactly like "the channel died".
     #[test]
-    fn render_pushes_state_unless_paused() {
+    fn render_pushes_state_even_while_paused() {
         let (host, _guard) = test_host();
         set_log_text(MIXED_LOG);
         let _ = render_panel();
@@ -2269,8 +2726,8 @@ mod tests {
         let _ = render_panel();
         assert_eq!(
             host.view_messages().len(),
-            1,
-            "render does not push while paused"
+            2,
+            "render pushes while paused as well: the status line keeps updating"
         );
     }
 
@@ -3048,6 +3505,9 @@ mod tests {
         let mut previous = 0;
         for act in [
             "copy-sql",
+            // E-11: the 14th action — the statement in one of the three
+            // display shapes, right under "Copy SQL".
+            "copy-sql-mode",
             "copy-time",
             "delete-line",
             "block-method",
@@ -3069,8 +3529,8 @@ mod tests {
         }
         assert_eq!(
             menu.matches("<button").count(),
-            13,
-            "twelve row actions + mute"
+            14,
+            "thirteen row actions + mute"
         );
         // An item is disabled exactly when the row does not state the dimension.
         // The two jumps ask for the row's source, not for a resolved file: the
@@ -4060,6 +4520,213 @@ mod tests {
         );
     }
 
+    /// The five whitelisted shapes of `log.timestampFormat`, laid out from the
+    /// same UTC clock as [`format_epoch_ms`].
+    #[test]
+    fn the_timestamp_format_shapes_lay_out_the_same_clock() {
+        use crate::settings::TimestampFormat;
+        let ms = 1_705_314_645_123;
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::DateTime),
+            "2024-01-15 10:30:45"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::DateTimeMillis),
+            "2024-01-15 10:30:45.123"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::TimeOfDay),
+            "10:30:45"
+        );
+        assert_eq!(
+            format_epoch_ms_as(ms, TimestampFormat::TimeOfDayMillis),
+            "10:30:45.123"
+        );
+        assert_eq!(format_epoch_ms_as(ms, TimestampFormat::Date), "2024-01-15");
+        // Every whitelisted shape round-trips through its own token.
+        for shape in TimestampFormat::ALL {
+            assert_eq!(TimestampFormat::parse(shape.token()), Some(shape));
+        }
+    }
+
+    // T-对齐原版 W3-12 (E-22 / B-75): four keys that sat on the SQL Log page
+    // under 未实现（本版） while the list always printed the time in one shape
+    // and always printed `Class#method`. Each is now read on every push.
+    #[test]
+    fn the_timestamp_switch_hides_the_header_time_segment() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["showTimestamp"], json!(true), "on by default");
+        assert!(
+            row_of_line(&state, 1)["time"]
+                .as_str()
+                .is_some_and(|time| time.starts_with("2026-11-25 21:00:01")),
+            "{}",
+            row_of_line(&state, 1)["time"]
+        );
+        host.set_setting("log.timestampEnabled", "false");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(state_of(&host)["showTimestamp"], json!(false));
+        // The page builds the segment only while the switch is on, so hiding it
+        // cannot leave an empty bracket behind.
+        let page = PAGE;
+        let guard = page
+            .find("if (showTimestamp) {")
+            .expect("the time segment is conditional");
+        assert!(
+            page[guard..]
+                .contains("meta.appendChild(makePart('part time', '[' + (row.time || '-') + ']'))"),
+            "the bracketed time sits under the guard"
+        );
+        assert!(
+            page.contains("showTimestamp = state.showTimestamp !== false;"),
+            "the page reads the flag"
+        );
+    }
+
+    #[test]
+    fn the_timestamp_format_changes_what_the_header_prints() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "2026-11-25 21:00:01"
+        );
+
+        // Every whitelisted shape reaches the row.
+        for (stored, expected) in [
+            ("yyyy-MM-dd HH:mm:ss.SSS", "2026-11-25 21:00:01.001"),
+            ("HH:mm:ss", "21:00:01"),
+            ("HH:mm:ss.SSS", "21:00:01.001"),
+            ("yyyy-MM-dd", "2026-11-25"),
+        ] {
+            host.set_setting("log.timestampFormat", &format!("\"{stored}\""));
+            handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+            assert_eq!(
+                row_of_line(&state_of(&host), 1)["time"],
+                expected,
+                "the stored shape {stored}"
+            );
+        }
+        // A format string off the whitelist is not handed to anything: it reads
+        // as the declared default, so a typo cannot blank the column.
+        host.set_setting("log.timestampFormat", "\"dd/MM/yyyy HH:mm 'at' zzz\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "2026-11-25 21:00:01",
+            "an off-whitelist shape falls back to the default"
+        );
+        // The strip above the list reads the same shape as the rows it describes.
+        host.set_setting("log.timestampFormat", "\"HH:mm:ss\"");
+        let mut text = String::new();
+        for id in 0..5 {
+            text.push_str(&format!(
+                "2026-11-25 21:00:0{id}.000 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT * FROM t WHERE id = ?\n2026-11-25 21:00:0{id}.001 DEBUG 1 --- [main] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Integer)\n"
+            ));
+        }
+        set_log_text(&text);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let key = state["rows"][0]["n_plus_one_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        handle_panel_message(
+            &host,
+            &format!("{{\"op\":\"n-plus-one-summary\",\"key\":\"{key}\"}}"),
+        )
+        .unwrap();
+        let summary = state_of(&host)["nPlusOne"].clone();
+        assert_eq!(summary["first"], "21:00:00", "{summary}");
+        assert_eq!(summary["last"], "21:00:04", "{summary}");
+    }
+
+    /// `capture`: the moment the line reached the plugin, from the store's
+    /// arrival table — for a log that prints no timestamps of its own.
+    #[test]
+    fn the_capture_clock_takes_the_moment_the_line_arrived() {
+        let (host, _guard) = test_host();
+        // No timestamps in these lines: under `log` the header has none.
+        set_log_text("==>  Preparing: SELECT 1 FROM a\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(row_of_line(&state_of(&host), 1)["time"], "-", "no log time");
+
+        host.set_setting("log.timestampSource", "\"capture\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let captured = row_of_line(&state_of(&host), 1)["time"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(captured, "-", "the capture clock has a reading");
+        assert!(
+            captured.starts_with("20"),
+            "it is a wall clock, not the log's own time: {captured}"
+        );
+        // Each chunk has its own reading: a later append lands later.
+        let before = super::now_ms() as i64;
+        host.set_setting("log.timestampSource", "\"log\"");
+        host.set_setting("log.timestampSource", "\"capture\"");
+        append_text("==>  Preparing: SELECT 2 FROM b\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        let second = row_of_line(&state, 3)["time"].as_str().unwrap().to_string();
+        assert!(
+            row_of_line(&state, 1)["time"].as_str().unwrap() <= second.as_str(),
+            "the second chunk did not arrive before the first: {} / {second}",
+            row_of_line(&state, 1)["time"]
+        );
+        assert!(
+            super::now_ms() as i64 >= before,
+            "the clock is monotonic enough for the check"
+        );
+        // An unknown token keeps the default clock instead of inventing a third.
+        host.set_setting("log.timestampSource", "\"weird\"");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["time"],
+            "-",
+            "an unknown source reads as log"
+        );
+    }
+
+    /// `log.showMethodName` gates the `Class#method` segment; off is the
+    /// reference's default. The page used to print it unconditionally, which
+    /// made the page's switch dead.
+    #[test]
+    fn the_method_segment_follows_show_method_name() {
+        let (host, _guard) = test_host();
+        set_log_text(SOURCED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            state_of(&host)["showMethodName"],
+            json!(false),
+            "off by default, like the reference"
+        );
+        host.set_setting("log.showMethodName", "true");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(state_of(&host)["showMethodName"], json!(true));
+        // The row still carries the source either way — the gate is on the
+        // page's segment, not on the data (the row menu's focus entry needs it).
+        assert_eq!(
+            row_of_line(&state_of(&host), 1)["class_simple"],
+            "UserMapper"
+        );
+
+        let page = PAGE;
+        assert!(
+            page.contains("if (showMethodName && row.class_simple && row.method) {"),
+            "the segment is built only while the switch is on"
+        );
+        assert!(
+            page.contains("showMethodName = state.showMethodName === true;"),
+            "the page reads the flag"
+        );
+    }
+
     #[test]
     fn the_preview_dialog_is_routed_to_the_workbench() {
         // Lane L48: the dialog (`sqlv-preview`) is a view of its own, and the
@@ -4233,6 +4900,258 @@ mod tests {
         assert_eq!(raw["woven"], 3);
     }
 
+    // E-16 / D-06b (T-对齐原版 W2-10): the diagnosis segment's causes. The
+    // three leads it had (gate / no hooks / idle) could not tell "matched but
+    // stopped by the version gate" from "the JVM refused the retransform" from
+    // "the interface fallback tripped" — all of which read as "no hooks
+    // woven". Each cause the heartbeat can prove is one note, in the
+    // reference's order, and the next step follows the cause.
+    #[test]
+    fn each_attach_cause_is_its_own_note() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        // Owned strings, so no borrow has to outlive the call; the expected
+        // side is built with `Vec::from` for the same reason.
+        fn note(health: &crate::capture::ws::AgentHealth) -> Vec<String> {
+            health_notes(health).0
+        }
+        use crate::capture::ws::AgentHealth;
+        // The reference's `log.diag.attachZero`: not one driver matched.
+        assert_eq!(
+            note(&AgentHealth::default()),
+            Vec::from([t("view.logs.diag.attach_zero")]),
+            "a heartbeat with nothing matched names that"
+        );
+        assert_eq!(
+            t("view.logs.diag.attach_zero"),
+            "attach 未命中任何驱动——增强捕获本次会话没有事件来源"
+        );
+        // `attachNoWeave`: matched, nothing woven.
+        let no_weave = AgentHealth {
+            matched: 4,
+            weavable: 9,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&no_weave),
+            Vec::from(["attach 命中 4 个驱动但未织入（可织 9 / 已织 0）"])
+        );
+        // `attachSkippedVersion` + `attachFailed` + `attachCatchAllKilled`:
+        // three hard reasons for "matched but not woven", each its own note.
+        let gated = AgentHealth {
+            matched: 4,
+            weavable: 9,
+            skipped_by_version: 3,
+            failed: 2,
+            catch_all: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            note(&gated),
+            Vec::from([
+                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "3 个类因类文件版本过高被跳过",
+                "attach 失败 2 个类（JVM 拒绝重转换）",
+                "接口兜底已熔断（连续失败后整体退回白名单）",
+            ]),
+            "no cause is collapsed into another"
+        );
+        // `attachInterface`: the positive fact, stated only when it happened.
+        let via_interface = AgentHealth {
+            woven: 2,
+            matched: 2,
+            interface_woven: 2,
+            ..Default::default()
+        };
+        assert_eq!(note(&via_interface), Vec::from(["接口兜底匹配 2 个驱动"]));
+        // A healthy attach states nothing: the common case must not add noise.
+        let healthy = AgentHealth {
+            woven: 5,
+            matched: 5,
+            ..Default::default()
+        };
+        assert!(note(&healthy).is_empty(), "{:?}", note(&healthy));
+        // `gate`: the agent stopped itself, and that is the whole lead.
+        let stopped = AgentHealth {
+            gate: 1,
+            woven: 5,
+            ..Default::default()
+        };
+        assert_eq!(note(&stopped), Vec::from(["agent 已自停：未收到 CONFIG"]));
+    }
+
+    /// The next step follows the cause: the reference's three hints
+    /// (`waiting` / `noOutput` / `noSql`), mapped onto what this plugin's
+    /// channel can actually tell.
+    #[test]
+    fn the_diagnosis_hint_follows_the_cause() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        use crate::capture::ws::AgentHealth;
+        let hint = |health: &AgentHealth| health_notes(health).1;
+        assert_eq!(
+            hint(&AgentHealth::default()),
+            "下一步：agent 一个驱动都没命中——确认 JDBC 驱动在 agent 白名单里，再带 agent 重启应用"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                matched: 3,
+                ..Default::default()
+            }),
+            "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                matched: 3,
+                woven: 3,
+                ..Default::default()
+            }),
+            "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行"
+        );
+        assert_eq!(
+            hint(&AgentHealth {
+                gate: 1,
+                ..Default::default()
+            }),
+            "下一步：重新开始捕获——agent 没收到 CONFIG 才自停的"
+        );
+    }
+
+    /// E-16: `interfaceWoven` was in the heartbeat and never reached the page,
+    /// and the suppression count — the one cause of "connected, rows arrived,
+    /// list empty" the heartbeat cannot see — was not stated at all.
+    #[test]
+    fn the_status_carries_the_interface_count_and_the_suppression_count() {
+        let (host, _guard) = test_host();
+        host.set_locale("zh-CN");
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let status = &state_of(&host)["status"];
+        assert_eq!(
+            status["agent_diag"],
+            Value::Null,
+            "no heartbeat, no verdict"
+        );
+        assert_eq!(
+            status["suppressedCount"],
+            json!(0),
+            "nothing suppressed yet"
+        );
+
+        // A suppression rule that catches one of the fixture's statements. The
+        // rules count only rows parsed *after* they exist (`note_new_entries`
+        // advances past the buffer's old rows, so a rule never claims an
+        // interception it did not make): `set_log_text` replaces the buffer and
+        // resets that cursor, so feeding the text again makes every row new.
+        assert_eq!(
+            suppress::add_rule("DELETE FROM users WHERE id = ?"),
+            suppress::AddOutcome::Added
+        );
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        assert_eq!(
+            state_of(&host)["status"]["suppressedCount"],
+            json!(1),
+            "the row the rule took is counted on the status"
+        );
+        assert!(suppress::clear_rules());
+
+        // The heartbeat's own counters, `interfaceWoven` included, reach the
+        // page once a heartbeat exists. The push reads the session's stored
+        // health, which needs a live socket: dial one and feed a heartbeat.
+        let host = host.with_capabilities(&["project.read", "events", "net:127.0.0.1"]);
+        let project = host.invocation().project().expect("project");
+        let socket = crate::capture::bridge::connect(&project, "wss://127.0.0.1:17903/mpsv")
+            .expect("connect");
+        let beat = crate::capture::ws::encode_envelope(
+            crate::capture::ws::CMD_HEARTBEAT,
+            r#"{"weavable":9,"woven":0,"matched":4,"skippedByVersion":3,"interfaceWoven":0}"#,
+        );
+        host.push_websocket_message(socket, beat.as_bytes())
+            .expect("push the heartbeat frame");
+        crate::capture::bridge::poll(1_000).expect("poll");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let status = state_of(&host)["status"].clone();
+        assert_eq!(status["agent_health"]["interfaceWoven"], json!(0));
+        assert_eq!(status["agent_health"]["skippedByVersion"], json!(3));
+        let diag = &status["agent_diag"];
+        assert_eq!(
+            diag["notes"],
+            json!([
+                "attach 命中 4 个驱动但未织入（可织 9 / 已织 0）",
+                "3 个类因类文件版本过高被跳过",
+            ]),
+            "{diag}"
+        );
+        assert_eq!(
+            diag["hint"],
+            "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数"
+        );
+    }
+
+    /// E-07 (page half): the amber badge waits for the reference's count, which
+    /// the host owns; the page no longer badges every pair. L-D's optional
+    /// counters are absent on this host, and the page must neither throw nor
+    /// print an empty note for them.
+    #[test]
+    fn the_amber_badge_threshold_is_pushed_and_the_page_tolerates_the_missing_counters() {
+        let (_host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        let state = build_state(&WaitKey::here());
+        assert_eq!(state["nPlusOneAmberMin"], json!(N_PLUS_ONE_AMBER_MIN));
+        assert_eq!(
+            N_PLUS_ONE_AMBER_MIN, 3,
+            "the reference's TEMPLATE_BADGE_MIN_COUNT"
+        );
+        let page = PAGE;
+        assert!(
+            page.contains("if (row.group_count >= nPlusOneAmberMin) {"),
+            "the badge waits for the threshold, not for the second row"
+        );
+        assert!(
+            !page.contains("row.group_count > 1"),
+            "the old pair rule is gone"
+        );
+        assert!(
+            page.contains("nPlusOneAmberMin = amberMinOf(state);"),
+            "the threshold comes from the state"
+        );
+        assert!(
+            page.contains("amberMinOf(state) + '/' +"),
+            "it is part of the list identity, so a change redraws"
+        );
+        assert!(
+            page.contains("var value = Number(state && state.nPlusOneAmberMin);"),
+            "and a host without the key keeps the reference's default"
+        );
+        // The optional counters are read only behind a presence/positivity
+        // test, and every note is filtered before it is joined: a missing key
+        // adds no note and no stray separator.
+        for guard in [
+            "if (h.unreg && h.unreg.length) {",
+            "if (h.blind && h.blind.length) {",
+            "if (Number(h.nestStale) > 0) {",
+            "if (h.assembleFailures && h.assembleFailures.length) {",
+        ] {
+            assert!(
+                page.contains(guard),
+                "the optional counter is guarded: {guard}"
+            );
+        }
+        assert!(
+            page.contains("return { notes: notes.filter(Boolean), hint: diag.hint || '' };"),
+            "empty notes never reach the status bar"
+        );
+        // The verdict itself is the host's; the page keeps the three leads it
+        // could always name only as the fallback for a host without it.
+        assert!(page.contains("function healthVerdict(s) {"));
+        assert!(
+            page.contains("var diag = (s && s.agent_diag) || {};"),
+            "a missing verdict is tolerated"
+        );
+        assert!(page.contains("if (!notes.length) {"));
+    }
+
     // Lane W10 / B-15: the `N+1` capsule opens a summary of its group instead of
     // only asserting "suspicious". Count, first/last time and threads come from
     // the rows the host already sends; "back to all" closes it again.
@@ -4246,8 +5165,14 @@ mod tests {
         host.set_setting("log.dedupe", "false");
         host.set_setting("log.dedupeWindowMs", "1");
         let mut log = String::new();
-        for (index, thread) in ["nio-8080-exec-1", "nio-8080-exec-2"].iter().enumerate() {
-            for id in 0..3 {
+        // E-07: the red N+1 badge needs `nPlusOneThreshold` (5) repeats of one
+        // template **on one thread** inside a 60 s window, so exec-1 carries
+        // five runs and exec-2 one — six rows, two threads, one suspect group.
+        for (index, (thread, runs)) in [("nio-8080-exec-1", 5usize), ("nio-8080-exec-2", 1usize)]
+            .iter()
+            .enumerate()
+        {
+            for id in 0..*runs {
                 log.push_str(&format!(
                     "2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==>  Preparing: SELECT id FROM users WHERE id = ?\n\
                      2026-11-25 21:00:0{index}.00{id} DEBUG 4242 --- [{thread}] c.e.m.mapper.UserMapper.selectById : ==> Parameters: {id}(Long)\n"
@@ -4419,13 +5344,15 @@ mod tests {
         }
     }
 
-    /// Appends one captured event the way the capture bridge does.
+    /// Appends one captured event the way the capture bridge does — text,
+    /// connection badge and the seven-key facts, through the one entry point.
     fn append_captured(event: &crate::capture::ws::CaptureEvent) {
         let chunk = crate::capture::bridge::events_chunk(std::slice::from_ref(event));
-        append_text_meta_in(
+        append_text_meta_facts_in(
             &crate::capture::bridge::WaitKey::here(),
             &chunk.text,
             &chunk.metas,
+            &chunk.facts,
         );
     }
 
@@ -4553,5 +5480,118 @@ mod tests {
         // The configured dialect is Vastbase and stays Vastbase: it is the
         // formatter's fallback, not the badge.
         assert_eq!(state["dialect"], "Vastbase");
+    }
+
+    /// D-21 (T-对齐原版 W3-11): pausing holds the list where it is and nothing
+    /// else. The status line — the health segment above all — is rebuilt on
+    /// every push, so a paused panel is not a blind one.
+    #[test]
+    fn a_paused_list_freezes_its_rows_while_the_status_line_keeps_updating() {
+        let (host, _guard) = test_host();
+        set_log_text(MIXED_LOG);
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let frozen = state_of(&host)["counts"]["total"].clone();
+        assert_ne!(frozen, json!(0), "statements before the pause");
+        assert_eq!(
+            state_of(&host)["status"]["paused"],
+            json!(false),
+            "the panel is live by default"
+        );
+
+        handle_panel_message(&host, "{\"op\":\"toggle-pause\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(state["status"]["paused"], json!(true), "the switch landed");
+        assert_eq!(
+            state["counts"]["total"], frozen,
+            "the frame that reports the pause still shows the same rows"
+        );
+
+        // A rule that catches the statement arriving while paused: the list
+        // must not move, and the diagnosis count in the status line must.
+        assert_eq!(
+            suppress::add_rule("SELECT 99 FROM extra"),
+            suppress::AddOutcome::Added
+        );
+        append_text("==>  Preparing: SELECT 99 FROM extra\n==> Parameters: \n");
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(
+            state["counts"]["total"], frozen,
+            "the list is frozen while paused: {}",
+            state["counts"]
+        );
+        assert!(
+            !state["rows"].to_string().contains("SELECT 99"),
+            "the row that arrived during the pause is not shown: {}",
+            state["rows"]
+        );
+        assert_eq!(
+            state["status"]["suppressedCount"],
+            json!(1),
+            "the status line kept updating: {}",
+            state["status"]
+        );
+        assert!(suppress::clear_rules());
+
+        // Resuming shows what arrived in the meantime — the store never stopped
+        // capturing, only the projection was held.
+        handle_panel_message(&host, "{\"op\":\"toggle-pause\"}").unwrap();
+        let state = state_of(&host).clone();
+        assert_eq!(state["status"]["paused"], json!(false));
+        assert!(
+            state["rows"].to_string().contains("SELECT 99"),
+            "the row captured during the pause shows again: {}",
+            state["rows"]
+        );
+    }
+
+    /// R-A / E-08 / E-08a: the call-stack hover layer's page wiring. The state
+    /// half (the frames, their resolution and the jar-only flag) has its own
+    /// cases in `logs`; this pins that the page really consumes the fields and
+    /// posts the two ops, so a rename on either side cannot pass silently.
+    #[test]
+    fn the_page_draws_the_call_stack_layer_and_posts_the_two_jumps() {
+        assert!(PAGE.contains("id=\"stackHover\""), "the hover card exists");
+        assert!(PAGE.contains("id=\"stackHoverFrames\""));
+        assert!(
+            PAGE.contains("function showStackHover(row, anchor)"),
+            "the layer is built from the row's own frames"
+        );
+        assert!(
+            PAGE.contains("post({ op: 'jump-frame', line: row.line, frame: index })"),
+            "a frame click carries the row line and the frame index, never a path"
+        );
+        assert!(
+            PAGE.contains("post({ op: 'jump-candidate', line: row.line, candidate: index })"),
+            "the candidate fallback has its own op"
+        );
+        // E-08a: a jar-only frame is marked and not clickable.
+        assert!(PAGE.contains("frame.jar_only ? ' jaronly' : ''"));
+        assert!(PAGE.contains("line.title = L.stackJarOnly || ''"));
+        // The row's entry into the layer, and hover on the row itself.
+        assert!(PAGE.contains(
+            "'[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'"
+        ));
+        assert!(PAGE.contains(
+            "el.addEventListener('mouseenter', function () { showStackHover(row, el); })"
+        ));
+        // The labels ride the push, so the page never hard-codes a sentence.
+        let (host, _guard) = test_host();
+        handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
+        let state = state_of(&host);
+        for key in [
+            "stackTitle",
+            "stackHint",
+            "stackJarOnly",
+            "stackCandidates",
+            "stackCandidatesHint",
+        ] {
+            assert!(
+                state["labels"][key]
+                    .as_str()
+                    .is_some_and(|text| !text.is_empty()),
+                "labels.{key} missing from the push"
+            );
+        }
     }
 }

@@ -20,7 +20,7 @@ use crate::core::log::{LogAnalysis, LogSources, ParseOptions, parse_with_sources
 use crate::settings;
 
 use super::history::HistoryTab;
-use super::rows::{PanelRow, RowBadge, RowDb, SqlType};
+use super::rows::{PanelRow, RowBadge, RowDb, RowFacts, SqlType};
 use super::suppress;
 use super::tabs::{LogToSqlTab, SendToTab, SqlToJavaTab};
 
@@ -275,6 +275,13 @@ pub(super) struct Store {
     /// log text, so this is the side channel that keeps a row's badge attached
     /// to its row across appends and head trims.
     pub(super) row_db: RowDb,
+    /// When each appended chunk reached the plugin, as `(first line of the
+    /// chunk, epoch ms)` in line order — the `capture` clock of
+    /// `log.timestampSource` (T-对齐原版 W3-12). The parser is lazy, so at
+    /// append time nothing knows which lines become statements; this is the
+    /// side channel that answers "when did the line at `line_no` arrive" later
+    /// (the line's chunk is the last one that starts at or before it).
+    pub(super) arrivals: Vec<(usize, i64)>,
     /// Lines the user removed from the buffer (`删除`).
     pub(super) removed: BTreeSet<usize>,
     /// `class_name#method` keys the user blocked for this session (`屏蔽此方法`).
@@ -325,7 +332,7 @@ pub(super) struct Store {
 /// display form of a statement (truncated), the full statement lives here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportFile {
-    /// `sql` / `csv` / `md` / `json`.
+    /// `sql` / `csv` / `md` / `json` / `tsv` / `txt`.
     pub format: &'static str,
     /// Default name the dialog starts with; the user picks the directory.
     pub name: String,
@@ -341,6 +348,7 @@ impl Default for Store {
             analysis: empty_analysis(),
             sources: LogSources::default(),
             row_db: RowDb::default(),
+            arrivals: Vec::new(),
             removed: BTreeSet::new(),
             blocked: BTreeSet::new(),
             expanded: BTreeSet::new(),
@@ -479,6 +487,11 @@ pub fn set_log_text_in(key: &WaitKey, text: &str) {
     // the old text (which came from a capture session, not from this file) mean
     // nothing here.
     state.row_db.clear();
+    // A replaced buffer is one arrival: the whole text reached the plugin now
+    // (an opened log file, a pasted block), so the `capture` clock has one
+    // reading for every line of it.
+    state.arrivals.clear();
+    state.arrivals.push((1, super::now_ms() as i64));
     state.removed.clear();
     state.dirty = true;
     // A replaced buffer restarts its line numbers: the suppression cursor that
@@ -516,6 +529,22 @@ pub fn append_text_in(key: &WaitKey, text: &str) {
 /// A console log or a pasted text appends with no metas and keeps whatever
 /// badges the earlier capture rows already had.
 pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)]) {
+    append_text_meta_facts_in(key, text, metas, &[]);
+}
+
+/// [`append_text_meta_in`] plus the capture event's seven-key facts per row
+/// (E-08 / E-19 / E-21): the call stack, the source candidates, `mk`, `th`,
+/// `rt` and the aggregation count.
+///
+/// `facts` uses the same 0-based line offsets as `metas` — both name the first
+/// line of the event's own chunk — so the two side channels always land on the
+/// same row.
+pub fn append_text_meta_facts_in(
+    key: &WaitKey,
+    text: &str,
+    metas: &[(usize, RowBadge)],
+    facts: &[(usize, RowFacts)],
+) {
     if text.is_empty() {
         return;
     }
@@ -531,6 +560,15 @@ pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)
     for (offset, badge) in metas {
         state.row_db.insert(first_line + offset, badge.clone());
     }
+    for (offset, facts) in facts {
+        state
+            .row_db
+            .insert_facts(first_line + offset, facts.clone());
+    }
+    // The `capture` clock of `log.timestampSource`: this chunk's lines all
+    // reached the plugin now. Recorded before the head trim so the shift below
+    // moves it with the text, exactly like the badges.
+    state.arrivals.push((first_line, super::now_ms() as i64));
     let dropped = trim_head_to_limit(&mut state.text);
     if dropped > 0 {
         state.truncated = true;
@@ -539,6 +577,7 @@ pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)
         // the text; without the shift a long session's badges would end up on
         // the wrong rows.
         state.row_db.shift(dropped);
+        shift_arrivals(&mut state.arrivals, dropped);
         // Restarting the cursor keeps `note_new_entries` from swallowing the
         // rows that are still here (lane E).
         suppress::reset_cursor();
@@ -546,7 +585,34 @@ pub fn append_text_meta_in(key: &WaitKey, text: &str, metas: &[(usize, RowBadge)
     state.dirty = true;
 }
 
-/// Whether the buffer was ever cut at [`TEXT_LIMIT_BYTES`].
+/// Moves the arrival table with a head trim: every recorded first line drops by
+/// the dropped count (a chunk that started inside the dropped head now starts
+/// at line 1 — its surviving lines did arrive at that moment), and two chunks
+/// that collapse onto the same line keep the **earlier** reading, which is the
+/// one that is true for the lines left from both.
+fn shift_arrivals(arrivals: &mut Vec<(usize, i64)>, dropped: usize) {
+    let mut merged: Vec<(usize, i64)> = Vec::with_capacity(arrivals.len());
+    for &(first, at) in arrivals.iter() {
+        let first = first.saturating_sub(dropped).max(1);
+        if merged.last().is_some_and(|(last, _)| *last == first) {
+            continue;
+        }
+        merged.push((first, at));
+    }
+    *arrivals = merged;
+}
+
+/// When the line at `line_no` reached the plugin, from the arrival table.
+///
+/// The line's chunk is the last one that starts at or before it. An empty
+/// table answers `None` — the page then shows the log's own time or no time at
+/// all, never an invented one.
+pub(super) fn arrival_of(arrivals: &[(usize, i64)], line_no: usize) -> Option<i64> {
+    arrivals
+        .iter()
+        .rfind(|(first, _)| *first <= line_no)
+        .map(|(_, at)| *at)
+}
 ///
 /// Sticky until the buffer is replaced or cleared: the rows on screen are not
 /// the whole log, and the status line has to be able to say so.
@@ -613,6 +679,7 @@ pub fn clear() {
     state.analysis = empty_analysis();
     state.sources = LogSources::default();
     state.row_db.clear();
+    state.arrivals.clear();
     state.removed.clear();
     state.blocked.clear();
     state.filter.focus = None;

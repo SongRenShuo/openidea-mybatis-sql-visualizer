@@ -353,6 +353,7 @@ fn java_items(path: &str, text: &str) -> Vec<ActionableDecoration> {
             }],
         });
     }
+    let namespace = facts.fqn.clone().unwrap_or_default();
     for method in &facts.methods {
         let Some(offset) = offsets.byte_offset(method.name.range.start) else {
             continue;
@@ -364,24 +365,44 @@ fn java_items(path: &str, text: &str) -> Vec<ActionableDecoration> {
             .map(|annotation| annotation.sql.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let mut actions = vec![
-            CardAction {
+        // A-33: the card answers the same question the gutter icon does — "is
+        // there a statement behind this method?" — through the same helper
+        // (`providers::statement_state`), so the two surfaces can never disagree.
+        // A method whose namespace is indexed and which has neither an annotation
+        // nor an XML statement (`selectById` overridden from BaseMapper, an empty
+        // shell, a statement renamed in the XML) gets no card: the reference's
+        // rule is "方法没有同名 XML 语句 → 零图标", not a button that answers
+        // "not indexed" after the click.
+        let absent = crate::providers::statement_state(&namespace, &method.name.name)
+            == crate::providers::StatementState::Absent;
+        let mut actions = Vec::new();
+        // The preview stays for an annotated method even when the XML has no
+        // such statement: the annotation *is* the SQL, and this card is the only
+        // place its preview button lives (the gutter draws its own on the
+        // annotation line).
+        if !sql.is_empty() || !absent {
+            actions.push(CardAction {
                 icon: None,
                 label: labels.preview.clone(),
                 tooltip: Some(format!("{type_name}.{}", method.name.name)),
                 command: crate::commands::mapper_preview::ID.to_string(),
                 argument: Some(format!("{path}@{offset}")),
-            },
-            CardAction {
+            });
+        }
+        if !absent {
+            actions.push(CardAction {
                 icon: None,
                 label: labels.goto.clone(),
                 tooltip: Some(method.name.name.clone()),
                 command: crate::commands::mapper_goto::ID.to_string(),
                 argument: Some(format!("{path}@{offset}")),
-            },
-        ];
+            });
+        }
         if !sql.is_empty() {
             actions.push(check_action(&labels, &sql));
+        }
+        if actions.is_empty() {
+            continue;
         }
         out.push(ActionableDecoration {
             range: method.name.range,
@@ -575,6 +596,12 @@ public interface UserMapper {
     #[test]
     fn a_mapper_interface_method_gets_a_card() {
         let _host = host();
+        // A-33 made the card depend on the process-wide XML index, so this test
+        // owns it: the lock keeps the other index tests out, and an empty index
+        // is the `Unknown` state — the icons stay (see
+        // `a_method_with_no_xml_statement_gets_no_button` for the `Absent` one).
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
         let items = java_items("/p/UserMapper.java", INTERFACE);
         assert_eq!(items.len(), 3, "the type row plus two methods");
         let method = &items[1];
@@ -583,6 +610,70 @@ public interface UserMapper {
         assert_eq!(commands, vec!["mapper-preview", "mapper-goto"]);
         let argument = method.actions[0].argument.clone().unwrap_or_default();
         assert!(argument.starts_with("/p/UserMapper.java@"), "{argument}");
+    }
+
+    /// A-33: a method whose namespace is indexed but which has no same-named
+    /// statement gets **no** card — the reference's "方法没有同名 XML 语句 → 零图标".
+    /// `findById` is declared in the XML, `rename` is not: one card, two buttons.
+    #[test]
+    fn a_method_with_no_xml_statement_gets_no_button() {
+        let _host = host();
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        let xml = "<mapper namespace=\"com.acme.UserMapper\">\n\
+  <select id=\"findById\">select id from t_user</select>\n\
+</mapper>";
+        crate::indexer::index_source("/p/UserMapper.xml", xml);
+
+        let items = java_items("/p/UserMapper.java", INTERFACE);
+        // The type row plus `findById`; `rename` has nothing behind it.
+        assert_eq!(items.len(), 2, "{items:?}");
+        let commands: Vec<&str> = items[1]
+            .actions
+            .iter()
+            .map(|a| a.command.as_str())
+            .collect();
+        assert_eq!(commands, vec!["mapper-preview", "mapper-goto"]);
+        assert!(
+            items.iter().all(|item| item.range.start.line != 3),
+            "the method with no XML statement has no card: {:?}",
+            items
+                .iter()
+                .map(|item| item.range.start.line)
+                .collect::<Vec<_>>()
+        );
+        crate::indexer::clear_indexes();
+    }
+
+    /// The other half of A-33: an annotated method keeps its preview button even
+    /// when the XML has no such statement — the annotation *is* the SQL, and this
+    /// card is where its preview button lives.
+    #[test]
+    fn an_annotated_method_keeps_its_preview_without_an_xml_statement() {
+        let _host = host();
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        crate::indexer::index_source(
+            "/p/UserMapper.xml",
+            "<mapper namespace=\"com.acme.UserMapper\"><select id=\"other\">select 1</select></mapper>",
+        );
+        let source = "package com.acme;\n\
+public interface UserMapper {\n\
+    @Select(\"select id from t_user where id = #{id}\")\n\
+    User findById(Long id);\n\
+}\n";
+        let items = java_items("/p/UserMapper.java", source);
+        let method = items
+            .iter()
+            .find(|item| item.range.start.line == 3)
+            .expect("the annotated method still has a card");
+        let commands: Vec<&str> = method.actions.iter().map(|a| a.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            vec!["mapper-preview", "check-sql"],
+            "{commands:?}"
+        );
+        crate::indexer::clear_indexes();
     }
 
     #[test]

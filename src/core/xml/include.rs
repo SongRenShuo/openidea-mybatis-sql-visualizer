@@ -173,8 +173,38 @@ fn expand_one(
             copy
         })
         .collect();
+    strip_illegal_select_keys(&mut copies, &target.name, ctx);
     copies = expand_list(copies, local, cross, namespace, depth + 1, &next_chain, ctx);
     out.extend(copies);
+}
+
+/// C-57: a `<selectKey>` written inside a `<sql>` fragment.
+///
+/// The mapper DTD admits `<selectKey>` only as a direct child of `<insert>` /
+/// `<update>`; inside a `<sql>` fragment the whole mapper file fails to load at
+/// runtime. Inlining the fragment would put the element straight under whatever
+/// statement included it — where the build-time parent check would call it
+/// legal — so the position is judged here, on the fragment, and the element is
+/// dropped with a note instead of being carried into the statement.
+///
+/// Nested fragments are left to their own expansion, so each `<selectKey>` is
+/// reported once.
+fn strip_illegal_select_keys(nodes: &mut Vec<XmlNode>, parent: &str, ctx: &mut ExpandCtx) {
+    nodes.retain_mut(|node| match node {
+        XmlNode::Element(element) if element.name == "selectKey" => {
+            ctx.partial = true;
+            ctx.notes.push(Note {
+                message_key: super::render::KEY_SELECT_KEY_ILLEGAL_POSITION.to_string(),
+                detail: format!("<{parent}>"),
+            });
+            false
+        }
+        XmlNode::Element(element) => {
+            strip_illegal_select_keys(&mut element.children, &element.name, ctx);
+            true
+        }
+        _ => true,
+    });
 }
 
 fn property_map(include: &Element) -> BTreeMap<String, String> {
@@ -305,5 +335,44 @@ mod tests {
         let fragments = collect_fragments(&root);
         assert_eq!(fragments.len(), 1);
         assert!(fragments.contains_key("a"));
+    }
+
+    // C-57: a `<selectKey>` written inside a `<sql>` fragment ---------------
+
+    #[test]
+    fn a_select_key_inside_a_sql_fragment_is_reported_and_dropped() {
+        // The mapper DTD gives `<sql>` no `selectKey`, so the file fails to
+        // load at runtime. Inlining would put the element straight under the
+        // including statement — where the build-time parent check calls it
+        // legal — so the position is judged on the fragment itself.
+        let xml = "<mapper namespace=\"n\">\
+                   <sql id=\"seq\"><selectKey keyProperty=\"id\">SELECT seq.nextval FROM dual</selectKey></sql>\
+                   <insert id=\"s\">INSERT INTO t (id) VALUES (<include refid=\"seq\"/>1)</insert></mapper>";
+        let mut root = parse_document(xml).unwrap();
+        let local = collect_fragments(&parse_document(xml).unwrap());
+        let outcome = expand_includes(&mut root, &local, &BTreeMap::new(), Some("n"));
+        assert!(outcome.partial);
+        assert_eq!(
+            outcome.notes[0].message_key,
+            crate::core::xml::render::KEY_SELECT_KEY_ILLEGAL_POSITION
+        );
+        assert_eq!(outcome.notes[0].detail, "<sql>");
+        // The rest of the statement still expands: the fragment's own text
+        // reaches the insert.
+        let insert = root.child_elements().find(|e| e.name == "insert").unwrap();
+        assert_eq!(insert.text_content(), "INSERT INTO t (id) VALUES (1)");
+    }
+
+    #[test]
+    fn a_select_key_nested_inside_a_fragment_is_reported_with_its_parent() {
+        // `<if>` inside the fragment is the immediate parent, and it is the
+        // one the message should name.
+        let xml = "<mapper namespace=\"n\">\
+                   <sql id=\"seq\"><if test=\"a != null\"><selectKey keyProperty=\"id\">SELECT 1</selectKey></if></sql>\
+                   <insert id=\"s\">INSERT INTO t (id) VALUES (<include refid=\"seq\"/>1)</insert></mapper>";
+        let mut root = parse_document(xml).unwrap();
+        let local = collect_fragments(&parse_document(xml).unwrap());
+        let outcome = expand_includes(&mut root, &local, &BTreeMap::new(), Some("n"));
+        assert_eq!(outcome.notes[0].detail, "<if>");
     }
 }

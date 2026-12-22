@@ -25,7 +25,10 @@ use serde_json::Value;
 
 use crate::capture::refresh::{RefreshAction, RefreshPolicy, RefreshState};
 use crate::capture::retry;
-use crate::capture::ws::{CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, WsConsumer, WsError};
+use crate::capture::ws::{
+    CMD_CONFIG, CaptureEvent, MAX_QUEUED_FRAMES, ReconnectDecision, ReconnectPlan, ReconnectPolicy,
+    WsConsumer, WsError,
+};
 use crate::core::log::{LogEntry, ParseOptions, parse};
 use crate::settings;
 use crate::views::log_panel;
@@ -659,7 +662,12 @@ fn absorb_handshake(session: &mut Session, handshake: Handshake) {
             // The session's own project, not the calling window's: the socket
             // belongs to whoever dialled it, and the call that got here is the
             // one the host picked (lane multiwindow-isolation).
-            log_panel::append_text_meta_in(&session.key, &chunk.text, &chunk.metas);
+            log_panel::append_text_meta_facts_in(
+                &session.key,
+                &chunk.text,
+                &chunk.metas,
+                &chunk.facts,
+            );
         }
     }
 }
@@ -1104,6 +1112,119 @@ impl Stats {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The CONFIG body the agent applies (D-07)
+// ---------------------------------------------------------------------------
+
+/// `log.desensitize` — mask phone/id/e-mail shapes **as the agent captures**.
+pub const LOG_DESENSITIZE_SETTING: &str = "log.desensitize";
+/// `log.stackMaxFrames` — how many call-stack frames the agent keeps (12..=64).
+pub const LOG_STACK_MAX_FRAMES_SETTING: &str = "log.stackMaxFrames";
+/// `log.sourceFrameSkipPrefixes` — prefixes of stack frames to drop.
+pub const LOG_SKIP_PREFIXES_SETTING: &str = "log.sourceFrameSkipPrefixes";
+/// `log.sourceFrameBizJarPrefixes` — prefixes that mark a JAR's business frame.
+pub const LOG_BIZ_JAR_PREFIXES_SETTING: &str = "log.sourceFrameBizJarPrefixes";
+
+/// The CONFIG body the agent applies.
+///
+/// The frame used to carry `{"disabled":…}` and nothing else, so three of the
+/// four Log-page settings did nothing at all and the fourth (`log.desensitize`)
+/// only masked on this side, after the parameters had already travelled. The
+/// original sends the whole set (`AgentProtocol.configBody`), and the agent
+/// reads them in `SenderLoop.handleInbound`.
+///
+/// **Which keys are sent, and why.** The agent's CONFIG parse is a hand-written
+/// scan that only looks for the keys it knows (`payload.contains("\\"desensitize\\"")`
+/// and friends): an unknown key is ignored, it can never make the agent reject
+/// the frame. So all five go out on every CONFIG, whatever the jar's version —
+/// an older agent ignores what it does not know and keeps its own default.
+///
+/// - `disabled` — always (the pause/stop switch, §3.9).
+/// - `desensitize` — always. Note the agent's own default is `true` while this
+///   side's setting defaults to `false`, so sending it is what makes the
+///   setting mean anything in both directions.
+/// - `stackFrames` — always, clamped to the 12..=64 the agent clamps to
+///   (`AgentState.setStackMaxFrames`), so a stored out-of-range value cannot
+///   disagree with the agent's own reading.
+/// - `skipPrefixes` / `bizJarPrefixes` — always, as a JSON array. The agent
+///   treats an **absent** key as "clear the list", so an empty list must be
+///   sent as `[]` rather than omitted: omitting it and sending `[]` mean the
+///   same thing to the agent, and sending it keeps the frame one shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// `disabled` — the agent stops capturing while true.
+    pub disabled: bool,
+    /// `desensitize` — mask sensitive shapes in the parameters before they
+    /// leave the target JVM.
+    pub desensitize: bool,
+    /// `stackFrames` — call-stack frames per event, 12..=64.
+    pub stack_frames: u32,
+    /// `skipPrefixes` — frame prefixes the agent drops.
+    pub skip_prefixes: Vec<String>,
+    /// `bizJarPrefixes` — prefixes that mark a JAR's business frame.
+    pub biz_jar_prefixes: Vec<String>,
+}
+
+impl AgentConfig {
+    /// The four values come from the Log page; `disabled` is the caller's
+    /// (the CONFIG sent on connect is `false`, the one sent on stop is `true`).
+    pub fn from_settings(disabled: bool) -> Self {
+        Self {
+            disabled,
+            desensitize: settings::bool_setting(LOG_DESENSITIZE_SETTING),
+            stack_frames: clamp_stack_frames(settings::integer_setting(
+                LOG_STACK_MAX_FRAMES_SETTING,
+            )),
+            skip_prefixes: prefix_list(&settings::string_setting(LOG_SKIP_PREFIXES_SETTING)),
+            biz_jar_prefixes: prefix_list(&settings::string_setting(LOG_BIZ_JAR_PREFIXES_SETTING)),
+        }
+    }
+
+    /// The body as the agent's hand-written scan reads it: **no space after a
+    /// colon**, lowercase booleans, `disabled` first.
+    pub fn body(&self) -> String {
+        format!(
+            "{{\"disabled\":{},\"desensitize\":{},\"stackFrames\":{},\"skipPrefixes\":{},\"bizJarPrefixes\":{}}}",
+            self.disabled,
+            self.desensitize,
+            self.stack_frames,
+            string_array(&self.skip_prefixes),
+            string_array(&self.biz_jar_prefixes)
+        )
+    }
+}
+
+/// The agent's own clamp (`AgentState.setStackMaxFrames`): 12..=64. Applied
+/// here too so a stored out-of-range value cannot make this side's idea of the
+/// frame count disagree with the agent's.
+fn clamp_stack_frames(value: i64) -> u32 {
+    value.clamp(12, 64) as u32
+}
+
+/// A "one per line" setting as a prefix list.
+///
+/// The two settings say 「一行一个」, so newlines split; commas split too,
+/// because a one-line entry (`a.,b.`) is the other way people write a list. A
+/// blank entry is dropped — an empty prefix would match every frame and drop
+/// them all.
+fn prefix_list(text: &str) -> Vec<String> {
+    text.split(['\n', '\r', ','])
+        .map(str::trim)
+        .filter(|prefix| !prefix.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A JSON array of strings, escaped by `serde_json` — the agent's extractor
+/// understands `\"` and `\\` inside an item.
+fn string_array(items: &[String]) -> String {
+    let encoded: Vec<String> = items
+        .iter()
+        .map(|item| serde_json::to_string(item).unwrap_or_else(|_| "\"\"".to_owned()))
+        .collect();
+    format!("[{}]", encoded.join(","))
+}
+
 /// Opens the one capture WebSocket and sends the initial `CONFIG` frame the
 /// agent watchdog expects. Returns the host socket id.
 ///
@@ -1169,10 +1290,11 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
         consumer,
     };
     // The agent stops capture when no CONFIG arrives, so a ws connection that
-    // never sends one would look connected while capturing nothing.
+    // never sends one would look connected while capturing nothing. The body
+    // carries the Log page's capture settings too (D-07).
     session
         .consumer
-        .send_control(CMD_CONFIG, "{\"disabled\":false}")?;
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(false).body())?;
     // Logged because the agent stops capture when no CONFIG arrives, and the
     // symptom (an empty panel, a healthy socket) reads identically whether the
     // CONFIG went out or not. This line lets a reader rule it in or out.
@@ -1182,6 +1304,14 @@ fn connect_at(project: &Project, url: &str, first: Option<u16>) -> Result<u64, B
     );
     let id = session.consumer.socket_id();
     *guard = Some(session);
+    // A socket is live: the reconnect budget is spent and a previous give-up is
+    // over (D-04). Here, not at the scan's success arm, because this is the one
+    // place a session becomes live — the direct dial and the scan both end here.
+    note_connected();
+    // A new socket is never a paused one: the CONFIG just sent says
+    // `disabled:false`, so a flag left over from a session that died while
+    // paused would have this side discarding events the agent is producing.
+    *paused_slot() = false;
     Ok(id)
 }
 
@@ -1547,6 +1677,178 @@ fn waits_slot() -> MutexGuard<'static, Waits> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// ---------------------------------------------------------------------------
+// Giving up on the target application (D-04)
+// ---------------------------------------------------------------------------
+//
+// The ladder (`capture::retry`) paces a wait 2 s → 4 s → 8 s → 10 s and then
+// "10 s forever". Forever is the defect: a user who never starts the target
+// application (or stopped it and walked away) got 「正在重连」 for the rest of
+// the session, indistinguishable from the first two seconds of a start that is
+// about to work. The original agent gives up instead
+// (`AgentManager.MAX_PREMAIN_RECONNECTS = 32`), and [`ReconnectPlan`] is the
+// schedule that decision was already written into — it simply had no
+// production caller.
+//
+// What counts as a round: one dial that found no agent, which is exactly what
+// [`mark_waiting`] records. That is the death branch of [`poll_and_rewait`]
+// (the socket went away → `rewait_after_disconnect` → `mark_waiting`) as well
+// as the click's own refused first dial and the panel's 2 s tick — one budget
+// for all three, because to the user they are the same wait.
+//
+// A dial that *works* resets the budget ([`note_connected`]), and so does a
+// fresh click ([`mark_connecting`]): the give-up is about one episode of
+// "the application is not there", not about the plugin's lifetime.
+
+/// The budget: consecutive failed reconnect rounds since the last live socket.
+static RECONNECT: OnceLock<Mutex<ReconnectPlan>> = OnceLock::new();
+
+fn reconnect_slot() -> MutexGuard<'static, ReconnectPlan> {
+    let mutex =
+        RECONNECT.get_or_init(|| Mutex::new(ReconnectPlan::new(ReconnectPolicy::capture())));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Why the chain stopped dialling, for a reader that wants to say so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GivenUp {
+    /// The round the budget ran out on (1-based, counted from the last live
+    /// socket or the last click).
+    pub rounds: u32,
+    /// [`crate::capture::ws::KEY_GIVE_UP`] — the key a reader branches on.
+    pub message_key: &'static str,
+}
+
+static GIVEN_UP: OnceLock<Mutex<Option<GivenUp>>> = OnceLock::new();
+
+fn given_up_slot() -> MutexGuard<'static, Option<GivenUp>> {
+    let mutex = GIVEN_UP.get_or_init(|| Mutex::new(None));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether the capture chain has used up its reconnect budget.
+///
+/// `None` is every ordinary state — including "waiting for the target
+/// application", which is [`waiting`]. `Some` means the wait was cleared and
+/// nothing will dial again until the user starts capture
+/// (`capture-start`) or a dial succeeds on its own.
+///
+/// Read by the panel state push (`src/views/log_panel`) to tell 「还没起」 from
+/// 「已放弃」; see `docs/registration/L-D-capture-mcp.md` §2.2.
+pub fn given_up() -> Option<GivenUp> {
+    given_up_slot().clone()
+}
+
+/// A dial worked: the budget starts over, and a previous give-up is forgotten.
+///
+/// Called from [`connect_at`] — the one place a session becomes live, so a
+/// recovered capture can never stay marked as given up.
+pub fn note_connected() {
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
+}
+
+// ---------------------------------------------------------------------------
+// Pausing capture without closing the socket (D-21)
+// ---------------------------------------------------------------------------
+//
+// There was only "stop": it sends `disabled:true`, closes the socket and forgets
+// the wait, so resuming meant dialling again (and, with the ladder, waiting for
+// the next beat). The original separates the two (`SqlLogManager` /
+// `AgentManager`: pause = keep the socket, send CONFIG `disabled:true`; resume =
+// `disabled:false`). Pause is therefore a CONFIG frame plus a flag on this side:
+//
+// - the **agent** stops producing events (it is told to),
+// - this side **also** discards whatever is already in flight, so the panel
+//   does not fill up with statements that were captured before the click,
+// - the **heartbeat** still updates [`AgentHealth`]: a paused session is not a
+//   dead one, and the status bar must not say 「未连接」 while it is paused.
+
+static PAUSED: OnceLock<Mutex<bool>> = OnceLock::new();
+
+fn paused_slot() -> MutexGuard<'static, bool> {
+    let mutex = PAUSED.get_or_init(|| Mutex::new(false));
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Whether capture is paused (the socket stays open, no events reach the panel).
+pub fn paused() -> bool {
+    *paused_slot()
+}
+
+/// Pauses capture: the agent is told to stop, the socket stays open.
+///
+/// `Err(NotConnected)` when nothing is open — pausing a capture that is not
+/// running is a readable no-op at the command layer, not a state to invent.
+pub fn pause_capture() -> Result<(), BridgeError> {
+    let mut guard = slot();
+    let Some(session) = guard.as_mut() else {
+        return Err(BridgeError::NotConnected);
+    };
+    // The agent stops producing: the same CONFIG the stop sends, without the
+    // `close` that would end the session.
+    session
+        .consumer
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(true).body())?;
+    // The flag is set while the session lock is still held, so a drain that
+    // races the click cannot slip one more batch into the panel.
+    *paused_slot() = true;
+    Ok(())
+}
+
+/// Resumes a paused capture: `disabled:false` on the **same** socket.
+///
+/// No dial, no wait, no ladder: the connection never went away.
+pub fn resume_capture() -> Result<(), BridgeError> {
+    let mut guard = slot();
+    let Some(session) = guard.as_mut() else {
+        // Nothing to resume; the flag must not stay set, or the next capture
+        // would start paused.
+        drop(guard);
+        *paused_slot() = false;
+        return Err(BridgeError::NotConnected);
+    };
+    session
+        .consumer
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(false).body())?;
+    *paused_slot() = false;
+    Ok(())
+}
+
+/// Stops dialling: the wait goes, the give-up is recorded and said out loud.
+///
+/// The wait going is what stops the ladder — every dial path is gated on a
+/// wait existing (`capture::retry::on_timer` and `capture_start::retry` both
+/// return early without one) — and `clear_waiting` cancels the pending beat
+/// when no other project is waiting.
+fn give_up(key: &WaitKey, rounds: u32, message_key: &'static str) {
+    clear_waiting(key);
+    *given_up_slot() = Some(GivenUp {
+        rounds,
+        message_key,
+    });
+    // Two readers, one line each, as the disconnect path does: the host log
+    // keeps the greppable marker, the Output tab the localized sentence
+    // (appended — a give-up must not wipe the block the user is reading).
+    host::log(
+        LogLevel::Warn,
+        &format!(
+            "-- capture: giving up on the target application after {rounds} reconnect rounds [{message_key}]"
+        ),
+    );
+    let body = crate::i18n::t(message_key);
+    let _ = host::output_append(
+        crate::commands::common::CHANNEL,
+        &crate::commands::common::capped(&format!("-- capture: {body} [{message_key}]\n")),
+    );
+}
+
 /// The pending capture start of **this call's** project (see [`WaitKey::here`]).
 ///
 /// The read side: the panel state push and everything that drains into it ask
@@ -1653,6 +1955,24 @@ pub fn mark_waiting(
         all_taken,
         reason_port: error.port(),
     };
+    // The round found nothing: this is one failed reconnect (D-04). Past the
+    // budget the wait is **not** stored — the ladder dials only while a wait
+    // exists, so not storing it is what stops the loop, and the give-up is
+    // recorded for the panel to tell 「已放弃」 from 「还没起」.
+    //
+    // The decision is taken out of the guard before `give_up` runs: that one
+    // calls into the host, and no lock of ours is held across a host call.
+    let decision = reconnect_slot().on_disconnect();
+    if let ReconnectDecision::GiveUp {
+        attempts: rounds,
+        message_key,
+    } = decision
+    {
+        give_up(key, rounds, message_key);
+        // Returned un-stored so the callers that print the round still have a
+        // `Waiting` to print; nothing reads it back (there is no entry).
+        return waiting;
+    }
     // `store_waiting` releases the table before returning: the ladder takes its
     // own lock and calls into the host, and holding one process-wide store across
     // a host call is how a test deadlocks against `push_state`.
@@ -1669,6 +1989,12 @@ pub fn mark_waiting(
 /// is what makes the button settle in one host round-trip instead of after the
 /// probe's 120 ms budget (real machine: 428 ms → the round-trip alone).
 pub fn mark_connecting(key: &WaitKey, first: u16) -> Waiting {
+    // A click is a fresh episode: the reconnect budget starts over and a
+    // previous give-up is forgotten, so 「重新开始捕获」 really does dial again
+    // (D-04). Only here and on a live socket — a round that merely failed must
+    // not reset the budget it is spending.
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
     let attempts = waiting_in(key).map_or(0, |waiting| waiting.attempts);
     let waiting = Waiting {
         port: first,
@@ -1718,6 +2044,12 @@ pub fn clear_waiting(key: &WaitKey) {
 /// project's wait, which is the whole point of the table.
 pub fn clear_all_waiting() {
     waits_slot().by_key.clear();
+    // The reconnect budget and a recorded give-up belong to the same episode as
+    // the waits: both callers above mean "forget the runtime state", so they go
+    // with it (and a test cannot inherit another test's spent budget).
+    reconnect_slot().on_connected();
+    *given_up_slot() = None;
+    *paused_slot() = false;
     retry::note_wait_ended();
 }
 
@@ -1945,9 +2277,11 @@ pub fn disconnect(key: &WaitKey) -> Result<Stats, BridgeError> {
         return Err(BridgeError::NotConnected);
     };
     let mut stats = Stats::of(&session);
+    // A stop ends a pause too: the next capture must not start paused (D-21).
+    *paused_slot() = false;
     if let Err(error) = session
         .consumer
-        .send_control(CMD_CONFIG, "{\"disabled\":true}")
+        .send_control(CMD_CONFIG, &AgentConfig::from_settings(true).body())
     {
         session.last_error = Some(error.to_string());
         stats.last_error = session.last_error.clone();
@@ -2027,17 +2361,24 @@ pub(crate) fn test_guard() -> crate::views::StateLockGuard {
 // ---------------------------------------------------------------------------
 
 /// One drained batch: the panel text of every event plus the connection facts
-/// that belong to their first lines (T-SqlLogDbTypeBadge).
+/// that belong to their first lines (T-SqlLogDbTypeBadge) and, for the same
+/// rows, the capture event's seven-key facts (E-08 / E-19 / E-21).
 ///
 /// The URL is not part of the log text — embedding it would pollute the raw
 /// text, the exports and the unparsed-line count — so the badge rides beside the
-/// text and the panel attaches it to the row by line number.
+/// text and the panel attaches it to the row by line number. The stack digest,
+/// the source candidates, `mk`, `th`, `rt` and `c` ride the same way, for the
+/// same reason.
 pub struct CapturedChunk {
     pub text: String,
     /// `(0-based line offset in text, badge)` per captured event that stated a
     /// usable URL. Events without one contribute nothing, and their rows show
     /// no badge.
     pub metas: Vec<(usize, log_panel::RowBadge)>,
+    /// `(0-based line offset in text, facts)` per captured event that stated
+    /// any of the seven keys. An ordinary frame states none of them and
+    /// contributes nothing.
+    pub facts: Vec<(usize, log_panel::RowFacts)>,
 }
 
 /// Drains up to [`MAX_QUEUED_FRAMES`] queued frames, appends their log text to
@@ -2075,14 +2416,38 @@ fn poll_inner(
     session.frames += outcome.events.len() as u64 + outcome.controls.len() as u64 + bad_delta;
     session.events += outcome.events.len() as u64;
     let health = outcome.health;
-    if let Some(health) = health {
-        session.health = Some(health);
+    if let Some(health) = &health {
+        session.health = Some(health.clone());
+    }
+
+    // Paused (D-21): the frames are discarded, and the heartbeat above has
+    // already updated `session.health` — which is the whole point of keeping
+    // the socket open. Nothing reaches the panel while paused, so a batch that
+    // was already in flight when the user clicked does not appear after it.
+    if paused() {
+        return Ok(PollReport {
+            fetched: outcome.events.len() + outcome.controls.len() + bad_delta as usize,
+            events: outcome.events.len(),
+            entries: 0,
+            controls: outcome.controls.len(),
+            bad_frames: outcome.bad_frames,
+            dropped: outcome.rejected,
+            queued: outcome.queued,
+            closed: outcome.closed,
+            appended: 0,
+            refresh: false,
+            health,
+            agent_pid: session.agent_pid,
+        });
     }
 
     let options = parse_options();
     let mut entries = 0usize;
     for event in &outcome.events {
-        entries += parse(&event_text(event), &options).entries.len();
+        // E-19: a frame the agent aggregated stands for `event_count()` events
+        // (its `c` key), so one frame must never be counted as one execution.
+        let parsed = parse(&event_text(event), &options).entries.len();
+        entries += parsed * event.event_count() as usize;
     }
     let chunk = events_chunk(&outcome.events);
     if !chunk.text.is_empty() {
@@ -2125,7 +2490,7 @@ pub fn poll(now_ms: u64) -> Result<PollReport, BridgeError> {
         .as_ref()
         .map_or(WaitKey::NONE, |session| session.key.clone());
     let report = poll_inner(now_ms, &mut |chunk| {
-        log_panel::append_text_meta_in(&key, &chunk.text, &chunk.metas)
+        log_panel::append_text_meta_facts_in(&key, &chunk.text, &chunk.metas, &chunk.facts)
     })?;
     if report.refresh {
         host::refresh_view(log_panel::VIEW_ID);
@@ -2306,7 +2671,7 @@ fn rewait_after_disconnect() -> Option<Waiting> {
 /// `None` means no heartbeat yet: the socket may be up while the agent has not
 /// reported, which is different from an agent that reports zero woven classes.
 pub fn agent_health() -> Option<crate::capture::ws::AgentHealth> {
-    slot().as_ref().and_then(|session| session.health)
+    slot().as_ref().and_then(|session| session.health.clone())
 }
 
 /// The pid the attached agent announced in its `HELLO`, if any.
@@ -2343,13 +2708,58 @@ pub fn on_websocket_ready(_ctx: &Invocation) -> Result<(), Error> {
 // Frame → panel text → LogEntry
 // ---------------------------------------------------------------------------
 
-/// Parses one event's panel text the same way the panel does. This is the
+/// Parses one event's panel text the same way the panel does, then folds the
+/// event's own seven keys into the entry (E-08 / E-19 / E-21). This is the
 /// contract the acceptance tests pin; `poll` uses it per frame to count entries.
+///
+/// The log text always wins: a value the parsed row already states is kept and
+/// the event field only fills a gap (`thread` a text-less frame left `None`,
+/// say). Nothing is overwritten and nothing is invented — a version-1 agent
+/// that sends none of the keys yields exactly the entry the text parses to.
 pub fn event_log_entry(event: &CaptureEvent) -> Option<LogEntry> {
-    parse(&event_text(event), &parse_options())
+    let entry = parse(&event_text(event), &parse_options())
         .entries
         .into_iter()
-        .next()
+        .next()?;
+    Some(merge_event_into_entry(entry, event))
+}
+
+/// Folds a frame's seven keys into the entry its text parsed to.
+///
+/// `affected_rows` (`u`) is the one scalar that also comes off the text
+/// (`<== Updates:`), and the text value wins there too; `stack_digest` (`sd`),
+/// `source_candidates` (`cands`) and `method_key` (`mk`) have no textual
+/// counterpart at all, so they are taken whenever the frame stated them.
+/// `aggregated_count` is **not** an entry field: it is a count of events, and it
+/// is accounted for by the callers that count (`poll_inner`'s entry tally, the
+/// panel row's ⨉N) instead of by rewriting the statement.
+pub fn merge_event_into_entry(mut entry: LogEntry, event: &CaptureEvent) -> LogEntry {
+    if entry.affected_rows.is_none() {
+        // `u` is `Option<i64>` on the wire and `Option<u64>` on the entry: a
+        // negative count is not a row count, so it stays unknown rather than
+        // wrapping around.
+        entry.affected_rows = event
+            .affected_rows
+            .filter(|rows| *rows >= 0)
+            .map(|r| r as u64);
+    }
+    if entry.thread.is_none() {
+        entry.thread = non_empty(&event.thread_name);
+    }
+    if entry.stack_digest.is_none() {
+        entry.stack_digest = non_empty(&event.stack_digest);
+    }
+    if entry.method_key.is_none() {
+        entry.method_key = non_empty(&event.method_key);
+    }
+    if entry.source_candidates.is_empty() {
+        entry.source_candidates = event
+            .source_candidates
+            .iter()
+            .map(candidate_of_event)
+            .collect();
+    }
+    entry
 }
 
 /// The log-family text one frame becomes.
@@ -2415,7 +2825,8 @@ pub fn event_badge(event: &CaptureEvent) -> Option<log_panel::RowBadge> {
 
 /// Every event of one drain turned into one panel chunk: the concatenated text
 /// plus, for each event that stated a URL, the 0-based line offset of that
-/// event's first line and its badge.
+/// event's first line and its badge; plus, for each event that stated any of
+/// the seven agent keys, the same offset and those facts (E-08 / E-19 / E-21).
 ///
 /// The offset is accumulated over the **non-empty** chunks only: an event that
 /// produces no text (a statement with no SQL, no parameters and no error) would
@@ -2423,20 +2834,69 @@ pub fn event_badge(event: &CaptureEvent) -> Option<log_panel::RowBadge> {
 pub fn events_chunk(events: &[CaptureEvent]) -> CapturedChunk {
     let mut text = String::new();
     let mut metas: Vec<(usize, log_panel::RowBadge)> = Vec::new();
+    let mut facts: Vec<(usize, log_panel::RowFacts)> = Vec::new();
     for event in events {
         let chunk = event_text(event);
         if chunk.is_empty() {
             continue;
         }
+        // The statement's row is the first line of its own chunk: the
+        // `Preparing:` / `Executing:` / p6spy line the parser anchors on.
+        let offset = text.matches('\n').count();
         if let Some(badge) = event_badge(event) {
-            // The statement's row is the first line of its own chunk: the
-            // `Preparing:` / `Executing:` / p6spy line the parser anchors on.
-            let offset = text.matches('\n').count();
             metas.push((offset, badge));
+        }
+        let row_facts = event_facts(event);
+        if !row_facts.is_empty() {
+            facts.push((offset, row_facts));
         }
         text.push_str(&chunk);
     }
-    CapturedChunk { text, metas }
+    CapturedChunk { text, metas, facts }
+}
+
+/// The seven-key facts one frame contributes to its row (E-08 / E-19 / E-21).
+///
+/// `aggregated` goes through [`CaptureEvent::event_count`], so it is always
+/// `≥ 1`: the agent writes `c` only when it aggregated, and `0` on the wire
+/// means one event, never zero.
+pub fn event_facts(event: &CaptureEvent) -> log_panel::RowFacts {
+    log_panel::RowFacts {
+        stack_digest: non_empty(&event.stack_digest),
+        source_candidates: event
+            .source_candidates
+            .iter()
+            .map(candidate_of_event)
+            .collect(),
+        method_key: non_empty(&event.method_key),
+        thread: non_empty(&event.thread_name),
+        request_tag: non_empty(&event.request_tag),
+        aggregated: event.event_count(),
+    }
+}
+
+/// One wire candidate → the core model (`cands` 4-column row).
+///
+/// The class/method columns stay `None` when the agent sent none (an older
+/// agent's 2-column entry) — the file and line are copied verbatim, `0` line
+/// and all.
+fn candidate_of_event(
+    candidate: &crate::capture::ws::SourceCandidate,
+) -> crate::core::log::SourceCandidate {
+    crate::core::log::SourceCandidate {
+        file: candidate.file.clone(),
+        line: candidate.line,
+        class_name: candidate.class_name.clone(),
+        method: candidate.method.clone(),
+    }
+}
+
+/// `Some` for a non-blank text, `None` otherwise: an agent that writes `""`
+/// stated no value, and an empty string must never look like one.
+fn non_empty(text: &Option<String>) -> Option<String> {
+    text.as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned)
 }
 
 /// Appends the `elapsed N ms` line the panel reads as the statement's duration.
@@ -2677,6 +3137,7 @@ mod tests {
             source: "T.java:1".to_string(),
             error: error.map(str::to_string),
             url: None,
+            ..CaptureEvent::default()
         }
     }
 
@@ -3022,6 +3483,134 @@ mod tests {
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].0, 0);
         assert_eq!(metas[0].1.badge, "PostgreSQL \u{00B7} orders@10.0.0.5:5432");
+    }
+
+    // -- the seven agent keys (R-A / E-19 / E-21) ---------------------------
+
+    /// A frame that carried the agent's own facts folds them into the entry its
+    /// text parsed to (`event_log_entry`), and the log text wins wherever it
+    /// stated the same thing.
+    #[test]
+    fn the_seven_agent_keys_are_folded_into_the_parsed_entry() {
+        let _host = MockHost::install();
+        let event = CaptureEvent {
+            sql: "select * from user where id = ?".to_string(),
+            params: vec![json!([1, "42", "Long"])],
+            duration_ms: Some(1.5),
+            affected_rows: Some(3),
+            source_candidates: vec![crate::capture::ws::SourceCandidate {
+                file: "src/main/java/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            }],
+            method_key: Some("UserMapper#selectById".to_string()),
+            stack_digest: Some("UserMapper#selectById:42\nOrderService#load:88".to_string()),
+            thread_name: Some("http-nio-8080-exec-1".to_string()),
+            request_tag: Some("req-7".to_string()),
+            aggregated_count: 4,
+            ..CaptureEvent::default()
+        };
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.affected_rows, Some(3), "u → affectedRows");
+        assert_eq!(entry.thread.as_deref(), Some("http-nio-8080-exec-1"));
+        assert_eq!(
+            entry.stack_digest.as_deref(),
+            Some("UserMapper#selectById:42\nOrderService#load:88")
+        );
+        assert_eq!(entry.method_key.as_deref(), Some("UserMapper#selectById"));
+        assert_eq!(entry.source_candidates.len(), 1);
+        assert_eq!(entry.source_candidates[0].line, 42);
+        assert_eq!(
+            entry.source_candidates[0].class_name.as_deref(),
+            Some("UserMapper")
+        );
+        // `c` 不是语句字段：它数事件，由计数方与面板的 ⨉N 处理，不改写语句
+        assert_eq!(4, event.event_count());
+
+        // 文本已给的优先：`<== Updates: 9` 压过帧里的 `u = 3`
+        let with_text = CaptureEvent {
+            sql: "update t set a = 1".to_string(),
+            affected_rows: Some(3),
+            ..CaptureEvent::default()
+        };
+        let parsed = merge_event_into_entry(
+            parse(
+                &format!("{}<==    Updates: 9", event_text(&with_text)),
+                &parse_options(),
+            )
+            .entries
+            .into_iter()
+            .next()
+            .expect("an entry"),
+            &with_text,
+        );
+        assert_eq!(
+            parsed.affected_rows,
+            Some(9),
+            "文本的 Updates 行优先，事件只填空位"
+        );
+    }
+
+    /// A frame that states none of the keys leaves the entry exactly as the text
+    /// parsed it — the pre-existing behaviour, byte for byte.
+    #[test]
+    fn a_frame_without_the_seven_keys_leaves_the_entry_alone() {
+        let _host = MockHost::install();
+        let event = event(
+            "select * from user where id = ?",
+            json!([[1, "42", "Long"]]),
+            1_700_000_000_000,
+            Some(1.0),
+            None,
+        );
+        let entry = event_log_entry(&event).expect("one entry");
+        assert_eq!(entry.affected_rows, None);
+        assert_eq!(entry.stack_digest, None);
+        assert_eq!(entry.method_key, None);
+        assert!(entry.source_candidates.is_empty());
+    }
+
+    /// The chunk carries the seven-key facts beside the text, on the same line
+    /// offset as the badge — the panel's side channel (E-08 / E-19 / E-21).
+    #[test]
+    fn the_chunk_carries_the_facts_of_the_rows_that_state_them() {
+        let _host = MockHost::install();
+        let plain = event("select * from a", json!([]), 1, Some(1.0), None);
+        let rich = CaptureEvent {
+            stack_digest: Some("Foo#bar:12".to_string()),
+            thread_name: Some("pool-1".to_string()),
+            request_tag: Some("req-9".to_string()),
+            method_key: Some("Foo#bar".to_string()),
+            aggregated_count: 3,
+            ..event("select * from c", json!([]), 2, Some(1.0), None)
+        };
+        let chunk = events_chunk(&[plain, rich]);
+        assert_eq!(chunk.facts.len(), 1, "the plain frame states nothing");
+        let (offset, facts) = &chunk.facts[0];
+        // `select * from c` is one `Executing:` + one `elapsed` line = 2 lines.
+        assert_eq!(*offset, 2, "offsets: {:?}", chunk.facts);
+        assert_eq!(facts.stack_digest.as_deref(), Some("Foo#bar:12"));
+        assert_eq!(facts.thread.as_deref(), Some("pool-1"));
+        assert_eq!(facts.request_tag.as_deref(), Some("req-9"));
+        assert_eq!(facts.method_key.as_deref(), Some("Foo#bar"));
+        assert_eq!(facts.aggregated, 3, "c → event_count（≥ 1）");
+    }
+
+    /// E-19: an aggregated frame must not be counted as one execution.
+    #[test]
+    fn an_aggregated_frame_is_counted_as_the_events_it_stands_for() {
+        let _host = MockHost::install();
+        let aggregated = CaptureEvent {
+            aggregated_count: 5,
+            ..event("select * from a", json!([]), 1, Some(1.0), None)
+        };
+        assert_eq!(5, event_facts(&aggregated).aggregated.max(1));
+        // 一个普通帧仍然是 1（`c` 没写 = 一次执行），不是 0
+        assert_eq!(
+            1,
+            event_facts(&event("select 1", json!([]), 1, None, None)).aggregated
+        );
     }
 
     // -- duration reachability ---------------------------------------------
@@ -3417,6 +4006,320 @@ mod tests {
         );
         // The wait is still there — the target application has not come back.
         assert!(waiting_in(&key(&host)).is_some());
+    }
+
+    // -- pausing without closing the socket (D-21) --------------------------
+
+    /// The frame the agent reads: the CONFIG body, with the settings it carries
+    /// (D-07). The agent parses this by hand, so the literal form matters —
+    /// no space after a colon, lowercase booleans, `disabled` first.
+    #[test]
+    fn the_config_body_carries_the_capture_settings() {
+        let config = AgentConfig {
+            disabled: false,
+            desensitize: true,
+            stack_frames: 24,
+            skip_prefixes: vec!["org.springframework.".to_string(), "java.".to_string()],
+            biz_jar_prefixes: vec!["com.acme.".to_string()],
+        };
+        assert_eq!(
+            config.body(),
+            "{\"disabled\":false,\"desensitize\":true,\"stackFrames\":24,\
+             \"skipPrefixes\":[\"org.springframework.\",\"java.\"],\
+             \"bizJarPrefixes\":[\"com.acme.\"]}"
+        );
+        // The paused/stopped frame is the same body with `disabled:true`.
+        let stopped = AgentConfig {
+            disabled: true,
+            ..config
+        };
+        assert!(stopped.body().starts_with("{\"disabled\":true,"));
+        // An empty list is sent as `[]`, never omitted: the agent treats an
+        // absent key as "clear the list" and an empty array the same way, so
+        // the frame keeps one shape either way.
+        let empty = AgentConfig {
+            disabled: false,
+            desensitize: false,
+            stack_frames: 12,
+            skip_prefixes: Vec::new(),
+            biz_jar_prefixes: Vec::new(),
+        };
+        assert_eq!(
+            empty.body(),
+            "{\"disabled\":false,\"desensitize\":false,\"stackFrames\":12,\"skipPrefixes\":[],\"bizJarPrefixes\":[]}"
+        );
+    }
+
+    /// The Log page's four values, as the CONFIG body reads them.
+    #[test]
+    fn the_config_reads_the_log_page_settings() {
+        let host = install();
+        let _guard = guard();
+        host.set_setting(LOG_DESENSITIZE_SETTING, "true");
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "40");
+        host.set_setting(LOG_SKIP_PREFIXES_SETTING, "\"org.spring.\\njava.\\n\"");
+        host.set_setting(LOG_BIZ_JAR_PREFIXES_SETTING, "\"com.acme.,com.other.\"");
+        let config = AgentConfig::from_settings(false);
+        assert!(config.desensitize, "log.desensitize");
+        assert_eq!(config.stack_frames, 40, "log.stackMaxFrames");
+        assert_eq!(
+            config.skip_prefixes,
+            vec!["org.spring.".to_string(), "java.".to_string()],
+            "one per line, blanks dropped"
+        );
+        assert_eq!(
+            config.biz_jar_prefixes,
+            vec!["com.acme.".to_string(), "com.other.".to_string()],
+            "a comma-separated line is the other way people write a list"
+        );
+        // Out of range is clamped to what the agent itself clamps to, so the
+        // two sides cannot disagree about the frame count.
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "999");
+        assert_eq!(AgentConfig::from_settings(false).stack_frames, 64);
+        host.set_setting(LOG_STACK_MAX_FRAMES_SETTING, "1");
+        assert_eq!(AgentConfig::from_settings(false).stack_frames, 12);
+    }
+
+    /// Pausing keeps the socket: the agent is told `disabled:true` on the same
+    /// connection, and resuming is `disabled:false` on that connection — no
+    /// dial, no wait, no ladder.
+    #[test]
+    fn a_pause_keeps_the_socket_and_resume_reuses_it() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        let sockets = host.websockets().len();
+        assert_eq!(sockets, 1, "one socket to begin with");
+
+        pause_capture().expect("pause");
+        assert!(paused(), "the flag is set");
+        assert!(
+            Stats::current().connected,
+            "the socket is still open — that is what makes this a pause"
+        );
+        let sent = host.websockets();
+        let last = sent.last().expect("a socket").sent.last().expect("a frame");
+        let text = String::from_utf8_lossy(last).to_string();
+        let (cmd, body) = crate::capture::ws::decode_envelope(&text).expect("an envelope");
+        assert_eq!(cmd, crate::capture::ws::CMD_CONFIG);
+        assert!(
+            body.contains("\"disabled\":true"),
+            "the agent is told: {body}"
+        );
+        assert_eq!(host.websockets().len(), sockets, "pausing dialled again");
+
+        resume_capture().expect("resume");
+        assert!(!paused());
+        assert_eq!(
+            host.websockets().len(),
+            sockets,
+            "resuming dialled again instead of reusing the socket"
+        );
+        let sent = host.websockets();
+        let last = sent.last().expect("a socket").sent.last().expect("a frame");
+        let text = String::from_utf8_lossy(last).to_string();
+        let (cmd, body) = crate::capture::ws::decode_envelope(&text).expect("an envelope");
+        assert_eq!(cmd, crate::capture::ws::CMD_CONFIG);
+        assert!(
+            body.contains("\"disabled\":false"),
+            "the agent is told to go on: {body}"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "resuming armed the retry ladder: {:?}",
+            host.timers()
+        );
+    }
+
+    /// While paused nothing reaches the panel, but the heartbeat still lands:
+    /// a paused capture must not look like a dead agent.
+    #[test]
+    fn a_paused_capture_drops_events_but_keeps_the_heartbeat() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let socket = connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+
+        // A statement and a heartbeat arrive on the open socket.
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_EVENT,
+                "{\"sql\":\"select * from paused\",\"ts\":1,\"dn\":1}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_HEARTBEAT,
+                "{\"woven\":11,\"gate\":0}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        let report = poll(2_000).expect("the drain answers");
+        assert_eq!(
+            report.appended, 0,
+            "a paused capture put rows in the panel: {}",
+            report.appended
+        );
+        let health = agent_health().expect("the heartbeat still updates the health");
+        assert_eq!(health.woven, 11, "a paused capture lost its heartbeat");
+
+        // And the rows are gone for good: resuming does not replay them.
+        resume_capture().expect("resume");
+        let report = poll(3_000).expect("the drain answers");
+        assert_eq!(report.appended, 0, "the discarded rows came back");
+
+        // A statement after the resume does reach the panel again.
+        host.push_websocket_message(
+            socket,
+            crate::capture::ws::encode_envelope(
+                crate::capture::ws::CMD_EVENT,
+                "{\"sql\":\"select * from resumed\",\"ts\":2,\"dn\":1}",
+            )
+            .as_bytes(),
+        )
+        .expect("push");
+        let report = poll(4_000).expect("the drain answers");
+        assert!(report.appended > 0, "resuming did not put the rows back");
+    }
+
+    /// A stop ends a pause, and a new socket is never a paused one: otherwise a
+    /// session that died while paused would leave this side discarding events
+    /// the agent is producing.
+    #[test]
+    fn a_stop_and_a_new_socket_both_clear_the_pause() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+        assert!(paused());
+        let _ = disconnect(&key(&host));
+        assert!(!paused(), "a stop left the pause behind");
+
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        pause_capture().expect("pause");
+        assert!(paused());
+        // A second connect (the first one is still open, so this is refused,
+        // but the socket that answers is never paused).
+        let _ = disconnect(&key(&host));
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        assert!(!paused(), "a new socket inherited the pause");
+    }
+
+    // -- giving up on the target application (D-04) -------------------------
+
+    /// The defect: the ladder was "10 s forever". A user who never starts the
+    /// target application got 「正在重连」 for the rest of the session, which
+    /// reads exactly like the first two seconds of a start that is about to
+    /// work. Past the budget the wait goes (so nothing dials again) and the
+    /// give-up is recorded, so the panel can say 「已放弃」 instead.
+    #[test]
+    fn the_reconnect_ladder_gives_up_after_its_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+
+        // Inside the budget: the behaviour is exactly what it was — one wait,
+        // one more attempt, the beat still armed, no give-up recorded.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let waiting = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert_eq!(waiting.attempts, round, "round {round}");
+            assert!(waiting_in(&key).is_some(), "gave up on round {round}");
+            assert_eq!(given_up(), None, "gave up on round {round}");
+            assert!(
+                host.timers().contains_key(retry::TIMER_ID),
+                "round {round} left the ladder unarmed"
+            );
+        }
+
+        // The round that spends the last of the budget.
+        let last = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        assert_eq!(last.attempts, crate::capture::ws::GIVE_UP_AFTER_ROUNDS + 1);
+        assert!(
+            waiting_in(&key).is_none(),
+            "the wait survived the give-up, so the ladder keeps dialling"
+        );
+        assert!(
+            host.timers().is_empty(),
+            "the give-up left a beat armed: {:?}",
+            host.timers()
+        );
+        let given = given_up().expect("the give-up is not recorded");
+        assert_eq!(given.rounds, crate::capture::ws::GIVE_UP_AFTER_ROUNDS + 1);
+        assert_eq!(given.message_key, crate::capture::ws::KEY_GIVE_UP);
+        let output = host
+            .output()
+            .get(crate::commands::common::CHANNEL)
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            output.contains(crate::capture::ws::KEY_GIVE_UP),
+            "the Output does not say the chain gave up: {output:?}"
+        );
+    }
+
+    /// A give-up is about one episode. A fresh click starts a new one: the
+    /// budget starts over and the recorded give-up is forgotten, so
+    /// 「重新开始捕获」 really does dial again.
+    #[test]
+    fn a_fresh_click_starts_a_new_reconnect_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+        for _ in 0..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        }
+        assert!(given_up().is_some(), "the budget was not spent");
+
+        mark_connecting(&key, 17890);
+        assert_eq!(given_up(), None, "the click inherited the give-up");
+        // And the ladder really has its budget back: the next full budget of
+        // rounds still does not give up.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let _ = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert!(waiting_in(&key).is_some(), "round {round} gave up early");
+        }
+    }
+
+    /// A live socket spends the budget too: a session that comes back and dies
+    /// again is a new episode, not round 33 of the old one.
+    #[test]
+    fn a_live_socket_resets_the_reconnect_budget() {
+        let host = install();
+        let _guard = guard();
+        retry::reset_for_tests();
+        capture_was_wanted();
+        let key = key(&host);
+        let error = BridgeError::NotConnected;
+        for _ in 0..(crate::capture::ws::GIVE_UP_AFTER_ROUNDS / 2) {
+            mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+        }
+        connect(&project(&host), &test_url(17890)).expect("connect");
+        // The dial that worked reset the budget: a whole budget of fresh
+        // rounds is available again.
+        for round in 1..=crate::capture::ws::GIVE_UP_AFTER_ROUNDS {
+            let _ = mark_waiting(&key, 17890, 17890, Vec::new(), false, false, &error);
+            assert!(
+                waiting_in(&key).is_some(),
+                "round {round} gave up on a budget that was reset"
+            );
+        }
     }
 
     /// No session at all is not a death: a poll that finds nothing must not

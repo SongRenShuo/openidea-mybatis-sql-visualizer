@@ -36,6 +36,8 @@ pub mod mem;
 // the log panel and both log commands show the same text, so it belongs to
 // neither layer.
 pub mod notice;
+// 三条一次性引导（R-C / G1）：`file-opened`、首次捕获、方言未配。
+pub mod onboarding;
 pub mod providers;
 pub mod settings;
 pub mod sidecar;
@@ -99,6 +101,8 @@ impl Plugin for Main {
         // grants and a pending retry backoff is dropped (see
         // [`run_output::ensure_subscription_at_activate`]).
         crate::capture::run_output::ensure_subscription_at_activate(ctx);
+        // 一次性引导（R-C / G1）：`file-opened` 不需要能力，订阅失败只失去引导。
+        crate::onboarding::ensure_subscription_at_activate();
         // No probe here (lane capture-probe-budget): one `host::fetch` costs
         // 300–400 ms and this call is killed at 500 ms, so the port walk lives in
         // `capture_start::probe_if_due`, which runs from a command (5 s). The
@@ -163,6 +167,9 @@ impl Plugin for Main {
             commands::generate_crud_files::ID => commands::generate_crud_files::run(ctx, arg),
             commands::describe_table::ID => commands::describe_table::run(ctx, arg),
             commands::open_query_console::ID => commands::open_query_console::run(ctx, arg),
+            // Lane R-B (D-31): table-node EXPLAIN / COUNT prefill commands.
+            commands::console_table::ID_EXPLAIN => commands::console_table::run_explain(ctx, arg),
+            commands::console_table::ID_COUNT => commands::console_table::run_count(ctx, arg),
             commands::view_table_data::ID => commands::view_table_data::run(ctx, arg),
             commands::rollback_plan::ID => commands::rollback_plan::run(ctx, arg),
             commands::render_log::ID => commands::render_log::run(ctx, arg),
@@ -184,6 +191,19 @@ impl Plugin for Main {
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
             commands::console_sql::ID => commands::console_sql::run(ctx, arg),
+            // Lane L-D (D-12 / D-21 / D-23b): MCP audit listing, capture pause /
+            // resume, and "open the previewed SQL in the Query Console".
+            commands::mcp_audit::ID => commands::mcp_audit::run(ctx, arg),
+            commands::capture_pause::ID_PAUSE => commands::capture_pause::run_pause(ctx, arg),
+            commands::capture_pause::ID_RESUME => commands::capture_pause::run_resume(ctx, arg),
+            commands::open_preview_in_console::ID => {
+                commands::open_preview_in_console::run(ctx, arg)
+            }
+            // Lane R-D (B-49): settings export / import.
+            commands::settings_io::ID_EXPORT => commands::settings_io::run_export(ctx, arg),
+            commands::settings_io::ID_IMPORT => commands::settings_io::run_import(ctx, arg),
+            // Lane R-C (G1): 反馈入口（把诊断预填进 GitHub issue）。
+            commands::feedback::ID => commands::feedback::run(ctx, arg),
             _ => Err(Error::NotFound(format!("command {id}"))),
         }
     }
@@ -255,6 +275,7 @@ impl Plugin for Main {
             if let Some(root) = root.as_deref() {
                 run_trigger(event, root);
             }
+            crate::onboarding::on_event(event);
             crate::capture::run_output::on_event(event, &key);
         }
         let folders = crate::indexer::tree::collect(events);

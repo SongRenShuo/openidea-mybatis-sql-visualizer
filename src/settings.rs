@@ -64,6 +64,7 @@ pub const GROUPS: &[&str] = &[
     "MCP",
     "Engine",
     "快捷键（只读参考）",
+    "引导（一次性提示）",
     "未实现（本版）",
 ];
 
@@ -612,24 +613,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.timestampEnabled",
-        title: "列表显示捕获时间戳（本版不可用）",
-        group: "未实现（本版）",
+        title: "列表显示捕获时间戳",
+        group: "List display",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampFormat",
-        title: "时间戳格式（本版不可用）",
-        group: "未实现（本版）",
+        title: "时间戳格式",
+        group: "List display",
         kind: Kind::String,
         default: DefaultValue::Str("yyyy-MM-dd HH:mm:ss"),
         needs_restart: false,
     },
     SettingDef {
         key: "log.timestampSource",
-        title: "时间来源（本版不可用）",
-        group: "未实现（本版）",
+        title: "时间来源",
+        group: "List display",
         kind: Kind::Enum(&["log", "capture"]),
         default: DefaultValue::Str("log"),
         needs_restart: false,
@@ -692,9 +693,10 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.showMethodName",
-        title: "在来源位置后显示类名与方法名（类名#方法名）（本版不可用）",
-        group: "未实现（本版）",
+        title: "在来源位置后显示类名与方法名（类名#方法名）",
+        group: "List display",
         kind: Kind::Bool,
+        // Off, like the reference (`showMethodInLogList`, `PluginSettings.kt:465`).
         default: DefaultValue::Bool(false),
         needs_restart: false,
     },
@@ -919,24 +921,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "log.stackMaxFrames",
-        title: "调用栈快照帧数（12~64）（本版不可用）",
-        group: "未实现（本版）",
+        title: "调用栈快照帧数（12~64）",
+        group: "Source capture",
         kind: Kind::Integer,
         default: DefaultValue::Int(24),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameSkipPrefixes",
-        title: "源码捕获帧过滤前缀（一行一个）（本版不可用）",
-        group: "未实现（本版）",
+        title: "源码捕获帧过滤前缀（一行一个）",
+        group: "Source capture",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
     },
     SettingDef {
         key: "log.sourceFrameBizJarPrefixes",
-        title: "JAR 业务帧包名前缀（一行一个）（本版不可用）",
-        group: "未实现（本版）",
+        title: "JAR 业务帧包名前缀（一行一个）",
+        group: "Source capture",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -1195,24 +1197,24 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "ui.onboardingAnchorTip",
-        title: "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
-        group: "未实现（本版）",
+        title: "首次打开可预览的文件时显示一次性引导通知",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.dialectTip",
-        title: "SQL 方言无法确定时显示一次性提示（本版不可用）",
-        group: "未实现（本版）",
+        title: "SQL 方言无法确定时显示一次性提示",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
     },
     SettingDef {
         key: "ui.firstCaptureGuide",
-        title: "首次捕获 SQL 时显示一次性提示（本版不可用）",
-        group: "未实现（本版）",
+        title: "首次捕获 SQL 时显示一次性提示",
+        group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),
         needs_restart: false,
@@ -1362,8 +1364,8 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     },
     SettingDef {
         key: "engine.javaPath",
-        title: "Java 可执行文件（本版不可用）",
-        group: "未实现（本版）",
+        title: "Java 可执行文件",
+        group: "Engine",
         kind: Kind::String,
         default: DefaultValue::Str(""),
         needs_restart: false,
@@ -1791,6 +1793,42 @@ pub fn mcp_disabled_tools() -> Vec<String> {
         .collect()
 }
 
+/// The twelve tool names this build declares, read from the contract the MCP
+/// lane publishes (`contracts/mcp/tools.json`) rather than copied into the
+/// plugin: a rename there has to break this list, not a stale constant.
+pub fn mcp_declared_tools() -> Vec<String> {
+    const CONTRACT: &str = include_str!("../contracts/mcp/tools.json");
+    let parsed: serde_json::Value = match serde_json::from_str(CONTRACT) {
+        Ok(value) => value,
+        Err(_) => return Vec::new(),
+    };
+    parsed["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The names in `mcp.disabledTools` that are **not** one of the declared tools
+/// (B-48).
+///
+/// A hand-typed comma list is easy to get wrong, and a typo used to be silent:
+/// the name matched nothing, the tool stayed enabled, and the page said nothing.
+/// The list is still kept whole by [`mcp_disabled_tools`] (a name a newer build
+/// adds must survive), so this is the answer to "did the user mistype
+/// something", for the consumer that can say so.
+pub fn mcp_unknown_disabled_tools() -> Vec<String> {
+    let declared = mcp_declared_tools();
+    mcp_disabled_tools()
+        .into_iter()
+        .filter(|name| !declared.iter().any(|tool| tool == name))
+        .collect()
+}
+
 /// True when any of the three masking switches is on.
 ///
 /// One intent, three rows on two pages: `mcp.mask` (MCP output),
@@ -2019,6 +2057,107 @@ pub fn show_raw_line() -> bool {
 /// history always keep the full string.
 pub fn badge_detail() -> bool {
     bool_setting("log.dataSourceBadgeDetail")
+}
+
+// ---------------------------------------------------------------------------
+// SQL Log: the list header's time column and method segment (T-对齐原版 W3-12)
+// ---------------------------------------------------------------------------
+//
+// These four were "stored, never read": the four rows sat on the SQL Log page
+// under 未实现（本版） while the list always printed the time in one fixed shape
+// and always printed `Class#method`, so the page's switches changed nothing.
+
+/// `log.timestampEnabled`: whether the list header shows a time segment at all.
+///
+/// Read by `views::log_panel` on every push (`state.showTimestamp`), so a flip
+/// lands with the next frame and needs no restart.
+pub fn timestamp_enabled() -> bool {
+    bool_setting("log.timestampEnabled")
+}
+
+/// `log.showMethodName`: whether the header prints `Class#method` after the
+/// source location (the reference's `showMethodInLogList`, off by default).
+pub fn show_method_name() -> bool {
+    bool_setting("log.showMethodName")
+}
+
+/// `log.timestampSource`: which clock a row's time is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampSource {
+    /// The time the log line itself states (the reference default).
+    Log,
+    /// The moment the plugin captured the event.
+    Capture,
+}
+
+/// `log.timestampSource` as one of the two clocks. Anything but the token
+/// `capture` reads as `log`: an unknown stored value keeps the default instead
+/// of inventing a third source.
+pub fn timestamp_source() -> TimestampSource {
+    match string_setting("log.timestampSource").as_str() {
+        "capture" => TimestampSource::Capture,
+        _ => TimestampSource::Log,
+    }
+}
+
+/// The timestamp shapes `log.timestampFormat` may name.
+///
+/// The stored string is **not** handed to a formatter. There is no date
+/// formatter on wasm to hand it to, and a free format string would be a parser
+/// of its own — one that could panic on a bad directive or quietly print
+/// something other than what the user typed. So the row is matched against a
+/// whitelist of the shapes the reference's own panel uses, and anything else
+/// falls back to the declared default. The page is told the same thing: the
+/// settings description lists these tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimestampFormat {
+    /// `yyyy-MM-dd HH:mm:ss` — the declared default.
+    DateTime,
+    /// `yyyy-MM-dd HH:mm:ss.SSS` — with milliseconds.
+    DateTimeMillis,
+    /// `HH:mm:ss` — time of day only.
+    TimeOfDay,
+    /// `HH:mm:ss.SSS` — time of day with milliseconds.
+    TimeOfDayMillis,
+    /// `yyyy-MM-dd` — the date only.
+    Date,
+}
+
+impl TimestampFormat {
+    /// The token the settings page and [`timestamp_format`] share.
+    pub fn token(self) -> &'static str {
+        match self {
+            TimestampFormat::DateTime => "yyyy-MM-dd HH:mm:ss",
+            TimestampFormat::DateTimeMillis => "yyyy-MM-dd HH:mm:ss.SSS",
+            TimestampFormat::TimeOfDay => "HH:mm:ss",
+            TimestampFormat::TimeOfDayMillis => "HH:mm:ss.SSS",
+            TimestampFormat::Date => "yyyy-MM-dd",
+        }
+    }
+
+    /// Every whitelisted shape, in the order the settings description lists them.
+    pub const ALL: [TimestampFormat; 5] = [
+        TimestampFormat::DateTime,
+        TimestampFormat::DateTimeMillis,
+        TimestampFormat::TimeOfDay,
+        TimestampFormat::TimeOfDayMillis,
+        TimestampFormat::Date,
+    ];
+
+    /// The shape `token` names, or `None` for anything off the whitelist.
+    pub fn parse(token: &str) -> Option<Self> {
+        let token = token.trim();
+        Self::ALL.into_iter().find(|shape| shape.token() == token)
+    }
+}
+
+/// `log.timestampFormat` as one of the [`TimestampFormat`] shapes.
+///
+/// A stored value that names no whitelisted shape reads as the default, never
+/// as an error on the page: the row says which shapes are honoured.
+pub fn timestamp_format() -> TimestampFormat {
+    TimestampFormat::parse(&string_setting("log.timestampFormat"))
+        .unwrap_or(TimestampFormat::DateTime)
 }
 
 /// `table.prefix` as the render's table prefix (`None` when unset or blank).
@@ -2695,8 +2834,13 @@ mod tests {
     /// pretending to be an unavailable feature. `log.dataSourceBadgeDetail` left
     /// on 2026-12-16 (T-SqlLogDbTypeBadge): the capture decoder now reads the
     /// agent's `url`, so the row badge has a real target-database value for the
-    /// switch to gate.
-    const UNAVAILABLE_COUNT: usize = 54;
+    /// switch to gate. The four header keys left on T-对齐原版 W3-12
+    /// (`log.timestampEnabled` / `timestampFormat` / `timestampSource` /
+    /// `showMethodName`): the list now reads each of them on every push.
+    // 50 when lane L-E handed over; lane L-D then gave four of them a real
+    // consumer (log.stackMaxFrames, log.sourceFrameSkipPrefixes,
+    // log.sourceFrameBizJarPrefixes, engine.javaPath), so they left the group.
+    const UNAVAILABLE_COUNT: usize = 43;
 
     #[test]
     fn the_unavailable_keys_say_so_in_their_title_group_and_position() {
@@ -2777,6 +2921,62 @@ mod tests {
     // -----------------------------------------------------------------------
     // Lane contracts (plan §11.2)
     // -----------------------------------------------------------------------
+
+    /// B-48 (T-对齐原版 W4-6): `mcp.disabledTools` is a hand-typed comma list,
+    /// so a typo used to be silent — the name matched nothing and the tool
+    /// stayed enabled. The guard reads the twelve names from the contract the
+    /// MCP lane publishes, not from a constant here, so a rename there breaks
+    /// this test instead of the user's settings page.
+    #[test]
+    fn every_disabled_tool_name_is_one_of_the_twelve_declared_tools() {
+        let host = MockHost::install();
+        let declared = mcp_declared_tools();
+        assert_eq!(declared.len(), 12, "{declared:?}");
+        assert!(
+            declared.iter().all(|name| name.starts_with("sqlv_")),
+            "{declared:?}"
+        );
+        assert!(mcp_unknown_disabled_tools().is_empty(), "nothing typed yet");
+
+        // The twelve declared names all pass, and none of them is reported.
+        host.set_setting("mcp.disabledTools", &format!("\"{}\"", declared.join(",")));
+        assert_eq!(mcp_disabled_tools(), declared, "all twelve are kept");
+        assert!(
+            mcp_unknown_disabled_tools().is_empty(),
+            "every declared name is known: {:?}",
+            mcp_unknown_disabled_tools()
+        );
+
+        // A typo is reported rather than silently ignored, and the good names
+        // around it still work.
+        host.set_setting(
+            "mcp.disabledTools",
+            "\"sqlv_explain, sqlv_explian, sqlv_render_logs\"",
+        );
+        assert_eq!(
+            mcp_unknown_disabled_tools(),
+            vec!["sqlv_explian".to_string()],
+            "the mistyped name is the one reported"
+        );
+        assert_eq!(
+            mcp_disabled_tools().len(),
+            3,
+            "the list itself is kept whole"
+        );
+
+        // And the description on the settings page lists exactly the declared
+        // names, so the page cannot tell the user a name the contract dropped.
+        let schema = schema();
+        let description = schema["properties"]["mcp.disabledTools"]["description"]
+            .as_str()
+            .expect("the row is described");
+        for name in &declared {
+            assert!(
+                description.contains(name.as_str()),
+                "the description misses {name}: {description}"
+            );
+        }
+    }
 
     #[test]
     fn the_mcp_gate_reads_its_three_keys() {
@@ -3289,27 +3489,15 @@ fontSize = 14
     /// this list — is what actually covers them.
     const PREVIOUSLY_UNNAMED: &[&str] = &[
         // ui-actions (22)
-        "nav.showLineMarkers",
-        "nav.localMarkers",
-        "ui.gutter.mapperXml",
-        "ui.gutter.annotation",
         "ui.gutter.jpaHql",
         "ui.gutter.jdbc",
         "ui.gutter.inlineFallback",
-        "ui.gutter.wrapperChain",
         "ui.mapperNavYield",
         "ui.xmlInlineSql",
         "ui.ibatisXml",
-        "injections.language",
         "ui.consolePrepMode",
         "ui.pagesXmlSourceMode",
         "ui.joinDiagramNative",
-        "inlay.insertColumns",
-        "diagnostics.unknownColumn",
-        "diagnostics.dialectQuotes",
-        "ui.onboardingAnchorTip",
-        "ui.dialectTip",
-        "ui.firstCaptureGuide",
         "ui.language",
         // shortcuts (5)
         "shortcuts.preview",
@@ -3344,36 +3532,25 @@ fontSize = 14
         "table.columnCalibration",
         "preview.embeddedColumnNaming",
         // sql-log (25)
-        "log.autoCaptureOnStart",
         "log.autoOpenOnCapture",
         "log.autoOpenYield",
         "log.stopOnWindowClose",
-        "log.timestampEnabled",
-        "log.timestampFormat",
-        "log.timestampSource",
-        "log.showMethodName",
-        "log.dataSourceBadgeDetail",
-        "log.nPlusOneThreshold",
-        "log.ignoreParamsInDedupe",
-        "log.refreshIntervalMs",
-        "log.timestampOffsetMinutes",
-        "log.hibernateSqlPrefix",
-        "log.hibernateParamPrefix",
-        "log.shardingSphereEnabled",
-        "log.autoSaveEnabled",
+        // `log.timestampEnabled` / `log.timestampFormat` / `log.timestampSource`
+        // / `log.showMethodName` left on T-对齐原版 W3-12: the list reads them
+        // (`views::log_panel::tests::the_timestamp_*`, `…_the_method_segment_*`).
         "log.autoSavePath",
-        "log.autoSaveFileNamePattern",
-        "log.autoSaveMaxFiles",
         "log.autoInjectInterceptor",
-        "log.enhancedCapture",
         "log.stackMaxFrames",
         "log.sourceFrameSkipPrefixes",
         "log.sourceFrameBizJarPrefixes",
         // engine (4)
-        "engine.downloadUrl",
-        "engine.autoDownload",
         "engine.degradePolicy",
         "engine.javaPath",
+        // About 页只展示、不读回的两条（L-G 报告点名）：
+        //   * `about.buildNumber` —— 构建号由 build.rs 烘进 wasm，设置里的这条只作展示；
+        //   * `dialect.mode` —— 方言候选来自连接 URL / 设置项 `dialect.default`，这条是原版的历史键。
+        "about.buildNumber",
+        "dialect.mode",
     ];
 
     #[test]
@@ -3417,8 +3594,9 @@ fontSize = 14
 
         assert_eq!(
             PREVIOUSLY_UNNAMED.len(),
-            80,
-            "the lane measured 80 keys with no test of their own"
+            51,
+            "the lane measured 80 keys with no test of their own; four left on \
+             T-对齐原版 W3-12"
         );
         for key in PREVIOUSLY_UNNAMED {
             assert!(

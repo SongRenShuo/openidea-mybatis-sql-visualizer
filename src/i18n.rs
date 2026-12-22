@@ -14,7 +14,6 @@ use openidea_plugin::host;
 /// `(key, English, Chinese)` for every key this plugin produces.
 pub const TABLE: &[(&str, &str, &str)] = &[
     // SQL log panel (T2-1).
-    ("view.logs.title", "SQL Logs", "SQL 日志"),
     (
         "view.logs.empty",
         "No SQL statements captured yet.",
@@ -34,16 +33,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "点「开始捕捉」并启动应用，已授权限时增强捕获会自动接入；未授予权限或不使用 agent 时，直接把控制台日志粘进「日志转 SQL」页签即可还原（无需任何权限）。想要参数实参与精确耗时，可在设置页开启增强捕获。",
     ),
     ("view.logs.paused", "Live refresh paused", "实时刷新已暂停"),
-    ("view.logs.category.normal", "Normal", "普通"),
-    ("view.logs.category.duplicate", "Duplicate", "重复"),
-    ("view.logs.category.n_plus_one", "N+1", "N+1"),
-    ("view.logs.category.slow", "Slow", "慢查询"),
-    ("view.logs.category.error", "Error", "错误"),
-    ("view.logs.column.time", "Time", "时间"),
-    ("view.logs.column.duration", "ms", "耗时(ms)"),
-    ("view.logs.column.sql", "SQL", "SQL"),
-    ("view.logs.column.params", "Parameters", "参数"),
-    ("view.logs.column.category", "Category", "类别"),
     ("view.logs.button.pause", "Pause", "暂停"),
     ("view.logs.button.resume", "Resume", "继续"),
     ("view.logs.button.clear", "Clear", "清空"),
@@ -60,9 +49,6 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Filter statements…",
         "筛选语句…",
     ),
-    ("view.logs.expand", "Expand", "展开"),
-    ("view.logs.collapse", "Collapse", "折叠"),
-    ("view.logs.badge.n_plus_one", "N+1", "N+1"),
     // SQL log panel — L17 filter row / list / status / menu.
     ("view.logs.filter.types_title", "SQL type", "SQL 类型"),
     ("view.logs.filter.none", "None", "无"),
@@ -126,6 +112,28 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "view.logs.status.capture_waiting",
         "Waiting for the target application (port {port})",
         "等待目标应用启动（端口 {port}）",
+    ),
+    // Lane L-D §2.2 (D-21): the capture itself is paused — distinct from the
+    // panel list freeze (`view.logs.paused`): the socket stays open, the
+    // agent is told to stop and in-flight events are discarded.
+    (
+        "view.logs.status.capture_paused",
+        "Capture paused — press Resume capture to continue",
+        "捕获已暂停——按「恢复捕获」继续",
+    ),
+    // Lane L-D §2.2 (D-04): the reconnect budget ran out after {rounds}
+    // rounds; press Start capture to try again.
+    (
+        "view.logs.status.capture_given_up",
+        "Capture gave up after {rounds} rounds — press Start capture to try again",
+        "捕获已放弃（{rounds} 轮后）——按「开始捕获」重试",
+    ),
+    // The restart button next to the given-up sentence (same op as the
+    // capture button's start: `capture-start`).
+    (
+        "view.logs.status.capture_restart",
+        "Start capture",
+        "开始捕获",
     ),
     // Lane capture-retry-backoff: the tier the retry ladder is on, appended to
     // the waiting sentence above. `{secs}` is filled in by the page.
@@ -233,6 +241,20 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.badge.dedupe_prefix", "⨉", "⨉"),
     ("view.logs.badge.group_prefix", "×", "×"),
     ("view.logs.menu.copy_sql", "Copy SQL", "复制 SQL"),
+    // E-11 (T-对齐原版 W3-9): the 14th row action — copy the statement in one
+    // of the three display shapes the list itself renders.
+    (
+        "view.logs.menu.copy_sql_mode",
+        "Copy SQL (by display mode)",
+        "复制 SQL（按显示模式）",
+    ),
+    ("view.logs.copy_mode.single", "Single line", "单行"),
+    (
+        "view.logs.copy_mode.keyword_wrap",
+        "Keyword wrap",
+        "关键字换行",
+    ),
+    ("view.logs.copy_mode.formatted", "Formatted", "格式化"),
     ("view.logs.menu.copy_time", "Copy timestamp", "复制时间戳"),
     (
         "view.logs.menu.export",
@@ -515,8 +537,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.workbench.action.execute", "Execute SQL", "执行 SQL"),
     (
         "view.workbench.execute.note",
-        "This plugin never executes user SQL; EXPLAIN runs on the engine side.",
-        "本插件不执行用户 SQL；EXPLAIN 走引擎侧。",
+        "This plugin never executes user SQL; use Open in Query Console to fill the statement into a console (still not run)",
+        "本插件从不执行用户 SQL；用「在 Query Console 打开」把当前 SQL 预填进控制台（仍不执行）",
     ),
     ("view.workbench.mode", "Display mode", "显示模式"),
     ("view.workbench.mode.normal", "Normal", "普通"),
@@ -669,15 +691,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Import from Clipboard",
         "从剪贴板导入",
     ),
-    (
-        "view.workbench.action.rollback",
-        "Generate Rollback",
-        "生成回滚",
-    ),
+    ("view.workbench.action.rollback", "Rollback SQL", "回滚 SQL"),
     (
         "view.workbench.rollback.note",
-        "The workbench has no table / primary-key metadata, so a rollback plan cannot be generated here; the rollback-plan command takes a table description (columns + primary key).",
-        "工作台没有表/主键元数据，无法在此生成回滚；回滚计划需要表结构（列 + 主键），请用 rollback-plan 命令并给出表描述。",
+        "Builds the rollback plan from the primary key (read-only, nothing runs); needs an entity wrapper chain",
+        "按主键生成回滚计划（只读，不执行）；需要实体 wrapper 链",
     ),
     // Lane L44: the "更多" menu's two usable entries plus the one the renderer
     // would have to provide.
@@ -1176,6 +1194,48 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "选中一条 SQL 在此快速预览。",
     ),
     ("view.logs.tab.history.copy", "Copy SQL", "复制 SQL"),
+    // E-13 (T-对齐原版 W3-9): the four history row actions added on top of
+    // copy / preview / jump, plus the compare pane's own words.
+    (
+        "view.logs.tab.history.copy_time",
+        "Copy timestamp",
+        "复制时间戳",
+    ),
+    (
+        "view.logs.tab.history.compare",
+        "Compare with the previewed row",
+        "与预览行比较",
+    ),
+    (
+        "view.logs.tab.history.export",
+        "Export this history…",
+        "导出这份历史…",
+    ),
+    (
+        "view.logs.tab.history.focus_template",
+        "Focus by template",
+        "按模板聚焦",
+    ),
+    (
+        "view.logs.tab.history.compare_same",
+        "same structure",
+        "结构相同",
+    ),
+    (
+        "view.logs.tab.history.compare_diff",
+        "different structure",
+        "结构不同",
+    ),
+    (
+        "view.logs.tab.history.focus_chip",
+        "template focus: {template}",
+        "模板聚焦：{template}",
+    ),
+    (
+        "view.logs.tab.history.export_empty",
+        "nothing to export",
+        "没有可导出的语句",
+    ),
     ("view.logs.tab.history.jump_java", "Go to Java", "跳转 Java"),
     (
         "view.logs.tab.history.jump_xml",
@@ -1241,46 +1301,10 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // API to open it.
     ("view.logs.sheet.close", "Close", "关闭"),
     (
-        "view.logs.settings.display_mode",
-        "SQL display mode",
-        "SQL 显示模式",
-    ),
-    (
-        "view.logs.settings.show_duration",
-        "Show execution duration",
-        "显示执行耗时",
-    ),
-    (
-        "view.logs.settings.slow_threshold",
-        "Slow query threshold",
-        "慢查询阈值",
-    ),
-    (
-        "view.logs.settings.crud_style",
-        "Type colour marker",
-        "类型颜色标记",
-    ),
-    (
         "view.logs.settings.path_hint",
         "Change these in Settings \u{203a} Plugins \u{203a} MyBatis SQL Visualizer \u{203a} SQL Logs.",
         "在 IDE 设置 \u{203a} 插件 \u{203a} MyBatis SQL Visualizer \u{203a} SQL 日志 中修改。",
     ),
-    ("view.logs.settings.on", "On", "开"),
-    ("view.logs.settings.off", "Off", "关"),
-    ("view.logs.display_mode.single", "Single line", "单行摘要"),
-    (
-        "view.logs.display_mode.keyword_wrap",
-        "Keyword wrap",
-        "关键字换行",
-    ),
-    (
-        "view.logs.display_mode.formatted",
-        "Formatted",
-        "完整格式化",
-    ),
-    ("view.logs.crud.bar", "Left bar", "左侧色条"),
-    ("view.logs.crud.background", "Row background", "整行淡背景"),
-    ("view.logs.crud.off", "Off", "关闭"),
     // List badges (L2): the reference prints `×N 同结构 N 条` and `疑似 N+1`.
     (
         "view.logs.badge.group",
@@ -2082,6 +2106,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "The OGNL expression could not be evaluated against the parameters",
         "OGNL 表达式按给定参数求值失败，依赖它的条件与占位符还原不出来",
     ),
+    // Lane L-A (W1-1): expression nests deeper than the evaluator walks.
+    (
+        "ognl.too_deep",
+        "This expression nests deeper than the preview evaluates (the limit is far above anything a mapper needs), so it was not evaluated. Simplify the expression.",
+        "这个表达式的嵌套层数超过了预览能安全求值的深度（上限远高于正常 mapper 的写法），所以没有求值。请简化这个表达式。",
+    ),
+    // Lane L-A (W1-7 / C-56): the legacy ||expr|| wrapper.
+    (
+        "ognl.or_bar_wrap",
+        "This expression is wrapped in || (as in ||expr||), which is not valid OGNL: the preview reads the inner expression, but MyBatis fails to parse it at runtime. Remove the surrounding ||.",
+        "这个表达式被 || 包住（形如 ||expr||），不是合法的 OGNL：预览按里面的表达式解析了，但 MyBatis 运行时会解析失败。请去掉首尾的 ||。",
+    ),
+    // Lane L-A (W2-4 / C-54): no variant for the requested databaseId.
+    (
+        "xml.database_id.fallback",
+        "This mapper has no statement variant for the dialect asked for; the default (no databaseId) statement was rendered instead, so the SQL below may not be what that database would run.",
+        "这个 mapper 没有所求方言的语句变体，已改用不带 databaseId 的默认版渲染，下面的 SQL 未必是那个数据库会跑的那条。",
+    ),
     (
         "xml.ew.missing_segment",
         "`${ew.…}` has no Wrapper segment: no Wrapper condition was supplied, so this part of the SQL is missing",
@@ -2099,8 +2141,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "xml.bind.failed",
-        "A <bind> variable could not be evaluated; tests and placeholders that use it are unresolved",
-        "<bind> 变量求值失败，后面引用它的 test 与占位符都还原不出来",
+        "A <bind> variable could not be evaluated and was bound as null. Tests and placeholders that use it see null, so the SQL below may lack a clause the running application would add.",
+        "有一个 <bind> 变量求值失败，已按 null 绑定。后面引用它的 test 与占位符拿到的都是 null，下面的 SQL 可能比运行时少一个子句。",
     ),
     // The parser's own rejections (T-D306 §3): these come from
     // `core/xml/script.rs` as `BuildError.message_key`, so the preview pane and
@@ -2286,6 +2328,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "条件首参是运行时表达式，已按「成立」渲染",
     ),
     (
+        "wrapper.if_exists.runtime_value",
+        "An *IfExists condition's value is a runtime expression, so the condition renders as if the value existed",
+        "*IfExists 条件的取值是运行时表达式，已按「取值存在」渲染该条件",
+    ),
+    (
         "wrapper.receiver_mismatch",
         "The chain is called on a different wrapper than the one detected",
         "链路调用的接收者与识别到的包装器不一致",
@@ -2294,6 +2341,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.entity.not_found",
         "The entity class is not in the project; no column mapping",
         "项目里找不到该实体类，没有字段到列的映射",
+    ),
+    (
+        "wrapper.entity.ambiguous",
+        "Several classes share that name and nothing says which one is meant; use the fully-qualified name",
+        "有多个同名类，无法判断指哪一个；请用全限定名",
     ),
     (
         "wrapper.column.derived",
@@ -2314,6 +2366,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "wrapper.fragment_input",
         "This is Java wrapper code, not SQL: open the chain in the editor and use Preview SQL, or click the gutter icon beside it",
         "这是 Java Wrapper 代码，不是 SQL：请在编辑器里对该链用「预览 SQL」，或点击行号栏旁的 gutter 图标",
+    ),
+    (
+        "wrapper.too_deep",
+        "The chain nests lambda bodies or sub-selects deeper than this version reads; no SQL is emitted",
+        "该链嵌套的 lambda 体或子查询层数超过本版能读的上限，因此不输出 SQL",
     ),
     // W6: the wrapper boolean-prefix probe (the reference's `WrapperFlagOutcome`).
     // The three labels are the reference's texts verbatim: `default_true` says
@@ -2746,7 +2803,7 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     // Performance rule advice (T-D306 §3). A finding reaches the preview pane
     // and the MCP payload as `[rule_id] message_key detail`, so the text has to
-    // read as advice the user can act on ("the index is not used, do this"),
+    // read as advice the user can act on — `the index is not used, do this` —
     // not as a translation of the rule's name. `perf.index.*` is the reason of
     // an index suggestion and is always `partial`: derived from the SQL text
     // alone, without statistics.
@@ -2909,6 +2966,21 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "IN 列表很长，逐值匹配开销大，还可能撞上 SQL 长度上限。考虑改成临时表关联或分批查询。",
     ),
     (
+        "perf.param_limit_exceeded",
+        "The IN list is longer than this database accepts: the statement will fail at run time.",
+        "这个 IN 列表超过了该数据库允许的参数个数上限，真机上这条语句会直接报错，而不是变慢。改成分批查询或临时表关联。",
+    ),
+    (
+        "dialect.oracle_limit_rownum_unprobed",
+        "Oracle pagination shape depends on the Hibernate major version: 5.x always wraps the query in a ROWNUM subquery and only 6.x on 12c+ uses OFFSET…FETCH, which 11g and older do not support. This preview shows the 12c+ FETCH shape because nothing said which one runs.",
+        "Oracle 分页形态取决于 Hibernate 大版本：5.x 一律包成 ROWNUM 子查询，6.x + 12c 才用 OFFSET…FETCH，11g 及以前不支持 FETCH 语法。本次没有探测到版本，预览按 12c+ 的 FETCH 形态渲染。",
+    ),
+    (
+        "perf.param_limit_exceeded_unverified",
+        "The IN list is over the limit this database is believed to accept (the number is unverified).",
+        "这个 IN 列表超过了该数据库推测的参数个数上限（这个数字没有真机验证过）。先按超限处理，分批查询最稳。",
+    ),
+    (
         "perf.or_condition_count",
         "The WHERE clause has more than three OR conditions, which easily defeats index range scans.",
         "WHERE 里的 OR 超过三个，索引范围扫描容易失效。能合并的条件合并，或拆成几个查询用 UNION ALL。",
@@ -3041,6 +3113,27 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "This dialect has no EXPLAIN support in this build, so no plan can be produced.",
         "这个方言在当前版本不支持 EXPLAIN，生成不了执行计划。",
     ),
+    // Lane L-D (§3.1): the four read-shape refusals of the read-only gate.
+    (
+        "explain.reject.lockingRead",
+        "EXPLAIN runs plain reads only; FOR UPDATE / FOR SHARE take locks and are refused before they reach the database.",
+        "EXPLAIN 只接受普通读；FOR UPDATE / FOR SHARE 会加锁，还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.selectInto",
+        "EXPLAIN runs plain reads only; SELECT … INTO writes a file, a variable or a table and is refused before it reaches the database.",
+        "EXPLAIN 只接受普通读；SELECT … INTO 会写文件、写变量或建表，还没到数据库就被拦住。",
+    ),
+    (
+        "explain.reject.executableComment",
+        "The statement contains a MySQL executable comment (/*! … */ or /*M! … */); the server runs its contents, so it is refused rather than explained.",
+        "语句里有 MySQL 可执行注释（/*! … */ 或 /*M! … */）；服务端会把注释内容当 SQL 执行，所以直接拒绝，不做 EXPLAIN。",
+    ),
+    (
+        "explain.reject.hiddenExplain",
+        "An EXPLAIN prefix sits behind a leading comment and cannot be stripped; send the bare query instead.",
+        "EXPLAIN 前缀被前导注释挡住、剥不掉；请直接发不带 EXPLAIN 的查询。",
+    ),
     (
         "mcp.error.invalid_arguments",
         "The tool call's arguments are invalid; the detail names the field that failed.",
@@ -3067,6 +3160,18 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "xml.select_key.skipped",
         "<selectKey> is not part of this statement: MyBatis sends it as a separate query before or after the insert, so it is left out of the previewed SQL.",
         "`<selectKey>` 不属于这条语句的 SQL：MyBatis 会在 insert 前后单独发一次，所以预览结果里不含它。",
+    ),
+    // Lane L-A (C-57): <selectKey> where the DTD does not allow it.
+    (
+        "xml.select_key.illegal_position",
+        "<selectKey> appears where the mapper DTD does not allow it (only directly inside <insert> / <update>). It was left out of the preview, but MyBatis refuses to load the whole mapper file at runtime. Move it directly under the statement.",
+        "<selectKey> 写在了 mapper DTD 不允许的位置（只能直接写在 <insert> / <update> 下）。预览里已把它摘掉，但 MyBatis 运行时会整份 mapper 加载失败。请把它移到语句的直接子级。",
+    ),
+    // Lane L-A (C-10): iBatis compare value cannot be converted to the declared jdbcType.
+    (
+        "ibatis.compare.unconvertible",
+        "The compare value could not be converted to the declared jdbcType, so the condition was treated as not satisfied.",
+        "比较值无法换算成声明的 jdbcType，这个条件按「不成立」处理。",
     ),
     (
         "xml.too_deep",
@@ -3104,6 +3209,19 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "SQL 文件（.sql）",
     ),
     ("view.logs.export.csv", "Spreadsheet (.csv)", "表格（.csv）"),
+    // E-17 (T-对齐原版 W3-9): the two shapes the reference's export menu has
+    // on top — tab separated for tools that do not read CSV, and the plain
+    // one-block-per-statement text.
+    (
+        "view.logs.export.tsv",
+        "Tab-separated (.tsv)",
+        "制表符分隔（.tsv）",
+    ),
+    (
+        "view.logs.export.txt",
+        "Plain text (.txt)",
+        "纯文本（.txt）",
+    ),
     (
         "view.logs.export.md",
         "Markdown table (.md)",
@@ -3189,8 +3307,88 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     // watchdog stopped capture, `{dropped}` events the agent's ledger dropped.
     (
         "view.logs.status.health_why",
-        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · watchdog {gate} · dropped {dropped}",
-        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 看门狗 {gate} · 丢弃 {dropped}",
+        "why no data: weavable {weavable} · woven {woven} · failed {failed} · matched {matched} · unmodifiable {unmodifiable} · skipped by version {skipped} · interface-woven {interface} · watchdog {gate} · dropped {dropped}",
+        "为什么没数据：可织入 {weavable} · 已织入 {woven} · 织入失败 {failed} · 命中 {matched} · 不可修改 {unmodifiable} · 版本闸跳过 {skipped} · 接口兜底织入 {interface} · 看门狗 {gate} · 丢弃 {dropped}",
+    ),
+    // E-16 (T-对齐原版 W2-10): the diagnosis segment's cause notes and its
+    // next step. The reference's `log.diag.*` family (`CaptureDiagnostics.kt`
+    // `attachCoverageNotes`): each note states one fact the heartbeat counters
+    // prove, and the hint names the one action that fits the cause.
+    (
+        "view.logs.diag.attach_zero",
+        "attach matched no driver — the enhanced channel has no event source this session",
+        "attach 未命中任何驱动——增强捕获本次会话没有事件来源",
+    ),
+    (
+        "view.logs.diag.attach_no_weave",
+        "attach matched {matched} driver(s) but wove none (weavable {weavable} / woven {woven})",
+        "attach 命中 {matched} 个驱动但未织入（可织 {weavable} / 已织 {woven}）",
+    ),
+    (
+        "view.logs.diag.attach_skipped_version",
+        "{n} class(es) skipped: class-file version too high",
+        "{n} 个类因类文件版本过高被跳过",
+    ),
+    (
+        "view.logs.diag.attach_failed",
+        "attach failed on {n} class(es) (the JVM refused retransform)",
+        "attach 失败 {n} 个类（JVM 拒绝重转换）",
+    ),
+    (
+        "view.logs.diag.attach_catch_all_killed",
+        "interface fallback tripped (fell back to the whitelist after repeated failures)",
+        "接口兜底已熔断（连续失败后整体退回白名单）",
+    ),
+    (
+        "view.logs.diag.attach_interface",
+        "interface fallback matched {n} driver(s)",
+        "接口兜底匹配 {n} 个驱动",
+    ),
+    (
+        "view.logs.diag.attach_unregistered",
+        "unregistered JDBC implementation found: {names} (not on the driver whitelist; woven through the interface fallback only)",
+        "发现未登记的 JDBC 驱动类：{names}（未纳入驱动白名单，增强仅靠接口兜底）",
+    ),
+    (
+        "view.logs.diag.blind",
+        "blind-spot implementation class: {names} (the agent cannot see its statements; capture them from the console log instead)",
+        "盲区实现类：{names}（agent 看不到它的语句；请改用控制台日志捕获）",
+    ),
+    (
+        "view.logs.diag.nest_stale",
+        "{n} nested class(es) not re-transformed (a stale nest member)",
+        "{n} 个嵌套类未重新转换（嵌套成员过期）",
+    ),
+    (
+        "view.logs.diag.assemble_failed",
+        "{n} statement(s) could not be assembled (a frame arrived without its SQL)",
+        "{n} 条语句组装失败（帧到了但没有 SQL）",
+    ),
+    (
+        "view.logs.diag.suppressed",
+        "suppressed by your own rules: {n} (see “Manage suppress rules”)",
+        "被自建屏蔽规则拦了 {n} 条（见「管理屏蔽规则」）",
+    ),
+    // The three next steps, in the reference's order.
+    (
+        "view.logs.diag.hint.gate",
+        "next: start capture again — the agent stopped because it never got its CONFIG",
+        "下一步：重新开始捕获——agent 没收到 CONFIG 才自停的",
+    ),
+    (
+        "view.logs.diag.hint.no_source",
+        "next: the agent matched nothing — check that the JDBC driver is on the agent's whitelist, then restart the application with the agent",
+        "下一步：agent 一个驱动都没命中——确认 JDBC 驱动在 agent 白名单里，再带 agent 重启应用",
+    ),
+    (
+        "view.logs.diag.hint.no_weave",
+        "next: drivers matched but nothing wove — check the class-file version gate and the JVM's retransform refusals above",
+        "下一步：命中了驱动却没织上——对照上面的版本闸与 JVM 拒绝重转换计数",
+    ),
+    (
+        "view.logs.diag.hint.no_sql",
+        "next: hooks are woven — trigger a query in the application, or check that your suppress rules are not hiding every row",
+        "下一步：钩子已装好——在应用里触发一次查询，或检查屏蔽规则是否拦掉了所有行",
     ),
     // B-18 (lane W10): the empty state is an action row, not a dead end. Three
     // entries, each a real path to data: start the enhanced channel, convert a
@@ -3219,6 +3417,11 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "N+1 同组：{count} 条 · {first} → {last} · 线程：{threads}",
     ),
     ("view.logs.n1.back", "Back to all", "返回全部"),
+    (
+        "view.logs.row.actual_sql",
+        "ShardingSphere routing SQL",
+        "ShardingSphere 路由 SQL",
+    ),
     (
         "view.logs.n1.expand",
         "Show this N+1 group's summary",
@@ -3341,6 +3544,234 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "view.workbench.status.dml_needs_query",
         "the row count needs a query, which this plugin never runs",
         "行数需要执行查询，本插件从不执行 SQL",
+    ),
+    // R-E: the preview panel's own sentences (lane L-F, requested in
+    // `docs/registration/L-F-preview-panel.md` §1). They used to live in two
+    // places — `workbench.rs`'s `preset_text(zh, en)` for the status lines and
+    // `web/preview.js`'s `PV_TEXT` for the page's labels — so the same sentence
+    // could drift between the host and the page. The table is the one place
+    // now: the host prints these directly and ships the page's share of them in
+    // `tabs.preview.labels` (`t()`).
+    //
+    // B-55 / B-56: the degradation strip's count and its three copy tiers.
+    ("view.workbench.banner.count", "{0} items", "共 {0} 条"),
+    (
+        "view.workbench.copy.diagnostics",
+        "Copy diagnostics",
+        "复制诊断信息",
+    ),
+    ("view.workbench.copy.warnings", "Copy warnings", "复制警示"),
+    ("view.workbench.copy.error", "Copy error", "复制错误信息"),
+    // B-61: the two sides of "compare with the last render".
+    (
+        "view.workbench.diff.previous",
+        "previous render",
+        "上次渲染",
+    ),
+    ("view.workbench.diff.current", "current render", "本次渲染"),
+    (
+        "view.workbench.status.diff_vs_previous",
+        "diff opened: previous render vs current render",
+        "已打开对比：上次渲染 ↔ 本次渲染",
+    ),
+    // B-57: the "incl. fixed" scope and the fixed-condition mark.
+    (
+        "view.workbench.conditions.fixed_scope",
+        "incl. fixed",
+        "含固定",
+    ),
+    (
+        "view.workbench.conditions.fixed_tag",
+        "fixed condition",
+        "固定条件",
+    ),
+    (
+        "view.workbench.conditions.fixed_note",
+        "Fixed condition: it has no switch and always takes part at runtime; Select all / none leaves it alone unless \"incl. fixed\" is ticked",
+        "固定条件：没有判断开关，运行时恒参与；「全选 / 全不选」不动它，勾选「含固定」后才一并处理",
+    ),
+    // B-41 / B-42: named parameter schemes. Every message a scheme op can end
+    // on is here, including the three storage refusals: a reader who just named
+    // a scheme must never lose it silently.
+    (
+        "view.workbench.status.preset_saved",
+        "scheme \"{0}\" saved",
+        "已保存方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_applied",
+        "scheme \"{0}\" applied",
+        "已套用方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_renamed",
+        "renamed to \"{0}\"",
+        "已重命名为「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_deleted",
+        "the scheme was deleted",
+        "已删除方案",
+    ),
+    (
+        "view.workbench.status.preset_name_required",
+        "a scheme needs a name",
+        "方案名不能为空",
+    ),
+    (
+        "view.workbench.status.preset_no_values",
+        "there are no parameter values to save",
+        "当前没有参数值可保存",
+    ),
+    (
+        "view.workbench.status.preset_full",
+        "the scheme list is full ({0}); delete one first",
+        "命名方案已到上限（{0} 个），请先删除一个",
+    ),
+    (
+        "view.workbench.status.preset_too_large",
+        "the scheme is too large (over {0} bytes) and was not saved",
+        "方案太大（超过 {0} 字节），未保存",
+    ),
+    (
+        "view.workbench.status.preset_storage_refused",
+        "the scheme was not saved: the plugin storage refused the write",
+        "命名方案未能保存：插件的 storage 拒绝了这次写入",
+    ),
+    (
+        "view.workbench.status.preset_missing",
+        "no such scheme (it may have been deleted)",
+        "方案不存在（可能已被删除）",
+    ),
+    (
+        "view.workbench.status.preset_duplicate",
+        "a scheme named \"{0}\" already exists",
+        "已有同名方案「{0}」",
+    ),
+    (
+        "view.workbench.status.preset_no_rows",
+        "this render has no parameter rows to fill",
+        "当前预览没有参数行可套用",
+    ),
+    (
+        "view.workbench.status.preset_no_method",
+        "this render names no method to bind to (open it from a file or a table first)",
+        "当前预览没有可绑定的方法（请从文件或数据表渲染后再绑定）",
+    ),
+    (
+        "view.workbench.status.preset_bound",
+        "bound to this statement",
+        "已绑定到当前方法",
+    ),
+    (
+        "view.workbench.status.preset_unbound",
+        "the binding was cleared",
+        "已取消绑定",
+    ),
+    // B-43 / B-44: the multi-value dialog and the batch INSERT's column ticks.
+    (
+        "view.workbench.multi.paste",
+        "Paste multiple values",
+        "粘贴多个值",
+    ),
+    (
+        "view.workbench.multi.edit",
+        "Edit multiple values",
+        "编辑多个值",
+    ),
+    (
+        "view.workbench.multi.hint",
+        "One value per line, or comma separated; a whole IN ('a','b') loses its wrapper",
+        "一行一个值，或用逗号分隔；整段 IN ('a','b') 会自动剥掉外壳",
+    ),
+    ("view.workbench.multi.dedup", "De-duplicate", "去重"),
+    ("view.workbench.multi.count", "{0} items", "已识别 {0} 项"),
+    (
+        "view.workbench.status.not_batch_insert",
+        "this statement is not a batch INSERT with a column list",
+        "当前语句不是可勾选列的批量 INSERT",
+    ),
+    (
+        "view.workbench.status.batch_keep_one",
+        "keep at least one column",
+        "批量 INSERT 至少保留一列",
+    ),
+    // B-45: the share dialog's four formats and the diagnostics switch.
+    ("view.workbench.share.title", "Share", "分享"),
+    (
+        "view.workbench.share.markdown",
+        "Markdown code block",
+        "Markdown 代码块",
+    ),
+    (
+        "view.workbench.share.table",
+        "Markdown table",
+        "Markdown 表格",
+    ),
+    (
+        "view.workbench.share.sql",
+        "Executable SQL (with parameters)",
+        "可执行 SQL（含参数）",
+    ),
+    (
+        "view.workbench.share.html",
+        "HTML (can be saved)",
+        "HTML（可落盘）",
+    ),
+    (
+        "view.workbench.share.diagnostics",
+        "Attach diagnostics",
+        "附诊断信息",
+    ),
+    (
+        "view.workbench.share.diagnostics.note",
+        "Adds the confidence, dialect, warnings and performance advice",
+        "把置信度、方言、警示与性能建议一并附上",
+    ),
+    // B-60 / B-62 / D-23b: the plan tab, the rollback plan and the Query
+    // Console entry. `action.rollback` and `rollback.note` already existed for
+    // the older rollback entry; both texts are updated here because the panel
+    // now really builds the plan (from the wrapper chain's primary key).
+    ("view.workbench.tab.plan", "Plan", "执行计划"),
+    (
+        "view.workbench.plan.unavailable",
+        "Plan unavailable",
+        "计划不可用",
+    ),
+    (
+        "view.workbench.plan.next_connect",
+        "next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)",
+        "下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）",
+    ),
+    (
+        "view.workbench.status.rollback_planned",
+        "rollback plan built (read-only: this plugin runs no SQL — copy it into a database console)",
+        "已生成回滚计划（只读：本插件不执行 SQL，请复制到数据库控制台执行）",
+    ),
+    (
+        "view.workbench.status.rollback_no_table",
+        "a rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)",
+        "回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）",
+    ),
+    (
+        "view.workbench.status.rollback_copied",
+        "rollback plan copied (read-only: this plugin runs no SQL)",
+        "已复制回滚计划（只读：本插件不执行 SQL）",
+    ),
+    (
+        "view.workbench.action.open_console",
+        "Open in Query Console",
+        "在 Query Console 打开",
+    ),
+    (
+        "view.workbench.open_console.note",
+        "Fills the current SQL into the IDE Query Console without running it (falls back to the clipboard when no data source is bound)",
+        "把当前 SQL 预填进 IDE 的 Query Console，只预填、不执行（没有数据源绑定时改为复制到剪贴板）",
+    ),
+    (
+        "view.workbench.status.console_no_source",
+        "this build holds no data source, so no Query Console can be opened here: the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)",
+        "本构建没有数据源绑定，开不出 Query Console：已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
     ),
     // W16: the log panel's tab strip compresses its five labels and, once a
     // label is cut down, offers this entry to read every title unclipped
@@ -3566,6 +3997,153 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "cmd.build_info.refused",
         "The build number dialog was refused; the rows are in Output",
         "构建号对话框被拒；构建信息已写入 Output",
+    ),
+    // B-49 `settings-export` / `settings-import` (lane R-D). The export writes
+    // the JSON document alone into Output, so it has no sentence of its own; the
+    // box below only says where the document went. `settings-import` states the
+    // platform boundary before the list: the host's `settings` interface is
+    // `get` / `open` / `open-permissions` only, so a plugin cannot write a
+    // setting and the list is something the user applies by hand.
+    (
+        "cmd.settings_export.title",
+        "Settings exported",
+        "已导出设置",
+    ),
+    (
+        "cmd.settings_export.done",
+        "{keys} keys written to Output as JSON. Copy them into a file to keep them; the other machine imports that file with the Settings import command.",
+        "已把 {keys} 个键以 JSON 写入 Output，复制到文件即可保存；另一个机器用「导入设置」命令导入该文件。",
+    ),
+    (
+        "cmd.settings_import.summary",
+        "settings-import: {keys} keys read · {changes} to change · {same} unchanged · {unknown} unknown · {type} wrong type · {value} value not allowed",
+        "导入设置：读到 {keys} 个键 · 待改 {changes} · 无差异 {same} · 未知键 {unknown} · 类型不符 {type} · 取值不合法 {value}",
+    ),
+    (
+        "cmd.settings_import.version",
+        "the document says format {version}; this build reads format {supported} and checks its keys one by one",
+        "文档格式版本为 {version}，本版读的是 {supported}，仍逐键校验",
+    ),
+    (
+        "cmd.settings_import.no_write",
+        "nothing was written back: this platform gives a plugin no way to change a setting (its settings interface is read-only)",
+        "没有写回任何设置：本平台不提供由插件写设置的接口（设置接口只读）",
+    ),
+    (
+        "cmd.settings_import.next",
+        "apply them by hand in Settings › Plugins › MyBatis SQL Visualizer, or paste this list to an AI and let it walk you through it",
+        "请在 设置 › 插件 › MyBatis SQL Visualizer 的对应页手工改，或把这份清单贴给 AI 让它带你改",
+    ),
+    (
+        "cmd.settings_import.change",
+        "- {key}: {current} → {imported}",
+        "- {key}：{current} → {imported}",
+    ),
+    (
+        "cmd.settings_import.unknown",
+        "- unknown key {key}: this build declares no such setting",
+        "- 未知键 {key}：本版没有这个设置项",
+    ),
+    (
+        "cmd.settings_import.wrong_type",
+        "- {key}: expected {expected}, got {got}",
+        "- {key}：应为 {expected}，实际 {got}",
+    ),
+    (
+        "cmd.settings_import.bad_value",
+        "- {key}: {got} is not one of {allowed}",
+        "- {key}：{got} 不在 {allowed} 之中",
+    ),
+    (
+        "cmd.settings_import.no_changes",
+        "no change: every key in the document already has that value",
+        "没有差异：文档里的每个键都已是该值",
+    ),
+    (
+        "cmd.settings_import.bad_shape",
+        "the document is neither this plugin's export (an object with a settings map) nor a plain key → value object, so there is nothing to check",
+        "文档既不是本插件的导出（含 settings 映射的对象），也不是纯 键 → 值 对象，因此没有可校验的内容",
+    ),
+    (
+        "cmd.settings_import.clipboard_denied",
+        "reading the clipboard was refused; grant Clipboard read in Settings › Plugins › Permissions, or pass the JSON as the command argument",
+        "读取剪贴板被拒；可在 设置 › 插件 › 权限 里授予「读取剪贴板」，或把 JSON 作为命令参数传入",
+    ),
+    (
+        "cmd.settings_import.clipboard_empty",
+        "the clipboard holds no text; copy an exported settings document first, or pass the JSON as the command argument",
+        "剪贴板里没有文本；请先复制一份导出的设置文档，或把 JSON 作为命令参数传入",
+    ),
+    // 调用栈悬停层（R-A / E-08 / E-08a / E-21）。
+    //
+    // `stack.title` 是悬停层的标题；`stack.hint` 是它下面那行提示——「点帧跳
+    // 转」与「候选帧回退」是两件事，各自一句，不含糊成一句。`stack.jar_only`
+    // 是 E-08a 的显式标注：帧的类不在本工程索引里（源码在 JAR 里或根本不在），
+    // 点了跳不过去，就把这件事写出来，而不是留一个静默的点击。
+    ("view.logs.stack.title", "Call stack", "调用栈"),
+    (
+        "view.logs.stack.hint",
+        "Click a frame to open its source in this project",
+        "点任意一帧可跳到它在工程里的源码",
+    ),
+    (
+        "view.logs.stack.jar_only",
+        "No source in this project — cannot jump (the frame is from a JAR, or the file is outside the project)",
+        "无源码，不可跳转（帧来自 JAR，或文件不在本工程内）",
+    ),
+    (
+        "view.logs.stack.candidates",
+        "Source candidates reported by the agent",
+        "agent 上报的源码候选帧",
+    ),
+    (
+        "view.logs.stack.candidates_hint",
+        "Used when the project index cannot place the statement",
+        "工程索引定位不到语句时用这些候选跳转",
+    ),
+    (
+        "onboarding.anchor.title",
+        "Preview this SQL here",
+        "在这里预览这段 SQL",
+    ),
+    (
+        "onboarding.anchor.body",
+        "This file holds SQL the plugin can render. Open the preview to see the statement with its parameters filled in.",
+        "这个文件里有本插件能渲染的 SQL。打开预览就能看到参数填好后的语句。",
+    ),
+    ("onboarding.anchor.action", "Preview now", "现在预览"),
+    ("onboarding.capture.title", "SQL captured", "已捕获 SQL"),
+    (
+        "onboarding.capture.body",
+        "Statements from this run are being recorded. Open the SQL Log panel to inspect them.",
+        "插件已在记录本次运行的语句。打开 SQL 日志面板就能看到。",
+    ),
+    ("onboarding.capture.action", "Open SQL Log", "打开 SQL 日志"),
+    (
+        "onboarding.dialect.title",
+        "SQL dialect is not set",
+        "SQL 方言未设置",
+    ),
+    (
+        "onboarding.dialect.body",
+        "Preview falls back to a generic dialect. Pick yours in Settings › MyBatis SQL Visualizer › Dialect so quoting and paging stay correct.",
+        "预览用的是通用方言。到 设置 › MyBatis SQL Visualizer › 方言 里选一下，引号与分页才会正确。",
+    ),
+    ("cmd.feedback.title", "Feedback", "问题反馈"),
+    (
+        "cmd.feedback.body",
+        "The issue page is open in your browser with the version and build number filled in.",
+        "已在浏览器打开反馈页，版本与构建号已填好。",
+    ),
+    (
+        "cmd.feedback.fell_back",
+        "The browser could not be opened: the link is in Output and on the clipboard.",
+        "打不开浏览器；链接已写入 Output 并放进剪贴板。",
+    ),
+    (
+        "cmd.feedback.copy_refused",
+        "Copying to the clipboard was refused; copy the link from Output.",
+        "复制到剪贴板被拒；请从 Output 里复制链接。",
     ),
 ];
 
@@ -4185,10 +4763,13 @@ mod tests {
         }
 
         let host = MockHost::install();
+        // Any key with two distinct texts will do; `view.logs.button.pause` is
+        // one the log panel's toolbar reads (the table header keys this used to
+        // name were dead and were removed with the rest of lane R-E's cleanup).
         host.set_locale("zh-CN");
-        assert_eq!(t("view.logs.title"), "SQL 日志");
+        assert_eq!(t("view.logs.button.pause"), "暂停");
         host.set_locale("en");
-        assert_eq!(t("view.logs.title"), "SQL Logs");
+        assert_eq!(t("view.logs.button.pause"), "Pause");
     }
 
     #[test]

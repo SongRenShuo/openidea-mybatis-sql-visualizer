@@ -177,3 +177,83 @@ pub(crate) fn profile(name: &str) -> Option<DialectProfile> {
 pub(crate) fn profile_or_mysql(name: &str) -> DialectProfile {
     profile(name).unwrap_or(MYSQL_PROFILE)
 }
+
+/// A dialect's hard ceiling on the number of items in one `IN (...)` list.
+///
+/// Transcribed from the reference `PerfRulesBatch5.IN_LIST_LIMIT`: exceeding it
+/// is not a slow query, it is the server refusing the statement (Oracle
+/// `ORA-01795`, SQL Server's 2100-parameter ceiling, PostgreSQL's 65535 bind
+/// parameters). A dialect the reference's table does not carry has no stated
+/// ceiling here and the rule stays silent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct InListLimit {
+    /// The dialect name as the reference spells it (`DM（达梦）`, `SQL Server`),
+    /// so a finding reads the same in both editions.
+    pub dialect: &'static str,
+    pub limit: usize,
+    /// Whether the number has a real-server reading behind it. The reference's
+    /// `UNVERIFIED_LIMIT_DIALECTS` (DM / KingBase) are Oracle-compatible and
+    /// almost certainly share the 1000 — but nobody measured, so the rule warns
+    /// instead of claiming the statement will fail.
+    pub verified: bool,
+}
+
+const ORACLE_IN_LIMIT: InListLimit = InListLimit {
+    dialect: "Oracle",
+    limit: 1000,
+    verified: true,
+};
+const SQLSERVER_IN_LIMIT: InListLimit = InListLimit {
+    dialect: "SQL Server",
+    limit: 2100,
+    verified: true,
+};
+const PG_IN_LIMIT: InListLimit = InListLimit {
+    dialect: "PostgreSQL",
+    limit: 65535,
+    verified: true,
+};
+
+/// The `IN` list ceiling for `name`, or `None` when the dialect has none.
+///
+/// The name is matched the way [`profile`] matches it — lower-cased, spaces /
+/// hyphens / underscores dropped — plus the reference's own full-width spelling:
+/// `DM（达梦）` and `KingBase（人大金仓）` carry a full-width parenthetical that the
+/// plain normalisation would not fold away, and matching only the short names
+/// would make the rule *silently never fire* for the very dialects the
+/// reference names in full.
+pub(crate) fn in_list_limit(name: &str) -> Option<InListLimit> {
+    let lowered = name.trim().to_ascii_lowercase();
+    // Cut the parenthetical (`（达梦）` / `(Oracle)` / `（人大金仓）`) before folding.
+    let head = lowered
+        .split(['（', '('])
+        .next()
+        .unwrap_or(lowered.as_str());
+    let key = head.replace([' ', '-', '_'], "");
+    Some(match key.as_str() {
+        "oracle" => ORACLE_IN_LIMIT,
+        "dm" | "dameng" => InListLimit {
+            dialect: "DM（达梦）",
+            limit: 1000,
+            verified: false,
+        },
+        "kingbase" | "kingbasees" => InListLimit {
+            dialect: "KingBase（人大金仓）",
+            limit: 1000,
+            verified: false,
+        },
+        "sqlserver" | "mssql" | "sql" => SQLSERVER_IN_LIMIT,
+        "postgresql" | "postgres" | "pg" => PG_IN_LIMIT,
+        "opengauss" => InListLimit {
+            dialect: "openGauss",
+            limit: 65535,
+            verified: true,
+        },
+        "gaussdb" => InListLimit {
+            dialect: "GaussDB",
+            limit: 65535,
+            verified: true,
+        },
+        _ => return None,
+    })
+}

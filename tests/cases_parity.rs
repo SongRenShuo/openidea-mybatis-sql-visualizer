@@ -40,6 +40,85 @@ struct Case {
     input: Value,
     expect: Value,
     line: usize,
+    /// `{"lane": "L-C", "reason": "\u{2026}"}`: the case pins the reference
+    /// behaviour and the port is known to get it *wrong* — the opposite
+    /// of a whitelist entry (which excuses a documented, accepted difference).
+    /// See [`KnownDefect`].
+    known_defect: Option<KnownDefect>,
+}
+
+/// A corpus case whose expectation is right and the implementation is not.
+///
+/// The lane that wrote the case may not fix the implementation (another lane
+/// owns that directory), so the red result has to be recorded without turning
+/// the parity gate red and without touching the expectation. This is narrower
+/// than the whitelist on purpose, so it cannot become a drawer for red cases:
+///
+/// * it is an **object** that must name the owning lane and a reason;
+/// * it excuses only `rule_ids_absent` — "the port reports a rule the
+///   reference does not". Every other assertion of the case (SQL, confidence,
+///   the rules that *must* fire) is still compared strictly;
+/// * once the implementation is fixed and every assertion passes, the case is
+///   reported **stale** and the gate fails until the marker is removed —
+///   the same discipline as `cases/whitelist.md`.
+#[derive(Debug, Clone)]
+struct KnownDefect {
+    lane: String,
+    reason: String,
+}
+
+/// The only `expect` key a [`KnownDefect`] may excuse.
+const KNOWN_DEFECT_EXCUSABLE: &str = "rule_ids_absent";
+
+/// The `expect` keys a case carrying a [`KnownDefect`] may also assert. They
+/// all state what the port *must* do (the rules that must fire, and at what
+/// severity), so they are compared strictly like every other case's.
+const KNOWN_DEFECT_STRICT: [&str; 2] = ["rule_ids_contains", "severities"];
+
+fn load_known_defect(
+    object: &serde_json::Map<String, Value>,
+    id: &str,
+    line: usize,
+) -> Option<KnownDefect> {
+    let raw = object.get("known_defect")?;
+    let body = raw.as_object().unwrap_or_else(|| {
+        panic!(
+            "cases.jsonl line {line} ({id}): `known_defect` must be an object \
+             {{\"lane\": \u{2026}, \"reason\": \u{2026}}}, not {raw}"
+        )
+    });
+    let field = |name: &str| {
+        body.get(name)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                panic!("cases.jsonl line {line} ({id}): `known_defect.{name}` is missing or blank")
+            })
+            .to_string()
+    };
+    let defect = KnownDefect {
+        lane: field("lane"),
+        reason: field("reason"),
+    };
+    let expect = object
+        .get("expect")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("cases.jsonl line {line} ({id}): missing `expect`"));
+    assert!(
+        expect.contains_key(KNOWN_DEFECT_EXCUSABLE),
+        "cases.jsonl line {line} ({id}): a `known_defect` only excuses \
+         `{KNOWN_DEFECT_EXCUSABLE}`, and the case does not assert it"
+    );
+    for key in expect.keys() {
+        assert!(
+            key == KNOWN_DEFECT_EXCUSABLE || KNOWN_DEFECT_STRICT.contains(&key.as_str()),
+            "cases.jsonl line {line} ({id}): `known_defect` cannot excuse `{key}`; a marked \
+             case may only assert `{KNOWN_DEFECT_EXCUSABLE}` plus {KNOWN_DEFECT_STRICT:?} \
+             (what must fire)"
+        );
+    }
+    Some(defect)
 }
 
 fn load_cases() -> Vec<Case> {
@@ -65,6 +144,7 @@ fn load_cases() -> Vec<Case> {
             .and_then(Value::as_str)
             .unwrap_or_else(|| panic!("case {id}: missing string `kind`"))
             .to_string();
+        let known_defect = load_known_defect(object, &id, line);
         out.push(Case {
             id: id.clone(),
             kind,
@@ -74,6 +154,7 @@ fn load_cases() -> Vec<Case> {
                 .cloned()
                 .unwrap_or_else(|| panic!("case {id}: missing `expect`")),
             line,
+            known_defect,
         });
     }
     out
@@ -223,6 +304,9 @@ fn xml_case(case: &Case) -> Result<Vec<String>, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| missing("statement", &case.id))?;
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
+    // C-54: a case may name the dialect it asks for; absent is the default
+    // statement, which is what every older case meant.
+    let database_id = case.input.get("database_id").and_then(Value::as_str);
     let output = if let Some(docs) = case.input.get("docs").and_then(Value::as_array) {
         let mut owned: Vec<(String, String)> = Vec::new();
         for entry in docs {
@@ -239,14 +323,14 @@ fn xml_case(case: &Case) -> Result<Vec<String>, String> {
             .map(|(p, x)| (p.as_str(), x.as_str()))
             .collect();
         let (set, _issues) = xml::MapperSet::load(&refs);
-        set.render(statement, &parameters)
+        set.render_for(statement, database_id, &parameters)
     } else {
         let text = case
             .input
             .get("xml")
             .and_then(Value::as_str)
             .ok_or_else(|| missing("xml", &case.id))?;
-        xml::render_statement(text, statement, &parameters)
+        xml::render_statement_for(text, statement, database_id, &parameters)
     };
 
     let mut diffs = Vec::new();
@@ -327,7 +411,10 @@ fn annotation_case(case: &Case) -> Result<Vec<String>, String> {
         );
     }
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
-    let output = annotation::render_annotated(statement, &parameters);
+    // The Java source goes in so a Wrapper fragment keyed by the method's own
+    // parameter name still reaches `${ew.…}` (C-41); every other parameter is
+    // passed through untouched.
+    let output = sources::render_annotation_in(java, statement, &parameters);
     if let Some(expected) = case.expect.get("sql") {
         diff_sql(
             &mut diffs,
@@ -357,7 +444,21 @@ fn ibatis_case(case: &Case) -> Result<Vec<String>, String> {
         .and_then(Value::as_str)
         .ok_or_else(|| missing("statement", &case.id))?;
     let parameters = case.input.get("params").cloned().unwrap_or(Value::Null);
-    let output = ibatis::render(text, statement, &parameters);
+    // C-09: `select_key: true` renders the `<selectKey>` sub-statement instead
+    // of the host — the one query the host render never contains.
+    let output = if case.input.get("select_key").and_then(Value::as_bool) == Some(true) {
+        match ibatis::render_select_key(text, statement, &parameters) {
+            Some(output) => output,
+            None => {
+                return Ok(vec![format!(
+                    "select_key: case {} expects a <selectKey>, the statement has none",
+                    case.id
+                )]);
+            }
+        }
+    } else {
+        ibatis::render(text, statement, &parameters)
+    };
 
     let mut diffs = Vec::new();
     if let Some(expected) = case.expect.get("sql") {
@@ -1302,6 +1403,14 @@ fn cases_parity() {
 
     let exempt = load_whitelist();
     let known: std::collections::BTreeSet<String> = cases.iter().map(|c| c.id.clone()).collect();
+    for case in &cases {
+        assert!(
+            case.known_defect.is_none() || !exempt.contains_key(&case.id),
+            "case {} carries both `known_defect` and a whitelist entry: the first says the \
+             port is wrong, the second that the difference is accepted — pick one",
+            case.id
+        );
+    }
     for id in exempt.keys() {
         assert!(
             known.contains(id),
@@ -1311,6 +1420,7 @@ fn cases_parity() {
 
     let mut passed = 0usize;
     let mut whitelisted = 0usize;
+    let mut known_defects = 0usize;
     let mut failures: Vec<String> = Vec::new();
     let mut kind_counts: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -1358,6 +1468,40 @@ fn cases_parity() {
                     ));
                 }
             }
+            None if case.known_defect.is_some() => {
+                // The expectation is the reference behaviour and stays as
+                // written; only "a rule the reference does not report" is
+                // excused, and only while it is still wrong.
+                if diffs.is_empty() {
+                    failures.push(format!(
+                        "{}: known_defect entry is stale — the implementation now matches \
+                         the reference; remove the marker",
+                        case.id
+                    ));
+                    continue;
+                }
+                let defect = case
+                    .known_defect
+                    .as_ref()
+                    .expect("checked by the guard arm");
+                let (excused, unexpected): (Vec<String>, Vec<String>) = diffs
+                    .into_iter()
+                    .partition(|diff| diff.split(':').next() == Some(KNOWN_DEFECT_EXCUSABLE));
+                if excused.is_empty() {
+                    failures.push(format!(
+                        "{} (line {}): un-excused differences under `known_defect`:\n    {}",
+                        case.id,
+                        case.line,
+                        unexpected.join("\n    ")
+                    ));
+                    continue;
+                }
+                known_defects += 1;
+                eprintln!(
+                    "known_defects {} (lane {}): {}: {}",
+                    case.id, defect.lane, KNOWN_DEFECT_EXCUSABLE, defect.reason
+                );
+            }
             None => {
                 if diffs.is_empty() {
                     passed += 1;
@@ -1378,10 +1522,11 @@ fn cases_parity() {
         kinds.push_str(&format!(" {kind}={count}"));
     }
     println!(
-        "cases: {}, passed: {}, whitelisted: {}, failed: {}{}",
+        "cases: {}, passed: {}, whitelisted: {}, known_defects: {}, failed: {}{}",
         cases.len(),
         passed,
         whitelisted,
+        known_defects,
         failures.len(),
         format_args!(" | kinds:{kinds}")
     );

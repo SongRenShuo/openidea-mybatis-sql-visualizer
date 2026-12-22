@@ -8,11 +8,16 @@
 //! - `Setting SQL statement parameter value: column index 1, parameter value
 //!   [0], value class [java.lang.Integer], SQL type unknown`
 //! - `sql = SELECT ... , parameters = {a=1, b=x}` (NamedParameterJdbcTemplate)
+//! - per-thread bucketing via [`ThreadRouter`] so concurrent JdbcTemplate
+//!   statements never cross-pair parameters
 
 use super::model::{Confidence, Family, message_keys};
-use super::params::{Param, parse_jdbc_setting, parse_named_map, render_params, render_untyped};
+use super::params::{
+    Param, param_types, parse_jdbc_setting, parse_named_map, render_params, render_untyped,
+};
 use super::parser::{Emitter, PendingEntry, cap_sql};
 use super::restore::restore;
+use super::router::ThreadRouter;
 use super::text::{classify, find_ci};
 
 const ACTION_PHRASES: &[&str] = &[
@@ -27,12 +32,13 @@ const ACTION_PHRASES: &[&str] = &[
 ];
 
 #[derive(Default)]
-pub(crate) struct JdbcState {
+struct JdbcBucket {
     pending_sql: Option<String>,
     pending_line_no: usize,
     pending_raw_line: String,
     pending_timestamp: Option<i64>,
     pending_duration: Option<f64>,
+    pending_thread: Option<String>,
     params: Vec<(usize, Param)>,
     collecting: bool,
     buffer: String,
@@ -42,91 +48,23 @@ pub(crate) struct JdbcState {
     first_raw_line: String,
     first_timestamp: Option<i64>,
     first_duration: Option<f64>,
+    first_thread: Option<String>,
     truncated: bool,
 }
 
-impl JdbcState {
-    pub(crate) fn continuing(&self) -> bool {
+impl JdbcBucket {
+    fn is_collecting(&self) -> bool {
         self.collecting
     }
 
-    pub(crate) fn feed(&mut self, line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> bool {
-        if let Some(named) = find_named_row(line) {
-            self.close(emitter);
-            self.emit_named(line_no, line, named, emitter);
-            return true;
-        }
-
-        if self.collecting {
-            if self.is_boundary(line) {
-                self.close(emitter);
-            } else {
-                self.append_collecting(line, emitter);
-                return true;
-            }
-        }
-
-        if let Some((phrase_start, phrase_len)) = find_action(line) {
-            let after = phrase_start + phrase_len;
-            let mut open = after;
-            let bytes = line.as_bytes();
-            while open < bytes.len() && (bytes[open] == b' ' || bytes[open] == b'\t') {
-                open += 1;
-            }
-            if open < bytes.len() && bytes[open] == b'[' {
-                self.close(emitter);
-                let scan = scan_brackets(line, open + 1, 1, false);
-                if let Some(close) = scan.close {
-                    let sql = line[open + 1..close].trim();
-                    if !sql.is_empty() {
-                        self.pending_sql = Some(sql.to_string());
-                        self.pending_line_no = line_no;
-                        self.pending_raw_line = line.to_string();
-                        self.pending_timestamp = emitter.current_timestamp();
-                        self.pending_duration = emitter.current_duration();
-                        self.params.clear();
-                    }
-                } else {
-                    self.begin_collecting(
-                        line_no,
-                        line,
-                        open + 1,
-                        scan.net,
-                        scan.in_string,
-                        emitter,
-                    );
-                }
-                return true;
-            }
-            // `Executing prepared SQL query` header row: no SQL text, noise.
-            return true;
-        }
-
-        if let Some((index, param)) = parse_jdbc_setting(line) {
-            if self.pending_sql.is_some() {
-                self.params.push((index, param));
-            }
-            return true;
-        }
-
-        if self.pending_sql.is_some() && !self.params.is_empty() && !line.trim().is_empty() {
-            // Any non-parameter row ends the statement; the row itself is noise
-            // or belongs to another family (already offered to it first).
-            self.close(emitter);
-        }
-        false
+    fn is_idle(&self) -> bool {
+        self.pending_sql.is_none() && !self.collecting
     }
 
-    pub(crate) fn append_continuation(&mut self, line: &str, emitter: &mut Emitter<'_>) -> bool {
-        if !self.collecting {
-            return false;
-        }
-        if self.is_boundary(line) {
-            self.close(emitter);
-            return false;
-        }
-        self.append_collecting(line, emitter);
-        true
+    /// Settle-eligible (E-06): complete `[...]` SQL awaiting optional TRACE
+    /// parameter rows; unclosed multi-line `[...` stays buffered.
+    fn has_settleable_complete(&self) -> bool {
+        self.pending_sql.is_some() && !self.collecting
     }
 
     fn is_boundary(&self, line: &str) -> bool {
@@ -153,6 +91,7 @@ impl JdbcState {
         self.first_raw_line = line.to_string();
         self.first_timestamp = emitter.current_timestamp();
         self.first_duration = emitter.current_duration();
+        self.first_thread = emitter.current_thread();
         self.truncated = false;
     }
 
@@ -179,6 +118,7 @@ impl JdbcState {
             self.pending_raw_line = self.first_raw_line.clone();
             self.pending_timestamp = self.first_timestamp;
             self.pending_duration = self.first_duration;
+            self.pending_thread = self.first_thread.clone();
         }
     }
 
@@ -215,11 +155,14 @@ impl JdbcState {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| line.to_string()),
             message_keys,
+            error_text: None,
+            actual_sql: None,
+            param_types: Vec::new(),
             thread: emitter.current_thread(),
         });
     }
 
-    pub(crate) fn close(&mut self, emitter: &mut Emitter<'_>) {
+    fn close(&mut self, emitter: &mut Emitter<'_>) {
         let truncated = self.truncated;
         let unclosed = self.collecting;
         if unclosed && self.pending_sql.is_none() && !self.buffer.trim().is_empty() {
@@ -230,6 +173,7 @@ impl JdbcState {
             self.pending_raw_line = self.first_raw_line.clone();
             self.pending_timestamp = self.first_timestamp;
             self.pending_duration = self.first_duration;
+            self.pending_thread = self.first_thread.clone();
         }
         self.truncated = false;
         self.collecting = false;
@@ -270,6 +214,10 @@ impl JdbcState {
             confidence = Confidence::Partial;
             message_keys.push(key.to_string());
         }
+        let thread = self
+            .pending_thread
+            .take()
+            .or_else(|| emitter.current_thread());
         emitter.emit(PendingEntry {
             family: Family::JdbcTemplate,
             line_no: self.pending_line_no,
@@ -283,12 +231,166 @@ impl JdbcState {
             affected_rows: None,
             raw_line: (confidence != Confidence::Exact).then(|| self.pending_raw_line.clone()),
             message_keys,
-            thread: emitter.current_thread(),
+            error_text: None,
+            actual_sql: None,
+            param_types: param_types(&params),
+            thread,
         });
         self.pending_line_no = 0;
         self.pending_raw_line.clear();
         self.pending_timestamp = None;
         self.pending_duration = None;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct JdbcState {
+    router: ThreadRouter<JdbcBucket>,
+}
+
+impl JdbcState {
+    pub(crate) fn continuing(&self) -> bool {
+        self.router.any(|b| b.collecting)
+    }
+
+    pub(crate) fn feed(&mut self, line_no: usize, line: &str, emitter: &mut Emitter<'_>) -> bool {
+        let token = emitter.current_thread();
+        let now_ms = emitter.effective_timestamp();
+        let key = self.router.route(
+            token.as_deref(),
+            now_ms,
+            JdbcBucket::is_collecting,
+            JdbcBucket::is_idle,
+            |evicted| evicted.close(emitter),
+        );
+
+        if let Some(named) = find_named_row(line) {
+            self.router.get_mut(&key).close(emitter);
+            self.router
+                .get_mut(&key)
+                .emit_named(line_no, line, named, emitter);
+            return true;
+        }
+
+        if self.router.get_mut(&key).collecting {
+            if self.router.get_mut(&key).is_boundary(line) {
+                self.router.get_mut(&key).close(emitter);
+            } else {
+                self.router.get_mut(&key).append_collecting(line, emitter);
+                return true;
+            }
+        }
+
+        if let Some((phrase_start, phrase_len)) = find_action(line) {
+            let after = phrase_start + phrase_len;
+            let mut open = after;
+            let bytes = line.as_bytes();
+            while open < bytes.len() && (bytes[open] == b' ' || bytes[open] == b'\t') {
+                open += 1;
+            }
+            if open < bytes.len() && bytes[open] == b'[' {
+                self.router.get_mut(&key).close(emitter);
+                let scan = scan_brackets(line, open + 1, 1, false);
+                let bucket = self.router.get_mut(&key);
+                if let Some(close) = scan.close {
+                    let sql = line[open + 1..close].trim();
+                    if !sql.is_empty() {
+                        bucket.pending_sql = Some(sql.to_string());
+                        bucket.pending_line_no = line_no;
+                        bucket.pending_raw_line = line.to_string();
+                        bucket.pending_timestamp = emitter.current_timestamp();
+                        bucket.pending_duration = emitter.current_duration();
+                        bucket.pending_thread = emitter.current_thread();
+                        bucket.params.clear();
+                    }
+                } else {
+                    bucket.begin_collecting(
+                        line_no,
+                        line,
+                        open + 1,
+                        scan.net,
+                        scan.in_string,
+                        emitter,
+                    );
+                }
+                return true;
+            }
+            // `Executing prepared SQL query` header row: no SQL text, noise.
+            return true;
+        }
+
+        if let Some((index, param)) = parse_jdbc_setting(line) {
+            let bucket = self.router.get_mut(&key);
+            if bucket.pending_sql.is_some() {
+                bucket.params.push((index, param));
+            }
+            return true;
+        }
+
+        let bucket = self.router.get_mut(&key);
+        if bucket.pending_sql.is_some() && !bucket.params.is_empty() && !line.trim().is_empty() {
+            // Any non-parameter row ends the statement; the row itself is noise
+            // or belongs to another family (already offered to it first).
+            bucket.close(emitter);
+        }
+        false
+    }
+
+    pub(crate) fn append_continuation_for_current_thread(
+        &mut self,
+        line: &str,
+        emitter: &mut Emitter<'_>,
+    ) -> bool {
+        let Some(key) = self.router.most_recent_where(|b| b.collecting) else {
+            return false;
+        };
+        let bucket = self.router.get_mut(&key);
+        if bucket.is_boundary(line) {
+            bucket.close(emitter);
+            return false;
+        }
+        bucket.append_collecting(line, emitter);
+        true
+    }
+
+    pub(crate) fn close_key(&mut self, key: &Option<String>, emitter: &mut Emitter<'_>) {
+        if let Some(bucket) = self.router.get_mut_opt(key) {
+            bucket.close(emitter);
+        }
+    }
+
+    /// Flush every open bucket (deterministic order).
+    pub(crate) fn close_all(&mut self, emitter: &mut Emitter<'_>) {
+        for key in self.router.all_keys_ordered() {
+            self.close_key(&key, emitter);
+        }
+    }
+
+    /// True when any bucket holds a settle-eligible complete statement.
+    pub(crate) fn any_settleable_complete(&self) -> bool {
+        self.router.any(JdbcBucket::has_settleable_complete)
+    }
+
+    /// Flush only settle-eligible complete buckets (E-06).
+    pub(crate) fn close_settled(&mut self, now_ms: i64, settle_ms: i64, emitter: &mut Emitter<'_>) {
+        for key in self.router.settled_keys(now_ms, settle_ms) {
+            if self
+                .router
+                .get_mut_opt(&key)
+                .is_some_and(|b| b.has_settleable_complete())
+            {
+                self.router.get_mut(&key).close(emitter);
+            }
+        }
+    }
+
+    /// Flush open buckets belonging to `thread` (when `Some`), or all buckets
+    /// when `thread` is `None`.
+    pub(crate) fn close_for_thread(&mut self, thread: Option<&str>, emitter: &mut Emitter<'_>) {
+        match thread {
+            Some(target) => self.close_key(&Some(target.to_string()), emitter),
+            None => self.close_all(emitter),
+        }
     }
 }
 

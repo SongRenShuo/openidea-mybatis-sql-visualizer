@@ -137,6 +137,12 @@ pub struct WorkbenchModel {
     /// there is nothing to explain.
     #[serde(default)]
     pub notes: String,
+    /// The reasons as a list, one entry per reason line of `reason` (B-55). The
+    /// page shows "共 N 条" plus the first entry and keeps the whole list in the
+    /// strip's tooltip; it is derived from `reason` on every push, so the two
+    /// can never disagree. Empty when nothing was left out.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     /// Localised performance-advice line for the rendered SQL.
     #[serde(default)]
     pub advice: String,
@@ -234,6 +240,19 @@ pub struct ConditionView {
     /// runtime expression the reader wrote. Empty when `flag` is.
     #[serde(default)]
     pub flag_source: String,
+    /// A condition that always takes part, so the batch 全选 / 全不选 leaves it
+    /// alone (B-57, the reference's `ConditionToggle.fixed` / FR-0049): a
+    /// wrapper leaf written in its plain shape (`qw.eq("status", 1)` — no
+    /// boolean prefix to switch). Turning it off would show a preview that
+    /// differs from what the machine really runs.
+    ///
+    /// Decided exactly as the reference decides it: no boolean prefix ⇒ fixed.
+    /// A leaf *with* a prefix (`eq(cond, …)`) is switchable, so not fixed. A
+    /// mapper `<if>` row is never fixed — its switch is the `test` expression
+    /// itself — and anything this build cannot classify is left `false`
+    /// rather than guessed.
+    #[serde(default)]
+    pub fixed: bool,
 }
 
 /// What a wrapper render needs to run again: the chain text plus the
@@ -266,6 +285,7 @@ impl Default for WorkbenchModel {
             kind: String::new(),
             reason: String::new(),
             notes: String::new(),
+            warnings: Vec::new(),
             advice: String::new(),
             statements: Vec::new(),
             statement: String::new(),
@@ -324,6 +344,302 @@ impl WorkbenchModel {
 
     pub fn has_sql(&self) -> bool {
         !self.sql.trim().is_empty()
+    }
+
+    /// The parameter line a share carries: `name=value` pairs in row order, or
+    /// `-` when the render has none (B-45).
+    ///
+    /// The reference's `MarkdownFormatter` builds the same string out of its
+    /// `sources` + `paramValues`; here the rows already carry both, and a row
+    /// with no name falls back to its ordinal so a bare `?` still shows a value.
+    pub fn share_params_line(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for (index, param) in self.parameters.iter().enumerate() {
+            let name = if param.name.is_empty() {
+                format!("#{}", index + 1)
+            } else {
+                param.name.clone()
+            };
+            let value = if param.value.is_empty() {
+                self.params.get(index).cloned().unwrap_or_default()
+            } else {
+                param.value.clone()
+            };
+            parts.push(if value.is_empty() {
+                format!("{name}=?")
+            } else {
+                format!("{name}={value}")
+            });
+        }
+        if parts.is_empty() {
+            for (index, value) in self.params.iter().enumerate() {
+                if value.is_empty() {
+                    continue;
+                }
+                parts.push(format!("#{}={}", index + 1, value));
+            }
+        }
+        if parts.is_empty() {
+            "-".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+
+    /// The shared text in one of the four formats (B-45).
+    ///
+    /// `format` is one of:
+    /// - `markdown` — a fenced ```sql block, a `参数` line and a meta line (the
+    ///   reference's `MarkdownFormatter.format`);
+    /// - `table` — one row of the reference's `formatAsTable` table, escaped so
+    ///   a newline cannot break the table;
+    /// - `sql` — the executable statement on its own (`copy_text`, so what is
+    ///   shared is what runs);
+    /// - `html` — a self-contained page (the reference's `HtmlReportFormatter`),
+    ///   which is the one format this platform can also save to a file.
+    ///
+    /// `diagnostics` appends what the preview knows about the render — the
+    /// confidence, the dialect, the warnings and the reason — as a comment in
+    /// `sql`, a list in `markdown`, an extra table row in `table` and a section
+    /// in `html`. Nothing here invents a value the render did not produce.
+    pub fn share_text(&self, format: &str, diagnostics: bool) -> String {
+        let sql = self.copy_text();
+        let params = self.share_params_line();
+        let confidence = if self.confidence.is_empty() {
+            "-".to_string()
+        } else {
+            self.confidence.clone()
+        };
+        let dialect = if self.dialect.is_empty() {
+            "-".to_string()
+        } else {
+            self.dialect.clone()
+        };
+        let warnings = self.warning_lines();
+        match format {
+            "sql" => {
+                if !diagnostics {
+                    return sql;
+                }
+                let mut out = format!(
+                    "-- mybatis-sql preview (dialect: {dialect}, confidence: {confidence})\n"
+                );
+                if !self.source.is_empty() {
+                    out.push_str(&format!("-- source: {}\n", self.source));
+                }
+                for warning in &warnings {
+                    out.push_str(&format!("-- warning: {warning}\n"));
+                }
+                if !self.advice.is_empty() {
+                    out.push_str(&format!("-- advice: {}\n", self.advice));
+                }
+                out.push_str(&sql);
+                out
+            }
+            "table" => {
+                // 来源: the render's own source (the reference's `sourceText`),
+                // the log row's provenance when that is all it has, `-` else.
+                let origin = if !self.source.is_empty() {
+                    self.source.clone()
+                } else {
+                    self.location.clone()
+                };
+                let mut cells = vec![
+                    if origin.is_empty() {
+                        "-".to_string()
+                    } else {
+                        origin
+                    },
+                    sql.trim().to_string(),
+                    params,
+                    if self.table.is_empty() {
+                        "-".to_string()
+                    } else {
+                        self.table.clone()
+                    },
+                    dialect,
+                ];
+                if diagnostics {
+                    cells.push(format!("置信度 {confidence}"));
+                    cells.push(if warnings.is_empty() {
+                        "无".to_string()
+                    } else {
+                        warnings.join("; ")
+                    });
+                }
+                let header = if diagnostics {
+                    "| 来源 | SQL | 参数 | 表 | 方言 | 置信度 | 警示 |\n| --- | --- | --- | --- | --- | --- | --- |"
+                } else {
+                    "| 来源 | SQL | 参数 | 表 | 方言 |\n| --- | --- | --- | --- | --- |"
+                };
+                let row: Vec<String> = cells.iter().map(|cell| share_escape_table(cell)).collect();
+                format!("{header}\n| {} |", row.join(" | "))
+            }
+            "html" => {
+                let mut out = String::new();
+                out.push_str("<!doctype html>\n<html lang=\"zh\">\n<head>\n");
+                out.push_str("<meta charset=\"utf-8\">\n");
+                out.push_str(&format!(
+                    "<title>{}</title>\n",
+                    share_text_of("MyBatis SQL 预览", "MyBatis SQL preview")
+                ));
+                out.push_str(
+                    "<style>body{font-family:system-ui,sans-serif;margin:24px;line-height:1.5}\
+pre{background:#f5f5f5;padding:12px;border-radius:6px;overflow:auto}\
+table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}\
+</style>\n</head>\n<body>\n",
+                );
+                out.push_str(&format!(
+                    "<h1>{}</h1>\n",
+                    share_text_of("MyBatis SQL 预览", "MyBatis SQL preview")
+                ));
+                out.push_str(&format!("<pre>{}</pre>\n", share_escape_html(&sql)));
+                out.push_str(&format!(
+                    "<p>{}: {} &middot; {}: {}</p>\n",
+                    t("view.workbench.dialect"),
+                    share_escape_html(&dialect),
+                    t("view.workbench.confidence"),
+                    share_escape_html(&confidence)
+                ));
+                if diagnostics {
+                    out.push_str(&format!(
+                        "<h2>{}</h2>\n<ul>\n",
+                        share_text_of("诊断信息", "Diagnostics")
+                    ));
+                    out.push_str(&format!(
+                        "<li>{}: {}</li>\n",
+                        t("view.workbench.params"),
+                        share_escape_html(&params)
+                    ));
+                    if !self.advice.is_empty() {
+                        out.push_str(&format!(
+                            "<li>{}: {}</li>\n",
+                            share_text_of("性能建议", "Advice"),
+                            share_escape_html(&self.advice)
+                        ));
+                    }
+                    for warning in &warnings {
+                        out.push_str(&format!("<li>{}</li>\n", share_escape_html(warning)));
+                    }
+                    out.push_str("</ul>\n");
+                }
+                out.push_str("</body>\n</html>\n");
+                out
+            }
+            _ => {
+                let mut out = format!("```sql\n{}\n```", sql.trim_end());
+                if params != "-" {
+                    out.push_str(&format!("\n> 参数：`[{params}]`"));
+                }
+                let meta = self.share_meta_parts();
+                if !meta.is_empty() {
+                    out.push_str(&format!("\n> {}", meta.join(" | ")));
+                }
+                if diagnostics {
+                    out.push_str(&format!(
+                        "\n\n**{}**\n- {}: {}\n- {}: {}\n- {}: {}\n",
+                        share_text_of("诊断信息", "Diagnostics"),
+                        t("view.workbench.confidence"),
+                        confidence,
+                        t("view.workbench.dialect"),
+                        dialect,
+                        t("view.workbench.params"),
+                        params
+                    ));
+                    if !self.advice.is_empty() {
+                        out.push_str(&format!(
+                            "- {}: {}\n",
+                            share_text_of("性能建议", "Advice"),
+                            self.advice
+                        ));
+                    }
+                    for warning in &warnings {
+                        out.push_str(&format!("- {}\n", warning));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// The meta fragments a share carries (the reference's `buildMeta`).
+    fn share_meta_parts(&self) -> Vec<String> {
+        let mut meta: Vec<String> = Vec::new();
+        if !self.source.is_empty() {
+            meta.push(format!(
+                "{}：{}",
+                share_text_of("来源", "Source"),
+                self.source
+            ));
+        }
+        if !self.table.is_empty() {
+            meta.push(format!("{}：{}", share_text_of("表", "Table"), self.table));
+        }
+        if !self.dialect.is_empty() {
+            meta.push(format!("{}：{}", t("view.workbench.dialect"), self.dialect));
+        }
+        meta
+    }
+
+    /// The reason text as the list the degradation strip counts (B-55).
+    ///
+    /// `reason` is already one `[key] detail` line per thing the render left
+    /// out, so the list is those lines — never a second source that could
+    /// drift from what the strip paints. Blank lines are dropped, so a reason
+    /// that ends in a newline does not count as an extra warning.
+    pub fn warning_lines(&self) -> Vec<String> {
+        self.reason
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// What the strip's Copy button copies, by what the render carries (B-56).
+    ///
+    /// This is the reference's `copyMessageKind` (D320): the button's label,
+    /// its visibility and its payload all come from this one tier, so the label
+    /// can never say one thing while the clipboard holds another.
+    ///
+    /// - [`CopyKind::Error`] — there are reasons. The payload is the reasons
+    ///   **alone**: an error is copied to paste into an issue, and appending
+    ///   unrelated performance advice to it is the defect the reference fixed.
+    /// - [`CopyKind::Diagnostics`] — no reasons, but the performance line
+    ///   carries real findings. The payload is that line, verbatim.
+    /// - [`CopyKind::None`] — nothing to copy; the button hides and a click
+    ///   from a stale page reports that nothing was copied.
+    ///
+    /// "Real findings" is decided on the analyser, not on the display string:
+    /// `advice` is non-empty for every render (a clean statement reads
+    /// "no performance advice"), and that sentence is not advice anyone wants
+    /// on a clipboard.
+    pub fn copy_kind(&self, dialect_name: &str) -> CopyKind {
+        if !self.reason.trim().is_empty() {
+            return CopyKind::Error;
+        }
+        if self.has_perf_findings(dialect_name) {
+            return CopyKind::Diagnostics;
+        }
+        CopyKind::None
+    }
+
+    /// True when `core::perf` reports something for the statement — the tier
+    /// behind [`Self::copy_kind`]'s diagnostics arm and nothing else.
+    fn has_perf_findings(&self, dialect_name: &str) -> bool {
+        !self.sql.trim().is_empty() && !perf::analyze(&self.sql, dialect_name).is_empty()
+    }
+
+    /// The clipboard text for a [`CopyKind`], or `None` when there is none.
+    pub fn copy_payload(&self, kind: CopyKind, dialect_name: &str) -> Option<String> {
+        match kind {
+            CopyKind::Error => Some(self.reason.trim().to_string()).filter(|text| !text.is_empty()),
+            CopyKind::Diagnostics => self
+                .has_perf_findings(dialect_name)
+                .then(|| self.advice.trim().to_string())
+                .filter(|text| !text.is_empty()),
+            CopyKind::None => None,
+        }
     }
 
     /// The column tab's text; empty means the render carried no column info.
@@ -756,6 +1072,9 @@ pub(crate) fn condition_view(view: &crate::core::xml::render::ConditionView) -> 
         group: view.group.clone(),
         flag: String::new(),
         flag_source: String::new(),
+        // A mapper `<if>` / `<when>` is never fixed: its switch is the `test`
+        // expression itself, which is exactly what the checkbox toggles.
+        fixed: false,
     }
 }
 
@@ -930,11 +1249,20 @@ fn collect_wrapper_flags(
                 // `WrapperFlagOutcome`). An `always_false` row is the one the
                 // reference keeps but starts unchecked; the renderer leaves it
                 // out of the SQL (`wrapper::default_off_ids`).
+                //
+                // B-57: a leaf with no prefix is recorded too, with both fields
+                // empty — that is the reference's `fixed` condition, and the
+                // caller tells it apart from "a prefix that happens to be
+                // blank" by the empty `flag` (a real prefix always yields a
+                // kind).
                 let kind = match leaf.flag {
                     Some(crate::analyze::flag::FlagKind::AlwaysTrue) => "always_true",
                     Some(crate::analyze::flag::FlagKind::AlwaysFalse) => "always_false",
                     Some(crate::analyze::flag::FlagKind::Runtime) => "default_true",
-                    None => continue,
+                    None => {
+                        out.insert(id, (String::new(), String::new()));
+                        continue;
+                    }
                 };
                 let source = leaf.flag_source.clone().unwrap_or_default();
                 out.insert(id, (kind.to_string(), source));
@@ -964,6 +1292,11 @@ fn wrapper_conditions(
         .into_iter()
         .map(|(id, label)| {
             let enabled = !disabled.contains(&id) && !default_off.contains(&id);
+            // B-57: the reference's `fixed = flagSource == null`. A leaf the
+            // walk recorded with no kind is a leaf written in its plain shape,
+            // so it always takes part; a group row (never recorded) and a
+            // leaf with a prefix are switchable.
+            let fixed = flags.get(&id).is_some_and(|(flag, _)| flag.is_empty());
             let (flag, flag_source) = flags.get(&id).cloned().unwrap_or_default();
             ConditionView {
                 id,
@@ -973,6 +1306,7 @@ fn wrapper_conditions(
                 group: String::new(),
                 flag,
                 flag_source,
+                fixed,
             }
         })
         .collect()
@@ -1245,6 +1579,43 @@ fn advice_text(sql: &str, dialect_name: &str) -> String {
 // Model store
 // ---------------------------------------------------------------------------
 
+/// Which message the degradation strip's Copy button offers (B-56).
+///
+/// The wire name travels in the push as `model.copyKind` (`none` / `error` /
+/// `diagnostics`), so the page labels and shows the button from the same tier
+/// the host copies from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyKind {
+    /// Nothing to copy; the button hides.
+    None,
+    /// The render's reasons (the reference's 复制错误信息).
+    Error,
+    /// The performance advice line, when it carries real findings (the
+    /// reference's 复制诊断信息).
+    Diagnostics,
+}
+
+impl CopyKind {
+    /// The wire name (`tabs.preview.model.copyKind`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Error => "error",
+            Self::Diagnostics => "diagnostics",
+        }
+    }
+
+    /// Parses a wire name; anything unknown is `None`, so a page from another
+    /// build never shows a button that copies nothing.
+    pub fn parse(text: &str) -> Self {
+        match text {
+            "error" => Self::Error,
+            "diagnostics" => Self::Diagnostics,
+            _ => Self::None,
+        }
+    }
+}
+
 /// The four display modes the preview paints (the reference's Format /
 /// keyword-wrap / vertical buttons and the raw text).
 ///
@@ -1339,6 +1710,48 @@ struct PreviewStore {
     /// reference re-renders the statement instead, which the host cannot do
     /// without the whole render context.
     sql_base: String,
+    /// The SQL the *previous* render showed (B-61). 「与上次对比」 compares it
+    /// with the current statement: the reference caches the shown SQL after
+    /// every render (`previousSql`) and diffs that against what is on screen
+    /// now. Empty until a second render happened — the first diff then falls
+    /// back to the source text, which is what this build always did.
+    ///
+    /// A parameter edit is not a render: it re-binds values into the same
+    /// statement, so it must not push the un-bound SQL into this slot (the
+    /// diff would then show every `?` turning into a literal as "the last
+    /// render").
+    previous_sql: String,
+    /// The columns a batch INSERT writes (B-44), in the statement's order. Empty
+    /// for every other statement, and then the page draws no column checkboxes:
+    /// the shape is recognised from the rendered SQL, never guessed.
+    batch_columns: Vec<String>,
+    /// How many value tuples the batch INSERT carries.
+    batch_row_count: usize,
+    /// The columns the reader left ticked. Empty means "all of them"; the page
+    /// still draws the whole list, so an unticked column can be ticked back.
+    batch_kept: Vec<String>,
+    /// The batch INSERT as it was rendered (or as the last parameter edit left
+    /// it), before any column was unticked. Every column selection is rebuilt
+    /// from this text, so ticking a column back restores it.
+    batch_original: String,
+    /// The share text the dialog asked for (B-45). It rides every push until
+    /// the model is replaced, so Copy and Save keep working on the format the
+    /// dialog shows; `None` before any share was asked for.
+    share_preview: Option<SharePreview>,
+    /// The EXPLAIN plan view (B-62): the tree when the host branch produced one,
+    /// the unavailable key otherwise. `None` until 执行计划 was pressed.
+    plan: Option<PlanView>,
+    /// The rollback plan the dialog shows (B-60). `None` until it was asked for.
+    rollback: Option<RollbackView>,
+}
+
+/// One generated share text (B-45): the format that produced it, whether the
+/// diagnostics are in it, and the text itself.
+#[derive(Debug, Clone, Default)]
+struct SharePreview {
+    format: String,
+    diagnostics: bool,
+    text: String,
 }
 
 static PREVIEW: OnceLock<Mutex<PreviewStore>> = OnceLock::new();
@@ -1368,15 +1781,42 @@ pub fn set_model(model: WorkbenchModel) {
 /// its placeholder. Every other caller passes the model's own SQL and gets the
 /// behaviour of [`set_model`].
 pub fn set_model_with_base(model: WorkbenchModel, base: &str) {
+    // B-55: the list the strip counts is derived here, at the one boundary
+    // every model crosses, so no builder has to remember to fill it and none
+    // can let it disagree with `reason`.
+    let mut model = model;
+    model.warnings = model.warning_lines();
     let mut store = preview_store();
+    // B-61: the statement that was on screen becomes "the last render" when a
+    // different statement replaces it. The same SQL stored again (a refresh,
+    // a condition toggle that changed nothing) keeps the slot, so the diff
+    // still names the render before this one.
+    if store.model.sql != model.sql {
+        store.previous_sql = store.model.sql.clone();
+    }
     store.sql_base = base.to_string();
     store.model = model;
     store.mapper_xml = None;
+    // B-44: a batch INSERT's column list belongs to the statement that produced
+    // it, and every column starts out ticked.
+    store.batch_columns.clear();
+    store.batch_row_count = 0;
+    store.batch_kept.clear();
+    store.batch_original = store.model.sql.clone();
+    if let Some(view) = batch_insert_view(&store.model.sql) {
+        store.batch_columns = view.columns;
+        store.batch_row_count = view.rows;
+    }
     // A hand-set model carries no wrapper projection either; the caller that
     // rendered one calls `set_wrapper_context` right after.
     store.wrapper = None;
     // C07: the switches belong to the document that produced them.
     store.conditions.clear();
+    // B-45: a share text describes the render it was built from, so a new render
+    // drops it. B-60 / B-62: so do the plan tree and the rollback plan.
+    store.share_preview = None;
+    store.plan = None;
+    store.rollback = None;
 }
 
 /// Builds the preview model for one parsed log row.
@@ -1592,6 +2032,8 @@ pub fn clear() {
     let mut store = preview_store();
     store.model = WorkbenchModel::default();
     store.sql_base.clear();
+    // B-61: no render is left, so there is no "last render" to compare with.
+    store.previous_sql.clear();
     // Nothing is left to replace or format once the model is gone.
     store.replace_input = false;
     store.handoff = false;
@@ -1601,6 +2043,15 @@ pub fn clear() {
     store.wrapper = None;
     // C07: and no condition switches either.
     store.conditions.clear();
+    // B-45: no render left, so no share text either. B-60 / B-62: no plan either.
+    store.share_preview = None;
+    store.plan = None;
+    store.rollback = None;
+    // B-44: no statement, so no column list either.
+    store.batch_columns.clear();
+    store.batch_row_count = 0;
+    store.batch_kept.clear();
+    store.batch_original.clear();
 }
 
 /// Asks the page to open and select the "SQL 预览" tab on the next push.
@@ -1697,6 +2148,14 @@ pub fn preview_tab() -> Value {
     let current = store.model.clone();
     let status = store.status.clone();
     let display = store.display;
+    // B-45: the share dialog's text rides every push while it is set, so the
+    // dialog keeps showing what Copy and Save would use. It is cleared when the
+    // model is replaced (`set_model_with_base`) or the preview is cleared.
+    let share = store.share_preview.clone();
+    // B-60 / B-62: the plan tree and the rollback dialog's content ride every
+    // push while they are set, like the share text.
+    let plan = store.plan.clone();
+    let rollback = store.rollback.clone();
     drop(store);
 
     let (configured_name, configured_is_default) = configured_dialect();
@@ -1723,6 +2182,22 @@ pub fn preview_tab() -> Value {
     } else {
         String::new()
     };
+    // B-41 / B-42: the scheme list and the parameter history, from the
+    // in-process copy (the one storage read happened the first time either was
+    // used, never on a push).
+    let (presets, history) = param_payload();
+    // B-44: the batch INSERT's column list (empty for every other statement).
+    // `kept` is the effective selection: the store keeps "nothing unticked" as
+    // an empty list, and the page should not have to know that.
+    let (batch_columns, batch_kept, batch_rows) = {
+        let store = preview_store();
+        let kept = if store.batch_kept.is_empty() {
+            store.batch_columns.clone()
+        } else {
+            store.batch_kept.clone()
+        };
+        (store.batch_columns.clone(), kept, store.batch_row_count)
+    };
     json!({
         "replaceInput": replace_input,
         "model": {
@@ -1745,6 +2220,14 @@ pub fn preview_tab() -> Value {
             // guessing one out of the statement text.
             "table": &current.table,
             "reason": &current.reason,
+            // B-55: the same reasons as a list, so the strip can say 共 N 条 and
+            // keep the whole text in its tooltip. Derived from `reason` when
+            // the model was stored, never a second source.
+            "warnings": &current.warnings,
+            // B-56: which message the strip's Copy offers. The page labels and
+            // shows the button from this, and the host copies from the same
+            // tier, so the label and the clipboard cannot disagree.
+            "copyKind": current.copy_kind(&dialect_name).as_str(),
             // The explanation lines, drawn under their own heading below the
             // SQL: a `partial` wrapper render says how final it is here, so the
             // "why it could not be rendered" strip stays about real failures.
@@ -1769,6 +2252,14 @@ pub fn preview_tab() -> Value {
                 "raw": raw,
                 "columns": current.columns_text(),
             },
+            // B-44: 批量 INSERT 的列勾选。`columns` 是**渲染时**的整张列名表（不是
+            // 被改写后的语句里的），所以取消勾选的列还能再勾回来；空表 = 这条语句
+            // 不是可勾选列的批量 INSERT，页面就不画勾选框。
+            "batchInsert": {
+                "columns": &batch_columns,
+                "kept": &batch_kept,
+                "rows": batch_rows,
+            },
         },
         "dialect": {
             "name": &dialect_name,
@@ -1785,6 +2276,26 @@ pub fn preview_tab() -> Value {
             "compact": display.compact,
             "keywordWrap": display.mode == DisplayMode::KeywordWrap,
             "vertical": display.mode == DisplayMode::Vertical,
+        },
+        // B-41 / B-42: 参数命名方案与参数历史。内存缓存（第一次用时从 storage
+        // 读一次），所以这次推送不碰 storage；`methodKey` 是当前渲染的方法键，
+        // 页面按它决定「有没有方案绑到这一步」。
+        // B-45: 分享对话框的文本（一次性，只有回答了分享请求的那次推送才有）。
+        "share": share.map(|share| {
+            json!({
+                "format": share.format,
+                "diagnostics": share.diagnostics,
+                "text": share.text,
+            })
+        }),
+        // B-62: 执行计划（树 / 不可用原因 + 下一步）。B-60: 回滚计划弹框的内容。
+        "plan": plan,
+        "rollback": rollback,
+        "presets": {
+            "items": presets,
+            "methodKey": preset_method_key(&current),
+            "history": history,
+            "max": PRESET_MAX,
         },
     })
 }
@@ -2081,6 +2592,41 @@ fn labels(confidence: &str, show_confidence: bool) -> Value {
         "flagAlwaysFalse": t("view.workbench.flag.always_false"),
         "flagDefaultTrue": t("view.workbench.flag.default_true"),
         "flagTooltip": t("view.workbench.flag.tooltip"),
+        // R-E: the panel text lane L-F registered (its registration §1). The
+        // page keeps its own `PV_TEXT` as the fallback for an older host; once
+        // the label is here, `L(key)` in `web/preview.js` reads this one, so a
+        // sentence lives in exactly one place. The names are the page's keys.
+        //
+        // B-55 / B-56: the strip's count and its three copy tiers.
+        "warningCount": t("view.workbench.banner.count"),
+        "copyDiagnostics": t("view.workbench.copy.diagnostics"),
+        "copyWarnings": t("view.workbench.copy.warnings"),
+        "copyError": t("view.workbench.copy.error"),
+        // B-57: the "incl. fixed" scope and the fixed-condition mark.
+        "fixedScope": t("view.workbench.conditions.fixed_scope"),
+        "fixedTag": t("view.workbench.conditions.fixed_tag"),
+        "fixedConditionNote": t("view.workbench.conditions.fixed_note"),
+        // B-43 / B-44: the multi-value dialog and the batch column ticks.
+        "multiTitlePaste": t("view.workbench.multi.paste"),
+        "multiTitleEdit": t("view.workbench.multi.edit"),
+        "multiHint": t("view.workbench.multi.hint"),
+        "multiDedup": t("view.workbench.multi.dedup"),
+        "multiCount": t("view.workbench.multi.count"),
+        // B-45: the share dialog's four formats and the diagnostics switch.
+        "shareTitle": t("view.workbench.share.title"),
+        "shareFmtMd": t("view.workbench.share.markdown"),
+        "shareFmtTable": t("view.workbench.share.table"),
+        "shareFmtSql": t("view.workbench.share.sql"),
+        "shareFmtHtml": t("view.workbench.share.html"),
+        "shareDiag": t("view.workbench.share.diagnostics"),
+        "shareDiagNote": t("view.workbench.share.diagnostics.note"),
+        // B-60 / B-62 / D-23b: the plan tab, its two fallback lines and the
+        // Query Console entry.
+        "tabPlan": t("view.workbench.tab.plan"),
+        "planUnavailable": t("view.workbench.plan.unavailable"),
+        "planNextConnect": t("view.workbench.plan.next_connect"),
+        "openConsole": t("view.workbench.action.open_console"),
+        "openConsoleNote": t("view.workbench.open_console.note"),
     })
 }
 
@@ -2109,6 +2655,12 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
     // route it without colliding with its own `clear` / `export` / `copy`.
     let op = op.strip_prefix("preview").unwrap_or(op);
     let op = op.strip_prefix('-').unwrap_or(op);
+    // B-42: a parameter edit only marks the history dirty; the one storage
+    // write it needs happens here, on the next op that is not `params`, so a
+    // burst of keystrokes costs one write instead of one per debounce.
+    if op != "params" {
+        flush_param_history();
+    }
     match op {
         // The packaged page asks for the state once its script is ready. The
         // input pane starts from the model (nothing has been typed yet).
@@ -2218,6 +2770,10 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         // Lane L44: "分享" degrades to a local copy — this plugin never sends
         // anything over the network, and the clipboard is the whole share path.
         "share" => share_sql()?,
+        // B-45: 分享对话框 —— 四档格式（Markdown 代码块 / Markdown 表格 / 可执行
+        // SQL / HTML）与「附诊断信息」，文本一次性推给页面；复制走 `share-copy`。
+        "share-format" => share_format_state(message),
+        "share-copy" => share_copy()?,
         // B-02: "执行计划" — the same report the `explain` command gives,
         // produced by that command (read-only gate → engine probe → what a
         // plan still needs) and written to Output; the status line restates
@@ -2234,6 +2790,22 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         // host renders each as a SQL literal and substitutes them into the
         // model's SQL through the core log placeholder scanner.
         "params" => rebind_params(values_of(message)),
+        // B-41: 参数命名方案 —— 保存 / 套用 / 重命名 / 删除 / 按方法绑定。
+        // 方案落在插件 storage（`PRESET_KEY`），进程内缓存一份，状态推送只读内存。
+        "preset-save" => save_preset(message),
+        "preset-apply" => apply_preset(message),
+        "preset-rename" => rename_preset(message),
+        "preset-delete" => delete_preset(message),
+        "preset-bind" => bind_preset(message),
+        // B-44: 批量 INSERT 的列勾选 —— 取消勾选的列从列名表与每一条 VALUES 里一起去掉。
+        "batch-columns" => apply_batch_columns_state(message),
+        // B-60: 回滚计划弹框。走 `core::gen::rollback_plan`（与 `rollback-plan`
+        // 命令同一个函数），只出计划、不执行；缺表 / 主键信息时拒绝并说明。
+        "rollback-plan" => rollback_plan_state(),
+        // B-60: 复制回滚计划（只读；执行仍不可行）。
+        "rollback-copy" => rollback_copy()?,
+        // D-23b 的面板侧：把当前预览 SQL 预填进 Query Console（不执行）。
+        "open-console" => open_console_state(ctx)?,
         // Rollback (lane L27): the workbench has no table/primary-key
         // metadata, so no plan can be built — the refusal is the designed
         // outcome, never a guessed table.
@@ -2629,17 +3201,22 @@ fn copy_sql() -> Result<(), Error> {
     Ok(())
 }
 
-/// Copies the render's reasons (the reference's `panel.copyError`): the same
-/// text the degradation strip shows, never a fabricated success when the
-/// render carries none.
+/// Copies what the degradation strip shows (the reference's `panel.copyError`).
+///
+/// The tier is [`WorkbenchModel::copy_kind`]'s, so the clipboard holds exactly
+/// what the button promised: the reasons when there are any, the performance
+/// advice when that is all the render carries. A render with neither is
+/// reported and copies nothing — never a fabricated success.
 fn copy_error_text() -> Result<(), Error> {
     let current = model();
-    let reason = current.reason.trim().to_string();
-    if reason.is_empty() {
+    let (configured, _) = configured_dialect();
+    let dialect_name = effective_dialect(&current, &configured);
+    let kind = current.copy_kind(&dialect_name);
+    let Some(text) = current.copy_payload(kind, &dialect_name) else {
         set_status(t("view.workbench.status.copy_empty"), false);
         return Ok(());
-    }
-    host::copy_to_clipboard(&reason)?;
+    };
+    host::copy_to_clipboard(&text)?;
     set_status(t("view.workbench.copied"), false);
     Ok(())
 }
@@ -2670,25 +3247,49 @@ fn export_sql() -> Result<(), Error> {
     Ok(())
 }
 
-/// Opens the rendered SQL against its own source in the platform diff viewer
-/// (lane L44).
+/// The diff sides' names for the "last render vs this render" comparison
+/// (B-61). The existing `preview.diff.left` / `right` stay the names of the
+/// first-render fallback.
+fn diff_previous_label() -> String {
+    t("view.workbench.diff.previous")
+}
+
+fn diff_current_label() -> String {
+    t("view.workbench.diff.current")
+}
+
+/// Opens the rendered SQL in the platform diff viewer (lane L44).
 ///
-/// The left side is the model's `raw` — what the user typed, the mapper
-/// fragment a command handed over, or the log row a "quick preview" resolved —
-/// and the right side is the executable SQL. Names follow the model's origin so
-/// the diff header says which statement it is; a statement-only model (one a
-/// command handed over) has no separate source text, so the left side falls back
-/// to the SQL exactly as `preview_tab` does for the "原文" tab.
+/// B-61 — what the two sides are follows the reference's `showSqlDiff`, which
+/// compares **the last render** with the one on screen now:
+///
+/// - a second render (the statement on screen was replaced by a different
+///   one): left = the previous render's SQL, right = this one's. This is the
+///   comparison the menu entry is named for — "what changed since last time";
+/// - the first render: there is no previous render, so the sides fall back to
+///   what this build always showed — the source text (`raw`: what the user
+///   typed, the mapper fragment a command handed over, the log row a "quick
+///   preview" resolved) against the executable SQL.
+///
+/// Names follow the case so the diff header says which comparison it is; a
+/// statement-only model has no separate source text, so the fallback's left
+/// side is the SQL itself, exactly as `preview_tab` does for the 原文 tab.
 fn open_diff_tab() -> Result<(), Error> {
     let current = model();
     if !current.has_sql() {
         set_status(t("view.workbench.status.diff_empty"), false);
         return Ok(());
     }
-    let left = if current.raw.is_empty() {
-        current.sql.clone()
+    let previous = preview_store().previous_sql.clone();
+    let (left, left_label, right_label, against_previous) = if !previous.trim().is_empty() {
+        (previous, diff_previous_label(), diff_current_label(), true)
     } else {
-        current.raw.clone()
+        let left = if current.raw.is_empty() {
+            current.sql.clone()
+        } else {
+            current.raw.clone()
+        };
+        (left, t("preview.diff.left"), t("preview.diff.right"), false)
     };
     let source = if current.source.is_empty() {
         t("view.workbench.diff.inline")
@@ -2698,13 +3299,22 @@ fn open_diff_tab() -> Result<(), Error> {
     let diff = ContentDiff {
         left,
         right: current.sql.clone(),
-        left_label: Some(t("preview.diff.left")),
-        right_label: Some(t("preview.diff.right")),
+        left_label: Some(left_label),
+        right_label: Some(right_label),
         title: Some(format!("{}: {source}", t("view.workbench.diff.title"))),
     };
     host::open_diff(&diff, Some(DIFF_FILE_NAME))
         .map_err(|error| Error::Failed(error.to_string()))?;
-    set_status(t("view.workbench.status.diff_opened"), false);
+    // The status line says which comparison opened, so a reader who expected
+    // the source text is told why the sides are two renders instead.
+    set_status(
+        if against_previous {
+            t("view.workbench.status.diff_vs_previous")
+        } else {
+            t("view.workbench.status.diff_opened")
+        },
+        false,
+    );
     Ok(())
 }
 
@@ -2719,6 +3329,59 @@ fn share_sql() -> Result<(), Error> {
         return Ok(());
     }
     host::copy_to_clipboard(&current.copy_text())?;
+    set_status(t("view.workbench.status.shared"), false);
+    Ok(())
+}
+
+/// `preview-share-format`: `{format, diagnostics}` — builds the shared text for
+/// the dialog (B-45) and rides the next push.
+///
+/// The four formats are the reference's `share/format/*` formatters; the text is
+/// built here rather than in the page because only the host has the model's
+/// confidence, warnings and reason.
+fn share_format_state(message: &Value) {
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.share_empty"), false);
+        return;
+    }
+    let format = message
+        .get("format")
+        .and_then(Value::as_str)
+        .unwrap_or("markdown")
+        .to_string();
+    let diagnostics = message
+        .get("diagnostics")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = current.share_text(&format, diagnostics);
+    preview_store().share_preview = Some(SharePreview {
+        format,
+        diagnostics,
+        text,
+    });
+}
+
+/// `preview-share-copy`: puts the generated share text on the clipboard. With
+/// no share generated yet it falls back to the default Markdown form, so the op
+/// never copies nothing.
+fn share_copy() -> Result<(), Error> {
+    let current = model();
+    let generated = preview_store()
+        .share_preview
+        .as_ref()
+        .map(|share| share.text.clone());
+    let text = match generated {
+        Some(text) if !text.trim().is_empty() => text,
+        _ => {
+            if !current.has_sql() {
+                set_status(t("view.workbench.status.share_empty"), false);
+                return Ok(());
+            }
+            current.share_text("markdown", false)
+        }
+    };
+    host::copy_to_clipboard(&text)?;
     set_status(t("view.workbench.status.shared"), false);
     Ok(())
 }
@@ -2756,7 +3419,318 @@ fn explain_state(ctx: Option<&Invocation>) -> Result<(), Error> {
     // The command is authoritative: it writes the full report (and its usage
     // error, if the statement could not be handed over) to Output.
     crate::commands::explain::run(ctx, Some(&sql))?;
-    set_status(explain_status(&sql), false);
+    let status = explain_status(&sql);
+    // B-62: the plan view for the preview's own tab. When the host branch
+    // produced a plan the command recorded it for this thread (`take_last_plan`)
+    // and the tab draws that tree; otherwise the three-way unavailable view
+    // stands — the page shows 计划不可用 plus the key and the next step, never an
+    // invented tree.
+    let plan_view = match crate::commands::explain::take_last_plan() {
+        Some(plan) => {
+            let view = plan_view_of(&plan);
+            if view.available {
+                view
+            } else {
+                plan_unavailable(&sql)
+            }
+        }
+        None => plan_unavailable(&sql),
+    };
+    preview_store().plan = Some(plan_view);
+    set_status(status, false);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The EXPLAIN plan tree and the rollback plan dialog (B-60 / B-62)
+// ---------------------------------------------------------------------------
+
+/// One node of the plan tree the preview draws (B-62).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PlanNodeView {
+    pub depth: u32,
+    pub label: String,
+    pub detail: String,
+    pub children: Vec<PlanNodeView>,
+}
+
+/// The plan the preview's own tab shows (B-62).
+///
+/// `available` is true only when a normalised tree exists. Otherwise
+/// `message_key` says why (the same key the status line carries) and `next`
+/// names the one step that would help — `connect` when the only thing missing
+/// is a data source, which is the usual outcome here (this plugin configures no
+/// connection, `docs/能力档.md` N19).
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct PlanView {
+    pub available: bool,
+    pub dialect: String,
+    pub tree: Vec<PlanNodeView>,
+    pub message_key: String,
+    pub next: String,
+}
+
+impl PlanNodeView {
+    fn from_node(node: &crate::execute::explain::ExplainNode) -> Self {
+        Self {
+            depth: node.depth,
+            label: node.label.clone(),
+            detail: node.detail.clone(),
+            children: node.children.iter().map(PlanNodeView::from_node).collect(),
+        }
+    }
+}
+
+/// Converts an engine plan into what the page draws (B-62).
+///
+/// The tree comes from `ExplainPlan.tree`, which lane L-D fills on the host
+/// branch. An empty tree is not a plan: the view then says so with the
+/// unavailable key rather than painting an empty box.
+pub fn plan_view_of(plan: &crate::execute::explain::ExplainPlan) -> PlanView {
+    let tree: Vec<PlanNodeView> = plan.tree.iter().map(PlanNodeView::from_node).collect();
+    let available = !tree.is_empty();
+    PlanView {
+        available,
+        dialect: plan.dialect.clone(),
+        tree,
+        message_key: if available {
+            String::new()
+        } else {
+            crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE.to_string()
+        },
+        next: String::new(),
+    }
+}
+
+/// The "no plan" view, from the same three-way decision [`explain_status`]
+/// takes: a refused statement, an engine that cannot run, or an engine that
+/// could run but has no connection to run against.
+fn plan_unavailable(sql: &str) -> PlanView {
+    let mut view = PlanView::default();
+    if let Err(refusal) = crate::execute::explain::validate_live_sql(sql) {
+        view.message_key = refusal.message_key.to_string();
+        return view;
+    }
+    match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
+        Ok(_) => {
+            view.message_key = crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE.to_string();
+            // The one step that would change this outcome.
+            view.next = "connect".to_string();
+        }
+        Err(reason) => {
+            view.message_key = reason.message_key().to_string();
+        }
+    }
+    view
+}
+
+/// The rollback plan as the page's dialog shows it (B-60).
+///
+/// `available: false` carries the refusal's `message_key` and its localised
+/// text: a statement without a primary key, or one whose WHERE does not pin it,
+/// is refused by design and no reverse SQL is invented.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct RollbackView {
+    pub available: bool,
+    pub kind: String,
+    pub table: String,
+    pub statements: Vec<String>,
+    pub snapshot_sql: String,
+    pub before_image: Vec<String>,
+    pub notes: Vec<String>,
+    pub message_key: String,
+    pub message: String,
+}
+
+/// The table description a wrapper render carries: its entity projection.
+///
+/// A mapper or log render names no entity, so it has no column list and no
+/// primary key — and [`rollback_plan_state`] refuses instead of guessing a
+/// table, exactly as the `rollback-plan` command does.
+fn wrapper_table_spec(context: &WrapperContext, table: &str) -> crate::core::r#gen::TableSpec {
+    let columns: Vec<crate::core::r#gen::ColumnSpec> = context
+        .columns
+        .columns
+        .iter()
+        .map(|(_, column, _)| {
+            let mut spec = crate::core::r#gen::ColumnSpec::new(column);
+            if context.columns.primary_key.as_deref() == Some(column.as_str()) {
+                spec = spec.primary_key();
+            }
+            spec
+        })
+        .collect();
+    let name = if table.is_empty() {
+        context.columns.table.clone()
+    } else {
+        table.to_string()
+    };
+    crate::core::r#gen::TableSpec::new(name, columns)
+}
+
+/// `preview-rollback-copy`: puts the generated rollback statements on the
+/// clipboard (B-60). With no plan yet it refuses with a status line rather than
+/// copying nothing.
+fn rollback_copy() -> Result<(), Error> {
+    let statements = preview_store()
+        .rollback
+        .as_ref()
+        .filter(|view| view.available)
+        .map(|view| view.statements.clone())
+        .unwrap_or_default();
+    if statements.is_empty() {
+        set_status(t("view.workbench.status.rollback_refused"), false);
+        return Ok(());
+    }
+    host::copy_to_clipboard(&statements.join(
+        "
+",
+    ))?;
+    set_status(t("view.workbench.status.rollback_copied"), false);
+    Ok(())
+}
+
+/// `preview-rollback-plan`: the reverse statement(s) for the statement on screen
+/// (B-60), in a dialog the page draws.
+///
+/// The plan comes from [`crate::core::r#gen::rollback_plan`] — the same
+/// function the `rollback-plan` command uses, so the two cannot disagree. It
+/// needs the table's columns and its primary key: a wrapper render carries both
+/// (its entity projection), every other render carries neither and is refused
+/// with a status line. **Executing** a rollback stays impossible: this plugin
+/// runs no user SQL (N19).
+fn rollback_plan_state() {
+    let current = model();
+    if !current.has_sql() {
+        set_status(t("view.workbench.status.rollback_refused"), false);
+        return;
+    }
+    let Some(context) = wrapper_context() else {
+        set_status(t("view.workbench.status.rollback_no_table"), false);
+        return;
+    };
+    let spec = wrapper_table_spec(&context, &current.table);
+    let dialect = if current.dialect.is_empty() {
+        configured_dialect().0
+    } else {
+        current.dialect.clone()
+    };
+    match crate::core::r#gen::rollback_plan(&current.sql, &spec, &dialect) {
+        Ok(plan) => {
+            let view = RollbackView {
+                available: true,
+                kind: match plan.kind {
+                    crate::core::r#gen::RollbackKind::Insert => "insert",
+                    crate::core::r#gen::RollbackKind::Update => "update",
+                    crate::core::r#gen::RollbackKind::Delete => "delete",
+                }
+                .to_string(),
+                table: plan.table.clone(),
+                statements: plan.statements.clone(),
+                snapshot_sql: plan.snapshot_sql.clone().unwrap_or_default(),
+                before_image: plan.before_image_columns.clone(),
+                notes: plan
+                    .notes
+                    .iter()
+                    .map(|note| format!("[{}] {}", note.message_key, note.detail))
+                    .collect(),
+                message_key: String::new(),
+                message: String::new(),
+            };
+            preview_store().rollback = Some(view);
+            set_status(t("view.workbench.status.rollback_planned"), false);
+        }
+        Err(error) => {
+            let key = error
+                .message_key()
+                .map(str::to_string)
+                .unwrap_or_else(|| error.to_string());
+            let message = t(&key);
+            preview_store().rollback = Some(RollbackView {
+                available: false,
+                message_key: key.clone(),
+                message: message.clone(),
+                ..RollbackView::default()
+            });
+            set_status(
+                format!(
+                    "{}: [{key}] {message}",
+                    t("view.workbench.status.rollback_refused")
+                ),
+                false,
+            );
+        }
+    }
+}
+
+/// `preview-open-console`（D-23b 的面板侧）：把当前预览 SQL 交给「在 Query Console
+/// 打开」——**只预填、不执行**。
+///
+/// 为什么这条 op 现在只把 SQL 放进剪贴板：平台开 Query Console 要一个数据源的
+/// `sourceId`（`commands::open_query_console`），而本构建**不持有数据源**（N19），
+/// 页面上也没有数据源选择器；而且现有命令自己拼 `SELECT * FROM <表>`，**不会**用
+/// 预览的 SQL —— 拿它顶替「把当前预览 SQL 预填进控制台」就等于在状态行撒谎。
+/// 所以这里只做能诚实做到的那一步，并说清楚下一步。L-D 的「把当前预览 SQL 在
+/// Query Console 打开」命令合并后，这里换成调用它（见 registration §4）。
+fn open_console_state(ctx: Option<&Invocation>) -> Result<(), Error> {
+    let current = model();
+    let sql = if current.has_sql() {
+        current.sql.clone()
+    } else {
+        current.raw.clone()
+    };
+    if sql.trim().is_empty() {
+        set_status(
+            preset_text(
+                "当前没有 SQL 可送到 Query Console",
+                "there is no SQL to hand to the Query Console",
+            ),
+            false,
+        );
+        return Ok(());
+    }
+    // With an invocation: the command L-D landed (D-23b). It picks the
+    // connected source the same way EXPLAIN does, refuses several with the
+    // list, and calls `database_open_console` — typed in, never run.
+    if let Some(ctx) = ctx {
+        match crate::commands::open_preview_in_console::open_with(ctx, &sql, None) {
+            Ok(text) => {
+                let _ = crate::commands::common::emit_showing(&text);
+                set_status(
+                    preset_text(
+                        "已在 Query Console 预填当前 SQL（未执行）—— 到那里确认后自行按 Run",
+                        "the SQL is typed into the Query Console (NOT run) — press Run there when you are ready",
+                    ),
+                    false,
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                // No usable connection (or the host refused): say why with the
+                // command's own key, and still hand the SQL over the honest
+                // way — the clipboard.
+                host::copy_to_clipboard(&sql)?;
+                let reason = if err.key.is_empty() {
+                    String::new()
+                } else {
+                    format!("[{}] {} · ", err.key, t(&err.key))
+                };
+                set_status(
+                    format!(
+                        "{reason}{}",
+                        preset_text(
+                            "已把当前 SQL 复制到剪贴板，请粘贴到 Query Console（预填后由你按 Run，本插件不执行）",
+                            "the SQL is on the clipboard — paste it into a Query Console (you press Run; this plugin runs nothing)"
+                        )
+                    ),
+                    false,
+                );
+                return Ok(());
+            }
+        }
+    }
+    host::copy_to_clipboard(&sql)?;
+    set_status(t("view.workbench.status.console_no_source"), false);
     Ok(())
 }
 
@@ -2775,10 +3749,13 @@ fn explain_status(sql: &str) -> String {
     // 2. Can the engine run at all? Resolving verifies the pinned digest and
     //    spawns nothing — the same probe the report describes.
     match crate::sidecar::resolve_engine_path(crate::sidecar::pinned_version()) {
+        // B-62: the status line names the one step that would change this
+        // outcome — a light hint, not an error: the report itself was written.
         Ok(_) => format!(
-            "{} {}",
+            "{} {} · {}",
             t("view.workbench.status.explain_written"),
-            t("view.workbench.status.explain_no_connection")
+            t("view.workbench.status.explain_no_connection"),
+            t("view.workbench.plan.next_connect")
         ),
         Err(reason) => format!(
             "[{}] {} · [{}] {} · {}",
@@ -2965,6 +3942,267 @@ fn values_of(message: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+// ---------------------------------------------------------------------------
+// A batch INSERT's column list (B-44)
+// ---------------------------------------------------------------------------
+//
+// The reference lists the columns of a `<foreach>` batch insert as checkboxes in
+// the parameter panel and drops an unticked one from the statement
+// (`ui/SqlPreviewPanelParamPanel.kt:735`). The engine has no such switch, so this
+// build recognises the shape in the SQL it was handed — and only that shape: a
+// statement whose value tuples do not line up with its column list is not a
+// batch insert this build can edit, and the page then draws no checkboxes rather
+// than a wrong list. The rewritten statement is rebuilt from the parsed shape,
+// so the spacing inside its VALUES list is normalised; the preview, Copy and
+// Export all carry that same text.
+
+/// `insert into t (a, b) values (…), (…)` taken apart.
+#[derive(Debug, Clone, PartialEq)]
+struct BatchInsertShape {
+    /// Everything before the column list (`insert into user `).
+    prefix: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    /// Whatever follows the last tuple (`;`, a trailing comment).
+    suffix: String,
+}
+
+/// What the page needs to draw the column checkboxes.
+struct BatchView {
+    columns: Vec<String>,
+    rows: usize,
+}
+
+fn batch_insert_view(sql: &str) -> Option<BatchView> {
+    let shape = batch_insert_shape(sql)?;
+    Some(BatchView {
+        columns: shape.columns,
+        rows: shape.rows.len(),
+    })
+}
+
+/// The index just past the quoted run that starts at `start` (`'…'`, `"…"`,
+/// `` `…` ``), with a doubled quote treated as an escaped one.
+fn skip_quoted(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == quote {
+            if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                index += 2;
+                continue;
+            }
+            return index + 1;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
+/// The index of the `)` that closes the `(` at `open`, skipping quoted text.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => index = skip_quoted(text, index),
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+/// Splits a comma-separated list at top level, quote- and parenthesis-aware.
+fn split_top_level(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'"' | b'`' => index = skip_quoted(text, index),
+            b'(' => {
+                depth += 1;
+                index += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            b',' if depth == 0 => {
+                out.push(text[start..index].trim().to_string());
+                index += 1;
+                start = index;
+            }
+            _ => index += 1,
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() || !out.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Takes a batch INSERT apart, or answers `None` for every other statement.
+fn batch_insert_shape(sql: &str) -> Option<BatchInsertShape> {
+    let lower = sql.to_ascii_lowercase();
+    let insert_at = lower.find("insert into")?;
+    let open = sql[insert_at..].find('(')? + insert_at;
+    let close = matching_paren(sql, open)?;
+    let columns = split_top_level(&sql[open + 1..close]);
+    if columns.is_empty() || columns.iter().any(|column| column.is_empty()) {
+        return None;
+    }
+    // `values` follows the column list.
+    let after = &sql[close + 1..];
+    let trimmed = after.trim_start();
+    let mut cursor = close + 1 + (after.len() - trimmed.len());
+    if !trimmed.get(..6)?.eq_ignore_ascii_case("values") {
+        return None;
+    }
+    cursor += 6;
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    loop {
+        let rest = &sql[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if !trimmed.starts_with('(') {
+            break;
+        }
+        let tuple_close = matching_paren(sql, cursor)?;
+        let cells = split_top_level(&sql[cursor + 1..tuple_close]);
+        if cells.len() != columns.len() {
+            return None;
+        }
+        rows.push(cells);
+        cursor = tuple_close + 1;
+        let rest = &sql[cursor..];
+        let trimmed = rest.trim_start();
+        cursor += rest.len() - trimmed.len();
+        if !trimmed.starts_with(',') {
+            break;
+        }
+        cursor += 1;
+    }
+    if rows.is_empty() {
+        return None;
+    }
+    Some(BatchInsertShape {
+        prefix: sql[..open].to_string(),
+        columns,
+        rows,
+        suffix: sql[cursor..].to_string(),
+    })
+}
+
+/// The statement with the unticked columns removed from both the column list and
+/// every value tuple (B-44). A statement this build cannot read, or a selection
+/// that keeps every column (or none), keeps its text unchanged.
+fn apply_batch_columns(sql: &str, kept: &[String]) -> String {
+    let Some(shape) = batch_insert_shape(sql) else {
+        return sql.to_string();
+    };
+    if kept.is_empty() {
+        return sql.to_string();
+    }
+    let indices: Vec<usize> = shape
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| kept.iter().any(|name| name == *column))
+        .map(|(index, _)| index)
+        .collect();
+    if indices.is_empty() || indices.len() == shape.columns.len() {
+        return sql.to_string();
+    }
+    let columns: Vec<&str> = indices
+        .iter()
+        .map(|index| shape.columns[*index].as_str())
+        .collect();
+    let rows: Vec<String> = shape
+        .rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<&str> = indices.iter().map(|index| row[*index].as_str()).collect();
+            format!("({})", cells.join(", "))
+        })
+        .collect();
+    format!(
+        "{}({}) values {}{}",
+        shape.prefix,
+        columns.join(", "),
+        rows.join(", "),
+        shape.suffix
+    )
+}
+
+/// `preview-batch-columns`: `{columns: [names]}` — the batch INSERT's ticked
+/// columns (B-44).
+///
+/// The whole column list stays on the page (the host sends `batchInsert.columns`
+/// from the render, not from the rewritten statement), so a column the reader
+/// unticked can be ticked back: the statement is always rebuilt from
+/// `batch_original`, the render as it was. Ticking none is refused — a statement
+/// with no columns is not one.
+fn apply_batch_columns_state(message: &Value) {
+    let current = model();
+    let (all, original) = {
+        let store = preview_store();
+        (store.batch_columns.clone(), store.batch_original.clone())
+    };
+    if all.is_empty() {
+        return set_status(t("view.workbench.status.not_batch_insert"), false);
+    }
+    let wanted: Vec<String> = message
+        .get("columns")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let kept: Vec<String> = all
+        .iter()
+        .filter(|name| wanted.contains(name))
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return set_status(t("view.workbench.status.batch_keep_one"), false);
+    }
+    let sql = if kept.len() == all.len() {
+        original.clone()
+    } else {
+        apply_batch_columns(&original, &kept)
+    };
+    let mut store = preview_store();
+    store.batch_kept = if kept.len() == all.len() {
+        Vec::new()
+    } else {
+        kept
+    };
+    store.model.sql = sql;
+    drop(store);
+    let _ = current;
+}
+
 /// Rebinds the user's edited parameter values into the model's SQL (lane L27).
 ///
 /// `sql` keeps its `?` placeholders; each value becomes a SQL literal — a
@@ -2991,6 +4229,8 @@ fn rebind_params(values: Vec<String>) {
         base
     };
     let had_placeholders = base.contains('?');
+    // B-42: 记下这次的值（每个参数名留最近几个），落盘推到下一个非 `params` 的 op。
+    record_param_history(&current, &values);
     // A row the wrapper render marked as a fuzzy comparison is backfilled as a
     // pattern (`abc` → `'%abc'`); every other row is a plain literal. A row
     // with no metadata (a bare `?`, or more values than rows) is plain too.
@@ -3007,8 +4247,24 @@ fn rebind_params(values: Vec<String>) {
         })
         .collect();
     let rebound = crate::core::log::restore_rendered(&base, &literals);
+    // B-44: a batch INSERT's column selection is applied on top of the freshly
+    // bound statement, and the un-ticked form is what "the render as it was"
+    // means for the next column toggle.
+    let batch = {
+        let store = preview_store();
+        (
+            store.batch_columns.clone(),
+            store.batch_row_count,
+            store.batch_kept.clone(),
+        )
+    };
+    let bound = if batch.2.is_empty() {
+        rebound.clone()
+    } else {
+        apply_batch_columns(&rebound, &batch.2)
+    };
     let mut next = current;
-    next.sql = rebound;
+    next.sql = bound;
     next.params = values;
     // C06: the structured rows follow the same edit, so the page keeps the
     // names and only the values change.
@@ -3027,10 +4283,25 @@ fn rebind_params(values: Vec<String>) {
     let mapper = mapper_source();
     let wrapper = wrapper_context();
     let switches = preview_store().conditions.clone();
+    // B-61: a value edit is the same render, so "the last render" is whatever
+    // it was before the edit — `set_model` would have pushed the un-bound
+    // statement into the slot.
+    let previous = preview_store().previous_sql.clone();
     set_model(next);
+    preview_store().previous_sql = previous;
     // `set_model` keeps the SQL it was given as the new base; put the render's
     // own SQL back so the next edit still finds its placeholders.
     preview_store().sql_base = base;
+    // B-44: `set_model` re-reads the column list from the SQL it was given —
+    // which may already have a column dropped. Put the render's own list, the
+    // reader's selection and the un-ticked text back.
+    {
+        let mut store = preview_store();
+        store.batch_columns = batch.0;
+        store.batch_row_count = batch.1;
+        store.batch_kept = batch.2;
+        store.batch_original = rebound;
+    }
     set_mapper_source(mapper);
     set_wrapper_context(wrapper);
     preview_store().conditions = switches;
@@ -3040,6 +4311,516 @@ fn rebind_params(values: Vec<String>) {
         t("view.workbench.status.params_no_placeholder")
     };
     set_status(status, false);
+}
+
+// ---------------------------------------------------------------------------
+// Named parameter schemes and the parameter history (B-41 / B-42)
+// ---------------------------------------------------------------------------
+//
+// The reference keeps named schemes in `PluginSettings`
+// (`ui/ParamSchemeManagerDialog.kt`, `config/PluginSettings.kt:536-557`) and the
+// recent values in a session-level `ParamHistoryCache`. This platform has no
+// `PropertiesComponent`, only the plugin's `host::storage` (N11: 64 MiB per
+// plugin, shared with this build's SQL history), so both live there — one key
+// each, the whole list in one value. One `get` reads everything and one `set`
+// writes it back, because a single `host::storage::get` costs 300–400 ms on
+// Windows (docs/能力档.md R3) and a parameter box fires on every keystroke.
+// The process keeps a copy, so a state push never touches storage.
+//
+// Quotas and counts (chosen here; the reason is N11's 64 MiB):
+//   * at most 20 schemes, each ≤ 8 KB encoded — 20 × 8 KB = 160 KB, 0.25 % of
+//     the budget and far below the history snapshots' own 10 × 512 KB;
+//   * at most 8 recent values per parameter name, at most 100 names, the whole
+//     history ≤ 64 KB — a value is a few dozen bytes, so a full history is
+//     around 100 KB at worst.
+// A full or refused store is never silent: hitting the scheme cap, an
+// over-sized scheme and a `storage::set` the host refuses each say so on the
+// status line, the one place this panel gives feedback.
+
+/// Storage keys (one value holds the whole list, see the note above).
+const PRESET_KEY: &str = "preview.presets.v1";
+const PARAM_HISTORY_KEY: &str = "preview.param_history.v1";
+/// Named schemes at most.
+const PRESET_MAX: usize = 20;
+/// One scheme's encoded size at most.
+const PRESET_MAX_BYTES: usize = 8 * 1024;
+/// Recent values kept per parameter name.
+const PARAM_HISTORY_PER_NAME: usize = 8;
+/// Parameter names the history keeps at most.
+const PARAM_HISTORY_MAX_NAMES: usize = 100;
+/// The whole history's encoded size at most.
+const PARAM_HISTORY_MAX_BYTES: usize = 64 * 1024;
+
+/// One named parameter scheme (B-41).
+///
+/// `method_key` is the statement the scheme is bound to (see
+/// [`preset_method_key`]); empty means "not bound" and the scheme is then only
+/// applied by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub values: Vec<String>,
+    #[serde(default)]
+    pub method_key: String,
+}
+
+/// The stored shape of the scheme list.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PresetFile {
+    #[serde(default)]
+    presets: Vec<ParamPreset>,
+}
+
+/// The stored shape of the parameter history: name → recent values, newest
+/// first.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HistoryFile {
+    #[serde(default)]
+    names: BTreeMap<String, Vec<String>>,
+}
+
+/// The in-process copy of both, plus what is still waiting to be written.
+#[derive(Debug, Default)]
+struct ParamMemo {
+    presets: Vec<ParamPreset>,
+    history: BTreeMap<String, Vec<String>>,
+    /// Names recorded this session, newest first: the eviction order when the
+    /// name cap is reached. A value read back from storage carries no order, so
+    /// after a restart the names outside this list go first — they are the ones
+    /// this session has not touched.
+    recent_names: Vec<String>,
+    /// `false` until storage was read once (the first use, never a state push
+    /// that merely paints the panel).
+    loaded: bool,
+    /// A value was recorded and not yet written back.
+    history_dirty: bool,
+}
+
+static PARAM_MEMO: OnceLock<Mutex<ParamMemo>> = OnceLock::new();
+
+fn param_memo() -> MutexGuard<'static, ParamMemo> {
+    PARAM_MEMO
+        .get_or_init(|| Mutex::new(ParamMemo::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Forgets the in-process copy (tests only): a `MockHost`'s storage is per
+/// install, so a cached list would otherwise carry one test's schemes into the
+/// next.
+#[cfg(test)]
+fn forget_param_memo() {
+    let mut memo = param_memo();
+    *memo = ParamMemo::default();
+}
+
+/// Reads both keys once. A storage the host refuses — or a value that is not
+/// this shape — answers "nothing stored yet", never an error the panel would
+/// have to draw: the reader has no way to act on it.
+fn ensure_param_memo(memo: &mut ParamMemo) {
+    if memo.loaded {
+        return;
+    }
+    memo.loaded = true;
+    memo.presets = host::storage::get(PRESET_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<PresetFile>(&text).ok())
+        .map(|file| file.presets)
+        .unwrap_or_default();
+    memo.history = host::storage::get(PARAM_HISTORY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|text| serde_json::from_str::<HistoryFile>(&text).ok())
+        .map(|file| file.names)
+        .unwrap_or_default();
+}
+
+/// The schemes and the history as the page draws them — from memory, so a
+/// state push costs nothing.
+fn param_payload() -> (Vec<ParamPreset>, BTreeMap<String, Vec<String>>) {
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    (memo.presets.clone(), memo.history.clone())
+}
+
+/// The key a scheme binds to (B-41).
+///
+/// The reference binds a scheme to a method (`namespace + id`, or file + line).
+/// A render here names the file only when it came from one — `render_input`
+/// stores the statement id in `source`, `load_file_state` overwrites it with
+/// the path — so the key is `path#statement` and nothing else: two unrelated
+/// mappers whose statements share an id must not share a scheme. A wrapper
+/// chain has no file at all; its entity table is the closest stable identity
+/// the render carries, so that is the key. A render that names neither (typed
+/// inline SQL, a log row) has no key, and a scheme saved there is never bound
+/// — it is applied by hand.
+fn preset_method_key(model: &WorkbenchModel) -> String {
+    if !model.statement.is_empty() && !model.source.is_empty() && model.source != model.statement {
+        return format!("{}#{}", model.source, model.statement);
+    }
+    if model.kind == KIND_WRAPPER && !model.table.is_empty() {
+        return format!("wrapper:{}", model.table);
+    }
+    String::new()
+}
+
+/// A module-local status sentence: the panel still has to say something in the
+/// host's language for the three `open_console_state` outcomes lane L-F did not
+/// register a key for (no SQL to hand over, the typed-in success line, and the
+/// clipboard fallback after a refused console). Everything lane R-E registered
+/// goes through `t()`; this helper is the remainder, not the rule.
+fn preset_text(chinese: &str, english: &str) -> String {
+    if crate::i18n::is_chinese() {
+        chinese.to_string()
+    } else {
+        english.to_string()
+    }
+}
+
+/// The same for the share report's own section headings (B-45): the report
+/// document is built here, and its remaining headings — the report title,
+/// 「诊断信息」, 「性能建议」, 「来源」 and 「表」 — have no `i18n` key yet (lane
+/// L-F registered the dialog's labels, not the document's). The three that do
+/// have one (dialect / confidence / parameters) call `t()` directly.
+fn share_text_of(chinese: &str, english: &str) -> String {
+    preset_text(chinese, english)
+}
+
+/// HTML-escapes one text for the share report.
+fn share_escape_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Escapes one cell of the Markdown share table: a newline becomes `<br>`, a
+/// pipe and a backtick are escaped, and a backslash goes first so the escapes
+/// themselves are not doubled (the reference's `escapeForMdTable`).
+fn share_escape_table(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('`', "\\`")
+        .replace('|', "\\|")
+        .replace("\r\n", "<br>")
+        .replace(['\n', '\r'], "<br>")
+}
+
+/// The id of a new scheme: the highest `p<n>` in use plus one, so ids stay
+/// stable across a rename and a deletion never renumbers a neighbour.
+fn next_preset_id(presets: &[ParamPreset]) -> String {
+    let mut max = 0usize;
+    for preset in presets {
+        if let Some(rest) = preset.id.strip_prefix('p')
+            && let Ok(number) = rest.parse::<usize>()
+            && number > max
+        {
+            max = number;
+        }
+    }
+    format!("p{}", max + 1)
+}
+
+/// Writes the scheme list back. A refused write is reported, never swallowed:
+/// the reader has just named a scheme and would otherwise lose it silently.
+fn store_presets(memo: &mut ParamMemo, presets: Vec<ParamPreset>) -> bool {
+    let encoded = serde_json::to_string(&PresetFile { presets }).unwrap_or_default();
+    match host::storage::set(PRESET_KEY, &encoded) {
+        Ok(()) => {
+            memo.presets = serde_json::from_str::<PresetFile>(&encoded)
+                .map(|file| file.presets)
+                .unwrap_or_default();
+            true
+        }
+        Err(_) => {
+            set_status(t("view.workbench.status.preset_storage_refused"), false);
+            false
+        }
+    }
+}
+
+/// `preview-preset-save`: `{name, values, bind}` — stores the reader's current
+/// values under `name`, replacing a scheme of the same name. `bind` also binds
+/// it to the statement on screen (the reference's "绑定到当前方法").
+fn save_preset(message: &Value) {
+    let name = message
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return set_status(t("view.workbench.status.preset_name_required"), false);
+    }
+    let values = values_of(message);
+    if values.iter().all(|value| value.trim().is_empty()) {
+        return set_status(t("view.workbench.status.preset_no_values"), false);
+    }
+    // The key is read off the model before the memo lock: the store and the
+    // memo are two locks, and one order keeps them from deadlocking.
+    let bind = message
+        .get("bind")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let key = if bind {
+        preset_method_key(&model())
+    } else {
+        String::new()
+    };
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    match presets.iter().position(|preset| preset.name == name) {
+        Some(index) => {
+            presets[index].values = values;
+            if bind {
+                presets[index].method_key = key;
+            }
+        }
+        None => {
+            if presets.len() >= PRESET_MAX {
+                drop(memo);
+                return set_status(
+                    t("view.workbench.status.preset_full").replace("{0}", &PRESET_MAX.to_string()),
+                    false,
+                );
+            }
+            let preset = ParamPreset {
+                id: next_preset_id(&presets),
+                name: name.clone(),
+                values,
+                method_key: key,
+            };
+            let size = serde_json::to_string(&preset)
+                .map(|text| text.len())
+                .unwrap_or(0);
+            if size > PRESET_MAX_BYTES {
+                drop(memo);
+                return set_status(
+                    t("view.workbench.status.preset_too_large")
+                        .replace("{0}", &PRESET_MAX_BYTES.to_string()),
+                    false,
+                );
+            }
+            presets.push(preset);
+        }
+    }
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            t("view.workbench.status.preset_saved").replace("{0}", &name),
+            false,
+        );
+    }
+}
+
+/// `preview-preset-apply`: `{id}` — writes the scheme's values into the
+/// parameter boxes and re-binds the statement, exactly as if the reader had
+/// typed them.
+fn apply_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let preset = {
+        let mut memo = param_memo();
+        ensure_param_memo(&mut memo);
+        memo.presets.iter().find(|preset| preset.id == id).cloned()
+    };
+    let Some(preset) = preset else {
+        return set_status(t("view.workbench.status.preset_missing"), false);
+    };
+    // Aligned to the rows on screen: a scheme with fewer values leaves the rest
+    // empty rather than shifting them, one with more is cut.
+    let current = model();
+    let rows = current.parameters.len().max(current.params.len());
+    let mut values = Vec::with_capacity(rows);
+    for index in 0..rows {
+        values.push(preset.values.get(index).cloned().unwrap_or_default());
+    }
+    if values.is_empty() {
+        return set_status(t("view.workbench.status.preset_no_rows"), false);
+    }
+    rebind_params(values);
+    set_status(
+        t("view.workbench.status.preset_applied").replace("{0}", &preset.name),
+        false,
+    );
+}
+
+/// `preview-preset-rename`: `{id, name}`.
+fn rename_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let name = message
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return set_status(t("view.workbench.status.preset_name_required"), false);
+    }
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    if presets
+        .iter()
+        .any(|preset| preset.id != id && preset.name == name)
+    {
+        drop(memo);
+        return set_status(
+            t("view.workbench.status.preset_duplicate").replace("{0}", &name),
+            false,
+        );
+    }
+    let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
+        drop(memo);
+        return set_status(t("view.workbench.status.preset_missing"), false);
+    };
+    target.name = name.clone();
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            t("view.workbench.status.preset_renamed").replace("{0}", &name),
+            false,
+        );
+    }
+}
+
+/// `preview-preset-delete`: `{id}`.
+fn delete_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    let before = presets.len();
+    presets.retain(|preset| preset.id != id);
+    if presets.len() == before {
+        drop(memo);
+        return set_status(t("view.workbench.status.preset_missing"), false);
+    }
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(t("view.workbench.status.preset_deleted"), false);
+    }
+}
+
+/// `preview-preset-bind`: `{id, bind}` — binds the scheme to the statement on
+/// screen, or clears the binding.
+fn bind_preset(message: &Value) {
+    let id = message.get("id").and_then(Value::as_str).unwrap_or("");
+    let bind = message.get("bind").and_then(Value::as_bool).unwrap_or(true);
+    let key = if bind {
+        preset_method_key(&model())
+    } else {
+        String::new()
+    };
+    if bind && key.is_empty() {
+        return set_status(t("view.workbench.status.preset_no_method"), false);
+    }
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut presets = memo.presets.clone();
+    let Some(target) = presets.iter_mut().find(|preset| preset.id == id) else {
+        drop(memo);
+        return set_status(t("view.workbench.status.preset_missing"), false);
+    };
+    target.method_key = key;
+    if store_presets(&mut memo, presets) {
+        drop(memo);
+        set_status(
+            if bind {
+                t("view.workbench.status.preset_bound")
+            } else {
+                t("view.workbench.status.preset_unbound")
+            },
+            false,
+        );
+    }
+}
+
+/// Records the values the reader typed (B-42): newest first, one entry per
+/// distinct value, capped per name and in the number of names.
+///
+/// The write is deferred ([`flush_param_history`]): a parameter box fires on
+/// every debounce, and one `host::storage::set` per keystroke burst would cost
+/// more than the panel's whole render.
+fn record_param_history(model: &WorkbenchModel, values: &[String]) {
+    let mut memo = param_memo();
+    ensure_param_memo(&mut memo);
+    let mut changed = false;
+    for (index, value) in values.iter().enumerate() {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        // The row's own name when the render knows it (`#{}` property), the
+        // ordinal otherwise — a bare `?` still gets a history.
+        let name = model
+            .parameters
+            .get(index)
+            .map(|param| param.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("#{}", index + 1));
+        let entry = memo.history.entry(name.clone()).or_default();
+        let before = entry.clone();
+        entry.retain(|known| known != trimmed);
+        entry.insert(0, trimmed.to_string());
+        entry.truncate(PARAM_HISTORY_PER_NAME);
+        if *entry != before {
+            changed = true;
+        }
+        memo.recent_names.retain(|known| known != &name);
+        memo.recent_names.insert(0, name);
+    }
+    if memo.recent_names.len() > PARAM_HISTORY_MAX_NAMES {
+        memo.recent_names.truncate(PARAM_HISTORY_MAX_NAMES);
+    }
+    // Names outside this session's list go first: nothing has touched them.
+    while memo.history.len() > PARAM_HISTORY_MAX_NAMES {
+        let victim = memo
+            .history
+            .keys()
+            .find(|name| !memo.recent_names.contains(name))
+            .cloned()
+            .or_else(|| memo.recent_names.last().cloned());
+        let Some(victim) = victim else { break };
+        memo.history.remove(&victim);
+        memo.recent_names.retain(|known| known != &victim);
+    }
+    if changed {
+        memo.history_dirty = true;
+    }
+}
+
+/// Writes the parameter history when a value changed since the last write.
+///
+/// Called at the head of every op that is not `params`, so a burst of edits
+/// costs one write. Over the byte cap the oldest names are dropped until the
+/// value fits — the cap is the quota, and dropping is how a quota is kept.
+fn flush_param_history() {
+    let mut memo = param_memo();
+    if !memo.history_dirty {
+        return;
+    }
+    memo.history_dirty = false;
+    loop {
+        let encoded = serde_json::to_string(&HistoryFile {
+            names: memo.history.clone(),
+        })
+        .unwrap_or_default();
+        if encoded.len() <= PARAM_HISTORY_MAX_BYTES || memo.history.is_empty() {
+            let _ = host::storage::set(PARAM_HISTORY_KEY, &encoded);
+            return;
+        }
+        let victim = memo
+            .recent_names
+            .last()
+            .cloned()
+            .or_else(|| memo.history.keys().next().cloned());
+        let Some(victim) = victim else { return };
+        memo.history.remove(&victim);
+        memo.recent_names.retain(|known| known != &victim);
+    }
 }
 
 /// One user-typed parameter value as a SQL literal.
@@ -3320,6 +5101,9 @@ mod tests {
         // would make a later `preview-conditions` op take the wrapper branch.
         store.wrapper = None;
         drop(store);
+        // B-41 / B-42: the scheme and history cache is process-wide, and this
+        // test's storage is a fresh one — a cached list would be another test's.
+        forget_param_memo();
         (host, guard)
     }
 
@@ -3964,14 +5748,14 @@ public class User {
             "id=\"pvAiContext\"",
             "id=\"pvAiContextIds\"",
             "id=\"pvDmlImpact\"",
+            // B-60: 回滚计划入口回来了（只读弹框，走 core::gen::rollback_plan；
+            // 执行仍不可行）。B-01 当年删它是因为「只有命令能出计划」，现在预览
+            // 能给出计划弹框，所以它不再是死入口。
+            "id=\"pvRollback\"",
         ] {
             assert!(module.contains(id), "{id} lives in More");
         }
-        for gone in [
-            "id=\"pvRollback\"",
-            "id=\"pvSwitchDataSource\"",
-            "id=\"pvReplayExport\"",
-        ] {
+        for gone in ["id=\"pvSwitchDataSource\"", "id=\"pvReplayExport\""] {
             assert!(!module.contains(gone), "{gone} must be gone, not disabled");
         }
         assert!(module.contains("role=\"menu\""), "the fold is a menu");
@@ -3980,7 +5764,8 @@ public class User {
         for op in [
             "on('pvImportParams', function () { closeMore(); importFromClipboard(); });",
             "on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });",
-            "on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });",
+            // B-45: 分享打开对话框（四档格式 + 附诊断信息），不再直接复制。
+            "on('pvShare', function () { closeMore(); openShareDialog(); });",
             // Export goes through `openidea.saveFile` now and only falls back to
             // the `preview-export` op when the host has no such API.
             "on('pvExport', function () { closeMore(); exportSql(); });",
@@ -3988,6 +5773,7 @@ public class User {
             "on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });",
             "on('pvAiContextIds', function () { closeMore(); post({ op: 'ai-context', idents: true }); });",
             "on('pvDmlImpact', function () { closeMore(); post({ op: 'dml-impact' }); });",
+            "on('pvRollback', function () { closeMore(); post({ op: 'preview-rollback-plan' }); });",
         ] {
             assert!(module.contains(op), "missing wiring: {op}");
         }
@@ -4206,9 +5992,15 @@ public class User {
             module.contains("id=\"pvPresetManage\""),
             "the preset management entry"
         );
+        // B-41: the fold has a real store behind it now (the plugin storage), so
+        // the controls are live instead of disabled with a "no backend" note.
         assert!(
-            module.contains("presetManage.disabled = true"),
-            "no preset backend, so the controls say so"
+            !module.contains("presetManage.disabled = true"),
+            "the scheme controls are no longer permanently disabled"
+        );
+        assert!(
+            module.contains("id=\"pvPresetSave\"") && module.contains("id=\"pvPresetName\""),
+            "saving the current values under a name is in the fold"
         );
         assert!(
             module.contains("id=\"pvConditionsClear\""),
@@ -4725,6 +6517,128 @@ public class User {
             tab()["status"]["text"],
             t("view.workbench.status.copy_empty")
         );
+    }
+
+    // B-55 / B-56: the strip counts its warnings, and its Copy follows one
+    // tier for label, visibility and payload (the reference's D320).
+
+    #[test]
+    fn the_strip_counts_one_warning_per_reason_line() {
+        let (_host, _guard) = test_host();
+        let mut current = sample();
+        current.confidence = "partial".to_string();
+        current.reason =
+            "[xml.include.not_found] a\n[xml.bind.failed] b\n[ognl.eval_failed] c\n".to_string();
+        set_model(current);
+        let warnings = tab()["model"]["warnings"].clone();
+        assert_eq!(
+            warnings.as_array().map(|list| list
+                .iter()
+                .map(|w| w.as_str().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()),
+            Some(vec![
+                "[xml.include.not_found] a".to_string(),
+                "[xml.bind.failed] b".to_string(),
+                "[ognl.eval_failed] c".to_string(),
+            ]),
+            "three reason lines are three warnings"
+        );
+        // The list is derived from `reason`, never stored beside it: a blank
+        // trailing line does not become a fourth warning.
+        let mut trailing = sample();
+        trailing.reason = "[a] one\n\n".to_string();
+        set_model(trailing);
+        assert_eq!(
+            tab()["model"]["warnings"].as_array().map(Vec::len),
+            Some(1),
+            "a trailing blank line is not a warning"
+        );
+    }
+
+    #[test]
+    fn a_clean_render_offers_no_copy_and_an_advice_only_render_offers_diagnostics() {
+        let (_host, _guard) = test_host();
+        // A statement with a reason: the error tier.
+        let mut warned = sample();
+        warned.reason = "[xml.include.not_found] refid=missing".to_string();
+        set_model(warned);
+        assert_eq!(tab()["model"]["copyKind"], "error");
+        // A statement the perf analyser has something to say about and no
+        // reason: the diagnostics tier. `SELECT *` is a rule it fires on.
+        let mut advised = WorkbenchModel::new("select * from user", Vec::new(), "MySQL");
+        advised.confidence = "exact".to_string();
+        advised.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(advised);
+        assert_eq!(
+            tab()["model"]["copyKind"],
+            "diagnostics",
+            "advice without a reason is the diagnostics tier"
+        );
+        // A statement with neither finding nor reason: nothing to copy.
+        let clean = WorkbenchModel::new("select id from user where id = 1", Vec::new(), "MySQL");
+        set_model(clean);
+        assert_eq!(tab()["model"]["copyKind"], "none");
+    }
+
+    #[test]
+    fn copying_diagnostics_puts_the_advice_line_on_the_clipboard() {
+        let (host, _guard) = test_host();
+        let mut advised = WorkbenchModel::new("select * from user", Vec::new(), "MySQL");
+        advised.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(advised);
+        send(json!({ "op": "preview-copy-error" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("2 findings (1 error, 1 warning)"),
+            "the advice line is the payload, verbatim"
+        );
+        assert_eq!(tab()["status"]["text"], t("view.workbench.copied"));
+    }
+
+    #[test]
+    fn an_error_and_advice_together_copy_the_error_alone() {
+        // D320: an error is copied to paste into an issue; unrelated advice
+        // must not ride along with it.
+        let (host, _guard) = test_host();
+        let mut both = WorkbenchModel::new("select * from user where a = 1", Vec::new(), "MySQL");
+        both.reason = "[xml.include.not_found] refid=missing".to_string();
+        both.advice = "2 findings (1 error, 1 warning)".to_string();
+        set_model(both);
+        assert_eq!(tab()["model"]["copyKind"], "error", "error wins the tier");
+        send(json!({ "op": "preview-copy-error" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("[xml.include.not_found] refid=missing"),
+            "the reasons alone, never with the advice appended"
+        );
+    }
+
+    #[test]
+    fn the_page_leads_the_strip_with_the_warning_count_and_keeps_the_full_text() {
+        let module = include_str!("../../web/preview.js");
+        assert!(
+            module.contains("function applyCopyError()"),
+            "the strip's Copy has one painter, driven by the host's tier"
+        );
+        assert!(
+            module.contains("button.hidden = kind === 'none';"),
+            "the button hides only when there is nothing to copy — not merely \
+             because there is no reason (B-56)"
+        );
+        assert!(
+            module.contains("(labels.warningCount || '').replace('{0}', String(count)) + ' '"),
+            "more than one warning leads with 共 N 条 (B-55)"
+        );
+        assert!(
+            module.contains("text.title = adviceOnly ? '' : reason;"),
+            "the tooltip carries the full text, not the cut first line"
+        );
+        for text in ["copyDiagnostics", "warningCount"] {
+            assert!(
+                module.contains(&format!("{text}:")),
+                "the page's own text table names {text}"
+            );
+        }
     }
 
     #[test]
@@ -5514,6 +7428,239 @@ public class User {
         );
     }
 
+    // B-61: 「与上次对比」 compares the last render with this one.
+
+    #[test]
+    fn the_second_render_diffs_against_the_previous_render() {
+        let (host, _guard) = test_host();
+        let first = WorkbenchModel::new("select id from user where id = 1", Vec::new(), "MySQL");
+        set_model(first);
+        send(json!({ "op": "preview-diff" }));
+        // First render: no previous one, so the source text is the left side.
+        let (first_diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(
+            first_diff.left_label.as_deref(),
+            Some(t("preview.diff.left").as_str()),
+            "the first diff names its sides the old way"
+        );
+
+        let second = WorkbenchModel::new(
+            "select id, name from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        );
+        set_model(second);
+        send(json!({ "op": "preview-diff" }));
+        let diffs = host.opened_diffs();
+        assert_eq!(diffs.len(), 2);
+        let (diff, _) = &diffs[1];
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select id from user where id = 1"),
+            "the left side is the previous render, not the source text"
+        );
+        assert_eq!(
+            diff.right.as_deref(),
+            Some("select id, name from user where id = 1"),
+            "the right side is this render"
+        );
+        assert_eq!(
+            diff.left_label.as_deref(),
+            Some(diff_previous_label().as_str()),
+            "the header says which comparison this is"
+        );
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.diff_vs_previous"),
+            "the status line names the comparison that opened"
+        );
+    }
+
+    #[test]
+    fn a_parameter_edit_is_not_a_new_render_for_the_diff() {
+        // Rebinding values is the same render: the "last render" slot must
+        // keep the render before it, not the un-bound `?` statement.
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user where name = 'x'",
+            Vec::new(),
+            "MySQL",
+        ));
+        set_model(WorkbenchModel::new(
+            "select id from user where id = ?",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-params", "values": ["42"] }));
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs().last().expect("a diff").clone();
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select id from user where name = 'x'"),
+            "the previous render survives a value edit"
+        );
+        assert_eq!(
+            diff.right.as_deref(),
+            Some("select id from user where id = 42"),
+            "and this render carries the bound value"
+        );
+    }
+
+    #[test]
+    fn storing_the_same_statement_again_keeps_the_previous_render() {
+        // A refresh, or a condition toggle that changed nothing, re-stores the
+        // same SQL: the render before it is still "the last render".
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new("select 1", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(diff.left.as_deref(), Some("select 1"));
+        assert_eq!(diff.right.as_deref(), Some("select 2"));
+    }
+
+    #[test]
+    fn clearing_forgets_the_previous_render() {
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new("select 1", Vec::new(), "MySQL"));
+        set_model(WorkbenchModel::new("select 2", Vec::new(), "MySQL"));
+        clear();
+        let mut again = WorkbenchModel::new("select 3", Vec::new(), "MySQL");
+        again.raw = "select 3 -- typed".to_string();
+        set_model(again);
+        send(json!({ "op": "preview-diff" }));
+        let (diff, _) = host.opened_diffs()[0].clone();
+        assert_eq!(
+            diff.left.as_deref(),
+            Some("select 3 -- typed"),
+            "after a clear there is no last render: the source text is back"
+        );
+    }
+
+    // B-57: a condition with no boolean prefix is fixed; the batch actions
+    // skip it unless 含固定 is ticked.
+
+    #[test]
+    fn a_plain_wrapper_condition_is_fixed_and_a_prefixed_one_is_not() {
+        let (_host, _guard) = test_host();
+        // A two-leaf group: a single-leaf `.and(w -> …)` is flattened by the
+        // parser into the leaf itself, so it would not exercise a group row.
+        let chain = "new LambdaQueryWrapper<User>()\n\
+                     .eq(User::getStatus, 1)\n\
+                     .eq(hasName, User::getUsername, name)\n\
+                     .and(w -> w.eq(User::getId, 1).or().eq(User::getId, 2))";
+        let model = wrapper_model(chain, &entity(), false, "MySQL", &Default::default());
+        let by_label = |needle: &str| {
+            model
+                .conditions
+                .iter()
+                .find(|c| c.label.contains(needle))
+                .unwrap_or_else(|| {
+                    panic!("no condition containing {needle}: {:?}", model.conditions)
+                })
+        };
+        assert!(
+            by_label("status").fixed,
+            "eq(\"status\", 1) has no boolean prefix: fixed (the reference's flagSource == null)"
+        );
+        assert!(
+            !by_label("username").fixed,
+            "eq(hasName, …) carries a runtime prefix: switchable"
+        );
+        // A nested leaf written plain is fixed too (the reference's
+        // `flagSource == null`). Looked up by id, because the group row's label
+        // `(id = 1 OR id = 2)` contains the leaf's text as well.
+        let nested = model
+            .conditions
+            .iter()
+            .find(|c| c.id == "c2.0")
+            .unwrap_or_else(|| panic!("no nested leaf c2.0: {:?}", model.conditions));
+        assert!(
+            nested.fixed,
+            "a nested leaf written plain is fixed too: {:?}",
+            nested
+        );
+        // The group row itself is a row the reader can switch as a whole.
+        assert!(
+            model
+                .conditions
+                .iter()
+                .filter(|c| c.label.starts_with('('))
+                .all(|c| !c.fixed),
+            "a group row is never fixed"
+        );
+        // The flag round-trips through the push.
+        set_model(model);
+        let pushed = tab()["model"]["conditions"].clone();
+        assert_eq!(pushed.as_array().map(Vec::len), Some(5));
+        assert!(
+            pushed
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["fixed"] == true),
+            "the page receives the fixed mark"
+        );
+    }
+
+    #[test]
+    fn a_mapper_condition_is_never_fixed() {
+        let (_host, _guard) = test_host();
+        let model = render_input(
+            "<mapper namespace=\"m\"><select id=\"s\">select 1 <if test=\"id != null\">where id = #{id}</if></select></mapper>",
+            KIND_XML,
+            "MySQL",
+        );
+        assert!(!model.conditions.is_empty());
+        assert!(
+            model.conditions.iter().all(|c| !c.fixed),
+            "a `<if>` row's switch is the test expression itself: {:?}",
+            model.conditions
+        );
+    }
+
+    #[test]
+    fn the_page_skips_fixed_rows_in_the_batch_actions_unless_asked() {
+        let module = include_str!("../../web/preview.js");
+        for wiring in [
+            "const inScope = function (condition) { return pvIncludeFixed || !condition.fixed; };",
+            "if (condition && !inScope(condition)) { continue; }",
+            "if (!condition || (condition.fixed && !pvIncludeFixed)) { continue; }",
+            "pvIncludeFixed = !!fixedScopeBox.checked;",
+            "row.setAttribute('data-cond-fixed', '1');",
+            "wrap.hidden = !relevant;",
+        ] {
+            assert!(module.contains(wiring), "missing wiring: {wiring}");
+        }
+        // The scope is page state, never persisted: no storage, no post of
+        // the flag (the reference keeps it in memory for the same reason).
+        assert!(
+            !module.contains("preview-fixed-scope"),
+            "含固定 must not become a message: it is page state only"
+        );
+        for text in ["fixedScope", "fixedTag", "fixedConditionNote"] {
+            assert!(
+                module.contains(&format!("{text}:")),
+                "the page's own text table names {text}"
+            );
+        }
+        let css = include_str!("../../web/preview.css");
+        assert!(
+            css.contains(".pv-root .pv-cond-scope {"),
+            "the scope checkbox has a style"
+        );
+        assert!(
+            css.contains(".pv-root #pvTabBody[data-pvpane=\"sql\"] {"),
+            "the SQL tab soft-wraps (B-53), scoped to the SQL pane alone"
+        );
+        assert!(
+            css.contains("white-space: pre-wrap; overflow-wrap: anywhere;"),
+            "and the wrap is a real wrap, with a break-anywhere fallback for a \
+             single over-long token"
+        );
+    }
+
     #[test]
     fn the_share_op_copies_the_sql_and_stays_offline() {
         let (host, _guard) = test_host();
@@ -5864,6 +8011,7 @@ public class User {
             group: String::new(),
             flag: String::new(),
             flag_source: String::new(),
+            fixed: false,
         }];
         let text = serde_json::to_string(&model).unwrap();
         let back: WorkbenchModel = serde_json::from_str(&text).unwrap();
@@ -5887,6 +8035,8 @@ public class User {
                 group: String::new(),
                 flag: "default_true".to_string(),
                 flag_source: "StringUtils.hasText(query.getUsername())".to_string(),
+                // A prefixed leaf is switchable: not fixed.
+                fixed: false,
             },
             // A mapper `<if>` row has no boolean prefix argument at all.
             ConditionView {
@@ -5897,6 +8047,7 @@ public class User {
                 group: String::new(),
                 flag: String::new(),
                 flag_source: String::new(),
+                fixed: false,
             },
         ];
         let value = serde_json::to_value(&model).unwrap();
@@ -6361,6 +8512,776 @@ public class User {
         assert!(
             css.contains(".pv-tab-actions .btn [data-btnlabel]"),
             "the tab footer needs its own display rule"
+        );
+    }
+
+    // B-41 / B-42: 参数命名方案与参数历史。
+
+    /// A render with two named parameters, the shape a mapper statement has.
+    fn two_param_model() -> WorkbenchModel {
+        let mut model = WorkbenchModel::new(
+            "select id from user where id = ? and status = ?",
+            Vec::new(),
+            "MySQL",
+        );
+        model.confidence = "exact".to_string();
+        model.params = vec![String::new(), String::new()];
+        model.parameters = vec![
+            ParamView {
+                name: "id".to_string(),
+                kind: "number".to_string(),
+                kind_source: "inferred".to_string(),
+                placeholder: String::new(),
+                value: String::new(),
+                warning: String::new(),
+                injected: false,
+                like_position: String::new(),
+            },
+            ParamView {
+                name: "status".to_string(),
+                kind: "number".to_string(),
+                kind_source: "inferred".to_string(),
+                placeholder: String::new(),
+                value: String::new(),
+                warning: String::new(),
+                injected: false,
+                like_position: String::new(),
+            },
+        ];
+        model
+    }
+
+    #[test]
+    fn a_named_scheme_survives_a_reopen_and_fills_the_values_in() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "按 id 查",
+            "values": ["42", "1"],
+        }));
+        // The scheme is in the storage, not only in the panel's memory.
+        let stored = openidea_plugin::host::storage::get(PRESET_KEY)
+            .expect("the mock grants storage")
+            .expect("the scheme list is stored");
+        assert!(stored.contains("按 id 查"), "{stored}");
+        // A reopened IDE: the in-process copy is gone, storage is all there is.
+        forget_param_memo();
+        let items = tab()["presets"]["items"].clone();
+        assert_eq!(
+            items.as_array().map(Vec::len),
+            Some(1),
+            "the scheme comes back from storage: {items}"
+        );
+        assert_eq!(items[0]["name"], "按 id 查");
+        // 一键套用: the values land in the boxes and in the SQL.
+        let id = items[0]["id"].as_str().expect("an id").to_string();
+        set_model(two_param_model());
+        send(json!({ "op": "preview-preset-apply", "id": id }));
+        assert_eq!(model().params, vec!["42".to_string(), "1".to_string()]);
+        assert!(
+            model().sql.contains("id = 42") && model().sql.contains("status = 1"),
+            "{}",
+            model().sql
+        );
+    }
+
+    #[test]
+    fn a_scheme_bound_to_a_method_carries_that_key_to_the_page() {
+        let (_host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.source = "/project/UserMapper.xml".to_string();
+        model.statement = "findById".to_string();
+        set_model(model);
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "默认值",
+            "values": ["1", "0"],
+            "bind": true,
+        }));
+        let pushed = tab();
+        assert_eq!(
+            pushed["presets"]["methodKey"],
+            "/project/UserMapper.xml#findById"
+        );
+        assert_eq!(
+            pushed["presets"]["items"][0]["method_key"], "/project/UserMapper.xml#findById",
+            "the scheme names the method it is bound to"
+        );
+        // An unbound scheme carries no key, and a render that names no method
+        // refuses the binding instead of guessing one.
+        send(json!({ "op": "preview-preset-bind", "id": "p1", "bind": false }));
+        assert_eq!(tab()["presets"]["items"][0]["method_key"], "");
+        set_model(two_param_model());
+        send(json!({ "op": "preview-preset-bind", "id": "p1", "bind": true }));
+        assert_eq!(
+            tab()["presets"]["items"][0]["method_key"],
+            "",
+            "a render that names no method is not bound to one"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            !status.is_empty(),
+            "a refused binding says why instead of doing nothing"
+        );
+    }
+
+    #[test]
+    fn the_scheme_list_stops_at_its_cap_and_says_so() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        for index in 0..PRESET_MAX {
+            send(json!({
+                "op": "preview-preset-save",
+                "name": format!("方案{index}"),
+                "values": ["1", "0"],
+            }));
+        }
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "多出来的一个",
+            "values": ["1", "0"],
+        }));
+        assert_eq!(
+            tab()["presets"]["items"].as_array().map(Vec::len),
+            Some(PRESET_MAX),
+            "the list stays at the cap"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            status.contains(&PRESET_MAX.to_string()),
+            "a full list is reported, not silent: {status}"
+        );
+    }
+
+    #[test]
+    fn a_scheme_renames_and_deletes_through_the_storage() {
+        let (_host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "旧名",
+            "values": ["7", "1"],
+        }));
+        send(json!({ "op": "preview-preset-rename", "id": "p1", "name": "新名" }));
+        assert_eq!(tab()["presets"]["items"][0]["name"], "新名");
+        // A name already in use is refused rather than silently doubled.
+        send(json!({
+            "op": "preview-preset-save",
+            "name": "另一个",
+            "values": ["8", "1"],
+        }));
+        send(json!({ "op": "preview-preset-rename", "id": "p2", "name": "新名" }));
+        assert_eq!(tab()["presets"]["items"][1]["name"], "另一个");
+        send(json!({ "op": "preview-preset-delete", "id": "p1" }));
+        let items = tab()["presets"]["items"].clone();
+        assert_eq!(items.as_array().map(Vec::len), Some(1), "{items}");
+        assert_eq!(items[0]["name"], "另一个");
+    }
+
+    #[test]
+    fn a_typed_value_goes_into_the_history_and_the_next_op_writes_it_out() {
+        let (host, _guard) = test_host();
+        set_model(two_param_model());
+        send(json!({
+            "op": "preview-params",
+            "values": ["42", "1"],
+        }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(history["id"][0], "42", "{history}");
+        assert_eq!(history["status"][0], "1", "{history}");
+        // Typing only marks it: one storage write happens on the next op that
+        // is not `params`.
+        assert!(
+            openidea_plugin::host::storage::get(PARAM_HISTORY_KEY)
+                .expect("the mock grants storage")
+                .is_none(),
+            "a keystroke does not write storage"
+        );
+        send(json!({ "op": "preview-copy" }));
+        let stored = host
+            .storage()
+            .iter()
+            .find(|(key, _)| key.as_str() == PARAM_HISTORY_KEY)
+            .map(|(_, value)| value.clone())
+            .expect("the history is written by the next op");
+        assert!(stored.contains("42"), "{stored}");
+        // A second value of the same parameter comes first, the older one stays.
+        send(json!({ "op": "preview-params", "values": ["43", "1"] }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(history["id"][0], "43", "{history}");
+        assert_eq!(history["id"][1], "42", "{history}");
+        // An empty box records nothing: an untouched row is not a value.
+        send(json!({ "op": "preview-params", "values": ["43", ""] }));
+        let history = tab()["presets"]["history"].clone();
+        assert_eq!(
+            history["status"].as_array().map(Vec::len),
+            Some(1),
+            "{history}"
+        );
+    }
+
+    // D-23b 的面板侧：把当前预览 SQL 交给 Query Console（只预填、不执行）。
+
+    #[test]
+    fn the_console_entry_hands_the_sql_over_and_never_claims_it_ran() {
+        let (host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-open-console" }));
+        assert_eq!(
+            host.clipboard().as_deref(),
+            Some("select id from user where id = 1"),
+            "the statement is what the reader can paste into the console"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the outcome is stated, never silent");
+        // The model is untouched: handing the SQL over is not an edit.
+        assert_eq!(model().sql, "select id from user where id = 1");
+        // No SQL, nothing to hand over.
+        clear();
+        send(json!({ "op": "preview-open-console" }));
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty());
+    }
+
+    #[test]
+    fn the_page_offers_the_console_entry_and_points_the_execute_hint_at_it() {
+        let module = include_str!("../../web/preview.js");
+        for wiring in [
+            "id=\"pvOpenConsole\"",
+            "op: 'preview-open-console'",
+            "on('pvOpenConsole', function () { closeMore(); post({ op: 'preview-open-console' }); });",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // 「执行 SQL」恒不可行，它的提示现在指向真正的入口。
+        assert!(
+            module.contains("用「在 Query Console 打开」"),
+            "the execute hint names the console entry"
+        );
+        assert!(
+            module.contains("use Open in Query Console"),
+            "and in English too"
+        );
+    }
+
+    // B-60 / B-62: 回滚计划弹框与执行计划页签。
+
+    /// A wrapper render over `entity()` whose entity names `id` as the key, so
+    /// the rollback planner has a primary key to work with.
+    fn keyed_wrapper_context() -> WrapperContext {
+        WrapperContext {
+            text: WRAPPER_CHAIN.to_string(),
+            columns: entity().with_primary_key("id"),
+            derived: false,
+        }
+    }
+
+    #[test]
+    fn the_rollback_dialog_plans_from_the_entity_projection() {
+        let (host, _guard) = test_host();
+        let mut model = WorkbenchModel::new("delete from user where id = 1", Vec::new(), "MySQL");
+        model.kind = KIND_WRAPPER.to_string();
+        model.table = "user".to_string();
+        set_model(model);
+        set_wrapper_context(Some(keyed_wrapper_context()));
+        send(json!({ "op": "preview-rollback-plan" }));
+        let rollback = tab()["rollback"].clone();
+        assert_eq!(rollback["available"], true, "{rollback}");
+        assert_eq!(rollback["kind"], "delete", "{rollback}");
+        assert_eq!(rollback["table"], "user", "{rollback}");
+        let statements = rollback["statements"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(!statements.is_empty(), "{rollback}");
+        assert!(
+            statements[0]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("insert"),
+            "a DELETE's reverse is an INSERT: {rollback}"
+        );
+        // 只读：执行仍然不可行，剪贴板是唯一的出口。
+        send(json!({ "op": "preview-rollback-copy" }));
+        let copied = host.clipboard().unwrap_or_default();
+        assert!(copied.to_lowercase().contains("insert"), "{copied}");
+    }
+
+    #[test]
+    fn the_rollback_dialog_refuses_without_a_table_description() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "delete from user where id = 1",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-rollback-plan" }));
+        assert!(
+            tab()["rollback"].is_null(),
+            "no table description, no plan dialog"
+        );
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+        // The old refusal op is unchanged: an older page still gets its line.
+        send(json!({ "op": "preview-rollback" }));
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.rollback_refused")
+        );
+    }
+
+    #[test]
+    fn a_rollback_plan_refuses_a_statement_that_does_not_pin_the_key() {
+        let (_host, _guard) = test_host();
+        let mut model =
+            WorkbenchModel::new("delete from user where name = 'x'", Vec::new(), "MySQL");
+        model.kind = KIND_WRAPPER.to_string();
+        model.table = "user".to_string();
+        set_model(model);
+        set_wrapper_context(Some(keyed_wrapper_context()));
+        send(json!({ "op": "preview-rollback-plan" }));
+        let rollback = tab()["rollback"].clone();
+        assert_eq!(rollback["available"], false, "{rollback}");
+        assert!(
+            !rollback["message_key"].as_str().unwrap_or("").is_empty(),
+            "the refusal carries its key: {rollback}"
+        );
+        assert!(
+            rollback["statements"].as_array().map(Vec::len).unwrap_or(0) == 0,
+            "no reverse SQL is invented: {rollback}"
+        );
+    }
+
+    #[test]
+    fn the_plan_view_draws_a_tree_and_says_when_there_is_none() {
+        use crate::execute::explain::{ExplainFormat, ExplainNode, ExplainPlan};
+        // The no-plan outcome resolves the engine, which asks the host.
+        let (_host, _guard) = test_host();
+        let plan = ExplainPlan {
+            dialect: "PostgreSQL".to_string(),
+            tree: vec![ExplainNode {
+                depth: 0,
+                label: "Nested Loop".to_string(),
+                detail: "cost=0.00..1.00".to_string(),
+                children: vec![ExplainNode {
+                    depth: 1,
+                    label: "Seq Scan on user".to_string(),
+                    detail: "rows=1".to_string(),
+                    children: Vec::new(),
+                }],
+            }],
+            table: Vec::new(),
+            format: ExplainFormat::Json,
+            plan: String::new(),
+        };
+        let view = plan_view_of(&plan);
+        assert!(view.available, "a tree is a plan");
+        assert_eq!(view.dialect, "PostgreSQL");
+        assert_eq!(view.tree[0].label, "Nested Loop");
+        assert_eq!(view.tree[0].children[0].label, "Seq Scan on user");
+        assert_eq!(view.tree[0].children[0].depth, 1);
+        assert!(view.message_key.is_empty());
+        // An empty tree is not a plan: the view says so with the unavailable key.
+        let empty = ExplainPlan {
+            tree: Vec::new(),
+            ..plan
+        };
+        let view = plan_view_of(&empty);
+        assert!(!view.available);
+        assert_eq!(
+            view.message_key,
+            crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE
+        );
+        // The no-plan outcome this build reaches: a refused statement carries
+        // the gate's own key, a live one the unavailable key.
+        let refused = plan_unavailable("delete from user");
+        assert!(!refused.available);
+        assert!(!refused.message_key.is_empty(), "{refused:?}");
+        let live = plan_unavailable("select id from user where id = 1");
+        assert!(!live.available);
+        assert!(!live.message_key.is_empty(), "{live:?}");
+        // With an engine in place the one missing thing is a connection, and
+        // the view names it as the next step.
+        if live.next == "connect" {
+            assert_eq!(
+                live.message_key,
+                crate::execute::explain::KEY_EXPLAIN_UNAVAILABLE
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_draws_the_plan_tab_and_the_rollback_dialog() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "data-pvtab=\"plan\"",
+            "op: 'preview-rollback-plan'",
+            "op: 'preview-rollback-copy'",
+            "function planText()",
+            "function planNodeLines(nodes, out)",
+            "id=\"pvRollbackDlg\"",
+            "function rollbackText(rollback)",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The unavailable branch is the one this build reaches, so its text has
+        // to be on the page.
+        assert!(module.contains("L('planUnavailable')"), "计划不可用");
+        assert!(module.contains("plan.next === 'connect'"), "the next step");
+        assert!(
+            css.contains(".pv-root .pv-rollback-text"),
+            "the dialog is styled"
+        );
+    }
+
+    // B-45: 分享的四档格式与诊断信息。
+
+    #[test]
+    fn the_share_dialog_offers_four_formats() {
+        let (_host, _guard) = test_host();
+        let mut sample_model = two_param_model();
+        sample_model.dialect = "MySQL".to_string();
+        sample_model.confidence = "partial".to_string();
+        sample_model.source = "UserMapper.xml".to_string();
+        sample_model.reason = "[wrapper.param_value] name\n[render.advice] no index".to_string();
+        sample_model.advice = "add an index on user(status)".to_string();
+        // The local name must not shadow `model()`: the fourth format is
+        // compared against the stored model's own Copy text.
+        let expected_sql = sample_model.copy_text();
+        set_model(sample_model);
+        // 1) Markdown code block: a fenced block, a parameter line and a meta line.
+        send(json!({ "op": "preview-share-format", "format": "markdown" }));
+        let md = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(md.starts_with("```sql\n"), "{md}");
+        assert!(md.contains("```"), "{md}");
+        assert!(md.contains("> 参数："), "the parameter line: {md}");
+        assert!(md.contains("id=?"), "{md}");
+        assert!(md.contains("UserMapper.xml"), "the meta line: {md}");
+        assert!(
+            !md.contains("诊断信息"),
+            "no diagnostics unless asked: {md}"
+        );
+        // 2) Markdown table: header + one row, the pipe-escaped cells.
+        send(json!({ "op": "preview-share-format", "format": "table" }));
+        let table = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(
+            table.starts_with("| 来源 | SQL | 参数 | 表 | 方言 |"),
+            "{table}"
+        );
+        assert!(table.contains("| --- |"), "{table}");
+        assert!(table.contains("UserMapper.xml"), "{table}");
+        // 3) Executable SQL: the statement itself, comments stripped.
+        send(json!({ "op": "preview-share-format", "format": "sql" }));
+        let sql = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert_eq!(sql, expected_sql);
+        // 4) HTML: a self-contained page with the statement escaped inside <pre>.
+        send(json!({ "op": "preview-share-format", "format": "html" }));
+        let html = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(html.starts_with("<!doctype html>"), "{html}");
+        assert!(html.contains("<pre>"), "{html}");
+        assert!(html.contains("select id from user where id = ?"), "{html}");
+        assert!(html.contains("</html>"), "{html}");
+    }
+
+    #[test]
+    fn the_share_carries_the_diagnostics_only_when_asked() {
+        let (_host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.dialect = "MySQL".to_string();
+        model.confidence = "partial".to_string();
+        model.reason = "[wrapper.param_value] name".to_string();
+        model.advice = "add an index on user(status)".to_string();
+        set_model(model);
+        send(json!({
+            "op": "preview-share-format",
+            "format": "markdown",
+            "diagnostics": true,
+        }));
+        let pushed = tab();
+        assert_eq!(pushed["share"]["diagnostics"], true);
+        let md = pushed["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(md.contains("partial"), "the confidence: {md}");
+        assert!(md.contains("MySQL"), "the dialect: {md}");
+        assert!(md.contains("wrapper.param_value"), "the warning: {md}");
+        assert!(md.contains("add an index"), "the advice: {md}");
+        // The HTML page gets the same section.
+        send(json!({
+            "op": "preview-share-format",
+            "format": "html",
+            "diagnostics": true,
+        }));
+        let html = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(html.contains("wrapper.param_value"), "{html}");
+        assert!(html.contains("add an index"), "{html}");
+        // The executable SQL keeps the diagnostics as comments, so it still runs.
+        send(json!({
+            "op": "preview-share-format",
+            "format": "sql",
+            "diagnostics": true,
+        }));
+        let sql = tab()["share"]["text"].as_str().unwrap_or("").to_string();
+        assert!(sql.starts_with("-- mybatis-sql preview"), "{sql}");
+        assert!(
+            sql.contains("-- warning: [wrapper.param_value] name"),
+            "{sql}"
+        );
+        assert!(sql.contains("select id from user where id = ?"), "{sql}");
+    }
+
+    #[test]
+    fn the_share_text_rides_every_push_and_copy_uses_it() {
+        let (host, _guard) = test_host();
+        let mut model = two_param_model();
+        model.confidence = "exact".to_string();
+        set_model(model);
+        assert!(
+            tab()["share"].is_null(),
+            "no share text before one was asked for"
+        );
+        send(json!({ "op": "preview-share-format", "format": "table" }));
+        let first = tab()["share"].clone();
+        assert!(
+            first["text"].as_str().unwrap_or("").starts_with('|'),
+            "{first}"
+        );
+        // The text stays on the push, so the dialog keeps showing what Copy
+        // would put on the clipboard.
+        assert!(
+            tab()["share"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with('|'),
+            "the share text rides the next push too"
+        );
+        send(json!({ "op": "preview-share-copy" }));
+        let copied = host.clipboard().unwrap_or_default();
+        assert!(
+            copied.starts_with('|'),
+            "copy uses the shown format: {copied}"
+        );
+        assert_eq!(tab()["status"]["text"], t("view.workbench.status.shared"));
+        // A new render drops the text: it described the render it came from.
+        set_model(two_param_model());
+        assert!(tab()["share"].is_null());
+    }
+
+    #[test]
+    fn sharing_without_sql_reports_it_and_generates_nothing() {
+        let (_host, _guard) = test_host();
+        send(json!({ "op": "preview-share-format", "format": "html" }));
+        assert!(tab()["share"].is_null(), "no render, no share text");
+        assert_eq!(
+            tab()["status"]["text"],
+            t("view.workbench.status.share_empty")
+        );
+    }
+
+    #[test]
+    fn the_page_draws_the_share_dialog_with_its_four_formats() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-share-format'",
+            "op: 'preview-share-copy'",
+            "id=\"pvShareDlg\"",
+            "id=\"pvShareFormat\"",
+            "value=\"markdown\"",
+            "value=\"table\"",
+            "value=\"sql\"",
+            "value=\"html\"",
+            "id=\"pvShareDiag\"",
+            "function saveShareHtml()",
+            "bridge.saveFile({",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        assert!(
+            css.contains(".pv-root .pv-share-text"),
+            "the share box is styled"
+        );
+    }
+
+    // B-43 / B-44: 多值对话框与批量 INSERT 的列勾选。
+
+    const BATCH_INSERT: &str =
+        "insert into user (id, name, status) values (1, 'a', 1), (2, 'b', 1)";
+
+    #[test]
+    fn a_batch_insert_lists_its_columns_and_drops_an_unticked_one() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(BATCH_INSERT, Vec::new(), "MySQL"));
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name", "status"]),
+            "the column list comes from the render"
+        );
+        assert_eq!(pushed["model"]["batchInsert"]["rows"], 2);
+        assert_eq!(
+            pushed["model"]["batchInsert"]["kept"],
+            json!(["id", "name", "status"]),
+            "every column starts ticked"
+        );
+        send(json!({
+            "op": "preview-batch-columns",
+            "columns": ["id", "status"],
+        }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id, status) values (1, 1), (2, 1)",
+            "the unticked column leaves the column list and every tuple"
+        );
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["kept"],
+            json!(["id", "status"])
+        );
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name", "status"]),
+            "the whole list stays on the page, so the column can be ticked back"
+        );
+        send(json!({
+            "op": "preview-batch-columns",
+            "columns": ["id", "name", "status"],
+        }));
+        assert_eq!(model().sql, BATCH_INSERT, "ticking it back restores it");
+    }
+
+    #[test]
+    fn a_statement_that_is_not_a_batch_insert_shows_no_column_list() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "select id from user",
+            Vec::new(),
+            "MySQL",
+        ));
+        assert_eq!(tab()["model"]["batchInsert"]["columns"], json!([]));
+        send(json!({ "op": "preview-batch-columns", "columns": ["id"] }));
+        assert_eq!(model().sql, "select id from user");
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+        // A statement whose tuples do not line up with its columns is not one
+        // this build can edit: no checkboxes rather than a wrong list.
+        set_model(WorkbenchModel::new(
+            "insert into user (id, name) values (1, 'a', 9)",
+            Vec::new(),
+            "MySQL",
+        ));
+        assert_eq!(tab()["model"]["batchInsert"]["columns"], json!([]));
+    }
+
+    #[test]
+    fn an_empty_column_selection_is_refused() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(BATCH_INSERT, Vec::new(), "MySQL"));
+        send(json!({ "op": "preview-batch-columns", "columns": [] }));
+        assert_eq!(model().sql, BATCH_INSERT, "no columns is not a statement");
+        let status = tab()["status"]["text"].as_str().unwrap_or("").to_string();
+        assert!(!status.is_empty(), "the refusal says why");
+    }
+
+    #[test]
+    fn a_parameter_edit_keeps_the_batch_column_selection() {
+        let (_host, _guard) = test_host();
+        set_model(WorkbenchModel::new(
+            "insert into user (id, name) values (?, ?), (?, ?)",
+            Vec::new(),
+            "MySQL",
+        ));
+        send(json!({ "op": "preview-params", "values": ["1", "a", "2", "b"] }));
+        send(json!({ "op": "preview-batch-columns", "columns": ["id"] }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id) values (1), (2)",
+            "{}",
+            model().sql
+        );
+        // A value edit rebinds from the render's `?` form and re-applies the
+        // selection; the column list is still the render's own.
+        send(json!({ "op": "preview-params", "values": ["7", "x", "8", "y"] }));
+        assert_eq!(
+            model().sql,
+            "insert into user (id) values (7), (8)",
+            "{}",
+            model().sql
+        );
+        let pushed = tab();
+        assert_eq!(
+            pushed["model"]["batchInsert"]["columns"],
+            json!(["id", "name"])
+        );
+        assert_eq!(pushed["model"]["batchInsert"]["kept"], json!(["id"]));
+    }
+
+    #[test]
+    fn the_page_draws_the_multi_value_dialog_and_the_column_checkboxes() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-batch-columns'",
+            "id=\"pvMulti\"",
+            "id=\"pvMultiText\"",
+            "id=\"pvMultiDedup\"",
+            "id=\"pvMultiCount\"",
+            "function multiTokenize(text)",
+            "function multiJoin(items)",
+            "function openMultiDialog(index)",
+            "data-pvmulti",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The dialog's echo of the item count and the de-dupe switch are the
+        // two things the acceptance names.
+        assert!(
+            module.contains("L('multiCount').replace('{0}'"),
+            "item count"
+        );
+        assert!(module.contains("multiDedup"), "de-dupe switch");
+        for style in [
+            ".pv-root .pv-multi",
+            ".pv-root .pv-param-multi",
+            ".pv-root .pv-batch-list",
+        ] {
+            assert!(css.contains(style), "the stylesheet misses {style}");
+        }
+    }
+
+    #[test]
+    fn the_page_draws_the_scheme_fold_and_the_history_drop_down() {
+        let module = include_str!("../../web/preview.js");
+        let css = include_str!("../../web/preview.css");
+        for wiring in [
+            "op: 'preview-preset-save'",
+            "op: 'preview-preset-apply'",
+            "op: 'preview-preset-rename'",
+            "op: 'preview-preset-delete'",
+            "op: 'preview-preset-bind'",
+            "doc.createElement('datalist')",
+            "input.setAttribute('list', listId);",
+            "function autoApplyPreset()",
+        ] {
+            assert!(module.contains(wiring), "the page misses {wiring}");
+        }
+        // The fold is live: no "no preset store in this build" any more.
+        assert!(
+            !module.contains("presetSelect.disabled = true;"),
+            "the scheme select is no longer permanently disabled"
+        );
+        assert!(
+            module.contains("id=\"pvPresetBind\""),
+            "the bind-to-this-method switch is in the fold"
+        );
+        assert!(
+            css.contains(".pv-root .pv-preset-bind"),
+            "the bind row is styled"
         );
     }
 

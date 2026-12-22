@@ -113,9 +113,8 @@ pub fn clear() {
 
 /// The records this build holds, newest first.
 ///
-/// Read by the audit tests today; the panel's "what did the agent ask for"
-/// view is the caller this is kept for.
-#[allow(dead_code)]
+/// Read by the `mcp-audit` command (D-12): the trail used to exist with only
+/// its tests as a caller, so nobody could see what the agent had asked for.
 pub fn recent(limit: usize) -> Vec<AuditRecord> {
     record_keys()
         .into_iter()

@@ -123,6 +123,10 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
           <button id="pvAiContext" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvAiContextIds" class="pv-more-item" type="button" role="menuitem"></button>
           <button id="pvDmlImpact" class="pv-more-item" type="button" role="menuitem"></button>
+          <!-- B-60: 回滚计划（只读弹框，不执行）。 -->
+          <button id="pvRollback" class="pv-more-item" type="button" role="menuitem"></button>
+          <!-- D-23b 面板侧：把当前 SQL 预填进 Query Console（只预填，不执行）。 -->
+          <button id="pvOpenConsole" class="pv-more-item" type="button" role="menuitem"></button>
         </div>
       </span>
     </div>
@@ -141,19 +145,36 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
     <div class="pv-params">
       <div class="pv-scroll">
         <!-- Preset fold (the reference's HideableTitledPanel): collapsed by
-             default. There is no preset store in this build, so the controls
-             are disabled with the reason visible on hover. -->
+             default. B-41: the schemes live in the plugin storage (the host's
+             presets push carries them), so the controls are live: 套用 (the
+             select), 重命名 / 删除 (the two mini buttons), 保存当前值 under the
+             name in the box, and 绑定到当前方法. -->
         <details class="pv-preset" id="pvPresetBlock">
           <summary id="pvPresetSummary"></summary>
           <div class="pv-preset-row">
             <select id="pvPresetSelect" class="pv-select"><option id="pvPresetDefault"></option></select>
-            <button id="pvPresetManage" class="pv-mini" type="button" disabled><span data-btnlabel></span></button>
+            <button id="pvPresetManage" class="pv-mini" type="button"><span data-btnlabel></span></button>
+            <button id="pvPresetDelete" class="pv-mini" type="button"><span data-btnlabel></span></button>
           </div>
+          <div class="pv-preset-row">
+            <input id="pvPresetName" class="pv-select" type="text" autocomplete="off" spellcheck="false">
+            <button id="pvPresetSave" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          </div>
+          <label class="pv-preset-bind" id="pvPresetBindWrap">
+            <input type="checkbox" id="pvPresetBind">
+            <span id="pvPresetBindLabel"></span>
+          </label>
         </details>
-        <!-- Dynamic conditions (C07): one checkbox per "if" / "when" node. -->
+        <!-- Dynamic conditions (C07): one checkbox per "if" / "when" node.
+             B-57: the header carries a 含固定 scope checkbox, built only when
+             the list has both a fixed condition and a switchable one. -->
         <div class="pv-section" id="pvConditions" hidden>
           <div class="pv-section-head">
             <span class="pv-section-title" id="pvConditionsTitle"></span>
+            <label class="pv-cond-scope" id="pvFixedScopeWrap" hidden>
+              <input type="checkbox" class="pv-cond-box" id="pvFixedScope">
+              <span id="pvFixedScopeLabel"></span>
+            </label>
             <span class="pv-section-actions">
               <button id="pvConditionsAll" class="pv-mini" type="button"><span data-btnlabel></span></button>
               <button id="pvConditionsClear" class="pv-mini" type="button"><span data-btnlabel></span></button>
@@ -168,6 +189,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
           <div class="pv-section-head" id="pvParamsHead" hidden>
             <span class="pv-section-title" id="pvParamsTitle"></span>
           </div>
+          <!-- B-44: 批量 INSERT 的列勾选（原版 SqlPreviewPanelParamPanel:735）。
+               只在渲染是一条可勾选列的批量 INSERT 时出现，列名表来自宿主。 -->
+          <div class="pv-batch" id="pvBatchCols" hidden></div>
           <div id="pvParamsList"></div>
         </div>
         <div class="hint" id="pvParamsHint"></div>
@@ -185,6 +209,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
         <button class="pv-tab" type="button" role="tab" data-pvtab="sql" aria-selected="true"></button>
         <button class="pv-tab" type="button" role="tab" data-pvtab="raw" aria-selected="false"></button>
         <button class="pv-tab" type="button" role="tab" data-pvtab="columns" aria-selected="false"></button>
+        <!-- B-62: 执行计划页签。只在宿主推下 plan 时出现（有树 → 画树；不可用 → 画
+             原因与下一步）。 -->
+        <button class="pv-tab" type="button" role="tab" data-pvtab="plan" aria-selected="false"></button>
       </div>
       <div class="pv-code" id="pvCode">
         <div class="pv-gutter" id="pvGutter" aria-hidden="true" hidden></div>
@@ -211,16 +238,86 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       </span>
     </span>
   </div>
+  <!-- B-43: 多值粘贴对话框（原版 MultiValuePasteDialog 的显式命令）。值框尾的列表
+       图标打开它：初值是那个框的当前文本（不读系统剪贴板），逐行 / 逗号分隔粘贴，
+       去空、可去重，底部实时回显项数，确认后按单行形态回填。 -->
+  <div class="pv-multi" id="pvMulti" hidden>
+    <div class="pv-multi-box" id="pvMultiBox" role="dialog" aria-modal="true">
+      <div class="pv-multi-title" id="pvMultiTitle"></div>
+      <div class="pv-multi-hint" id="pvMultiHint"></div>
+      <textarea id="pvMultiText" class="pv-multi-text" spellcheck="false"></textarea>
+      <label class="pv-multi-dedup">
+        <input type="checkbox" id="pvMultiDedup">
+        <span id="pvMultiDedupLabel"></span>
+      </label>
+      <div class="pv-multi-foot">
+        <span class="pv-multi-count" id="pvMultiCount"></span>
+        <span class="pv-multi-actions">
+          <button id="pvMultiCancel" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvMultiOk" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
+  </div>
+  <!-- B-45: 分享对话框（原版 ShareDialog）—— 四档格式（Markdown 代码块 / Markdown
+       表格 / 可执行 SQL / HTML）+ 附诊断信息。文本由宿主生成并一次性推下来；复制
+       走宿主的剪贴板，HTML 走 window.openidea.saveFile 落盘。 -->
+  <div class="pv-share" id="pvShareDlg" hidden>
+    <div class="pv-share-box" id="pvShareBox" role="dialog" aria-modal="true">
+      <div class="pv-share-title" id="pvShareTitle"></div>
+      <div class="pv-share-row">
+        <select id="pvShareFormat" class="pv-select">
+          <option id="pvShareFmtMd" value="markdown"></option>
+          <option id="pvShareFmtTable" value="table"></option>
+          <option id="pvShareFmtSql" value="sql"></option>
+          <option id="pvShareFmtHtml" value="html"></option>
+        </select>
+        <label class="pv-share-diag">
+          <input type="checkbox" id="pvShareDiag">
+          <span id="pvShareDiagLabel"></span>
+        </label>
+      </div>
+      <textarea id="pvShareText" class="pv-share-text" readonly spellcheck="false"></textarea>
+      <div class="pv-share-foot">
+        <span class="pv-share-hint" id="pvShareHint"></span>
+        <span class="pv-share-actions">
+          <button id="pvShareSave" class="pv-mini" type="button" hidden><span data-btnlabel></span></button>
+          <button id="pvShareClose" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvShareCopy" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
+  </div>
+  <!-- B-60: 回滚计划弹框。走 core::gen::rollback_plan（与 rollback-plan 命令同一
+       个函数），只出计划、不执行；缺表 / 主键信息时说明为什么不给计划。 -->
+  <div class="pv-rollback" id="pvRollbackDlg" hidden>
+    <div class="pv-rollback-box" id="pvRollbackBox" role="dialog" aria-modal="true">
+      <div class="pv-rollback-title" id="pvRollbackTitle"></div>
+      <div class="pv-rollback-note" id="pvRollbackNote"></div>
+      <textarea id="pvRollbackText" class="pv-rollback-text" readonly spellcheck="false"></textarea>
+      <div class="pv-rollback-foot">
+        <span class="pv-rollback-hint" id="pvRollbackHint"></span>
+        <span class="pv-rollback-actions">
+          <button id="pvRollbackClose" class="pv-mini" type="button"><span data-btnlabel></span></button>
+          <button id="pvRollbackCopy" class="pv-mini pv-primary" type="button"><span data-btnlabel></span></button>
+        </span>
+      </div>
+    </div>
+  </div>
 </div>`;
 
 /* ---- Text this module owns ------------------------------------------
  *
- * The host localises every label it knows (`tabs.preview.labels`); the labels
- * this page introduces — the reference's nine toolbar entries, the ten "more"
- * actions, the dialog row and the parameter-panel chrome — live here in both
- * languages, so the page reads correctly before the host tables catch up and
- * never hard-codes one language. `pickLang` follows the host: a localised label
- * containing CJK means the IDE is running in Chinese.
+ * The host localises every label it knows (`tabs.preview.labels`). Lane R-E put
+ * the sentences the panel reports in — the degradation strip's count and copy
+ * tiers, the "incl. fixed" scope, the multi-value dialog, the share dialog, the
+ * plan tab and the Query Console entry — into the host's text table too, and
+ * `L(key)` reads them from `labels` first: the host owns the text, this table is
+ * the fallback for a host older than that table. The labels this page still
+ * introduces (the reference's toolbar entries, the "more" actions, the dialog
+ * row and the parameter-panel chrome) stay here in both languages, so the page
+ * reads correctly and never hard-codes one language. `pickLang` follows the
+ * host: a localised label containing CJK means the IDE is running in Chinese.
  */
 const PV_TEXT = {
   zh: {
@@ -240,6 +337,10 @@ const PV_TEXT = {
     copyError: '复制错误信息',
     copyErrorEmpty: '本次渲染没有可复制的错误信息',
     copyErrorCopied: '错误信息已复制',
+    // B-55 / B-56: the strip's 共 N 条 lead and the advice-tier copy label.
+    copyDiagnostics: '复制诊断信息',
+    copyWarnings: '复制警示',
+    warningCount: '共 {0} 条',
     explain: '执行计划',
     refresh: '刷新',
     compact: '压缩',
@@ -256,22 +357,79 @@ const PV_TEXT = {
     moreAiContext: '复制为 AI 上下文',
     moreAiContextIds: '复制为 AI 上下文（含表列名）',
     moreDmlImpact: '预估影响行数',
-    rollbackNote: '本构建不持有表/主键元数据，无法生成回滚计划',
     switchDataSourceNote: '预览页没有数据源绑定后端，无法切换数据源',
     portableExportNote: '按当前方言导出格式化 SQL 与来源头注释；本构建不做可移植形态标注',
     replayExportNote: '本构建没有执行通道，无法导出回放脚本',
     aiContextNote: '本构建没有脱敏与 AI 上下文通道',
     dmlImpactNote: '预估影响行数需要执行 COUNT 查询；本插件从不执行 SQL',
     explainNote: '把执行计划报告（只读校验、引擎探测、计划还缺什么）写入 Output；本构建未配置连接，因此不会取回计划',
-    executeNote: '本插件从不执行用户 SQL；请复制到数据库控制台执行',
+    // D-23b：执行 SQL 恒不可行；这条提示指向真正的入口（Query Console 预填）。
+    executeNote: '本插件从不执行用户 SQL；用「在 Query Console 打开」把当前 SQL 预填进控制台（仍不执行）',
+    openConsole: '在 Query Console 打开',
+    openConsoleNote: '把当前 SQL 预填进 IDE 的 Query Console，只预填、不执行（没有数据源绑定时改为复制到剪贴板）',
     preset: '预设:',
     presetDefault: '默认预设',
-    presetManage: '管理预设…',
-    presetManageNote: '本构建没有预设存储后端',
+    presetManage: '重命名',
+    presetManageNote: '把选中的方案改成下面输入框里的名字',
+    // B-41 / B-42: 命名方案与参数历史（方案落在插件 storage，页面只画宿主的推送）。
+    presetNone: '（未选择方案）',
+    presetDelete: '删除',
+    presetDeleteNote: '删除选中的方案（已绑定的方法不再自动带出）',
+    presetSave: '保存当前值',
+    presetSaveNote: '把当前参数值存成方案；同名方案会被覆盖',
+    presetName: '方案名，如「按用户查列表」',
+    presetBind: '绑定到当前方法',
+    presetBindNote: '绑定后，打开这个方法时自动带出方案里的参数值',
+    presetBound: '已绑定',
+    presetApplyNote: '选中即套用该方案的参数值',
+    presetEmpty: '还没有方案：填个名字，点「保存当前值」',
+    presetHistoryNote: '最近用过的值（下拉里选）',
+    // B-43 / B-44: 多值对话框与批量 INSERT 的列勾选。
+    multiOpen: '粘贴多个值…',
+    multiOpenNote: '粘贴多个值到这一格（逐行或逗号分隔，可去重）',
+    multiTitlePaste: '粘贴多个值',
+    multiTitleEdit: '编辑多个值',
+    multiHint: '一行一个值，或用逗号分隔；整段 IN (\'a\',\'b\') 会自动剥掉外壳',
+    multiDedup: '去重',
+    multiCount: '已识别 {0} 项',
+    multiOk: '确定',
+    multiCancel: '取消',
+    batchTitle: '批量 INSERT 的列',
+    batchNote: '取消勾选的列会从列名表与每一条 VALUES 里一起去掉；至少保留一列',
+    batchEmpty: '至少保留一列',
+    // B-60 / B-62: 执行计划页签与回滚计划弹框。
+    tabPlan: '执行计划',
+    planUnavailable: '计划不可用',
+    planNextConnect: '下一步：连接数据源（本插件不持有连接，可用 sqlv_explain 并给出连接参数）',
+    rollback: '回滚 SQL',
+    rollbackNote: '按主键生成回滚计划（只读，不执行）；需要实体 wrapper 链',
+    rollbackTitle: '回滚计划',
+    rollbackEmpty: '回滚计划需要表与主键信息：当前预览不来自实体 wrapper 链，无法生成（不猜表名）',
+    rollbackSnapshot: '执行前先跑这条，抓取旧值：',
+    rollbackBeforeImage: '回滚前值列：',
+    rollbackReadOnly: '只读：本插件不执行 SQL，请复制到数据库控制台执行',
+    rollbackCopy: '复制回滚 SQL',
+    rollbackClose: '关闭',
+    // B-45: 分享对话框的四档格式与「附诊断信息」。
+    shareTitle: '分享',
+    shareFmtMd: 'Markdown 代码块',
+    shareFmtTable: 'Markdown 表格',
+    shareFmtSql: '可执行 SQL（含参数）',
+    shareFmtHtml: 'HTML（可落盘）',
+    shareDiag: '附诊断信息',
+    shareDiagNote: '把置信度、方言、警示与性能建议一并附上',
+    shareCopy: '复制',
+    shareSave: '保存为 HTML…',
+    shareClose: '关闭',
+    shareHint: '文本由宿主按当前渲染生成；复制走剪贴板，HTML 可落盘',
     conditions: '动态条件',
     paramsSection: '参数',
     selectAll: '全选',
     selectNone: '全不选',
+    // B-57: the batch scope and the fixed-condition mark.
+    fixedScope: '含固定',
+    fixedTag: '固定条件',
+    fixedConditionNote: '固定条件：没有判断开关，运行时恒参与；「全选 / 全不选」不动它，勾选「含固定」后才一并处理',
     clear: '清除',
     clearNote: '清空全部参数值（不改变分支勾选）',
     paramNumber: '数字，如 42',
@@ -304,6 +462,9 @@ const PV_TEXT = {
     copyError: 'Copy error',
     copyErrorEmpty: 'This render carries no error text',
     copyErrorCopied: 'Error text copied',
+    copyDiagnostics: 'Copy diagnostics',
+    copyWarnings: 'Copy warnings',
+    warningCount: '{0} items',
     explain: 'Explain',
     refresh: 'Refresh',
     compact: 'Compact',
@@ -320,22 +481,73 @@ const PV_TEXT = {
     moreAiContext: 'Copy as AI context',
     moreAiContextIds: 'Copy as AI context (with table and column names)',
     moreDmlImpact: 'Estimate affected rows',
-    rollbackNote: 'This build holds no table/primary-key metadata, so no rollback plan can be built',
     switchDataSourceNote: 'The preview has no data-source backend, so it cannot switch sources',
     portableExportNote: 'Exports the formatted SQL with a source header for the current dialect; this build does not annotate portable shapes',
     replayExportNote: 'This build has no execution channel, so no replay script can be produced',
     aiContextNote: 'This build has no redaction or AI-context channel',
     dmlImpactNote: 'Estimating rows needs a COUNT query; this plugin never executes SQL',
     explainNote: 'Runs the explain report (read-only gate, engine probe, what a plan still needs) into the Output channel; this build configures no connection, so no plan is fetched',
-    executeNote: 'This plugin never executes user SQL; copy the statement into a database console',
+    executeNote: 'This plugin never executes user SQL; use Open in Query Console to fill the statement into a console (still not run)',
+    openConsole: 'Open in Query Console',
+    openConsoleNote: 'Fills the current SQL into the IDE Query Console without running it (falls back to the clipboard when no data source is bound)',
     preset: 'Preset:',
     presetDefault: 'Default preset',
-    presetManage: 'Manage presets…',
-    presetManageNote: 'This build has no preset store',
+    presetManage: 'Rename',
+    presetManageNote: 'Rename the selected scheme to the name in the box below',
+    presetNone: '(no scheme selected)',
+    presetDelete: 'Delete',
+    presetDeleteNote: 'Delete the selected scheme (a bound method stops filling it in)',
+    presetSave: 'Save values',
+    presetSaveNote: 'Save the current parameter values as a scheme; a scheme of the same name is overwritten',
+    presetName: 'Scheme name, e.g. "by user"',
+    presetBind: 'Bind to this method',
+    presetBindNote: 'Once bound, opening this method fills the scheme\'s values in',
+    presetBound: 'bound',
+    presetApplyNote: 'Selecting a scheme applies its values',
+    presetEmpty: 'No schemes yet: type a name and press Save values',
+    presetHistoryNote: 'Recently used values (pick from the drop-down)',
+    multiOpen: 'Paste multiple values…',
+    multiOpenNote: 'Paste several values into this box (one per line or comma separated, optional de-dupe)',
+    multiTitlePaste: 'Paste multiple values',
+    multiTitleEdit: 'Edit multiple values',
+    multiHint: "One value per line, or comma separated; a whole IN ('a','b') loses its wrapper",
+    multiDedup: 'De-duplicate',
+    multiCount: '{0} items',
+    multiOk: 'OK',
+    multiCancel: 'Cancel',
+    batchTitle: 'Batch INSERT columns',
+    batchNote: 'An unticked column leaves both the column list and every VALUES tuple; keep at least one',
+    batchEmpty: 'Keep at least one column',
+    tabPlan: 'Plan',
+    planUnavailable: 'Plan unavailable',
+    planNextConnect: 'next: connect a data source (this plugin holds no connection; call sqlv_explain with connection arguments)',
+    rollback: 'Rollback SQL',
+    rollbackNote: 'Builds the rollback plan from the primary key (read-only, nothing runs); needs an entity wrapper chain',
+    rollbackTitle: 'Rollback plan',
+    rollbackEmpty: 'A rollback plan needs the table and its primary key: this render is not an entity wrapper chain, so none is built (no table is guessed)',
+    rollbackSnapshot: 'Run this first to capture the before-image:',
+    rollbackBeforeImage: 'Before-image columns:',
+    rollbackReadOnly: 'Read-only: this plugin runs no SQL — copy it into a database console',
+    rollbackCopy: 'Copy rollback SQL',
+    rollbackClose: 'Close',
+    shareTitle: 'Share',
+    shareFmtMd: 'Markdown code block',
+    shareFmtTable: 'Markdown table',
+    shareFmtSql: 'Executable SQL (with parameters)',
+    shareFmtHtml: 'HTML (can be saved)',
+    shareDiag: 'Attach diagnostics',
+    shareDiagNote: 'Adds the confidence, dialect, warnings and performance advice',
+    shareCopy: 'Copy',
+    shareSave: 'Save as HTML…',
+    shareClose: 'Close',
+    shareHint: 'The host builds the text from this render; Copy uses the clipboard, HTML can be saved to a file',
     conditions: 'Dynamic conditions',
     paramsSection: 'Parameters',
     selectAll: 'Select all',
     selectNone: 'Select none',
+    fixedScope: 'incl. fixed',
+    fixedTag: 'fixed condition',
+    fixedConditionNote: 'Fixed condition: it has no switch and always takes part at runtime; Select all / none leaves it alone unless "incl. fixed" is ticked',
     clear: 'Clear',
     clearNote: 'Clear every parameter value (branch switches unchanged)',
     paramNumber: 'Number, e.g. 42',
@@ -392,8 +604,8 @@ const PV_LABEL_KEYS = {
   pvFormatPreview: 'format', pvExplain: 'explain',
   pvRefresh: 'refresh', pvMore: 'more',
 };
-const PV_TAB_KEYS = { sql: 'tabSql', raw: 'tabRaw', columns: 'tabColumns' };
-const PV_TAB_ORDER = ['sql', 'raw', 'columns'];
+const PV_TAB_KEYS = { sql: 'tabSql', raw: 'tabRaw', columns: 'tabColumns', plan: 'tabPlan' };
+const PV_TAB_ORDER = ['sql', 'raw', 'columns', 'plan'];
 const PV_MODES = ['normal', 'formatted', 'keyword_wrap', 'vertical'];
 /* Above this length the colouring is skipped: one span per token on a huge
    statement costs more than the colour is worth, and the panel must stay
@@ -703,6 +915,14 @@ export function mountPreview(root, deps) {
   const preview = {
     model: {}, labels: {}, dialect: {}, tab: 'sql', mode: 'normal',
     compact: false,
+    // B-41 / B-42: the host's `presets` block — the named schemes, the method
+    // key of the render on screen and the parameter history.
+    presets: { items: [], history: {}, methodKey: '', max: 0 },
+    // B-45: the share dialog's text, as the host last sent it.
+    share: null,
+    // B-62 / B-60: the plan view and the rollback plan, as the host sent them.
+    plan: null,
+    rollback: null,
     // The display state in the host's shape: the mode (`normal` / `formatted`
     // / `keyword_wrap` / `vertical`) and the compact switch. It rides every
     // push so a remount restores what the reader chose.
@@ -735,8 +955,17 @@ export function mountPreview(root, deps) {
   /** One node of this workbench, by id. */
   function node(id) { return root.querySelector('#' + id); }
 
-  /** The module-owned text, in the host's language. */
+  /** The module-owned text, in the host's language.
+   *
+   *  Lane R-E put this page's sentences into the host's text table, and the host
+   *  ships them in `tabs.preview.labels` under the same names this table uses.
+   *  The label wins when it is there — one sentence, one owner — and `PV_TEXT`
+   *  stays the fallback for a host from before that table existed, so the page
+   *  never reads a raw key.
+   */
   function L(key) {
+    const hosted = (preview.labels || {})[key];
+    if (hosted) { return hosted; }
     const table = PV_TEXT[pvLang] || PV_TEXT.zh;
     return table[key] != null ? table[key] : (PV_TEXT.zh[key] || key);
   }
@@ -800,8 +1029,9 @@ export function mountPreview(root, deps) {
     highlightInto(body, text, PV_HIGHLIGHT_MAX_CHARS);
   }
 
-  /** Line numbers, one per painted line. The code pane never wraps, so the
-   *  counts always agree. */
+  /** Line numbers, one per painted *logical* line. B-53: the SQL pane
+   *  soft-wraps long lines, but the gutter still counts `\n` — a wrapped
+   *  line keeps the one number of the statement line it belongs to. */
   function paintGutter(text) {
     const gutter = node('pvGutter');
     if (!gutter) { return; }
@@ -869,6 +1099,11 @@ export function mountPreview(root, deps) {
           text += '\n\n' + blocks.join('\n\n');
         }
       }
+    } else if (preview.tab === 'plan') {
+      // B-62: the plan tree, one indented line per node; unavailable says why
+      // and what the next step is, never an empty box.
+      text = planText();
+      placeholder = !text;
     } else if (preview.tab === 'raw') {
       text = tabs().raw || '';
       placeholder = !text;
@@ -880,6 +1115,10 @@ export function mountPreview(root, deps) {
       }
     }
     body.className = placeholder ? 'pv-tabbody pv-placeholder' : 'pv-tabbody';
+    // B-53: the pane the body paints, so the stylesheet can soft-wrap the SQL
+    // tab alone (原文 / 列信息 stay verbatim). The gutter still numbers
+    // logical lines, so a wrapped line keeps its own number.
+    body.setAttribute('data-pvpane', preview.tab);
     // Only the SQL tab of a real render is coloured: 原文 / 列信息 stay verbatim,
     // and a placeholder or an unresolved reason is plain prose.
     const highlight = preview.tab === 'sql' && !!m.sql && !placeholder;
@@ -1046,17 +1285,46 @@ export function mountPreview(root, deps) {
     // Preset fold.
     setText(node('pvPresetSummary'), L('preset'));
     setText(node('pvPresetDefault'), L('presetDefault'));
+    // B-41: the preset fold is live now — the schemes are in the plugin
+    // storage, so there is no "no store in this build" note any more. Each
+    // control carries what it does; the scheme list itself is painted by
+    // `applyPresets` from the host's push.
     const presetSelect = node('pvPresetSelect');
-    const presetManage = node('pvPresetManage');
     if (presetSelect) {
-      presetSelect.disabled = true;
-      presetSelect.title = L('presetManageNote');
+      presetSelect.title = L('presetApplyNote');
+      presetSelect.setAttribute('aria-label', L('presetApplyNote'));
     }
+    setText(node('pvPresetManage'), L('presetManage'));
+    const presetManage = node('pvPresetManage');
     if (presetManage) {
-      presetManage.disabled = true;
       presetManage.title = L('presetManageNote');
       presetManage.setAttribute('aria-label', L('presetManageNote'));
     }
+    setText(node('pvPresetDelete'), L('presetDelete'));
+    const presetDelete = node('pvPresetDelete');
+    if (presetDelete) {
+      presetDelete.title = L('presetDeleteNote');
+      presetDelete.setAttribute('aria-label', L('presetDeleteNote'));
+    }
+    setText(node('pvPresetSave'), L('presetSave'));
+    const presetSave = node('pvPresetSave');
+    if (presetSave) {
+      presetSave.title = L('presetSaveNote');
+      presetSave.setAttribute('aria-label', L('presetSaveNote'));
+    }
+    const presetName = node('pvPresetName');
+    if (presetName) {
+      presetName.placeholder = L('presetName');
+      presetName.title = L('presetName');
+      presetName.setAttribute('aria-label', L('presetName'));
+    }
+    setText(node('pvPresetBindLabel'), L('presetBind'));
+    const presetBind = node('pvPresetBind');
+    if (presetBind) {
+      presetBind.title = L('presetBindNote');
+      presetBind.setAttribute('aria-label', L('presetBindNote'));
+    }
+    applyPresets();
     // Condition section.
     setText(node('pvConditionsTitle'), labels.conditions || L('conditions'));
     setText(node('pvConditionsHint'), labels.conditionsHint || '');
@@ -1084,6 +1352,9 @@ export function mountPreview(root, deps) {
       ['pvAiContext', labels.aiContext || L('moreAiContext'), labels.aiContextNote || L('aiContextNote')],
       ['pvAiContextIds', labels.aiContextIds || L('moreAiContextIds'), labels.aiContextIdsNote || L('aiContextIdsNote')],
       ['pvDmlImpact', labels.dmlImpact || L('moreDmlImpact'), labels.dmlImpactNote || L('dmlImpactNote')],
+      // B-60: 回滚计划（只读弹框，不执行）。
+      ['pvRollback', labels.rollback || L('rollback'), labels.rollbackNote || L('rollbackNote')],
+      ['pvOpenConsole', labels.openConsole || L('openConsole'), labels.openConsoleNote || L('openConsoleNote')],
     ];
     for (let i = 0; i < moreItems.length; i++) {
       const button = node(moreItems[i][0]);
@@ -1192,6 +1463,564 @@ export function mountPreview(root, deps) {
     return key ? L(key) : '';
   }
 
+  /* ---- Named schemes and the parameter history (B-41 / B-42) --------------
+   *
+   * The host keeps both in the plugin storage and rides them on every state
+   * push (`presets.items` / `presets.history` / `presets.methodKey`), so the
+   * page never asks for them: it paints the list, sends the ops
+   * (`preview-preset-save` / `-apply` / `-rename` / `-delete` / `-bind`) and
+   * fills each parameter box's drop-down from the history.
+   *
+   * `methodKey` is the statement the render came from. A scheme bound to it is
+   * filled in once, the first time that key shows up — the reference's
+   * "绑定后打开该方法自动带出". Once applied, the key is remembered so a later
+   * push (the rebind this very apply triggers, a condition toggle) cannot
+   * apply it again over values the reader has since typed.
+   */
+  let pvPresetSig = null;
+  let pvPresetAppliedKey = '';
+
+  function presetItems() {
+    const block = preview.presets || {};
+    return Array.isArray(block.items) ? block.items : [];
+  }
+
+  function presetHistory() {
+    const block = preview.presets || {};
+    return block.history || {};
+  }
+
+  function selectedPreset() {
+    const select = node('pvPresetSelect');
+    if (!select || !select.value) { return null; }
+    const items = presetItems();
+    for (let i = 0; i < items.length; i++) {
+      if (items[i].id === select.value) { return items[i]; }
+    }
+    return null;
+  }
+
+  /** One scheme as the select shows it: its name, and 已绑定 when it carries a
+   *  method key. */
+  function presetOptionText(item) {
+    return item.name + (item.method_key ? ' \u00b7 ' + L('presetBound') : '');
+  }
+
+  function applyPresets() {
+    const select = node('pvPresetSelect');
+    const items = presetItems();
+    const bindBox = node('pvPresetBind');
+    if (select) {
+      // Rebuild only when the list itself changed: a rebuild closes the
+      // drop-down and drops the reader's selection.
+      let sig = '';
+      for (let i = 0; i < items.length; i++) {
+        sig += items[i].id + '\u0002' + items[i].name + '\u0002' + (items[i].method_key || '') + '\u0001';
+      }
+      if (sig !== pvPresetSig) {
+        pvPresetSig = sig;
+        const keep = select.value;
+        while (select.firstChild) { select.removeChild(select.firstChild); }
+        const none = doc.createElement('option');
+        none.value = '';
+        none.textContent = items.length ? L('presetNone') : L('presetEmpty');
+        select.appendChild(none);
+        for (let i = 0; i < items.length; i++) {
+          const option = doc.createElement('option');
+          option.value = items[i].id;
+          option.textContent = presetOptionText(items[i]);
+          select.appendChild(option);
+        }
+        select.value = items.some(function (item) { return item.id === keep; }) ? keep : '';
+      }
+      select.disabled = items.length === 0;
+    }
+    const chosen = selectedPreset();
+    if (bindBox) {
+      // The box mirrors the selected scheme; with nothing selected it shows
+      // what a save would do (bind the new scheme to this method).
+      bindBox.checked = chosen ? !!chosen.method_key : !!bindBox.checked;
+      bindBox.disabled = !chosen && !(preview.presets || {}).methodKey;
+    }
+    applyParamHistory();
+    autoApplyPreset();
+  }
+
+  /** Fills each parameter box's drop-down from the history the host sent.
+   *
+   *  The drop-down is the platform's own `<datalist>`: it needs no popup
+   *  markup, keeps the box editable (the reader can still type a new value)
+   *  and is dropped when the name has no history yet. */
+  function applyParamHistory() {
+    const history = presetHistory();
+    const inputs = paramInputs();
+    for (let i = 0; i < inputs.length; i++) {
+      const input = inputs[i];
+      const name = input.getAttribute('data-pvparam') || ('#' + (i + 1));
+      const values = Array.isArray(history[name]) ? history[name] : [];
+      const listId = 'pvParamHistory' + i;
+      let list = node(listId);
+      if (!list) {
+        list = doc.createElement('datalist');
+        list.id = listId;
+        (input.parentNode || root).appendChild(list);
+      }
+      while (list.firstChild) { list.removeChild(list.firstChild); }
+      for (let v = 0; v < values.length; v++) {
+        const option = doc.createElement('option');
+        option.value = String(values[v]);
+        list.appendChild(option);
+      }
+      if (values.length) {
+        input.setAttribute('list', listId);
+        input.title = input.getAttribute('data-pvfull') || input.title;
+      } else {
+        input.removeAttribute('list');
+      }
+    }
+  }
+
+  /** A scheme bound to the statement now on screen is filled in once. */
+  function autoApplyPreset() {
+    const key = (preview.presets || {}).methodKey || '';
+    if (!key || key === pvPresetAppliedKey) { return; }
+    pvPresetAppliedKey = key;
+    const items = presetItems();
+    let bound = null;
+    for (let i = 0; i < items.length; i++) {
+      if ((items[i].method_key || '') === key) { bound = items[i]; break; }
+    }
+    // No rows to fill yet (a render that carries no parameters): nothing to do,
+    // and the key stays remembered so the next push of the same render does not
+    // retry.
+    if (!bound || paramInputs().length === 0) { return; }
+    post({ op: 'preview-preset-apply', id: bound.id });
+  }
+
+  /** The values currently in the boxes, in row order. */
+  function currentParamValues() {
+    const inputs = paramInputs();
+    const values = [];
+    for (let i = 0; i < inputs.length; i++) { values.push(inputs[i].value); }
+    return values;
+  }
+
+  /* ---- Batch INSERT column checkboxes (B-44) -----------------------------
+   *
+   * The host recognises `insert into t (a, b) values (…), (…)` in the SQL it
+   * rendered and rides the column list on every push (`batchInsert.columns`,
+   * the whole list as rendered, plus `kept`). An unticked column is dropped
+   * from the column list and from every value tuple by the host — the page
+   * never rewrites SQL — and because the list comes from the render, a column
+   * the reader unticked can be ticked back.
+   */
+  let pvBatchSig = null;
+
+  function batchBlock() {
+    const block = (preview.model || {}).batchInsert || {};
+    const columns = Array.isArray(block.columns) ? block.columns : [];
+    const kept = Array.isArray(block.kept) && block.kept.length ? block.kept : columns;
+    return { columns: columns, kept: kept };
+  }
+
+  function applyBatchColumns() {
+    const host = node('pvBatchCols');
+    if (!host) { return; }
+    const block = batchBlock();
+    if (block.columns.length === 0) {
+      host.hidden = true;
+      host.textContent = '';
+      pvBatchSig = null;
+      return;
+    }
+    host.hidden = false;
+    const sig = block.columns.join('\u0002') + '\u0001' + block.kept.join('\u0002');
+    if (sig === pvBatchSig) { return; }
+    pvBatchSig = sig;
+    while (host.firstChild) { host.removeChild(host.firstChild); }
+    const title = doc.createElement('div');
+    title.className = 'pv-batch-title';
+    title.textContent = L('batchTitle');
+    title.title = L('batchNote');
+    host.appendChild(title);
+    const list = doc.createElement('div');
+    list.className = 'pv-batch-list';
+    for (let i = 0; i < block.columns.length; i++) {
+      const label = doc.createElement('label');
+      label.className = 'pv-batch-item';
+      const box = doc.createElement('input');
+      box.type = 'checkbox';
+      box.className = 'pv-batch-box';
+      box.value = block.columns[i];
+      box.checked = block.kept.indexOf(block.columns[i]) >= 0;
+      label.appendChild(box);
+      const text = doc.createElement('span');
+      text.textContent = block.columns[i];
+      label.appendChild(text);
+      list.appendChild(label);
+    }
+    host.appendChild(list);
+  }
+
+  /** Posts the ticked columns; an empty selection is refused here as well as in
+   *  the host, so the last column cannot be unticked by a stray click. */
+  function postBatchColumns() {
+    const boxes = root.querySelectorAll('.pv-batch-box');
+    const columns = [];
+    for (let i = 0; i < boxes.length; i++) {
+      if (boxes[i].checked) { columns.push(boxes[i].value); }
+    }
+    if (columns.length === 0) {
+      setText(node('pvStatus'), L('batchEmpty'));
+      updateFooter();
+      applyBatchColumns();
+      return;
+    }
+    post({ op: 'preview-batch-columns', columns: columns });
+  }
+
+  /* ---- Multi-value paste dialog (B-43) -----------------------------------
+   *
+   * The reference's `MultiValuePasteDialog`: an explicit command, not paste
+   * interception. The box's initial text is the value box's own text — the
+   * system clipboard is never read here (it may hold a password, and the old
+   * shape, where the dialog showed something other than what was typed, was a
+   * reported bug). Confirm writes the normalised single-line form back.
+   */
+  let pvMultiRow = -1;
+
+  function multiClosingParen(text) {
+    let depth = 0;
+    let quote = '';
+    for (let i = 0; i < text.length; i++) {
+      const ch = text.charAt(i);
+      if (quote) { if (ch === quote) { quote = ''; } continue; }
+      if (ch === "'" || ch === '"') { quote = ch; continue; }
+      if (ch === '(') { depth += 1; }
+      if (ch === ')') { depth -= 1; if (depth === 0) { return i; } }
+    }
+    return -1;
+  }
+
+  function pushMultiItem(items, raw) {
+    let value = String(raw == null ? '' : raw).trim();
+    if (value === '') { return; }
+    // Only a whole item wrapped in one pair of quotes loses a layer: `it's`
+    // stays as typed (the reference's `PreQuotedLiteral` rule).
+    const first = value.charAt(0);
+    if ((first === "'" || first === '"') && value.length > 1
+      && value.charAt(value.length - 1) === first
+      && value.slice(1, -1).indexOf(first) < 0) {
+      value = value.slice(1, -1);
+    }
+    items.push(value);
+  }
+
+  /** Splits pasted text into items: quote-aware, wrapper-aware (a whole
+   *  `IN ('a','b')` loses its shell first), blank items dropped. */
+  function multiTokenize(text) {
+    let body = String(text == null ? '' : text).trim();
+    body = body.replace(/^(?:not\s+)?in\s*(?=\()/i, '').trim();
+    while (body.length > 1 && body.charAt(0) === '('
+      && multiClosingParen(body) === body.length - 1) {
+      body = body.slice(1, -1).trim();
+    }
+    const items = [];
+    let current = '';
+    let quote = '';
+    for (let i = 0; i < body.length; i++) {
+      const ch = body.charAt(i);
+      if (quote) {
+        if (ch === quote) {
+          if (body.charAt(i + 1) === quote) { current += ch + ch; i += 1; continue; }
+          quote = '';
+        }
+        current += ch;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; current += ch; continue; }
+      if (ch === ',' || ch === '\n' || ch === '\r') {
+        pushMultiItem(items, current);
+        current = '';
+        continue;
+      }
+      current += ch;
+    }
+    pushMultiItem(items, current);
+    return items;
+  }
+
+  /** The items the dialog would write back: de-duplicated when asked. */
+  function multiItems(text) {
+    const items = multiTokenize(text);
+    const dedup = node('pvMultiDedup');
+    if (!dedup || !dedup.checked) { return items; }
+    const seen = {};
+    const out = [];
+    for (let i = 0; i < items.length; i++) {
+      if (seen[items[i]]) { continue; }
+      seen[items[i]] = true;
+      out.push(items[i]);
+    }
+    return out;
+  }
+
+  /** The single-line form written back into the value box: items joined with
+   *  `, `, an item that would re-split quoted (the reference's
+   *  `quoteIfNeeded`, so the round trip is idempotent). */
+  function multiJoin(items) {
+    const parts = [];
+    for (let i = 0; i < items.length; i++) {
+      const value = items[i];
+      const needsQuote = /[,\r\n]/.test(value) || value !== value.trim()
+        || /^['"]/.test(value) || /['"]$/.test(value);
+      parts.push(needsQuote ? "'" + value.replace(/'/g, "''") + "'" : value);
+    }
+    return parts.join(', ');
+  }
+
+  function refreshMultiDialog() {
+    const text = node('pvMultiText');
+    const items = multiItems(text ? text.value : '');
+    setText(node('pvMultiCount'), L('multiCount').replace('{0}', String(items.length)));
+    const ok = node('pvMultiOk');
+    // Nothing parsed (blank / only separators): the confirm is refused, as the
+    // reference's `isOKActionEnabled` is.
+    if (ok) { ok.disabled = items.length === 0; }
+  }
+
+  function openMultiDialog(index) {
+    const inputs = paramInputs();
+    const input = inputs[index];
+    if (!input) { return; }
+    pvMultiRow = index;
+    const overlay = node('pvMulti');
+    const text = node('pvMultiText');
+    const initial = input.value || '';
+    setText(node('pvMultiTitle'), initial.trim() === '' ? L('multiTitlePaste') : L('multiTitleEdit'));
+    setText(node('pvMultiHint'), L('multiHint'));
+    setText(node('pvMultiDedupLabel'), L('multiDedup'));
+    setText(node('pvMultiOk'), L('multiOk'));
+    setText(node('pvMultiCancel'), L('multiCancel'));
+    if (text) {
+      text.value = initial;
+      // The caret goes to the end and nothing is selected: the echo is there to
+      // be extended, and a select-all would let one stray key clear it all.
+      text.focus();
+      text.setSelectionRange(initial.length, initial.length);
+    }
+    if (overlay) { overlay.hidden = false; }
+    refreshMultiDialog();
+  }
+
+  function closeMultiDialog() {
+    const overlay = node('pvMulti');
+    if (overlay) { overlay.hidden = true; }
+    pvMultiRow = -1;
+  }
+
+  function confirmMultiDialog() {
+    const text = node('pvMultiText');
+    const items = multiItems(text ? text.value : '');
+    if (items.length === 0) { return; }
+    const inputs = paramInputs();
+    const input = inputs[pvMultiRow];
+    if (input) {
+      input.value = multiJoin(items);
+      // The value goes through the same debounced rebind a typed one does.
+      onParamInput();
+    }
+    closeMultiDialog();
+  }
+
+  /* ---- Share dialog (B-45) ------------------------------------------------
+   *
+   * The reference's `ShareDialog`: four formats (a Markdown code block, a
+   * Markdown table, the executable SQL, and an HTML page) plus "attach the
+   * diagnostics". The text is built by the host — only it holds the model's
+   * confidence, warnings and reason — and arrives once on the push that answers
+   * `preview-share-format`. Copy goes through the host's clipboard
+   * (`preview-share-copy`), because a web view's own clipboard may be refused;
+   * the HTML page is the one format the platform can also save to a file.
+   */
+  function shareFormat() {
+    const select = node('pvShareFormat');
+    return select && select.value ? select.value : 'markdown';
+  }
+
+  function shareDiagnostics() {
+    const box = node('pvShareDiag');
+    return !!(box && box.checked);
+  }
+
+  function requestShare() {
+    post({
+      op: 'preview-share-format',
+      format: shareFormat(),
+      diagnostics: shareDiagnostics(),
+    });
+  }
+
+  function applyShareDialogLabels() {
+    setText(node('pvShareTitle'), L('shareTitle'));
+    setText(node('pvShareFmtMd'), L('shareFmtMd'));
+    setText(node('pvShareFmtTable'), L('shareFmtTable'));
+    setText(node('pvShareFmtSql'), L('shareFmtSql'));
+    setText(node('pvShareFmtHtml'), L('shareFmtHtml'));
+    setText(node('pvShareDiagLabel'), L('shareDiag'));
+    const diag = node('pvShareDiag');
+    if (diag) {
+      diag.title = L('shareDiagNote');
+      diag.setAttribute('aria-label', L('shareDiagNote'));
+    }
+    setText(node('pvShareCopy'), L('shareCopy'));
+    setText(node('pvShareSave'), L('shareSave'));
+    setText(node('pvShareClose'), L('shareClose'));
+    setText(node('pvShareHint'), L('shareHint'));
+  }
+
+  function openShareDialog() {
+    applyShareDialogLabels();
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = false; }
+    requestShare();
+  }
+
+  function closeShareDialog() {
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = true; }
+  }
+
+  /** Fills the dialog from the host's `share` block and shows it. */
+  function applyShare(share) {
+    if (!share) { return; }
+    preview.share = share;
+    applyShareDialogLabels();
+    const select = node('pvShareFormat');
+    if (select && share.format) { select.value = share.format; }
+    const diag = node('pvShareDiag');
+    if (diag) { diag.checked = !!share.diagnostics; }
+    const text = node('pvShareText');
+    if (text) { text.value = share.text || ''; }
+    // Only the HTML page can be saved to a file on this platform.
+    const save = node('pvShareSave');
+    if (save) { save.hidden = share.format !== 'html'; }
+    const overlay = node('pvShareDlg');
+    if (overlay) { overlay.hidden = false; }
+  }
+
+  /** Saves the HTML report through the platform's save dialog. */
+  function saveShareHtml() {
+    const text = node('pvShareText');
+    const data = text ? text.value : '';
+    if (!data) { return; }
+    const bridge = window.openidea;
+    if (!bridge || typeof bridge.saveFile !== 'function') {
+      // No save dialog on this host: the clipboard is the only way out, and the
+      // status line says which one happened.
+      post({ op: 'preview-share-copy' });
+      return;
+    }
+    try {
+      Promise.resolve(bridge.saveFile({
+        name: 'mybatis-sql-preview.html',
+        data: data,
+        filters: [{ name: 'HTML', extensions: ['html'] }],
+      })).catch(function () {
+        post({ op: 'preview-share-copy' });
+      });
+    } catch (error) {
+      post({ op: 'preview-share-copy' });
+    }
+  }
+
+  /* ---- EXPLAIN plan tree (B-62) ------------------------------------------
+   *
+   * The host sends `plan: {available, dialect, tree, messageKey, next}`. A tree
+   * is drawn as indented lines in the plan tab; without one the tab says
+   * 计划不可用 with the key the status line carries and the one step that would
+   * change it (`next: 'connect'` — this plugin holds no connection, so it is the
+   * usual outcome). Nothing here invents a node.
+   */
+  function planNodeLines(nodes, out) {
+    for (let i = 0; i < (nodes || []).length; i++) {
+      const node = nodes[i] || {};
+      const depth = Math.max(0, Number(node.depth) || 0);
+      let line = '';
+      for (let d = 0; d < depth; d++) { line += '  '; }
+      line += node.label || '';
+      if (node.detail) { line += '  ' + node.detail; }
+      out.push(line);
+      planNodeLines(node.children, out);
+    }
+  }
+
+  function planText() {
+    const plan = preview.plan || {};
+    if (plan.available && Array.isArray(plan.tree) && plan.tree.length) {
+      const lines = [];
+      planNodeLines(plan.tree, lines);
+      return lines.join('\n');
+    }
+    const parts = [L('planUnavailable')];
+    if (plan.message_key) { parts.push('[' + plan.message_key + ']'); }
+    if (plan.next === 'connect') { parts.push(L('planNextConnect')); }
+    return parts.join('\n');
+  }
+
+  /* ---- The rollback plan dialog (B-60) -----------------------------------
+   *
+   * Read-only: the plan comes from the host (the same `core::gen::rollback_plan`
+   * the command uses), and nothing here runs SQL. An unavailable plan shows why
+   * instead of an empty box.
+   */
+  function rollbackText(rollback) {
+    if (!rollback || !rollback.available) {
+      const parts = [L('rollbackEmpty')];
+      if (rollback && rollback.message) { parts.push(rollback.message); }
+      else if (rollback && rollback.message_key) { parts.push('[' + rollback.message_key + ']'); }
+      return parts.join('\n');
+    }
+    const lines = [];
+    if (rollback.snapshot_sql) {
+      lines.push(L('rollbackSnapshot'));
+      lines.push(rollback.snapshot_sql);
+      lines.push('');
+    }
+    for (let i = 0; i < (rollback.statements || []).length; i++) {
+      lines.push(rollback.statements[i]);
+    }
+    if ((rollback.before_image || []).length) {
+      lines.push('');
+      lines.push(L('rollbackBeforeImage') + ' ' + rollback.before_image.join(', '));
+    }
+    for (let n = 0; n < (rollback.notes || []).length; n++) {
+      lines.push(rollback.notes[n]);
+    }
+    return lines.join('\n');
+  }
+
+  function applyRollback(rollback) {
+    if (!rollback) { return; }
+    preview.rollback = rollback;
+    setText(node('pvRollbackTitle'), L('rollbackTitle'));
+    setText(node('pvRollbackNote'), rollback.available ? L('rollbackReadOnly') : '');
+    setText(node('pvRollbackHint'), L('rollbackReadOnly'));
+    setText(node('pvRollbackCopy'), L('rollbackCopy'));
+    setText(node('pvRollbackClose'), L('rollbackClose'));
+    const text = node('pvRollbackText');
+    if (text) { text.value = rollbackText(rollback); }
+    const copy = node('pvRollbackCopy');
+    if (copy) { copy.hidden = !rollback.available; }
+    const overlay = node('pvRollbackDlg');
+    if (overlay) { overlay.hidden = false; }
+  }
+
+  function closeRollbackDialog() {
+    const overlay = node('pvRollbackDlg');
+    if (overlay) { overlay.hidden = true; }
+  }
+
   function buildParams() {
     const host = node('pvParamsList');
     if (!host) { return; }
@@ -1244,6 +2073,12 @@ export function mountPreview(root, deps) {
       // full name too.
       input.title = fullName;
       input.setAttribute('aria-label', fullName);
+      // B-42: the name the host keys the value history by — the `#{}` property
+      // when the render knows it, the row's ordinal otherwise (the host's own
+      // fallback). The full label is kept for the tooltip `applyParamHistory`
+      // restores.
+      input.setAttribute('data-pvparam', meta && meta.name ? meta.name : '');
+      input.setAttribute('data-pvfull', fullName);
       cell.appendChild(input);
       // The warning mark appears only when the value does not fit the type the
       // statement declared (or inferred); it is a hint, never a gate.
@@ -1255,6 +2090,18 @@ export function mountPreview(root, deps) {
         warn.setAttribute('aria-label', meta.warning);
         cell.appendChild(warn);
       }
+      // B-43: the list icon at the tail of the value box opens the multi-value
+      // dialog (the reference's MultiValuePasteDialog entry). Every row gets
+      // one: the dialog is an explicit "this is several values" command, and
+      // which rows hold a collection is the render's call, not the page's.
+      const multi = doc.createElement('button');
+      multi.type = 'button';
+      multi.className = 'pv-param-multi';
+      multi.textContent = '\u2630';
+      multi.title = L('multiOpenNote');
+      multi.setAttribute('aria-label', L('multiOpenNote'));
+      multi.setAttribute('data-pvmulti', String(i));
+      cell.appendChild(multi);
       row.appendChild(name);
       row.appendChild(cell);
       host.appendChild(row);
@@ -1267,6 +2114,10 @@ export function mountPreview(root, deps) {
       host.appendChild(empty);
     }
     pvParamsSig = paramSignature(parameters, params);
+    // B-42: the freshly built boxes get their drop-downs straight away.
+    applyParamHistory();
+    // B-44: the batch INSERT's column checkboxes sit above the rows.
+    applyBatchColumns();
   }
 
   // Dynamic conditions (C07) --------------------------------------------
@@ -1276,11 +2127,13 @@ export function mountPreview(root, deps) {
       const condition = conditions[i] || {};
       // The boolean-prefix annotation is part of the row's shape (W6): a row
       // that gains or loses its flag needs a fresh span, so the signature
-      // carries it too.
+      // carries it too. B-57: so is `fixed` — it decides whether the box is
+      // locked.
       parts.push(
         (condition.id ? condition.id : '')
         + '\u0002' + (condition.flag || '')
         + '\u0002' + (condition.flag_source || '')
+        + '\u0002' + (condition.fixed ? '1' : '0')
       );
     }
     return parts.join('\u0001');
@@ -1319,7 +2172,9 @@ export function mountPreview(root, deps) {
   }
 
   /** The header's single toggle names the action a click performs: with every
-   *  branch on it reads "全不选", otherwise "全选" (the reference's T-SelToggle). */
+   *  branch on it reads "全不选", otherwise "全选" (the reference's T-SelToggle).
+   *  B-57: the state is read off the rows the bulk action reaches — a fixed
+   *  row the action skips must not make the label claim 全不选. */
   function updateConditionsToggle() {
     const button = node('pvConditionsAll');
     if (!button) { return; }
@@ -1328,6 +2183,8 @@ export function mountPreview(root, deps) {
     const boxes = conditionBoxes();
     let all = conditions.length > 0 && boxes.length > 0;
     for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (condition && condition.fixed && !pvIncludeFixed) { continue; }
       if (!boxes[i].checked) { all = false; }
     }
     setText(button, all ? L('selectNone') : L('selectAll'));
@@ -1344,6 +2201,7 @@ export function mountPreview(root, deps) {
     if (conditions.length === 0) {
       block.hidden = true;
       pvConditionsSig = null;
+      updateFixedScope();
       updateConditionsToggle();
       return;
     }
@@ -1358,6 +2216,7 @@ export function mountPreview(root, deps) {
         const condition = conditions[i] || {};
         boxes[i].checked = !!condition.enabled;
       }
+      updateFixedScope();
       updateConditionsToggle();
       return;
     }
@@ -1373,6 +2232,15 @@ export function mountPreview(root, deps) {
       box.className = 'pv-cond-box';
       box.checked = !!condition.enabled;
       box.setAttribute('data-cond-id', condition.id || '');
+      // B-57: a fixed row is marked, not locked. Toggling it by hand is still
+      // the reader's call (the reference keeps the row's own checkbox live);
+      // what the flag buys is that 全选 / 全不选 skip it unless 含固定 is
+      // ticked, so a bulk click cannot silently drop `status = 1`.
+      if (condition.fixed) {
+        row.setAttribute('data-cond-fixed', '1');
+        box.title = L('fixedConditionNote');
+        box.setAttribute('aria-label', (condition.label || condition.id || '') + ' ' + L('fixedTag'));
+      }
       box.addEventListener('change', function () {
         updateConditionsToggle();
         const id = box.getAttribute('data-cond-id');
@@ -1409,6 +2277,9 @@ export function mountPreview(root, deps) {
       host.appendChild(row);
     }
     pvConditionsSig = sig;
+    // B-57: the 含固定 scope entry and the bulk toggle follow the split.
+    setText(node('pvFixedScopeLabel'), L('fixedScope'));
+    updateFixedScope();
     updateConditionsToggle();
   }
 
@@ -1523,31 +2394,90 @@ export function mountPreview(root, deps) {
   }
 
   // Degradation banner (L35b): the reference's honesty strip.
+  //
+  // B-55: with more than one reason the strip leads with 共 N 条 and the first
+  // entry, and keeps the whole text in its tooltip (the reference's
+  // `DegradationBanner` — a single line that is cut rather than wrapped, with
+  // the full message on hover).
+  //
+  // B-56: the strip is also home to the Copy button, and the button follows
+  // `model.copyKind` — the tier the host copies from, so the label, the
+  // visibility and the payload are one decision made on the host. The
+  // diagnostics tier (performance advice and no reasons) is the one that used
+  // to leave the button hidden; now the strip shows the advice line so the
+  // advice has a copy path.
+  function bannerKey() {
+    const m = preview.model || {};
+    // An older host pushes no `copyKind`: then only a reason makes the strip
+    // copyable, which is the rule that page always had.
+    if (m.copyKind === 'error' || m.copyKind === 'diagnostics') { return m.copyKind; }
+    return (m.reason || '').trim() ? 'error' : 'none';
+  }
+
+  /** The first line of a reason, cut to one strip's width. */
+  function firstLine(text) {
+    const value = String(text == null ? '' : text);
+    const at = value.indexOf('\n');
+    return at < 0 ? value : value.slice(0, at);
+  }
+
   function applyBanner() {
     const banner = node('pvBanner');
     if (!banner) { return; }
     const m = preview.model || {};
     const labels = preview.labels || {};
     const reason = m.reason || '';
+    const warnings = Array.isArray(m.warnings) ? m.warnings : [];
+    const kind = bannerKey();
+    const adviceOnly = kind === 'diagnostics' && !reason.trim();
     if (!m.degraded) {
       // W43: the error text's Copy lives on this row now, so a `partial` render
       // that carries reasons keeps the strip — otherwise the action would
       // vanish for exactly the renders that still have something to say. A
       // render with no reasons at all hides it, as before.
-      if (!reason.trim()) {
+      if (!reason.trim() && !adviceOnly) {
         banner.hidden = true;
         pvBannerDismissed = null;
         return;
       }
     }
-    if (pvBannerDismissed === reason) { banner.hidden = true; return; }
+    // The strip is dismissed per message: a dismissed advice-only strip stays
+    // away until the advice changes, exactly like a dismissed reason.
+    const signatureText = adviceOnly ? (m.advice || '') : reason;
+    if (pvBannerDismissed === signatureText) { banner.hidden = true; return; }
     const text = node('pvBannerText');
     if (text) {
-      text.textContent = reason
-        ? (labels.reasonTitle || '') + '\n' + reason
-        : (labels.reasonTitle || '');
+      if (adviceOnly) {
+        text.textContent = m.advice || '';
+      } else {
+        // 共 N 条 + the first entry; the full text is the tooltip.
+        const count = warnings.length;
+        const head = count > 1
+          ? (labels.warningCount || '').replace('{0}', String(count)) + ' '
+          : '';
+        text.textContent = (labels.reasonTitle ? labels.reasonTitle + ' ' : '')
+          + head + firstLine(reason);
+      }
+      // The tooltip is the complete text, never the cut line (the reference's
+      // `tooltipTextForTest` must be the full message).
+      text.title = adviceOnly ? '' : reason;
     }
     banner.hidden = false;
+  }
+
+  /** The strip's Copy button: label, visibility and tooltip all from the
+   *  host's tier. */
+  function applyCopyError() {
+    const button = node('pvCopyError');
+    if (!button) { return; }
+    const kind = bannerKey();
+    const label = kind === 'diagnostics'
+      ? L('copyDiagnostics')
+      : kind === 'warnings' ? L('copyWarnings') : L('copyError');
+    button.hidden = kind === 'none';
+    setText(button, label);
+    button.setAttribute('aria-label', label);
+    button.title = label;
   }
 
   function applyModel() {
@@ -1584,11 +2514,9 @@ export function mountPreview(root, deps) {
     const advice = node('pvAdvice');
     if (perfRow) { perfRow.hidden = !m.advice; }
     if (advice) { advice.textContent = m.advice || ''; }
-    // The error-copy entry exists only while there is error text to copy.
-    const errorButton = node('pvCopyError');
-    if (errorButton) {
-      errorButton.hidden = !(m.reason && m.reason.trim());
-    }
+    // The strip's Copy follows the host's tier (B-56): visible for reasons and
+    // for advice-only renders alike, with the label that names what is copied.
+    applyCopyError();
     // The portable export and the compare entries need a statement; with an
     // empty render they stay disabled instead of reporting a failure later.
     const exportButton = node('pvExport');
@@ -1658,8 +2586,11 @@ export function mountPreview(root, deps) {
     let availableCount = 0;
     for (let tabIndex = 0; tabIndex < buttons.length; tabIndex++) {
       const key = buttons[tabIndex].getAttribute('data-pvtab');
+      // B-62: the plan tab appears only once the host sent a plan (a tree or an
+      // unavailable reason), so a preview that never ran 执行计划 has no empty tab.
+      const showPlan = !!preview.plan;
       const show = key === 'sql' || (key === 'raw' && showRaw)
-        || (key === 'columns' && showColumns);
+        || (key === 'columns' && showColumns) || (key === 'plan' && showPlan);
       buttons[tabIndex].hidden = !show;
       if (show) { availableCount += 1; }
       buttons[tabIndex].title = key === 'columns' && !columns
@@ -1687,6 +2618,18 @@ export function mountPreview(root, deps) {
     preview.model = tab.model || {};
     preview.labels = tab.labels || {};
     preview.dialect = tab.dialect || {};
+    // B-41 / B-42: the named schemes and the parameter history ride every push
+    // (the host keeps them in memory, so this costs nothing). Absent (an older
+    // host) keeps what the page has.
+    if (tab.presets) { preview.presets = tab.presets; }
+    // B-45: the share dialog's text arrives once, on the push that answers the
+    // request; the page keeps it in the textarea from there on.
+    if (tab.share) { applyShare(tab.share); }
+    // B-62: the plan view decides whether the 执行计划 tab exists at all.
+    preview.plan = tab.plan || null;
+    // B-60: the rollback dialog opens when the host answers with a plan (or a
+    // refusal) — the op is the only thing that sets it.
+    if (tab.rollback) { applyRollback(tab.rollback); }
     // The display state travels with every push. Absent (an older host, the
     // standalone page's first paint) keeps what the page has, so a missing
     // field never resets a choice the reader made.
@@ -1854,7 +2797,41 @@ export function mountPreview(root, deps) {
   // Diff / Share (lane L44): both close the fold first, so the menu never sits
   // over the diff tab the host opens.
   on('pvDiff', function () { closeMore(); post({ op: 'preview-diff' }); });
-  on('pvShare', function () { closeMore(); post({ op: 'preview-share' }); });
+  // B-45: 分享打开对话框（四档格式 + 附诊断信息）；文本由宿主生成。
+  on('pvShare', function () { closeMore(); openShareDialog(); });
+  on('pvShareCopy', function () {
+    // An older host never sent a share text: its quick-copy op is the fallback,
+    // so the button is never dead.
+    if (!preview.share || !preview.share.text) {
+      post({ op: 'preview-share' });
+      return;
+    }
+    post({ op: 'preview-share-copy' });
+  });
+  on('pvShareSave', saveShareHtml);
+  on('pvShareClose', closeShareDialog);
+  // B-60: the rollback plan dialog (read-only).
+  on('pvRollback', function () { closeMore(); post({ op: 'preview-rollback-plan' }); });
+  on('pvRollbackCopy', function () { post({ op: 'preview-rollback-copy' }); });
+  on('pvRollbackClose', closeRollbackDialog);
+  // D-23b: 只预填不执行；没有数据源时宿主复制到剪贴板并在状态行说明。
+  on('pvOpenConsole', function () { closeMore(); post({ op: 'preview-open-console' }); });
+  const rollbackOverlay = node('pvRollbackDlg');
+  if (rollbackOverlay) {
+    rollbackOverlay.addEventListener('click', function (event) {
+      if (event.target === rollbackOverlay) { closeRollbackDialog(); }
+    });
+  }
+  const shareFormatBox = node('pvShareFormat');
+  if (shareFormatBox) { shareFormatBox.addEventListener('change', requestShare); }
+  const shareDiagBox = node('pvShareDiag');
+  if (shareDiagBox) { shareDiagBox.addEventListener('change', requestShare); }
+  const shareOverlay = node('pvShareDlg');
+  if (shareOverlay) {
+    shareOverlay.addEventListener('click', function (event) {
+      if (event.target === shareOverlay) { closeShareDialog(); }
+    });
+  }
   // AI context / DML impact (B-01): both are built on the host from what the
   // render already knows; `idents` adds the table/column names to the snippet.
   on('pvAiContext', function () { closeMore(); post({ op: 'ai-context', idents: false }); });
@@ -1884,7 +2861,13 @@ export function mountPreview(root, deps) {
     if (more) { more.setAttribute('aria-expanded', menu.hidden ? 'false' : 'true'); }
   });
   on('pvBannerClose', function () {
-    pvBannerDismissed = (preview.model || {}).reason || '';
+    // Dismissed per message: the advice-only strip is keyed by the advice
+    // line, a reason strip by the reason text (the same key `applyBanner`
+    // compares against).
+    const m = preview.model || {};
+    pvBannerDismissed = bannerKey() === 'diagnostics' && !(m.reason || '').trim()
+      ? (m.advice || '')
+      : (m.reason || '');
     const banner = node('pvBanner');
     if (banner) { banner.hidden = true; }
   });
@@ -1934,31 +2917,191 @@ export function mountPreview(root, deps) {
   if (paramsHost) {
     paramsHost.addEventListener('input', onParamInput);
     paramsHost.addEventListener('change', onParamInput);
+    // B-43: the list icon at the tail of a value box opens the multi-value
+    // dialog for that row.
+    paramsHost.addEventListener('click', function (event) {
+      const target = event.target;
+      if (!target || !target.getAttribute) { return; }
+      const index = target.getAttribute('data-pvmulti');
+      if (index === null || index === undefined) { return; }
+      event.preventDefault();
+      openMultiDialog(Number(index));
+    });
+  }
+  // B-43: the dialog's own controls. Escape closes it without writing back.
+  const multiText = node('pvMultiText');
+  if (multiText) { multiText.addEventListener('input', refreshMultiDialog); }
+  const multiDedup = node('pvMultiDedup');
+  if (multiDedup) { multiDedup.addEventListener('change', refreshMultiDialog); }
+  on('pvMultiOk', confirmMultiDialog);
+  on('pvMultiCancel', closeMultiDialog);
+  const multiOverlay = node('pvMulti');
+  if (multiOverlay) {
+    multiOverlay.addEventListener('click', function (event) {
+      // A click on the dimmed backdrop cancels; a click inside the box stays.
+      if (event.target === multiOverlay) { closeMultiDialog(); }
+    });
+  }
+  doc.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape') { return; }
+    const overlay = node('pvMulti');
+    if (overlay && !overlay.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMultiDialog();
+      return;
+    }
+    // B-45: the share dialog closes on Escape as well, and takes the key before
+    // the dialog shell (which would close the whole preview dialog).
+    const share = node('pvShareDlg');
+    if (share && !share.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeShareDialog();
+      return;
+    }
+    const rollback = node('pvRollbackDlg');
+    if (rollback && !rollback.hidden) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeRollbackDialog();
+    }
+  }, true);
+  // B-44: ticking a column posts the whole ticked list; the host rebuilds the
+  // statement from the render and pushes the new SQL back.
+  const batchHost = node('pvBatchCols');
+  if (batchHost) { batchHost.addEventListener('change', postBatchColumns); }
+  // B-41: 命名方案的四条动作 —— 保存当前值 / 重命名 / 删除 / 绑定，加上选中即
+  // 套用。方案本身在宿主那边（插件 storage），页面只发 op，列表由下一次推送
+  // 画回来。
+  on('pvPresetSave', function () {
+    const nameBox = node('pvPresetName');
+    const bindBox = node('pvPresetBind');
+    post({
+      op: 'preview-preset-save',
+      name: nameBox ? nameBox.value.trim() : '',
+      values: currentParamValues(),
+      bind: !!(bindBox && bindBox.checked),
+    });
+  });
+  on('pvPresetManage', function () {
+    const chosen = selectedPreset();
+    const nameBox = node('pvPresetName');
+    if (!chosen || !nameBox) { return; }
+    post({ op: 'preview-preset-rename', id: chosen.id, name: nameBox.value.trim() });
+  });
+  on('pvPresetDelete', function () {
+    const chosen = selectedPreset();
+    if (!chosen) { return; }
+    post({ op: 'preview-preset-delete', id: chosen.id });
+  });
+  const presetSelectBox = node('pvPresetSelect');
+  if (presetSelectBox) {
+    presetSelectBox.addEventListener('change', function () {
+      const chosen = selectedPreset();
+      // The name box starts from the scheme's own name, so 重命名 edits it
+      // instead of asking for it again.
+      const nameBox = node('pvPresetName');
+      if (nameBox && chosen) { nameBox.value = chosen.name; }
+      applyPresets();
+      if (chosen) { post({ op: 'preview-preset-apply', id: chosen.id }); }
+    });
+  }
+  const presetBindBox = node('pvPresetBind');
+  if (presetBindBox) {
+    presetBindBox.addEventListener('change', function () {
+      const chosen = selectedPreset();
+      // With nothing selected the box is a save-time option only; it rides
+      // `preview-preset-save` when the reader saves.
+      if (!chosen) { return; }
+      post({ op: 'preview-preset-bind', id: chosen.id, bind: !!presetBindBox.checked });
+    });
   }
   // C07: the section header's toggle flips every branch at once; the map is
   // complete, so the host applies exactly what the page shows.
+  //
+  // B-57 (the reference's FR-0049 / `ConditionToggle.fixed`): a fixed
+  // condition always takes part at runtime, so 全选 / 全不选 leave it alone —
+  // switching `eq("status", 1)` off would show a preview the machine never
+  // runs. The header's 含固定 scope checkbox opts the fixed rows back in; it
+  // is page state only and never persisted (the reference keeps it in memory
+  // for the same reason: a persisted "on" would one day turn 全不选 into
+  // "also clear status = 1" without the reader knowing).
+  let pvIncludeFixed = false;
+
+  /** `{ fixed: [...], toggleable: [...] }` by the model's own flag. */
+  function splitConditions() {
+    const conditions = (preview.model || {}).conditions || [];
+    const fixed = [];
+    const toggleable = [];
+    for (let i = 0; i < conditions.length; i++) {
+      (conditions[i].fixed ? fixed : toggleable).push(conditions[i]);
+    }
+    return { fixed: fixed, toggleable: toggleable };
+  }
+
+  function updateFixedScope() {
+    const wrap = node('pvFixedScopeWrap');
+    const box = node('pvFixedScope');
+    if (!wrap || !box) { return; }
+    const split = splitConditions();
+    // Built only when there is something to opt back in and something to
+    // toggle; with only fixed rows the whole batch group is meaningless, so
+    // the bulk toggle is disabled rather than left looking live.
+    const relevant = split.fixed.length > 0 && split.toggleable.length > 0;
+    wrap.hidden = !relevant;
+    if (!relevant) { pvIncludeFixed = false; }
+    box.checked = pvIncludeFixed;
+    box.disabled = !relevant;
+    const bulk = node('pvConditionsAll');
+    if (bulk) { bulk.disabled = split.toggleable.length === 0; }
+  }
+
   function setAllConditions(value) {
     const conditions = (preview.model || {}).conditions || [];
     if (!conditions.length) { return; }
+    // Fixed rows are out of scope unless the reader ticked 含固定.
+    const inScope = function (condition) { return pvIncludeFixed || !condition.fixed; };
     const map = {};
     for (let i = 0; i < conditions.length; i++) {
+      if (!inScope(conditions[i])) { continue; }
       map[conditions[i].id] = value;
     }
     const boxes = conditionBoxes();
-    for (let i = 0; i < boxes.length; i++) { boxes[i].checked = value; }
+    for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (condition && !inScope(condition)) { continue; }
+      boxes[i].checked = value;
+    }
     updateConditionsToggle();
     postConditions(map);
   }
   on('pvConditionsAll', function () {
     const conditions = (preview.model || {}).conditions || [];
     if (!conditions.length) { return; }
+    // The toggle's state is read off the rows the bulk action can reach: a
+    // fixed row that stays on must not make the button say 全不选 when every
+    // switchable row is already off.
     const boxes = conditionBoxes();
-    let all = boxes.length > 0;
+    let all = true;
+    let seen = 0;
     for (let i = 0; i < boxes.length; i++) {
+      const condition = conditions[i];
+      if (!condition || (condition.fixed && !pvIncludeFixed)) { continue; }
+      seen += 1;
       if (!boxes[i].checked) { all = false; }
     }
+    // No row the bulk action can reach: nothing to flip.
+    if (seen === 0) { return; }
     setAllConditions(!all);
   });
+  const fixedScopeBox = node('pvFixedScope');
+  if (fixedScopeBox) {
+    fixedScopeBox.addEventListener('change', function () {
+      pvIncludeFixed = !!fixedScopeBox.checked;
+      updateConditionsToggle();
+    });
+  }
   // Clear the parameter values; the reference's `panel.param.clear` does the
   // same in its condition header. The branch switches are untouched.
   on('pvConditionsClear', function () {

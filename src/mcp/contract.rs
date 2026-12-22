@@ -205,6 +205,42 @@ pub(crate) fn invalid(reason: impl Into<String>) -> String {
     )
 }
 
+// ---- list caps (D-15) ------------------------------------------------------
+
+/// How many findings / issues a list-returning tool puts in its answer by
+/// default.
+///
+/// The original caps its perf advice at `MAX_FINDINGS = 30`
+/// (`mcp/SqlVisualizerPerfAdviceTool.kt:31`). Without a cap a single pathological
+/// statement could return thousands of entries, which is both unreadable for an
+/// agent and a way to walk into the host's 4 MiB output limit (N12).
+pub(crate) const MAX_FINDINGS_DEFAULT: usize = 30;
+
+/// The largest `max_findings` a caller may ask for. Above this the argument is
+/// clamped rather than refused: the caller wanted "more than usual", and the cap
+/// is the answer, not an error.
+pub(crate) const MAX_FINDINGS_LIMIT: usize = 200;
+
+/// `max_findings` as the caller passed it, clamped to `1..=MAX_FINDINGS_LIMIT`.
+pub(crate) fn max_findings(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(MAX_FINDINGS_DEFAULT)
+        .clamp(1, MAX_FINDINGS_LIMIT)
+}
+
+/// Cuts `items` down to `max`, returning whether anything was dropped.
+///
+/// The caller puts the answer in `truncated` and — per the product discipline
+/// ("`partial` is never reported as `exact`") — drops the confidence to
+/// `partial`: a list the cap cut is a list the caller did not fully get.
+pub(crate) fn truncate_findings<T>(items: &mut Vec<T>, max: usize) -> bool {
+    if items.len() <= max {
+        return false;
+    }
+    items.truncate(max);
+    true
+}
+
 /// Parses and validates the arguments object for one tool.
 ///
 /// The host validates against `inputSchema` first; this second layer keeps the

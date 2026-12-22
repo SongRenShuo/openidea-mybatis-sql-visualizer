@@ -35,8 +35,26 @@ pub struct EntityColumn {
     pub column: String,
     /// Best-effort SQL type from the Java type; empty when it is not mapped.
     pub sql_type: String,
-    /// True when `@TableField` / `@TableId` named the column.
+    /// True when `@TableField` / `@TableId` — or JPA `@Column` / `@Id` — named
+    /// the column.
     pub declared: bool,
+}
+
+/// How MyBatis-Plus generates the primary key (`@TableId(type = …)`).
+///
+/// Only [`IdType::Auto`] changes the SQL this reader produces: an
+/// auto-increment column is filled by the database, so it stays out of the
+/// INSERT column list (`crud`'s `auto_increment`). Every other strategy —
+/// `INPUT` (the caller supplies it), `ASSIGN_ID` / `ASSIGN_UUID` (MP fills it
+/// in before the statement), `NONE` (the global default, unknown here) — keeps
+/// the column in the INSERT, which is what MyBatis-Plus does for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdType {
+    /// `IdType.AUTO`: database auto-increment.
+    Auto,
+    /// Any other `IdType` (`NONE` / `INPUT` / `ASSIGN_ID` / `ASSIGN_UUID` /
+    /// a MPJ one): the column is written by the INSERT.
+    Other,
 }
 
 /// The entity projection read from one class body.
@@ -68,6 +86,12 @@ pub struct EntityModel {
     /// The `@TableLogic` column. Only the annotation's presence is read — the
     /// compared value is a setting, exactly like the reference.
     pub logic_delete_column: Option<String>,
+    /// The `@TableId` column's generation strategy (W2-6, C-65): `AUTO` keeps
+    /// the column out of the INSERT list, every other value writes it. `None`
+    /// when the class declares no `@TableId` / `@Id` (the key's origin is then
+    /// the global default, which this reader cannot see — the column is
+    /// written, as it is for `INPUT`).
+    pub id_type: Option<IdType>,
 }
 
 impl EntityModel {
@@ -91,6 +115,36 @@ impl EntityModel {
         columns
     }
 
+    /// The table description `core::r#gen::crud` reads, built from this
+    /// entity's own columns (W2-6): the `@TableId` / `@Id` column is the
+    /// primary key, and it is `auto_increment` when `@TableId(type =
+    /// IdType.AUTO)` says so — which is what keeps it out of the generated
+    /// INSERT and UPDATE SET lists (`ColumnSpec::auto_increment`).
+    ///
+    /// `generate-crud` builds the same description by hand today; switching
+    /// it to this method is what makes the AUTO rule reach the generator (the
+    /// call site is `src/commands/generate_crud.rs`, registered in
+    /// `docs/registration/L-B-engine-wrapper.md`).
+    pub fn table_spec(&self) -> crate::core::r#gen::TableSpec {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                let is_key = self.primary_key.as_deref() == Some(column.column.as_str());
+                let auto = is_key && self.id_type == Some(IdType::Auto);
+                let mut spec = crate::core::r#gen::ColumnSpec::new(&column.column);
+                if is_key {
+                    spec = spec.primary_key();
+                }
+                if auto {
+                    spec = spec.auto_increment();
+                }
+                spec
+            })
+            .collect();
+        crate::core::r#gen::TableSpec::new(&self.table, columns)
+    }
+
     /// Merges the projection of the class this one extends.
     ///
     /// `self` is the subclass, so its declaration wins field by field and the
@@ -100,8 +154,13 @@ impl EntityModel {
     /// `self` does not turn it into a column: a subclass `static` field hides
     /// the parent's instance field instead of handing its column back.
     ///
-    /// The table, `table_declared` and `class_name` stay the subclass's:
-    /// `@TableName` is read from the entity the wrapper names, never a parent.
+    /// `class_name` stays the subclass's. The table is the subclass's when it
+    /// declares one (`@TableName` / JPA `@Table`); a subclass that declares
+    /// none inherits the nearest ancestor's declaration, the way the
+    /// reference reads a JPA `@Table` written on a mapped superclass
+    /// (`EntityResolver.jpaTableName`, nearest-wins). The primary key and its
+    /// strategy follow the field that survived, so a parent's `@TableId(type =
+    /// AUTO)` is kept when the child does not redeclare the key.
     pub fn absorb_parent(&mut self, parent: &EntityModel) {
         let blocked = |field: &str| self.declared_names.iter().any(|name| name == field);
         let absorbed: Vec<EntityColumn> = parent
@@ -159,6 +218,16 @@ impl EntityModel {
         if self.logic_delete_column.is_none() {
             self.logic_delete_column = logic_from_parent;
         }
+        // The key's strategy follows the key: the child's own `@TableId` when
+        // it declares one, else the parent's — read only once, at the field.
+        if self.id_type.is_none() && parent.primary_key == self.primary_key {
+            self.id_type = parent.id_type;
+        }
+        // A subclass that names no table maps the table its ancestor named.
+        if !self.table_declared && parent.table_declared {
+            self.table = parent.table.clone();
+            self.table_declared = true;
+        }
     }
 
     /// True when every column and the table came from an annotation, so the
@@ -184,7 +253,12 @@ impl EntityModel {
 /// [`parse_entity_chain`] for the whole chain.
 pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
     let simple = simple_name(class_name);
-    let declared_table = annotation_value(java, "TableName");
+    // MyBatis-Plus's annotation wins when a class carries both (W2-6, C-66):
+    // an MP entity that also has JPA annotations on it is mapped by MP at run
+    // time, so `@TableName` is the table and `@Column` only names a column MP
+    // did not. JPA is the fallback for a pure JPA entity read through the
+    // MyBatis chain.
+    let declared_table = annotation_value(java, "TableName").or_else(|| jpa_table_name(java));
     let table = match &declared_table {
         Some(table) => table.clone(),
         None => camel_to_snake(&simple),
@@ -195,6 +269,7 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
     let mut primary_key = None;
     let mut version_column = None;
     let mut logic_delete_column = None;
+    let mut id_type = None;
     for raw in raw_fields(java) {
         if let Some(name) = &raw.name {
             // A name is claimed by its first declaration: a later statement with
@@ -208,6 +283,7 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
             Some(column) => {
                 if primary_key.is_none() && raw.table_id {
                     primary_key = Some(column.column.clone());
+                    id_type = raw.id_type;
                 }
                 // First declaration wins: a subclass field hides the parent's
                 // same-named field, and Java's field hiding means the subclass
@@ -238,6 +314,7 @@ pub fn parse_entity(class_name: &str, java: &str) -> EntityModel {
         primary_key,
         version_column,
         logic_delete_column,
+        id_type,
     }
 }
 
@@ -708,8 +785,11 @@ struct RawField {
     column: Option<EntityColumn>,
     /// Why the statement is not a column (`static`, `collection`, …).
     skip: Option<String>,
-    /// True when the statement carries `@TableId(…)`.
+    /// True when the statement carries `@TableId(…)` — or JPA `@Id` (W2-6).
     table_id: bool,
+    /// The `@TableId` generation strategy, when `table_id` came from an
+    /// annotation that names one.
+    id_type: Option<IdType>,
     /// True when the statement carries `@Version`.
     version: bool,
     /// True when the statement carries `@TableLogic`.
@@ -725,12 +805,24 @@ fn raw_fields(java: &str) -> Vec<RawField> {
 }
 
 /// Turns one class-body statement into a [`RawField`].
+///
+/// Two annotation vocabularies name the same facts (W2-6, C-66): MyBatis-Plus's
+/// `@TableField` / `@TableId` / `@TableName`, and JPA's `@Column` / `@Id` /
+/// `@Table` (both `jakarta.persistence` and `javax.persistence` — the text side
+/// reads the simple name either way). MyBatis-Plus wins wherever both are
+/// present on one element, because an entity that carries `@TableName` is
+/// mapped by MyBatis-Plus at run time and its `@Column` only names a column MP
+/// did not; the reference resolver applies the same order
+/// (`EntityResolver.resolveColumnName`: `@TableField` → `@Column` → naming
+/// strategy). JPA `@Transient` is skipped exactly like `@TableField(exist =
+/// false)`.
 fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
     let skipped = |name: Option<String>, reason: String| RawField {
         name,
         column: None,
         skip: Some(reason),
         table_id: false,
+        id_type: None,
         version: false,
         logic_delete: false,
     };
@@ -771,13 +863,33 @@ fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
     }) {
         return skipped(name, format!("@TableField(exist = false): {field}"));
     }
+    // JPA `@Transient`: not a persistent field, so not a column.
+    if has_annotation(annotations, "Transient") {
+        return skipped(name, format!("@Transient: {field}"));
+    }
+    let table_id_args = annotation_args(annotations, "TableId");
+    // `@TableId` is normally written without parentheses, so presence cannot be
+    // read off the argument list.
+    let table_id = has_annotation(annotations, "TableId");
     let declared = annotation_args(annotations, "TableField")
         .and_then(|args| first_string(&args))
-        .or_else(|| annotation_args(annotations, "TableId").and_then(|args| first_string(&args)));
+        .or_else(|| table_id_args.as_deref().and_then(first_string))
+        // JPA `@Column(name = …)`. `@Column(name = "")` is JPA's "not
+        // specified", so an empty name falls through to the naming strategy
+        // rather than producing an empty column name.
+        .or_else(|| {
+            annotation_args(annotations, "Column")
+                .and_then(|args| named_attribute(&args, &["name", "value"]))
+                .filter(|name| !name.trim().is_empty())
+        });
     let column = match &declared {
         Some(column) => column.clone(),
         None => camel_to_snake(field),
     };
+    // The key: MP's `@TableId` or JPA's `@Id`. The strategy is only MP's —
+    // JPA's `@GeneratedValue` is a provider strategy with no MyBatis-Plus
+    // counterpart, so a JPA key is written like `INPUT`.
+    let jpa_id = !table_id && has_annotation(annotations, "Id");
     RawField {
         name,
         column: Some(EntityColumn {
@@ -787,10 +899,177 @@ fn read_raw_field(annotations: &[String], declaration: &str) -> RawField {
             declared: declared.is_some(),
         }),
         skip: None,
-        table_id: annotation_args(annotations, "TableId").is_some(),
+        table_id: table_id || jpa_id,
+        id_type: table_id
+            .then(|| {
+                table_id_args
+                    .as_deref()
+                    .and_then(id_type_of)
+                    .unwrap_or(IdType::Other)
+            })
+            .or_else(|| jpa_id.then_some(IdType::Other)),
         version: has_annotation(annotations, "Version"),
         logic_delete: has_annotation(annotations, "TableLogic"),
     }
+}
+
+/// The `type` attribute of `@TableId(…)` as an [`IdType`].
+///
+/// The reference reads the attribute's text and tests for `AUTO`
+/// (`EntityResolver.resolveColumns`, `findAttributeValue("type")`), which is
+/// the only value that changes the SQL; the text side does the same. The
+/// attribute may be written `IdType.AUTO` or as a static import `AUTO`.
+/// `@TableId` with no `type` is the global default (`NONE` unless configured
+/// otherwise), which cannot be read here: `Some(Other)`, the column is
+/// written.
+///
+/// Only the `type` attribute names the strategy: `@TableId`'s `value` is the
+/// column name (`@TableId(value = "user_id", type = IdType.AUTO)`), so reading
+/// `value` here would read the column as the strategy and lose the `AUTO`.
+fn id_type_of(args: &str) -> Option<IdType> {
+    let text = named_attribute(args, &["type"]).unwrap_or_else(|| args.trim().to_string());
+    let is_auto = text.trim_end_matches(',').trim() == "AUTO" || text.contains("IdType.AUTO");
+    Some(if is_auto { IdType::Auto } else { IdType::Other })
+}
+
+/// The value of the first attribute in `names` that the annotation assigns:
+/// `name = "x"` / `name = X` → `x` / `X`, unquoted when it is a string.
+/// `value` is JPA's alias for the positional attribute.
+fn named_attribute(args: &str, names: &[&str]) -> Option<String> {
+    for attribute in attribute_pairs(args) {
+        if names.contains(&attribute.0.as_str()) {
+            return Some(attribute.1);
+        }
+    }
+    None
+}
+
+/// Every `name = value` pair of an annotation argument list, in order.
+fn attribute_pairs(args: &str) -> Vec<(String, String)> {
+    split_top_level(args)
+        .into_iter()
+        .filter_map(|piece| {
+            let (name, value) = piece.split_once('=')?;
+            let name = name.trim();
+            if !is_identifier(name) {
+                return None;
+            }
+            let value = value.trim().trim_end_matches(',');
+            let value = string_literal_value(value).unwrap_or_else(|| value.to_string());
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
+}
+
+/// Splits an annotation argument list on its top-level commas.
+fn split_top_level(args: &str) -> Vec<String> {
+    let bytes = args.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                index = skip_quoted(bytes, index, bytes[index]);
+                continue;
+            }
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => depth = (depth - 1).max(0),
+            b',' if depth == 0 => {
+                out.push(args[start..index].to_string());
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if start < bytes.len() {
+        out.push(args[start..].to_string());
+    }
+    out
+}
+
+/// The content of a `"…"` literal, or `None` when `text` is not one.
+fn string_literal_value(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let starts = trimmed.starts_with('"');
+    if !starts || !trimmed.ends_with('"') || trimmed.len() < 2 {
+        return None;
+    }
+    Some(unescape(&trimmed[1..trimmed.len() - 1]))
+}
+
+/// The JPA table name: `@Table(name = "t_user")`, the `name` attribute only —
+/// `@Table` with no `name` (or `@Table(schema = …)`) names none, and the class
+/// keeps its derived name. The reference reads the same attribute
+/// (`EntityResolver.jpaTableName`).
+fn jpa_table_name(java: &str) -> Option<String> {
+    class_annotation_args(java, "Table")
+        .into_iter()
+        .find_map(|args| named_attribute(&args, &["name"]))
+        .filter(|name| !name.trim().is_empty())
+}
+
+/// Every argument list of the **class-level** `@<name>(…)` — matched on a
+/// whole identifier, so `@Table` does not pick up `@TableName` / `@TableId` /
+/// `@TableField`, and only before the class body opens (a `@Table` on a
+/// nested or later type is not this class's).
+fn class_annotation_args(java: &str, name: &str) -> Vec<String> {
+    let bytes = java.as_bytes();
+    let mut out = Vec::new();
+    let mut paren = 0i32;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => {
+                index = skip_quoted(bytes, index, bytes[index]);
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while index < bytes.len() && bytes[index] != b'\n' {
+                    index += 1;
+                }
+                continue;
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            // The class body opened: the header is over.
+            b'{' if paren == 0 => break,
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'@' if bytes[index + 1..].starts_with(name.as_bytes()) => {
+                let after = index + 1 + name.len();
+                // The identifier must end here: `@TableName(` is not `@Table`.
+                let next = bytes.get(after).copied();
+                if next.is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$') {
+                    index += 1;
+                    continue;
+                }
+                let mut probe = after;
+                while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+                    probe += 1;
+                }
+                if bytes.get(probe) == Some(&b'(')
+                    && let Some(end) = skip_parens(bytes, probe)
+                {
+                    out.push(java[probe + 1..end - 1].to_string());
+                    index = end;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    out
 }
 
 fn is_identifier(text: &str) -> bool {
@@ -1493,5 +1772,268 @@ public class D254UserEntity extends D254BaseEntity {
             !model.fully_declared(),
             "version/deleted derive their columns"
         );
+    }
+
+    // W2-6 (C-65 / C-66): `@TableId(type)`, JPA annotations -------------
+
+    #[test]
+    fn table_id_type_auto_is_read_and_keeps_the_key_out_of_the_insert() {
+        let java = r#"
+@TableName("t_user")
+class User {
+    @TableId(type = IdType.AUTO)
+    private Long id;
+
+    @TableField("user_name")
+    private String userName;
+}"#;
+        let model = parse_entity("User", java);
+        assert_eq!(model.primary_key.as_deref(), Some("id"));
+        assert_eq!(model.id_type, Some(IdType::Auto));
+
+        // The acceptance: the AUTO column is not in the INSERT list.
+        let statements = crate::core::r#gen::crud(&model.table_spec(), "mysql").expect("crud");
+        let insert = statements
+            .iter()
+            .find(|s| s.kind == crate::core::r#gen::CrudKind::Insert)
+            .expect("insert");
+        assert_eq!(insert.sql, "INSERT INTO `t_user` (`user_name`) VALUES (?)");
+        assert_eq!(insert.params, vec!["user_name"]);
+        // It stays in the SELECT lists and the key predicate.
+        let select = statements
+            .iter()
+            .find(|s| s.kind == crate::core::r#gen::CrudKind::SelectById)
+            .expect("select");
+        assert!(select.sql.contains("`id`"), "{}", select.sql);
+    }
+
+    #[test]
+    fn every_other_id_type_keeps_the_key_in_the_insert() {
+        // `INPUT` / `NONE` / `ASSIGN_ID` / `ASSIGN_UUID` are written by the
+        // INSERT (or filled by MP beforehand), so the column stays.
+        for r#type in [
+            "IdType.INPUT",
+            "IdType.NONE",
+            "IdType.ASSIGN_ID",
+            "IdType.ASSIGN_UUID",
+        ] {
+            let java = format!(
+                "@TableName(\"t\") class T {{ @TableId(type = {type}) private Long id; private String name; }}"
+            );
+            let model = parse_entity("T", &java);
+            assert_eq!(model.id_type, Some(IdType::Other), "{type}");
+            let statements = crate::core::r#gen::crud(&model.table_spec(), "mysql").unwrap();
+            let insert = statements
+                .iter()
+                .find(|s| s.kind == crate::core::r#gen::CrudKind::Insert)
+                .unwrap();
+            assert!(
+                insert.sql.starts_with("INSERT INTO `t` (`id`, `name`)"),
+                "{type}: {}",
+                insert.sql
+            );
+        }
+        // A static import writes the bare constant.
+        let model = parse_entity(
+            "T",
+            "@TableName(\"t\") class T { @TableId(type = AUTO) private Long id; }",
+        );
+        assert_eq!(model.id_type, Some(IdType::Auto));
+        // No `type` at all: the global default, not readable — the column is
+        // written, and the strategy is recorded as "not AUTO".
+        let model = parse_entity(
+            "T",
+            "@TableName(\"t\") class T { @TableId private Long id; }",
+        );
+        assert_eq!(model.id_type, Some(IdType::Other));
+    }
+
+    #[test]
+    fn an_id_type_on_a_non_key_field_is_ignored() {
+        // `type` is only `@TableId`'s; `@TableField(type = …)` (JPA's
+        // `@Column(columnDefinition)`-style hints aside) names no strategy.
+        let model = parse_entity(
+            "T",
+            "@TableName(\"t\") class T { private Long id; @TableField(value = \"n\", type = IdType.AUTO) private String name; }",
+        );
+        assert_eq!(model.id_type, None, "{model:?}");
+    }
+
+    const JPA_USER: &str = r#"
+package com.example.jpa;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Id;
+import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
+
+@Entity
+@Table(name = "t_user")
+public class User {
+
+    @Id
+    @Column(name = "user_id")
+    private Long id;
+
+    @Column(name = "user_name")
+    private String userName;
+
+    private Integer age;
+
+    @Transient
+    private String token;
+}
+"#;
+
+    #[test]
+    fn a_jpa_entity_reads_its_table_key_and_columns() {
+        let model = parse_entity("com.example.jpa.User", JPA_USER);
+        assert_eq!(model.table, "t_user");
+        assert!(model.table_declared, "the JPA @Table names the table");
+        assert_eq!(model.primary_key.as_deref(), Some("user_id"), "{model:?}");
+        // A JPA key has no MP strategy: it is written like INPUT.
+        assert_eq!(model.id_type, Some(IdType::Other));
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["id", "userName", "age"]);
+        assert_eq!(model.columns[0].column, "user_id");
+        assert!(model.columns[0].declared);
+        assert_eq!(model.columns[1].column, "user_name");
+        // A field with no `@Column` follows the naming strategy.
+        assert_eq!(model.columns[2].column, "age");
+        // `@Transient` is not a column, and is reported as skipped.
+        assert!(model.columns.iter().all(|c| c.field != "token"));
+        assert!(
+            model
+                .skipped
+                .iter()
+                .any(|s| s.contains("@Transient: token")),
+            "{:?}",
+            model.skipped
+        );
+    }
+
+    #[test]
+    fn javax_and_jakarta_are_read_the_same() {
+        // The text side reads the simple name; which package it was imported
+        // from cannot change what the annotation means.
+        let javax = JPA_USER.replace("jakarta.persistence", "javax.persistence");
+        let model = parse_entity("User", &javax);
+        assert_eq!(model.table, "t_user");
+        assert_eq!(model.primary_key.as_deref(), Some("user_id"));
+        assert_eq!(model.columns[1].column, "user_name");
+    }
+
+    #[test]
+    fn mybatis_plus_annotations_win_over_jpa_on_a_mixed_entity() {
+        let java = r#"
+@TableName("mp_user")
+@Table(name = "jpa_user")
+class User {
+    @TableId(value = "mp_id", type = IdType.AUTO)
+    @Id
+    @Column(name = "jpa_id")
+    private Long id;
+
+    @TableField("mp_name")
+    @Column(name = "jpa_name")
+    private String name;
+}"#;
+        let model = parse_entity("User", java);
+        assert_eq!(model.table, "mp_user", "MP maps this entity at run time");
+        assert_eq!(model.primary_key.as_deref(), Some("mp_id"));
+        assert_eq!(model.id_type, Some(IdType::Auto), "the MP strategy applies");
+        assert_eq!(model.columns[1].column, "mp_name");
+    }
+
+    #[test]
+    fn a_jpa_table_on_a_parent_names_the_subclass_table() {
+        let parent = r#"
+@Entity
+@Table(name = "base_audit")
+public class BaseAudit {
+    @Id
+    private Long id;
+
+    @Column(name = "created_by")
+    private String createdBy;
+}
+"#;
+        let child = r#"
+public class Order extends BaseAudit {
+    private String orderNo;
+}
+"#;
+        let model = parse_entity_chain("Order", &[child, parent]);
+        assert_eq!(model.class_name, "Order");
+        assert_eq!(
+            model.table, "base_audit",
+            "the parent's @Table is inherited"
+        );
+        assert!(model.table_declared);
+        assert_eq!(model.primary_key.as_deref(), Some("id"));
+        let fields: Vec<&str> = model.columns.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(fields, ["id", "createdBy", "orderNo"]);
+    }
+
+    #[test]
+    fn a_subclass_table_beats_the_parent_one() {
+        let parent = "@Table(name = \"parent_t\") class P { @Id private Long id; }";
+        let child = "@Table(name = \"child_t\") class C extends P { private String name; }";
+        let model = parse_entity_chain("C", &[child, parent]);
+        assert_eq!(model.table, "child_t");
+    }
+
+    #[test]
+    fn a_parent_auto_key_keeps_its_strategy_in_the_subclass() {
+        let parent = r#"
+@TableName("base")
+class Base {
+    @TableId(type = IdType.AUTO)
+    private Long id;
+}
+"#;
+        let child = "class Item extends Base { private String name; }";
+        let model = parse_entity_chain("Item", &[child, parent]);
+        assert_eq!(model.id_type, Some(IdType::Auto));
+        let statements = crate::core::r#gen::crud(&model.table_spec(), "mysql").unwrap();
+        let insert = statements
+            .iter()
+            .find(|s| s.kind == crate::core::r#gen::CrudKind::Insert)
+            .unwrap();
+        assert_eq!(insert.sql, "INSERT INTO `base` (`name`) VALUES (?)");
+    }
+
+    #[test]
+    fn a_table_annotation_without_a_name_leaves_the_table_derived() {
+        // `@Table(schema = "app")` names no table; `@Column(name = "")` is
+        // JPA's "not specified".
+        let model = parse_entity(
+            "UserProfile",
+            r#"@Table(schema = "app") class UserProfile { @Column(name = "") private String displayName; }"#,
+        );
+        assert!(!model.table_declared);
+        assert_eq!(model.table, "user_profile");
+        assert_eq!(model.columns[0].column, "display_name");
+        assert!(!model.columns[0].declared);
+    }
+
+    #[test]
+    fn table_name_does_not_read_as_the_jpa_table() {
+        // `@TableName` ends with `Table` as a prefix; the JPA reader must not
+        // take it for `@Table` and look for a `name` attribute.
+        let model = parse_entity("User", "@TableName(value = \"mp_user\") class User { }");
+        assert_eq!(model.table, "mp_user");
+    }
+
+    #[test]
+    fn an_mp_entity_is_unchanged_by_the_jpa_reader() {
+        // The pre-existing fixture: every reading stays what it was.
+        let model = parse_entity("com.example.entity.User", ENTITY);
+        assert_eq!(model.table, "sys_user");
+        assert_eq!(model.primary_key.as_deref(), Some("id"));
+        assert_eq!(model.id_type, Some(IdType::Other), "no `type` → not AUTO");
+        assert_eq!(model.columns[1].column, "user_name");
+        assert!(!model.columns[2].declared);
     }
 }

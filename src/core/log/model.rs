@@ -11,6 +11,9 @@ pub enum Family {
     /// MyBatis `Preparing:` / `Parameters:` / `Total:` triples.
     #[serde(rename = "mybatis")]
     MyBatis,
+    /// iBatis 2.x `{pstm-N}` / `{stmt-N}` / `{conn-N}` rows.
+    #[serde(rename = "ibatis")]
+    Ibatis,
     /// p6spy `#epoch | elapsed | statement | sql` rows.
     #[serde(rename = "p6spy")]
     P6Spy,
@@ -35,6 +38,7 @@ impl Family {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::MyBatis => "mybatis",
+            Self::Ibatis => "ibatis",
             Self::P6Spy => "p6spy",
             Self::Hibernate => "hibernate",
             Self::JdbcTemplate => "jdbc_template",
@@ -99,6 +103,33 @@ pub enum Confidence {
     Unresolved,
 }
 
+/// One source-location candidate for a statement: a frame of the execution's
+/// real call stack, as the capture agent reported it (`cands`, E-21).
+///
+/// The shape is the contract's `sourceCandidates` item
+/// (`contracts/log-entry.schema.json#/$defs/candidate`): `file` + `line` are
+/// required, `class` / `method` are `null` when the agent's row did not carry
+/// the third / fourth column (an older agent). Nothing here is a guess, and
+/// nothing is filled in from the SQL text.
+///
+/// Defined in `core` on purpose (the same discipline as
+/// [`crate::core::log::contract`]): `core` never imports the capture layer, so
+/// the wire type [`crate::capture::ws::SourceCandidate`] is converted at the
+/// bridge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCandidate {
+    /// Source file as the agent wrote it (relative to the project root).
+    pub file: String,
+    /// 1-based line; `0` = the agent did not know one.
+    pub line: u64,
+    /// Declaring class of the frame; `null` when the agent sent no such column.
+    #[serde(rename = "class")]
+    pub class_name: Option<String>,
+    /// Method of the frame; `null` when the agent sent no such column.
+    #[serde(rename = "method")]
+    pub method: Option<String>,
+}
+
 /// One parsed log statement.
 ///
 /// `sql` is the executable form (parameters substituted where possible; an
@@ -129,6 +160,43 @@ pub struct LogEntry {
     pub raw_line: Option<String>,
     /// Dotted lower-case message keys explaining `Partial` / diagnostics.
     pub message_keys: Vec<String>,
+    /// Console thread that produced the statement, when the line carried a
+    /// thread token. The N+1 judgement counts per thread (E-07), and the panel
+    /// row falls back to the provenance pass when this is `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    /// Error text bound back from a subsequent error block on the same thread
+    /// within the 5-minute binding window (E-04). Standalone `EntryClass::Error`
+    /// entries keep their original text in `raw_line` and leave this `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    /// ShardingSphere `Actual SQL:` routing copy, folded line by line (E-05).
+    /// Read-only note: the physical SQL's parameters are pagination-rewritten
+    /// and can never be mapped back onto the Logic SQL, so this text is never
+    /// substituted into `sql`. `None` for every other family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_sql: Option<String>,
+    /// Declared Java type of each parameter, parallel to [`Self::params`]
+    /// (E-20): `Some("Long")` for `1(Long)`, `None` when the row stated no type
+    /// or the family never carries one. The type is kept verbatim as the log
+    /// printed it — it is never guessed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_types: Vec<Option<String>>,
+    /// Call-stack snapshot of the execution that ran the statement (E-08): at
+    /// most 16 frames of `类#方法:行`, newest first, newline separated, exactly
+    /// as the agent's `sd` wrote it. `None` for every row that did not come
+    /// from the agent (a console log, a pasted statement, an older agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_digest: Option<String>,
+    /// Source-location candidates the agent found for the statement (E-21),
+    /// in the agent's own stack order. Empty for the console channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_candidates: Vec<SourceCandidate>,
+    /// `{SimpleClass}#{method}` the agent attributed the statement to
+    /// (`mk`, E-21). Kept as written — it is a display/focus key, not a
+    /// resolved location. `None` when the frame carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method_key: Option<String>,
 }
 
 impl LogEntry {
