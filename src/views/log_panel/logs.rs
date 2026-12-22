@@ -101,17 +101,38 @@ fn row_source(line_no: usize) -> Option<SourceRef> {
 /// item do nothing at all. A miss that survives the retry is stated in the
 /// Output channel rather than swallowed, which is the same surface the history
 /// tab's jump uses.
+///
+/// A row the enhanced channel produced states no logger at all, so
+/// [`row_source`] is empty and this item used to stop at `NoSource`: those rows
+/// could never be jumped. The agent's own source candidates are the fallback
+/// (lane E-C, A4) — the reference's `EntryJumpResolver.resolveCandidates`
+/// (`EntryJumpResolver.kt:65-80`) opens the first candidate the stack order can
+/// resolve, and so does this. Every candidate that resolves neither through the
+/// index nor through its own path leaves the miss stated, never swallowed.
 fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
-    let Some(source) = row_source(line_no) else {
-        return report_miss(JumpMiss::NoSource);
-    };
-    match locate_java_source(ctx, &source) {
-        Some((file, line)) => reveal(&file, line),
-        None => report_miss(JumpMiss::NotIndexed(source.key())),
+    let source = row_source(line_no);
+    if let Some(source) = &source
+        && let Some((file, line)) = locate_java_source(ctx, source)
+    {
+        return reveal(&file, line);
+    }
+    for candidate in row_candidates(line_no) {
+        if let Some((file, line)) = candidate_target(ctx, &candidate) {
+            return reveal(&file, line);
+        }
+    }
+    match source {
+        Some(source) => report_miss(JumpMiss::NotIndexed(source.key())),
+        None => report_miss(JumpMiss::NoSource),
     }
 }
 
 /// Jumps to the row's mapper XML statement (see [`jump_java`]).
+///
+/// Deliberately **no** candidate fallback here: `cands` is a Java call stack, and
+/// its `class#method` is no `namespace.id` — an XML statement id needs the mapper
+/// namespace, which no candidate states (the reference's enhanced-channel rows
+/// cannot jump to XML either; see the plan's §七 A3).
 fn jump_xml(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
     let Some(source) = row_source(line_no) else {
         return report_miss(JumpMiss::NoSource);
@@ -910,29 +931,58 @@ pub(super) fn jump_candidate_op(message: &Value, ctx: &Invocation) -> Result<(),
     if candidate.file.trim().is_empty() {
         return report_miss(JumpMiss::NoSource);
     }
-    let zero_based = candidate.line.saturating_sub(1) as u32;
-    // The agent's `cands` path is relative to the project root; `open_location`
-    // wants the path the host handed in. The declaration lookup is therefore
-    // tried first (`class#method` → the indexed file), and the candidate's own
-    // path is the fallback — `reveal` puts the position on the clipboard when
-    // the host refuses it, so the reader still gets somewhere.
-    let source = SourceRef {
-        class_name: candidate.class_name.clone().unwrap_or_default(),
-        class_simple: candidate
-            .class_name
-            .as_deref()
-            .map(|name| name.rsplit('.').next().unwrap_or(name))
-            .unwrap_or_default()
-            .to_string(),
-        method: candidate.method.clone().unwrap_or_default(),
+    let Some((file, zero_based)) = candidate_target(ctx, &candidate) else {
+        return report_miss(JumpMiss::NoSource);
     };
-    if !source.class_name.is_empty()
-        && !source.method.is_empty()
+    reveal(&file, zero_based)
+}
+
+/// The `class#method` one agent candidate states, as the [`SourceRef`] the index
+/// is asked about. `None` when the candidate states no class or no method —
+/// there is nothing to look up then, never a guess.
+fn candidate_source(candidate: &crate::core::log::SourceCandidate) -> Option<SourceRef> {
+    let class_name = candidate.class_name.clone().unwrap_or_default();
+    let method = candidate.method.clone().unwrap_or_default();
+    if class_name.is_empty() || method.is_empty() {
+        return None;
+    }
+    Some(SourceRef {
+        class_simple: class_name
+            .rsplit('.')
+            .next()
+            .unwrap_or(&class_name)
+            .to_string(),
+        class_name,
+        method,
+    })
+}
+
+/// Where one agent-reported candidate opens, as `(file, 0-based line)`.
+///
+/// The agent's `cands` path is relative to the project root; `open_location`
+/// wants the path the host handed in. The declaration lookup is therefore tried
+/// first (`class#method` → the indexed file), and the candidate's own path is
+/// the fallback — [`reveal`] puts the position on the clipboard when the host
+/// refuses it, so the reader still gets somewhere.
+///
+/// The candidate's line is `0` when the agent did not know one; the file is then
+/// opened at its top rather than at an invented position. `None` when the
+/// candidate resolves neither way: no `class#method` the index knows and no path
+/// of its own.
+fn candidate_target(
+    ctx: &Invocation,
+    candidate: &crate::core::log::SourceCandidate,
+) -> Option<(String, u32)> {
+    let zero_based = candidate.line.saturating_sub(1) as u32;
+    if let Some(source) = candidate_source(candidate)
         && let Some((file, _)) = locate_java_source(ctx, &source)
     {
-        return reveal(&file, zero_based);
+        return Some((file, zero_based));
     }
-    reveal(&candidate.file, zero_based)
+    if candidate.file.trim().is_empty() {
+        return None;
+    }
+    Some((candidate.file.clone(), zero_based))
 }
 
 /// The row's call-stack digest: the capture event's `sd` (`row_db`'s side
@@ -3155,5 +3205,159 @@ mod tests {
         assert_eq!(row["method_key"], "");
         assert_eq!(row["request_tag"], Value::Null);
         assert_eq!(row["dedupe_count"], 1, "普通行仍是 1 次");
+    }
+
+    // ------------------------------------------------------------------
+    // A4（增强捕获通道独立立项）：`jump_java` 的候选兜底
+    // ------------------------------------------------------------------
+
+    /// 增强通道的行文本里没有 logger，`row_source` 是空的——以前点「跳转到
+    /// Java」停在 `NoSource`，这类行永远跳不了。现在按 agent 的 `cands` 栈序
+    /// 兜底：候选的 `class#method` 先在索引里查（打开的是宿主认得的绝对路径），
+    /// 查不到才用候选自己的路径。
+    #[test]
+    fn a_row_without_a_logger_jumps_through_its_candidate() {
+        let (host, _guard) = test_host();
+        crate::indexer::index_source(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![SourceCandidate {
+                // agent 的 `cands` 路径是相对工程根的，宿主不认；
+                // `class#method` 才是索引里的键。
+                file: "src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                line: 42,
+                class_name: Some("com.example.myapp.mapper.UserMapper".to_string()),
+                method: Some("selectById".to_string()),
+            }],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert!(
+            row_source(line).is_none(),
+            "增强通道的行没有 logger 来源，才需要候选兜底"
+        );
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                41,
+                0
+            )],
+            "索引认得的绝对路径 + 候选自己的 1-based 行 42 → 0-based 41"
+        );
+    }
+
+    /// 候选栈序：解析不了的那个跳过，取第一个能解析的；候选自己的路径是
+    /// `class#method` 查不到时的兜底。
+    #[test]
+    fn a_row_without_a_logger_takes_the_first_candidate_that_resolves() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![
+                // 第一个候选什么都没给：既没有类/方法，也没有路径 → 跳过。
+                SourceCandidate {
+                    file: String::new(),
+                    line: 0,
+                    class_name: None,
+                    method: None,
+                },
+                SourceCandidate {
+                    file: "/project/src/main/java/com/example/OrderService.java".to_string(),
+                    line: 9,
+                    class_name: Some("OrderService".to_string()),
+                    method: Some("load".to_string()),
+                },
+            ],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert!(row_source(line).is_none(), "无 logger 来源");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/OrderService.java".to_string(),
+                8,
+                0
+            )],
+            "第一个候选落空 → 第二个候选自己的路径（1-based 9 → 0-based 8）"
+        );
+    }
+
+    /// 候选全部落空：miss 照旧说出口，不吞（沿用 `NoSource` 的口径）。
+    #[test]
+    fn a_row_without_a_logger_states_the_miss_when_no_candidate_resolves() {
+        let (host, _guard) = test_host();
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![SourceCandidate {
+                file: String::new(),
+                line: 0,
+                class_name: Some("com.example.Ghost".to_string()),
+                method: Some("nowhere".to_string()),
+            }],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert!(row_source(line).is_none(), "无 logger 来源");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert!(
+            host.opened_locations().is_empty(),
+            "一个候选都解析不了 → 不跳"
+        );
+        let out = output_of(&host);
+        assert!(
+            out.contains("view.logs.history.jump.no_source"),
+            "落空要说出口：{out:?}"
+        );
+    }
+
+    /// 有 logger 来源的行行为不变：`locate_java_source` 命中就按原来的路走，
+    /// 候选兜底不该插队。
+    #[test]
+    fn a_sourced_row_still_jumps_by_its_logger() {
+        let (host, _guard) = test_host();
+        crate::indexer::index_source(
+            "/project/src/main/java/com/example/myapp/mapper/UserMapper.java",
+            USER_MAPPER_JAVA,
+        );
+        let line = append_captured_with_facts(RowFacts {
+            source_candidates: vec![SourceCandidate {
+                file: "/project/elsewhere/Other.java".to_string(),
+                line: 99,
+                class_name: Some("Other".to_string()),
+                method: Some("somewhere".to_string()),
+            }],
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        // 这一行自己的 logger 来源（解析出来的 `class#method`）。
+        let mut state = store();
+        ensure_parsed(&mut state);
+        state.sources.merge(
+            line,
+            &crate::core::log::LineSource {
+                source: Some(SourceRef {
+                    class_name: "com.example.myapp.mapper.UserMapper".to_string(),
+                    class_simple: "UserMapper".to_string(),
+                    method: "selectById".to_string(),
+                }),
+                ..Default::default()
+            },
+        );
+        drop(state);
+        assert!(row_source(line).is_some(), "这一行有 logger 来源");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                3,
+                0
+            )],
+            "logger 来源优先，候选不插队（0-based 3 是 selectById 的声明行）"
+        );
     }
 }
