@@ -1688,6 +1688,16 @@ fn handle_message(text: &str, ctx: &Invocation) -> Result<(), Error> {
             crate::capture::retry::ensure_armed();
             logs::capture_poll()?;
         }
+        // Lane V15: the page asks for a fresh frame when the wait it is showing
+        // outlived its own retry beat (a plugin restart clears the host's
+        // waiting table without pushing anything). Answering with the current
+        // state is the whole fix: a restarted host has no wait, so the same
+        // frame that says "nothing is waiting" clears the bar's stale
+        // 「10 秒后重试」. `WaitKey::here()` resolves to the calling window's
+        // project, so the reply matches the page's own `projectRoot`.
+        "refresh-state" => {
+            let _ = push_state_for(&WaitKey::here());
+        }
         // Follow (lane L26): the page reports a flip when the user scrolls
         // away from the bottom; "scroll to bottom" restores it.
         "follow" => logs::follow(&message)?,
@@ -4186,6 +4196,79 @@ mod tests {
         assert!(
             live_line(page, "if (tierMs > 0) {"),
             "an absent tier would print \"retry in 0 s\" instead of saying nothing"
+        );
+    }
+
+    /// Lane V15: a state frame with no wait must not leak a retry tier.
+    ///
+    /// The stale 「10 秒后重试」 the acceptance recorded was rendered from
+    /// `status.capture_waiting.retryMs`. With nothing waiting, `capture_waiting`
+    /// is `null` and the tier — a process-wide ladder value — must not appear in
+    /// the frame at all, or a reader keying on `retryMs` alone would paint a
+    /// wait that no longer exists.
+    #[test]
+    fn a_frame_without_a_wait_carries_no_retry_tier() {
+        let (host, _guard) = test_host();
+        // `test_host` clears the waiting table, so this frame is the idle case.
+        push_state().unwrap();
+        let state = state_of(&host);
+        assert!(
+            state["status"]["capture_waiting"].is_null(),
+            "nothing is waiting, so the frame must not carry a wait: {:?}",
+            state["status"]["capture_waiting"]
+        );
+        assert!(
+            !state.to_string().contains("retryMs"),
+            "a retry tier leaked into a frame that has no wait"
+        );
+    }
+
+    /// Lane V15, the wiring half: the page's `refresh-state` must be answered
+    /// with a fresh frame, or the watchdog that asks for it is a dead post and
+    /// the stale wait never clears.
+    #[test]
+    fn the_refresh_state_op_answers_with_a_fresh_frame() {
+        let (host, _guard) = test_host();
+        handle_panel_message(&host, "{\"op\":\"refresh-state\"}").unwrap();
+        let state = state_of(&host);
+        assert_eq!(state["op"], "state");
+        assert!(
+            state["status"]["capture_waiting"].is_null(),
+            "a restarted host has no wait, so the reply must clear it"
+        );
+    }
+
+    /// Lane V15: the page must watch a wait it is showing and re-ask the host
+    /// when the promised beat never comes.
+    ///
+    /// A plugin restart clears the host's waiting table **without** pushing
+    /// anything (there is no wait left to arm a beat for), so the bar's last
+    /// 「10 秒后重试」 stayed on screen forever. The watchdog re-asks for state
+    /// after one tier plus a grace, and a restarted host answers with no wait —
+    /// which is what clears the stale tier. `live_line` because a commented-out
+    /// `post` would satisfy `contains` and hide the regression.
+    #[test]
+    fn the_page_watches_a_shown_wait_and_re_asks_for_state() {
+        let (_host, _guard) = test_host();
+        let page = PAGE;
+        assert!(
+            live_line(page, "function armCaptureWaitWatchdog(waiting) {"),
+            "the page no longer watches a wait it is showing"
+        );
+        assert!(
+            live_line(page, "post({ op: 'refresh-state' })"),
+            "the watchdog posts nothing, so a restart's stale tier never clears"
+        );
+        assert!(
+            live_line(page, "armCaptureWaitWatchdog(s.capture_waiting);"),
+            "updateStatus no longer arms/clears the watchdog, so it either never \
+             fires or never stops"
+        );
+        // The watchdog is not a page-owned retry ladder: it re-asks for the
+        // host's state and never dials (`capture-retry` stays gone).
+        assert!(
+            !live_line(page, "post({ op: 'capture-retry' })"),
+            "the page is dialling the retry itself again"
         );
     }
 
