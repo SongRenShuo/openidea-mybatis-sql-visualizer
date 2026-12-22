@@ -1283,6 +1283,32 @@ pub(super) fn java_target(
 /// cannot make the hover layer unbounded.
 pub const STACK_FRAME_LIMIT: usize = 16;
 
+/// The separator the agent joins `sd` frames with (its `StackDigest.FRAME_ARROW`,
+/// a verbatim contract with the original plugin's `StackDigestFrames.FRAME_SEPARATOR`).
+///
+/// The stack top is on the **left**: `pkg.Class#method:line<-pkg.Class2#m2:line2`.
+const FRAME_SEPARATOR: &str = "<-";
+
+/// What the agent appends when the digest was cut short — by the frame cap or by
+/// the character budget. Both cases end with this mark (`StackDigest` 截断标记).
+const TRUNCATION_MARK: char = '…';
+
+/// The elision segment the agent writes between its top and bottom windows:
+/// `<…中间省略 N 帧…>`.
+const OMITTED_PREFIX: &str = "<…中间省略 ";
+const OMITTED_SUFFIX: &str = " 帧…>";
+
+/// Whether `segment` is the agent's elision segment (`<…中间省略 N 帧…>`).
+///
+/// The segment names no frame; the panel skips it (showing an "omitted N frames"
+/// node is an optional nicety this side does not have yet).
+fn is_omitted_segment(segment: &str) -> bool {
+    segment
+        .strip_prefix(OMITTED_PREFIX)
+        .and_then(|rest| rest.strip_suffix(OMITTED_SUFFIX))
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// One frame of a `stackDigest` (`类#方法:行`).
 ///
 /// The parse is deliberately strict: a segment that is not `class#method:line`
@@ -1303,42 +1329,85 @@ pub struct StackFrame {
 /// The frames of one `stackDigest`, newest first, at most
 /// [`STACK_FRAME_LIMIT`] of them.
 ///
-/// The digest is `类#方法:行` separated by newlines, exactly as the agent's
-/// `sd` writes it. Blank lines and unparsable segments are skipped (a stack
-/// printed with the JVM's own `at ... (...)` decoration degrades to the frames
-/// that do parse), so this never panics on a foreign string.
+/// Two shapes reach this side:
+///
+/// - the agent's `sd`, one line of `类#方法:行` joined by `<-`
+///   ([`FRAME_SEPARATOR`]), which may carry the elision segment
+///   `<…中间省略 N 帧…>` and may end with [`TRUNCATION_MARK`];
+/// - an older one-frame-per-line digest, kept working for digests that carry
+///   no `<-` at all.
+///
+/// Blank segments and unparsable ones are skipped (a stack printed with the
+/// JVM's own `at ... (...)` decoration degrades to the frames that do parse),
+/// so this never panics on a foreign string.
 pub fn stack_frames(digest: &str) -> Vec<StackFrame> {
-    let mut frames = Vec::new();
-    for line in digest.lines() {
-        if frames.len() >= STACK_FRAME_LIMIT {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some((class_method, rest)) = trimmed.rsplit_once(':') else {
-            continue;
-        };
-        // A line number is required: `Foo#bar:` states no position, and a
-        // frame without one cannot be jumped to.
-        let Ok(line_no) = rest.trim().parse::<u32>() else {
-            continue;
-        };
-        let Some((class_name, method)) = class_method.split_once('#') else {
-            continue;
-        };
-        if class_name.trim().is_empty() || method.trim().is_empty() {
-            continue;
-        }
-        frames.push(StackFrame {
-            class_method: class_method.trim().to_string(),
-            class_name: class_name.trim().to_string(),
-            method: method.trim().to_string(),
-            line: line_no,
-        });
+    let trimmed = digest.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
-    frames
+    // Only a digest with no `<-` in it can be the newline shape: an arrow-joined
+    // digest never contains one, so the two cannot be confused.
+    if trimmed.contains(FRAME_SEPARATOR) || !trimmed.contains('\n') {
+        arrow_joined_frames(trimmed)
+    } else {
+        trimmed
+            .lines()
+            .filter_map(parse_frame)
+            .take(STACK_FRAME_LIMIT)
+            .collect()
+    }
+}
+
+/// The `<-`-joined digest, split the way the original plugin's
+/// `StackDigestFrames.parseItems` splits it.
+///
+/// A truncated digest (`…` at the end) loses its **last** segment outright: that
+/// segment is either a whole frame carrying the mark or a half frame cut inside
+/// the method name, and a half method name shown in the panel would be a lie.
+fn arrow_joined_frames(trimmed: &str) -> Vec<StackFrame> {
+    let (body, truncated) = match trimmed.strip_suffix(TRUNCATION_MARK) {
+        Some(body) => (body, true),
+        None => (trimmed, false),
+    };
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let segments: Vec<&str> = body.split(FRAME_SEPARATOR).collect();
+    let usable = if truncated {
+        &segments[..segments.len() - 1]
+    } else {
+        &segments[..]
+    };
+    usable
+        .iter()
+        .filter(|segment| !is_omitted_segment(segment.trim()))
+        .filter_map(|segment| parse_frame(segment))
+        .take(STACK_FRAME_LIMIT)
+        .collect()
+}
+
+/// One `类#方法:行` segment as a frame, or `None`.
+///
+/// The parse is deliberately strict: a line number is required (`Foo#bar:` states
+/// no position, and a frame without one cannot be jumped to) and both the class
+/// and the method must be named. Anything else is not a frame.
+fn parse_frame(segment: &str) -> Option<StackFrame> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (class_method, rest) = trimmed.rsplit_once(':')?;
+    let line_no = rest.trim().parse::<u32>().ok()?;
+    let (class_name, method) = class_method.split_once('#')?;
+    if class_name.trim().is_empty() || method.trim().is_empty() {
+        return None;
+    }
+    Some(StackFrame {
+        class_method: class_method.trim().to_string(),
+        class_name: class_name.trim().to_string(),
+        method: method.trim().to_string(),
+        line: line_no,
+    })
 }
 
 /// Where one stack frame's source lives in this project, or `None`.
@@ -1917,5 +1986,139 @@ mod tests {
         // An unknown dialect falls back rather than dropping the text.
         let (fallback, _) = list_display_sql(sql, "keyword_wrap", "NoSuchDialect");
         assert!(fallback.contains("SELECT"), "{fallback}");
+    }
+
+    // -----------------------------------------------------------------------
+    // 调用栈摘要切帧（A2）：agent 的 `sd` 用 `<-` 连接，栈顶在左
+    // -----------------------------------------------------------------------
+
+    /// 真机增强通道行的那种形态：`<-` 串联三帧，类/方法/行号各归各位。
+    #[test]
+    fn stack_frames_splits_the_arrow_joined_digest() {
+        let frames = stack_frames(
+            "com.example.web.UserController#page:88<-com.example.service.UserService#load:17<-com.example.mapper.UserMapper#selectById:42",
+        );
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(frames[0].class_name, "com.example.web.UserController");
+        assert_eq!(frames[0].method, "page");
+        assert_eq!(frames[0].line, 88);
+        assert_eq!(frames[1].class_name, "com.example.service.UserService");
+        assert_eq!(frames[1].method, "load");
+        assert_eq!(frames[1].line, 17);
+        assert_eq!(frames[2].class_name, "com.example.mapper.UserMapper");
+        assert_eq!(frames[2].method, "selectById");
+        assert_eq!(frames[2].line, 42);
+        // `text` 是展示用的 `类#方法`，不含行号、不含 `<-`。
+        assert_eq!(
+            frames[0].class_method,
+            "com.example.web.UserController#page"
+        );
+    }
+
+    /// 中段省略标记 `<…中间省略 N 帧…>` 不是帧，跳过它，其余帧照常解析。
+    #[test]
+    fn stack_frames_skips_the_elision_segment() {
+        let frames = stack_frames(
+            "com.example.web.UserController#page:88<-<…中间省略 5 帧…><-com.example.mapper.UserMapper#selectById:42",
+        );
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0].method, "page");
+        assert_eq!(frames[1].class_name, "com.example.mapper.UserMapper");
+        assert_eq!(frames[1].method, "selectById");
+        assert_eq!(frames[1].line, 42);
+    }
+
+    /// 截断串（结尾 `…`）的末段一律丢弃：它要么是带标记的完整帧、要么是
+    /// 被字符预算切在半截的半帧，半截方法名展示出来会造假。
+    #[test]
+    fn stack_frames_drops_the_last_segment_of_a_truncated_digest() {
+        // 触顶：末段是带 `…` 的完整帧，仍按丢弃处理。
+        let frames = stack_frames("a.One#one:1<-b.Two#two:2<-c.Three#three:3…");
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0].method, "one");
+        assert_eq!(frames[1].method, "two");
+
+        // 硬截：末段是半帧 `d.Four#fo`（无行号、方法名残缺），丢弃后不留残帧。
+        let frames = stack_frames("a.One#one:1<-b.Two#two:2<-c.Three#three:3<-d.Four#fo…");
+        assert_eq!(frames.len(), 3, "{frames:?}");
+        assert_eq!(frames[2].method, "three");
+        assert_eq!(frames[2].line, 3);
+
+        // 只有一帧且被截断：末段就是那一帧，答案为空。
+        assert!(stack_frames("a.One#one:1…").is_empty());
+    }
+
+    /// 换行旧形态仍然工作（没有 `<-` 才走换行切）。
+    #[test]
+    fn stack_frames_still_reads_a_newline_digest() {
+        let frames = stack_frames(
+            "com.example.UserMapper#selectById:42\ncom.example.UserService#load:17\n\nnot a frame\n",
+        );
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0].class_name, "com.example.UserMapper");
+        assert_eq!(frames[0].method, "selectById");
+        assert_eq!(frames[0].line, 42);
+        assert_eq!(frames[1].class_name, "com.example.UserService");
+        assert_eq!(frames[1].method, "load");
+        assert_eq!(frames[1].line, 17);
+    }
+
+    /// 垃圾串一律解析失败、跳过，不 panic（含帧里带 `<`/`>` 的畸形串）。
+    #[test]
+    fn stack_frames_answers_empty_for_a_garbage_digest() {
+        for digest in [
+            "",
+            "   ",
+            "…",
+            "<-<-<-",
+            "no-class-method-line",
+            "Foo#bar:",             // 没有行号
+            "Foo#bar:abc",          // 行号不是数字
+            "Foo#bar:-1",           // 负数不是 u32
+            "#bar:1",               // 没有类
+            "Foo#:1",               // 没有方法
+            "Foo#bar:1<-<-Foo#bar", // 混进无行号段
+            "at java.base/java.lang.Thread.run(Thread.java:1583)",
+            "Foo<bar>#baz:1",        // 尖括号畸形：不 panic
+            "Foo#bar:1<->Foo#baz:2", // 多出来的 `>` 只影响那一段
+        ] {
+            let frames = stack_frames(digest);
+            assert!(
+                frames.is_empty() || frames.iter().all(|f| !f.method.contains("<-")),
+                "{digest:?} → {frames:?}"
+            );
+        }
+        // 明确的空答案用例（不含任何可解析段）。
+        for digest in [
+            "",
+            "   ",
+            "…",
+            "<-<-<-",
+            "Foo#bar:",
+            "Foo#bar:abc",
+            "#bar:1",
+            "Foo#:1",
+        ] {
+            assert!(stack_frames(digest).is_empty(), "{digest:?} 应当没有帧");
+        }
+    }
+
+    /// 上限仍是 [`STACK_FRAME_LIMIT`]：外来生产方发多长的串都不能让弹层无界。
+    #[test]
+    fn stack_frames_caps_both_digest_shapes() {
+        let arrow = (0..STACK_FRAME_LIMIT + 8)
+            .map(|i| format!("pkg.Cls{i}#m{i}:{i}"))
+            .collect::<Vec<_>>()
+            .join("<-");
+        let frames = stack_frames(&arrow);
+        assert_eq!(frames.len(), STACK_FRAME_LIMIT);
+        assert_eq!(frames[0].method, "m0", "栈顶在左，截的是尾部");
+
+        // 换行旧形态同样有上限。
+        let lines = (0..STACK_FRAME_LIMIT + 8)
+            .map(|i| format!("pkg.Cls{i}#m{i}:{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(stack_frames(&lines).len(), STACK_FRAME_LIMIT);
     }
 }
