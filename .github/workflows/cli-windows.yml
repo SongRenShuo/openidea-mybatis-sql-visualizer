@@ -12,9 +12,15 @@ name: cli-windows
 #   cp <dir>/openidea-plugin.exe "$HOME/.cargo/bin/openidea-plugin.exe"
 #   openidea-plugin --version   # must match CLI_TAG (e.g. 0.1.62)
 #
-# The build command is the same one upstream's release.yml uses for the linux
-# CLI (`cargo build --release --locked -p ide-host --bin openidea-plugin`) and
-# the same fallback this repo's build.yml uses when the linux asset is missing.
+# Why the dev profile and not upstream's release command: openidea's
+# `[profile.release]` is codegen-units = 1 + lto = "thin" + opt-level = 3 (made
+# for the shipped IDE). Building the CLI that way took 48m39s on the first
+# windows-latest run (2026-12-23, cold cache) and the warm re-run was still
+# compiling after 10 minutes. This CLI is only used locally for `build`/`check`/
+# `pack`, so it is built with the dev profile instead: the repo's dev profile
+# already gives dependencies opt-level = 2 while workspace crates stay at 0 and
+# there is no LTO — same tool, much faster to compile. `CARGO_PROFILE_DEV_DEBUG`
+# is turned off so the artifact stays small (no debug info in the exe).
 on:
   workflow_dispatch:
 
@@ -41,21 +47,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: openidea-src -> target
-      - name: Build openidea-plugin
+      - name: Build openidea-plugin (dev profile)
         working-directory: openidea-src
-        run: cargo build --release --locked -p ide-host --bin openidea-plugin
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "false"
+        run: cargo build --locked -p ide-host --bin openidea-plugin
       - name: Verify version
         working-directory: openidea-src
         shell: bash
         run: |
           set -euo pipefail
-          ./target/release/openidea-plugin.exe --version | tee cli-version.txt
+          ./target/debug/openidea-plugin.exe --version | tee cli-version.txt
           grep -F "${CLI_TAG#v}" cli-version.txt
       - name: Upload CLI
         uses: actions/upload-artifact@v6
         with:
           name: openidea-plugin-windows-x86_64
           path: |
-            openidea-src/target/release/openidea-plugin.exe
+            openidea-src/target/debug/openidea-plugin.exe
             openidea-src/cli-version.txt
           if-no-files-found: error
