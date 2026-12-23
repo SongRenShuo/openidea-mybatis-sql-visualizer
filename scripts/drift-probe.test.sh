@@ -22,6 +22,20 @@ if [[ ! -f "$probe" ]]; then
   exit 1
 fi
 
+# 本仓当前钉的 plugin API minor，从 plugin.toml 读。下面所有「落后 N 个 minor」
+# 的夹具都按它现算，而不是写死今天的数字——2026-12-18 的教训：夹具把「真实钉值
+# 刚好落后」当成状态，钉值一追平，九条断言一起变红。
+pinned_minor="$(sed -nE 's/^[[:space:]]*engines\.openidea[[:space:]]*=[[:space:]]*"\^?1\.([0-9]+)".*/\1/p' \
+  "$root/plugin.toml" | head -1)"
+if [[ -z "$pinned_minor" ]]; then
+  echo "fail: cannot read engines.openidea out of $root/plugin.toml" >&2
+  exit 1
+fi
+behind1=$((pinned_minor + 1))   # 落后最新 release 1 个 minor → WARN
+behind2=$((pinned_minor + 2))   # 落后 2 个 → RED
+stale=$((pinned_minor - 1))     # 基线里记的 pinned 与仓库不一致 → WARN
+((stale > 0)) || stale=$((pinned_minor + 1))
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/mpsv-drift-probe.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
@@ -92,7 +106,8 @@ assert_lacks() {
 
 # ---------------------------------------------------------------------------
 # a. 真实钉值的原样读数：四类读数都在、等级对、缺省退出 0
-#    （钉值已追平上游最新正式版：1.24 / v0.1.61，基线同刷，所以 API 三项都是 PASS）
+#    （钉值已追平上游最新正式版：1.25 / v0.1.62，基线同刷，所以 release-gap 是 PASS；
+#     上游 main 已到 1.26.0 且未发布 → main-gap 是 WARN，这是预期形态，不是回归）
 # ---------------------------------------------------------------------------
 a="$(fixture clean)"
 run "$a"
@@ -100,7 +115,8 @@ assert_rc "clean: exits 0 by default" 0
 assert_has "clean: api pin read from plugin.toml" '[PASS] api.pinned: engines.openidea'
 assert_has "clean: cargo tag matches lock" '[PASS] api.pin-tag-agreement:'
 assert_has "clean: pinned API matches the latest release" '[PASS] api.release-gap:'
-assert_has "clean: pinned API matches upstream main" '[PASS] api.main-gap:'
+assert_has "clean: upstream main ahead by an unreleased minor is WARN" '[WARN] api.main-gap:'
+assert_lacks "clean: upstream main ahead is not RED" '[RED] api.main-gap:'
 assert_has "clean: baseline pinned matches the repo" '[PASS] api.baseline-fresh:'
 assert_has "clean: agent jar matches the pin" '[PASS] agent.jar-sha:'
 assert_has "clean: agent source commits behind is WARN" '[WARN] agent.source-behind:'
@@ -109,7 +125,7 @@ assert_has "clean: engine jar absent is SKIP" '[SKIP] engine.jar-sha:'
 assert_has "clean: engine frozen > 14 days is WARN" '[WARN] engine.frozen-days:'
 assert_has "clean: rust side parity harness is PASS" '[PASS] cases.rust-side-runner:'
 assert_has "clean: missing contracts parity land is WARN" '[WARN] cases.original-side-runner:'
-assert_has "clean: summary line present" 'drift-probe: 9 pass, 3 warn, 0 red, 1 skip'
+assert_has "clean: summary line present" 'drift-probe: 8 pass, 4 warn, 0 red, 1 skip'
 
 # ---------------------------------------------------------------------------
 # b. --strict 没有 RED 时仍然 0
@@ -118,12 +134,13 @@ run "$a" --strict
 assert_rc "strict: exits 0 when no RED exists" 0
 
 # ---------------------------------------------------------------------------
-# c. API 落后：夹具把基线的 latestRelease.api 抬到 1.25（落后 1 个 minor）→
-#    release-gap 是 WARN、main-gap 是 WARN、仍无 RED；抬到 1.26（落后 2 个）→ RED
+# c. API 落后：夹具把基线的 latestRelease.api 抬到「本仓钉值 +1」（落后 1 个
+#    minor）→ release-gap 是 WARN、main-gap 是 WARN、仍无 RED；抬到 +2 → RED。
+#    数字由 plugin.toml 现算（见文件头），不写死，所以抬基线时不用改这里。
 # ---------------------------------------------------------------------------
 c="$(fixture api-behind-1)"
-sed -i 's/"api": "1\.24\.0"/"api": "1.25.0"/' "$c/scripts/upstream-baseline.json"
-sed -i 's/"main": "1\.24\.0"/"main": "1.25.0"/' "$c/scripts/upstream-baseline.json"
+sed -i -E "s/\"api\": \"[0-9.]+\"/\"api\": \"1.${behind1}.0\"/" "$c/scripts/upstream-baseline.json"
+sed -i -E "s/\"main\": \"[0-9.]+\"/\"main\": \"1.${behind1}.0\"/" "$c/scripts/upstream-baseline.json"
 run "$c" --strict
 assert_rc "api 1 behind: strict exits 0 (WARN only)" 0
 assert_has "api 1 behind: release gap is WARN" '[WARN] api.release-gap:'
@@ -131,14 +148,14 @@ assert_lacks "api 1 behind: not RED" '[RED] api.release-gap:'
 assert_has "api 1 behind: main gap is WARN" '[WARN] api.main-gap:'
 
 c2="$(fixture api-behind-2)"
-sed -i 's/"api": "1\.24\.0"/"api": "1.26.0"/' "$c2/scripts/upstream-baseline.json"
+sed -i -E "s/\"api\": \"[0-9.]+\"/\"api\": \"1.${behind2}.0\"/" "$c2/scripts/upstream-baseline.json"
 run "$c2" --strict
 assert_rc "api 2 behind: strict exits 1 (RED)" 1
 assert_has "api 2 behind: release gap is RED" '[RED] api.release-gap:'
 
 # 基线陈旧的提示：基线里记的 pinned 与本仓实际钉值不一致 → WARN
 c3="$(fixture baseline-stale)"
-sed -i 's/"pinned": "1\.24"/"pinned": "1.23"/' "$c3/scripts/upstream-baseline.json"
+sed -i -E "s/\"pinned\": \"[0-9.]+\"/\"pinned\": \"1.${stale}\"/" "$c3/scripts/upstream-baseline.json"
 run "$c3"
 assert_has "stale baseline: flagged" '[WARN] api.baseline-fresh:'
 
@@ -165,7 +182,7 @@ assert_has "engine pin broken: names a different jar → RED" '[RED] engine.pin-
 # f. Cargo.toml 的 tag 与 Cargo.lock 的 tag 矛盾
 # ---------------------------------------------------------------------------
 f="$(fixture cargo-tag-drift)"
-sed -i 's/tag = "v0\.1\.61"/tag = "v0.1.60"/' "$f/Cargo.toml"
+sed -i -E '/openidea-plugin/s/tag = "v[0-9]+\.[0-9]+\.[0-9]+"/tag = "v0.0.0"/' "$f/Cargo.toml"
 run "$f" --strict
 assert_rc "cargo tag drift: strict exits 1" 1
 assert_has "cargo tag drift: mismatch is RED" '[RED] api.pin-tag-agreement:'
@@ -187,12 +204,12 @@ run "$a" --json
 assert_rc "json: exits 0" 0
 json_red="$(node -e 'const o = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
   console.log([o.summary.red, o.summary.pass, o.today].join(" "));' <<< "$out")"
-if [[ "$json_red" == "0 9 2026-12-17" ]]; then
+if [[ "$json_red" == "0 8 2026-12-17" ]]; then
   pass=$((pass + 1))
-  printf 'ok   json: summary.red=0 pass=9 today fixed\n'
+  printf 'ok   json: summary.red=0 pass=8 today fixed\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL json: summary was %s, want "0 9 2026-12-17"\n' "$json_red"
+  printf 'FAIL json: summary was %s, want "0 8 2026-12-17"\n' "$json_red"
   sed 's/^/      /' <<< "$out"
 fi
 assert_lacks "json: no human readable lines" '[PASS] api.pinned:'

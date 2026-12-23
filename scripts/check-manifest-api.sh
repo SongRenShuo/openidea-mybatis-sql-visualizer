@@ -32,9 +32,23 @@
 #   1.23  capabilities: build.run (Maven reload/run under build.read)
 #   1.24  contributes.projectGenerators, contributes.languageServers
 #   1.24  capabilities: project.structure (project-structure.set), agents.limits
-#   1.22–1.24 field-only additions (commands.hidden, ui.pick-at, documentIndexers.filenames,
-#         editor.refresh-line-markers, dialogs.modeless, views.set-web-tab-badge) do not
-#         change the section key and are not judged here.
+#   1.25  contributes.menus menu=renderedDoc.context — host gate: ui_points.rs
+#         `needs_api("contributes.menus: renderedDoc.context", 25)` (v0.1.62);
+#         plugins/README.md:140 marks the menu id "(API 1.25)"
+#   1.25  contributes.providers kind=rendered-doc — host gate: providers.rs
+#         `needs_api("contributes.providers: rendered-doc", 25)` (v0.1.62);
+#         plugins/README.md:2265 "the opt-in `rendered-doc` provider (API 1.25)"
+#   1.25  contributes.documentSessions — plugins/README.md:4117 (v0.1.62) documents
+#         the section; the v0.1.61 tree has no such section, so it is a 1.25
+#         arrival. Unlike the two above the host registers it as a plain UI point
+#         (points.rs:104) with no `needs_api` call, so an older host skips the
+#         section with a warning instead of refusing the package — mapped here
+#         anyway because a package that leans on it cannot work below 1.25.
+#   1.22–1.25 field-only additions (commands.hidden, ui.pick-at, documentIndexers.filenames,
+#         editor.refresh-line-markers, dialogs.modeless, views.set-web-tab-badge,
+#         events.input `input-method-changed`, host::set_inline_labels,
+#         host::open_review_diff_at, Project::refresh_rendered_docs) do not change a
+#         section key and are not judged here.
 # Anything else present today (commands, keymaps, menus, views, settings,
 # providers, markerIcons, fileIcons, documentIndexers, mcpTools, javaAgents,
 # skills, …) is available at 1.15 and is not judged.
@@ -136,6 +150,7 @@ needed="$(
       if (sec == "contributes.progressBar")     emit(23, "contributes.progressBar")
       if (sec == "contributes.projectGenerators") emit(24, "contributes.projectGenerators")
       if (sec == "contributes.languageServers") emit(24, "contributes.languageServers")
+      if (sec == "contributes.documentSessions") emit(25, "contributes.documentSessions")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -159,6 +174,16 @@ needed="$(
     }
     sec == "contributes.menus" && /database\.column\.context/ {
       emit(21, "contributes.menus menu=database.column.context")
+    }
+    # API 1.25 adds the rendered-documentation right-click menu (README:140).
+    sec == "contributes.menus" && /renderedDoc\.context/ {
+      emit(25, "contributes.menus menu=renderedDoc.context")
+    }
+    # API 1.25 adds the `rendered-doc` provider kind next to the 1.15 ones
+    # (README:2265). `kinds = [...]` is a list on one line, so the kind name is
+    # enough to recognise the entry.
+    sec == "contributes.providers" && /rendered-doc/ {
+      emit(25, "contributes.providers kind=rendered-doc")
     }
     # Capability token inside `[capabilities]`: `optional = [..., "database.schema"]`
     # needs 1.20 (Database table menus and schema inspection). The host refuses to

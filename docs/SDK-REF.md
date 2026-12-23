@@ -1,20 +1,21 @@
 # SDK API 速查（子代理必读）
 
 > 权威只有两处：**SDK 源码** 与 **清单参考**。本文只是索引，签名不符时以源码为准。
-> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.61"`，`Cargo.lock:109` 钉 rev
-> `2ecabf4af72cdefcf5dbc08b31f436fc262ad26e`；该快照对应**插件 API 1.24**，2026-12-17 发布。
+> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.62"`，`Cargo.lock:109` 钉 rev
+> `71464ce92e6713074ac162894e904a314adae50c`；该快照对应**插件 API 1.25**，2026-12-21 发布。
 > cargo 已 fetch 到本地 checkout）：
 
 ```
-SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\2ecabf4\sdk\rust\openidea-plugin\src
-MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\2ecabf4\plugins\README.md
+SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\71464ce\sdk\rust\openidea-plugin\src
+MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\71464ce\plugins\README.md
 OFFICIAL_PLUGINS = （v0.1.61 起已移除，与上游 main 一致；旧快照见 df1af84）
 ```
 
-> ⚠️ **别再引用 `...\30e72ff\`（v0.1.51，WIT 1.15.0）或 `...\df1af84\`（v0.1.58，API 1.21）**：
-> 那是旧基线，不含 API 1.22–1.24 的 `ui.pick-at` / `webTabs` / `ui.message` /
-> `documentIndexers.filenames` / `editor.refresh-line-markers` 等。
-> 记路径前先确认 checkout 是 `2ecabf4`。`v0.1.61` 的 checkout 里 `plugins/official/` 已不在
+> ⚠️ **别再引用 `...\30e72ff\`（v0.1.51，WIT 1.15.0）、`...\df1af84\`（v0.1.58，API 1.21）或
+> `...\2ecabf4\`（v0.1.61，API 1.24）**：那是旧基线，不含 API 1.22–1.25 的 `ui.pick-at` /
+> `webTabs` / `ui.message` / `documentIndexers.filenames` / `editor.refresh-line-markers` /
+> `rendered-doc` provider / `renderedDoc.context` 菜单 / `contributes.documentSessions` 等。
+> 记路径前先确认 checkout 是 `71464ce`。`v0.1.61` 起的 checkout 里 `plugins/official/` 已不在
 > （上游 main 之前已移除该目录）；做「官方插件怎么写」的取证只能引旧的 `df1af84` 快照，按弱证据处理。
 
 `MANIFEST_REF` 里逐节写了 `plugin.toml` 的每个 `[[contributes.*]]`、能力风险分级、provider kinds、
@@ -45,9 +46,9 @@ pub trait Plugin: 'static {
 
 ## 2 常用 host 函数（`openidea_plugin::host`）
 
-> **全量口径（`2ecabf4`，2026-12-18 逐条核对）**：`host.rs`（3,372 行）共 **120 个顶层 `pub fn`**
-> （`host.rs:2201-3370`）+ 嵌套模块 `host::fs`（8 个）与 `host::storage`（4 个），另有 `Project` 上
-> **49 个方法**（`host.rs:1898-2187`）、`Invocation` 上 5 个方法。**下面的清单只是高频子集**，
+> **全量口径（`71464ce`，2026-12-23 逐条核对）**：`host.rs`（3,452 行）共 **124 个顶层 `pub fn`**
+> （`host.rs:2247-3450`）+ 嵌套模块 `host::fs`（8 个）与 `host::storage`（4 个），另有 `Project` 上
+> **50 个方法**（`host.rs:1938-2236`）、`Invocation` 上 5 个方法。**下面的清单只是高频子集**，
 > 缺什么请直接 grep `SDK_SRC/host.rs` 的 `^pub fn ` 与 `    pub fn `。
 
 工程 / 窗口 / 上下文（`host.rs:2229-2243`、`:2636`）：
