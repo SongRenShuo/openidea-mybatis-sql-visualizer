@@ -252,6 +252,80 @@ TOML
 check "n: all three at ^1.19 are green" 0 "$work/n.toml" \
   'floor 1.19, 3 key(s) checked'
 
+# o) API 1.25: plugin-managed document sessions. The section is new in v0.1.62,
+#    so a floor of ^1.24 must be red and ^1.25 green.
+cat > "$work/o.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.24"
+
+[contributes.documentSessions]
+loadAction = "fetch"
+closeAction = "release"
+TOML
+check "o: contributes.documentSessions at ^1.24 is red" 1 "$work/o.toml" \
+  'error: contributes.documentSessions needs plugin API 1.25'
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.25"/' \
+  "$work/o.toml" > "$work/o25.toml"
+check "o: contributes.documentSessions at ^1.25 is green" 0 "$work/o25.toml" \
+  'floor 1.25, 1 key(s) checked'
+
+# p) API 1.25: the renderedDoc.context menu id. The generic `contributes.menus`
+#    key is 1.15, so only the id makes it a 1.25 declaration.
+cat > "$work/p.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.24"
+
+[[contributes.menus]]
+menu = "renderedDoc.context"
+command = "translate"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "preview-sql"
+TOML
+check "p: menus renderedDoc.context at ^1.24 is red" 1 "$work/p.toml" \
+  'error: contributes.menus menu=renderedDoc.context needs plugin API 1.25'
+out_p="$(bash "$gate" "$work/p.toml" 2>&1)"
+if grep -qF -- 'editor.context' <<< "$out_p"; then
+  echo "fail: p: the 1.15 editor.context entry was reported"
+  fail=$((fail + 1))
+else
+  echo "pass: p: the 1.15 editor.context entry stays quiet"
+  pass=$((pass + 1))
+fi
+
+# q) API 1.25: the rendered-doc provider kind. A provider entry that names only
+#    1.15 kinds must stay green, so the rule cannot be "any providers entry".
+cat > "$work/q.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.24"
+
+[[contributes.providers]]
+kinds = ["line-markers"]
+languages = ["xml"]
+
+[[contributes.providers]]
+kinds = ["rendered-doc"]
+languages = ["java"]
+TOML
+check "q: providers kind rendered-doc at ^1.24 is red" 1 "$work/q.toml" \
+  'error: contributes.providers kind=rendered-doc needs plugin API 1.25'
+
+cat > "$work/r.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.15"
+
+[[contributes.providers]]
+kinds = ["line-markers"]
+languages = ["xml"]
+TOML
+check "r: providers with a 1.15 kind stays green" 0 "$work/r.toml" \
+  'floor 1.15, 0 key(s) checked'
+
 echo
 echo "pass=$pass fail=$fail"
 [[ "$fail" -eq 0 ]] || exit 1
