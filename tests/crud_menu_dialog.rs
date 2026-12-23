@@ -57,10 +57,12 @@ fn blocks(section: &str) -> Vec<BTreeMap<String, String>> {
 }
 
 /// A1 + R1: the editor entry must be declared on `editor.context` itself, not
-/// duplicated from the project-tree entry. It deliberately has no `when`: at
-/// host 593875bef, `pluginMenuItems("editor", …)` evaluates `when` with no
-/// resource context (`src/features/plugins/uiPoints.tsx:210`), so a
-/// `resourceExtname == .java` clause would hide the item in every editor.
+/// duplicated from the project-tree entry. Its `when` is `.java` only: until
+/// OpenIDEA 0.1.62 the editor menu was evaluated with no resource context, so
+/// any clause hid the item everywhere; plugin API 1.25 (upstream `#11689`)
+/// evaluates `resourceExtname` there, and the command accepts the focused
+/// editor's file only when it ends in `.java` (the editor menu passes no
+/// argument, so the `.json` form stays a project-tree input).
 #[test]
 fn generate_crud_is_declared_in_both_context_menus() {
     let menus = blocks("[[contributes.menus]]");
@@ -78,9 +80,9 @@ fn generate_crud_is_declared_in_both_context_menus() {
         editor[0].get("submenu").map(String::as_str),
         Some("SQL Visualizer")
     );
-    assert!(
-        !editor[0].contains_key("when"),
-        "the editor menu has no resourceExtname in its when context"
+    assert_eq!(
+        editor[0].get("when").map(String::as_str),
+        Some("resourceExtname == .java")
     );
 
     let tree = menus

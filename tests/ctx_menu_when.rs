@@ -1,5 +1,5 @@
-//! The project-tree context menu's `when` clauses, evaluated the way the host
-//! evaluates them.
+//! The project-tree and editor context menus' `when` clauses, evaluated the way
+//! the host evaluates them.
 //!
 //! # Why this test exists
 //!
@@ -38,6 +38,26 @@
 //! The Rust-side validator (`crates/ide-extension/src/when.rs:39`) uses the same
 //! identifier character set, so a clause this evaluator accepts is one the
 //! package gate accepts too.
+//!
+//! # Which menus get the resource keys
+//!
+//! Both matrices below rest on the host injecting `resourcePath` /
+//! `resourceFilename` / `resourceExtname` / `resourceDir` / `resourceIsDir` /
+//! `resourceSelectionCount` for the menu being opened. For `projectView.context`
+//! that has been true since API 1.21. The editor menu was **not** in that list:
+//! in the 0.1.61 host the keys are built for `projectView` / `editorTab` /
+//! `openIn` only (`src/features/plugins/uiPoints.tsx:229` of the `2ecabf4`
+//! checkout), which is why the six `editor.context` entries carried no `when`
+//! at all — any clause would have read an absent key and hidden the entry
+//! everywhere. OpenIDEA 0.1.62 (plugin API 1.25, upstream `#11689`) evaluates
+//! the same keys for the editor menu, from the file the editor shows, so the
+//! editor matrix is now a real gate and is pinned here.
+//!
+//! One trap that follows from the same code: `resourceSelectionCount` is
+//! `paths.length` — the number of *selected files* — never the number of
+//! characters highlighted in the buffer (`uiPoints.tsx:214`). It is 1 for the
+//! editor menu no matter what is selected, so no editor clause may be written
+//! as if it tested a text selection; the last test below holds that line.
 
 use std::collections::BTreeMap;
 
@@ -123,6 +143,21 @@ fn when_of(command: &str) -> Option<String> {
         .into_iter()
         .find(|entry| entry.command == command)
         .unwrap_or_else(|| panic!("`{command}` is not registered in projectView.context"))
+        .when
+}
+
+fn editor_entries() -> Vec<MenuEntry> {
+    menu_entries()
+        .into_iter()
+        .filter(|entry| entry.menu == "editor.context")
+        .collect()
+}
+
+fn editor_when_of(command: &str) -> Option<String> {
+    editor_entries()
+        .into_iter()
+        .find(|entry| entry.command == command)
+        .unwrap_or_else(|| panic!("`{command}` is not registered in editor.context"))
         .when
 }
 
@@ -348,6 +383,25 @@ fn context_for(extname: &str) -> BTreeMap<String, Value> {
     ctx
 }
 
+/// The context the host builds for one editor (API 1.25, upstream `#11689`):
+/// the same keys, from the file the editor is showing.
+///
+/// `""` is a file with no extension (a `Makefile`) — it is still a *file*, so
+/// `resourceIsDir` stays false, unlike the project-tree case above.
+fn editor_context_for(extname: &str) -> BTreeMap<String, Value> {
+    let mut ctx = context_for(extname);
+    ctx.insert("resourceIsDir".to_string(), Value::Bool(false));
+    ctx.insert(
+        "resourceFilename".to_string(),
+        Value::Str(if extname.is_empty() {
+            "Makefile".to_string()
+        } else {
+            format!("File{extname}")
+        }),
+    );
+    ctx
+}
+
 // ---------------------------------------------------------------------------
 // The matrix
 // ---------------------------------------------------------------------------
@@ -356,6 +410,18 @@ fn context_for(extname: &str) -> BTreeMap<String, Value> {
 /// directory.
 const EXTENSIONS: &[&str] = &[
     ".java", ".json", ".xml", ".sql", ".log", ".txt", ".out", "", ".yml",
+];
+
+/// The keys the host injects for a file-backed menu (`uiPoints.tsx:188-198` of
+/// the pinned host). Both matrices read this one list: a clause naming anything
+/// else reads a key that is never there and is false forever.
+const HOST_RESOURCE_KEYS: &[&str] = &[
+    "resourceExtname",
+    "resourcePath",
+    "resourceFilename",
+    "resourceDir",
+    "resourceIsDir",
+    "resourceSelectionCount",
 ];
 
 /// `(command, visible on which extensions)`.
@@ -467,21 +533,12 @@ fn every_clause_reads_the_key_the_host_injects() {
             clause.contains("resourceExtname"),
             "`{command}` must gate on resourceExtname, not another key: {clause:?}"
         );
-        // The keys the host injects for a project-tree file (uiPoints.tsx:188-198).
-        let known = [
-            "resourceExtname",
-            "resourcePath",
-            "resourceFilename",
-            "resourceDir",
-            "resourceIsDir",
-            "resourceSelectionCount",
-        ];
         for key in clause.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')) {
             if key.is_empty() || key.starts_with('.') {
                 continue;
             }
             assert!(
-                known.contains(&key) || matches!(key, "true" | "false"),
+                HOST_RESOURCE_KEYS.contains(&key) || matches!(key, "true" | "false"),
                 "`{command}` reads `{key}`, which the host does not inject for projectView"
             );
         }
@@ -524,5 +581,135 @@ fn a_directory_shows_no_gated_entry() {
             "`{command}` must not appear on a directory"
         );
         assert!(!visible_on.contains(&""));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The editor menu (API 1.25 / OpenIDEA 0.1.62, upstream #11689)
+// ---------------------------------------------------------------------------
+
+/// `(command, visible on which editor files)`.
+///
+/// Same discipline as [`EXPECTED`]: the intent is written out here
+/// independently of the manifest, so a wrong clause shows up as a mismatch
+/// rather than as an agreed-upon typo. Each row's reason is in `plugin.toml`
+/// next to the entry, and comes from the command's own input matrix:
+///
+/// - `preview-sql` / `preview-sql-diff` render a whole document as mapper /
+///   iBatis XML, Java source (statement annotations, wrapper chains) or SQL
+///   text (`src/commands/preview_sql.rs`); a log or prose file is none of the
+///   three and would be pasted into the preview marked `exact`;
+/// - `generate-crud` takes the focused editor's file and accepts it only when
+///   it ends in `.java` (`src/commands/generate_crud.rs`) — the `.json` table
+///   description is a project-tree input, because the editor menu passes no
+///   argument;
+/// - `sql-to-java` and `explain` read the editor's selection, and SQL is
+///   written in `.sql` files, mapper XML and Java sources;
+/// - `open-workbench` opens from anywhere (see the test below).
+const EDITOR_EXPECTED: &[(&str, &[&str])] = &[
+    ("preview-sql", &[".java", ".xml", ".sql"]),
+    ("preview-sql-diff", &[".java", ".xml", ".sql"]),
+    ("generate-crud", &[".java"]),
+    ("sql-to-java", &[".java", ".xml", ".sql"]),
+    ("explain", &[".java", ".xml", ".sql"]),
+    ("open-workbench", EXTENSIONS),
+];
+
+#[test]
+fn every_editor_entry_is_visible_on_exactly_the_editors_it_is_for() {
+    for (command, visible_on) in EDITOR_EXPECTED {
+        let clause = editor_when_of(command).unwrap_or_default();
+        for extension in EXTENSIONS {
+            let expected = visible_on.contains(extension);
+            let actual = evaluate(&clause, &editor_context_for(extension));
+            assert_eq!(
+                actual,
+                expected,
+                "`{command}` (when = {clause:?}) should {} in an editor on {extension:?}",
+                if expected { "show" } else { "hide" }
+            );
+        }
+    }
+}
+
+/// Exactly the six entries, each once, all still in the one submenu.
+#[test]
+fn the_editor_menu_registers_each_entry_once() {
+    let commands: Vec<String> = editor_entries()
+        .into_iter()
+        .map(|entry| entry.command)
+        .collect();
+    let mut sorted = commands.clone();
+    sorted.sort();
+    let mut expected: Vec<String> = EDITOR_EXPECTED
+        .iter()
+        .map(|(command, _)| (*command).to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(sorted, expected, "registered entries: {commands:?}");
+    for entry in editor_entries() {
+        assert_eq!(
+            entry.submenu.as_deref(),
+            Some("SQL Visualizer"),
+            "{} left the submenu",
+            entry.command
+        );
+    }
+}
+
+/// `open-workbench` is the one editor entry with no `when`, for the same reason
+/// the project-tree one has none: the workbench should open from anywhere, and
+/// a non-SQL document is refused inside the command (`open_workbench.not_sql`),
+/// which opens the box empty instead of pouring the file into it.
+#[test]
+fn open_workbench_has_no_when_clause_in_the_editor_menu() {
+    assert_eq!(
+        editor_when_of("open-workbench"),
+        None,
+        "the workbench entry must stay unconditional"
+    );
+}
+
+/// Every editor clause reads a key the host injects — and a key it actually
+/// fills for this menu. A clause on a key the editor menu never gets is false
+/// everywhere, which is exactly how these six entries lost their `when` before
+/// 0.1.62.
+#[test]
+fn every_editor_clause_reads_the_key_the_host_injects() {
+    for (command, _) in EDITOR_EXPECTED {
+        let Some(clause) = editor_when_of(command) else {
+            continue;
+        };
+        assert!(
+            clause.contains("resourceExtname"),
+            "`{command}` must gate on resourceExtname, not another key: {clause:?}"
+        );
+        for key in clause.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.')) {
+            if key.is_empty() || key.starts_with('.') {
+                continue;
+            }
+            assert!(
+                HOST_RESOURCE_KEYS.contains(&key) || matches!(key, "true" | "false"),
+                "`{command}` reads `{key}`, which the host does not inject for editor.context"
+            );
+        }
+    }
+}
+
+/// `resourceSelectionCount` counts *selected files*, not the characters
+/// highlighted in the buffer (`resourceSelectionCount: paths.length`,
+/// `uiPoints.tsx:214`): in the editor menu it is 1 whatever is selected, so a
+/// clause on it would read as "a selection exists" and be wrong. The matrix
+/// above cannot catch that — it would still be a valid, evaluable clause — so
+/// it is pinned here.
+#[test]
+fn no_editor_clause_gates_on_the_file_count() {
+    for (command, _) in EDITOR_EXPECTED {
+        let clause = editor_when_of(command).unwrap_or_default();
+        assert!(
+            !clause.contains("resourceSelectionCount"),
+            "`{command}` gates on resourceSelectionCount, which is the number of selected \
+             files (1 for the editor menu), not the editor's text selection: {clause:?}"
+        );
     }
 }

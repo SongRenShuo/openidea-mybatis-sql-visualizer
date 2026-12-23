@@ -684,46 +684,92 @@ submenu = "SQL Visualizer"
 
 # Editor context menu: the preview entries belong here rather than only in Find
 # Action. A command run from Find Action sees no focused editor, so with no
-# argument it reports `preview.error.no_input`; from this menu the current file
-# is passed as the argument, and the editor keeps its selection otherwise.
+# argument it reports `preview.error.no_input`; from this menu the host runs the
+# command on the focused editor itself — the editor menu passes **no** `arg`
+# (`arg: menu === "editor" ? undefined : arg`, `uiPoints.tsx:254` of the 0.1.61
+# host), so every entry here reads the focused editor and its selection.
+#
+# Each entry is gated by file type, the way the `projectView.context` block
+# above is. Until OpenIDEA 0.1.62 the host computed the `resource*` keys for
+# `projectView.context` / `editorTab.context` / `openIn` only
+# (`uiPoints.tsx:229`), which is why these six entries had no `when`: any clause
+# would have been false in every editor and hidden the entry everywhere. Plugin
+# API 1.25 (OpenIDEA 0.1.62, upstream `#11689`) evaluates the same keys for the
+# editor menu — `resourceExtname` of the editor's own file, leading dot included
+# — so the gate can be written here now.
+#
+# The gate is "which file types this command reads in an editor", not "every
+# input form it accepts" — the same rule the project-tree block follows.
+# `resourceSelectionCount` is the number of *selected files* the host passes
+# (`resourceSelectionCount: paths.length`, `uiPoints.tsx:214`), which is 1 for
+# the editor menu whatever is highlighted in the buffer: it cannot test for a
+# text selection, so no clause here tries to.
 [[contributes.menus]]
 menu = "editor.context"
 command = "preview-sql"
 submenu = "SQL Visualizer"
+# The three sources the command dispatches a whole document to
+# (`src/commands/preview_sql.rs`, "Argument matrix"): mapper / iBatis XML, Java
+# source (statement annotations and wrapper chains), SQL text. A log or a prose
+# file is left out on purpose — a document none of the three recognises is
+# pasted into the preview as SQL text marked `confidence: exact`, the same false
+# "this is the statement" that the workbench entry below refuses inside its
+# command.
+when = "resourceExtname == .xml || resourceExtname == .java || resourceExtname == .sql"
 
 [[contributes.menus]]
 menu = "editor.context"
 command = "preview-sql-diff"
 submenu = "SQL Visualizer"
+# The same input as `preview-sql`: both entries render through
+# `preview_sql::model_for`, so they must not disagree about which files they take.
+when = "resourceExtname == .xml || resourceExtname == .java || resourceExtname == .sql"
 
 # The reference registers `GenerateCrudSqlFromEntity` in both EditorPopupMenu
 # and ProjectViewPopupMenu, letting its `update()` decide whether the caret is
 # on a MyBatis-Plus entity. This port uses the same command for both entries.
-# No `when`: the host evaluates `when` for `editor.context` without the
-# `resourceExtname` key (src/features/plugins/uiPoints.tsx:210 of the pinned
-# host 593875bef), so a `.java` clause would hide this entry everywhere. A
-# non-entity class is refused by the command's `KEY_NOT_ENTITY` sentence.
+# `.java` only, narrower than the project-tree entry (`.java || .json`): the
+# editor menu passes no argument and no selected paths, so the command takes the
+# focused editor's own file and accepts it only when the path ends in `.java`
+# (`src/commands/generate_crud.rs`, `generate()`); a `.json` table description
+# open in an editor answers `KEY_NOT_ENTITY` every time. A `.java` that is not
+# an entity is refused by that same sentence.
 [[contributes.menus]]
 menu = "editor.context"
 command = "generate-crud"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .java"
 
 # A-36: SQL → Java in the editor context menu (the command and its Alt+Shift+J
 # keymap existed; the reference also lists it in EditorPopupMenu).
+# The input is the editor's first non-empty selection, else the whole document
+# (`src/commands/sql_to_java.rs`, argument table), so the entry is gated to the
+# files SQL text is written in: a `.sql` file, a mapper XML's statement, a Java
+# source's `@Select` / string literal. A log or prose document is left out —
+# with no selection the whole document would land in the SQL→Java box.
 [[contributes.menus]]
 menu = "editor.context"
 command = "sql-to-java"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .sql || resourceExtname == .xml || resourceExtname == .java"
 
-# A-35: open the SQL preview workbench from the editor. No `when`: the host
-# evaluates `when` on editor.context without `resourceExtname`, so a clause
-# would hide the entry everywhere.
+# A-35: open the SQL preview workbench from the editor. The one entry with no
+# `when`, as in the project tree: the workbench should open from anywhere, and
+# what it must not do — pouring a non-SQL file into the SQL input box — is
+# refused inside the command (`open_workbench.not_sql`), which opens the box
+# empty and says why in Output. A `when` here would only take the way in away.
 [[contributes.menus]]
 menu = "editor.context"
 command = "open-workbench"
 submenu = "SQL Visualizer"
 
 # A-34: EXPLAIN the statement selected (or under the caret) in the editor.
+# The no-argument form reads the editor's selection and refuses anything that is
+# not one read-only statement (`src/commands/explain.rs`, "Argument matrix" +
+# `validate_live_sql`), so — like `sql-to-java` above — the entry is gated to
+# the files a SQL selection lives in. `.xml` and `.java` stay in because a
+# selection inside a mapper or a statement annotation is the reference's own
+# workflow (`SqlTemplateGroup` on EditorPopupMenu).
 # Still no `console-count` / `console-sample` entries here: those commands were
 # never implemented (plan D-24 is open; the reference's triple is
 # SelectedTableSqlTemplateActions).
@@ -731,6 +777,7 @@ submenu = "SQL Visualizer"
 menu = "editor.context"
 command = "explain"
 submenu = "SQL Visualizer"
+when = "resourceExtname == .sql || resourceExtname == .xml || resourceExtname == .java"
 
 # `database.table.context` is the 1.20 point that only appears on table, view and
 # materialized-view nodes, so no `when` is needed: all three should be readable.
