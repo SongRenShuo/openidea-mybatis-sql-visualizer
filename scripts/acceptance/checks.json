@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.9",
+  "version": "2026.12.23",
   "note": "17 项来自 docs/验收文档/20261203-1030-2026.12.3-正式版-真机验收记录.md。mode=auto 的项由 run_checks.py 跑；其余交人工。B 组自动项前提：目标文件已是重启后的「启动首屏文档」（见 gutter.py firstscreen）。",
   "mcp": {
     "project": ""
