@@ -47,6 +47,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: openidea-src -> target
+          # rust-cache 的默认 key 只含 job/os/Cargo.lock 哈希，不区分 cargo profile。
+          # 加 profile 标记，dev profile 的 target 才能被保存并命中（否则会命中
+          # 旧 release profile 的缓存、指纹不匹配，每次全量重编）。
+          key: dev-profile
       - name: Build openidea-plugin (dev profile)
         working-directory: openidea-src
         env:
