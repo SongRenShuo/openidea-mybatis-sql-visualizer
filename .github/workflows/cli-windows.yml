@@ -1,0 +1,61 @@
+name: cli-windows
+
+# Builds the `openidea-plugin` CLI for Windows x86-64 on GitHub Actions and
+# uploads it as an artifact, so the Windows dev machine can use a CI-built CLI
+# instead of compiling it locally (about 27 minutes, ~1.2 GB temp) or staying
+# behind the manifest's `engines.openidea` floor: upstream only attaches a
+# linux CLI asset (`openidea-plugin-linux-x86_64.gz`) to its releases.
+#
+# Manual only — run it when CLI_TAG changes or a local CLI is needed:
+#   gh workflow run cli-windows.yml --repo <owner>/<repo>
+#   gh run download <run-id> --repo <owner>/<repo> -n openidea-plugin-windows-x86_64 -D <dir>
+#   cp <dir>/openidea-plugin.exe "$HOME/.cargo/bin/openidea-plugin.exe"
+#   openidea-plugin --version   # must match CLI_TAG (e.g. 0.1.62)
+#
+# The build command is the same one upstream's release.yml uses for the linux
+# CLI (`cargo build --release --locked -p ide-host --bin openidea-plugin`) and
+# the same fallback this repo's build.yml uses when the linux asset is missing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CLI_TAG: v0.1.62
+
+jobs:
+  cli-windows:
+    name: openidea-plugin (Windows x86-64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout openidea ${{ env.CLI_TAG }}
+        uses: actions/checkout@v5
+        with:
+          repository: l0ng-ai/openidea
+          ref: ${{ env.CLI_TAG }}
+          path: openidea-src
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: openidea-src -> target
+      - name: Build openidea-plugin
+        working-directory: openidea-src
+        run: cargo build --release --locked -p ide-host --bin openidea-plugin
+      - name: Verify version
+        working-directory: openidea-src
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/openidea-plugin.exe --version | tee cli-version.txt
+          grep -F "${CLI_TAG#v}" cli-version.txt
+      - name: Upload CLI
+        uses: actions/upload-artifact@v6
+        with:
+          name: openidea-plugin-windows-x86_64
+          path: |
+            openidea-src/target/release/openidea-plugin.exe
+            openidea-src/cli-version.txt
+          if-no-files-found: error
