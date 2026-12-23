@@ -71,6 +71,13 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 4. `git tag -l <版本>` 为空（已存在会被 `release.yml` 拒绝或需要强推）。
 5. 本地自验全绿：`bash scripts/release-smoke.sh`（加 `--fast` 跳过全量测试）。它跑
    `fmt` → 版本号门禁 → 清单门禁 → 全量 `cargo test` → `build` → `check`，**不产出包**。
+   > **本机 CLI 落后于 `engines.openidea` 下限时**（例：2026-12-23 本机 CLI 0.1.61 = API 1.24，
+   > 清单已钉 `^1.25`），第 5/6 步 `openidea-plugin build` / `check .` 会报
+   > `engines.openidea "^1.25" does not match this IDE's plugin API 1.24.0`。这是已知环境限制：
+   > **不要在本机源码重装 CLI**（Windows 无预编译资产，约 27 分钟且占 1G+ 磁盘，用户明确要求
+   > 用 CI 的 CLI、不占本地资源）；`build` / `check` / 签名 / 打包以 CI 为准（`release.yml` 与
+   > `build.yml` 会下载 release 的 linux CLI 资产 `openidea-plugin-linux-x86_64.gz`）。本地照跑
+   > `release-smoke.sh --fast`，把这几步的失败原因如实记进发行检查清单即可。
 6. **真机验收（默认跳过，用户点名才跑）**：`node scripts/cdp-e2e.mjs --launch --prepare`，**退出码 0 才算过**。
    > **这一条不是默认步骤。** 它会**杀掉正在运行的 OpenIDEA 再重启**，用户此刻正在用 IDE 就等于被
    > 打断工作。只有用户明确说出「真机验收」「跑一下 cdp」「验一下面板」这类话时才执行；
@@ -188,10 +195,16 @@ gh release view <版本> --json assets    # digest 字段即 sha256
 
 # 两端下载物各算一遍（别复用本地文件）
 W="$LOCALAPPDATA/Temp/vfy"; mkdir -p "$W"
-curl -fsSL -o "$W/gh.oiplugin" "https://github.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
-curl -fsSL -o "$W/ge.oiplugin" "https://gitee.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
+# GitHub 直连在本机约 2 KB/s（1.9 MB 要 25 分钟，还会停滞）——必须走代理；Gitee 直连 ~700 KB/s
+curl -fsSL --max-time 120 -x http://10.10.0.24:7890 -o "$W/gh.oiplugin" "https://github.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
+curl -fsSL --max-time 60 -o "$W/ge.oiplugin" "https://gitee.com/<owner>/<repo>/releases/download/<版本>/<id>-<版本>.oiplugin"
 sha256sum "$W/gh.oiplugin" "$W/ge.oiplugin"
 ```
+
+**下载一定要带边界**：`--max-time` + 代理。2026-12-23 发行时子智能体照着旧版步骤直连 GitHub
+下载 1.96 MB 资产，实测 ~2 KB/s、中途两次停滞，**光这一步花了约 25 分钟**（整个发行 48 分钟里
+CI 只占 ~10 分钟）；同一文件走代理 `-x http://10.10.0.24:7890` 约 106 KB/s（~18 秒），Gitee 约
+710 KB/s（2.8 秒）。两端下载可以并行跑。
 
 **Git Bash 的路径坑**：`/tmp/...` 在 Git Bash 里是 MSYS 虚拟路径，Windows 版 python 打不开
 （`FileNotFoundError`）。下载与校验统一放 `"$LOCALAPPDATA/Temp/<子目录>"`，两边都能用。
@@ -253,6 +266,12 @@ curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/ma
 最后一枪是**端到端**：从线上索引里取 `download` 拉包、算哈希、与条目 `digest` 比。索引条目写对但
 `download` 指向不存在的附件时，前三道自查全绿，用户点下载却必然 404——只有这一枪能发现。
 
+**提交节奏：回填与收尾合并成一次提交。** 每次 push master 都会触发 gate CI（约 3–4 分钟一轮）。
+2026-12-23 发行时先推「回填 digest」、再推「清单收尾」，白多跑一轮（3m45s）。把 digest 回填、
+清单最终读数、端到端一枪结果凑齐后一次提交推送，gate CI 只跑一轮。整轮发行的时间账：
+CI 本身约 10 分钟（release 5m39s + gate 4m06s）、物料与本地门禁约 6 分钟；**大头是 §6 的下载
+（直连 GitHub 25 分钟）**——走代理后全程可压到 15 分钟以内。
+
 界线：**自己的条目 = 发版动作，官方那一半 = 每日自动**，两者由同一次 merge 落到同一个
 文件，但只有前者需要人。守卫与本地自测见 `scripts/refresh-market.py` 的注释和
 `scripts/refresh-market.test.sh`。
@@ -281,6 +300,10 @@ curl -fsSL "https://gitee.com/songrenshuo/openidea-mybatis-sql-visualizer/raw/ma
 | 坑 | 事实 |
 |---|---|
 | **两个构建者** | 见 §0。本地包与 CI 包哈希必然不同 |
+| **GitHub 资产直连下载极慢** | 本机直连 GitHub 实测 ~2 KB/s（1.96 MB 要 25 分钟，还停滞两次），把 2026-12-23 整轮发行从 ~15 分钟拖到 48 分钟。必须 `curl -x http://10.10.0.24:7890`（~106 KB/s）或直接下 Gitee（~710 KB/s），见 §6 |
+| **本机 CLI 低于清单下限** | 清单钉 `^1.25` 而本机 CLI 0.1.61（API 1.24）时，`openidea-plugin build`/`check .` 与 `release-smoke.sh` 的第 5/6 步会报 `does not match this IDE's plugin API`。**不要本地源码重装 CLI**（约 27 分钟 + 1.2 GB，用户口径用 CI 的 CLI）；以 `release.yml` / `build.yml` 下载的 linux CLI 资产为准，清单里如实记原因 |
+| **`download` 里带花括号** | 2026.12.23 之前本插件条目写成 `https://gitee.com/{SongRenShuo}/…`（占位花括号没替换），实测 `%7BSongRenShuo%7D` → 404。必须是小写用户名、无花括号：`https://gitee.com/songrenshuo/…` |
+| **push 一次跑一轮 gate CI** | 每次 push master 触发 gate（~3–4 分钟）。回填 digest、清单收尾读数、端到端一枪结果凑齐后**一次提交推送**，别分两三次推（2026-12-23 多推一轮 gate 3m45s） |
 | **Gitee 400** | CI 的 `GITEE_TOKEN` secret 必须能写**本仓**。原版仓的 token 若「选择仓库」范围不含本仓，建 release 报 `curl: (22) ... 400`；手动用有效 token 复现能成功即证明是 token 问题。换法：`echo "$TOKEN" \| gh secret set GITEE_TOKEN` |
 | **Gitee 400 的第二种真因** | 同一个 `curl: (22) ... 400` 也可能是 **Gitee 侧没有这个 tag**。判据：本地 token 跑 GET `/releases` 正常、POST `/releases` 才 400，且 `git ls-remote --tags origin` 里查不到该 tag。修法见 §4：补推 tag 后 dispatch 重跑 |
 | **`prerelease` 空值被拒** | `--data-urlencode "prerelease="` 返回 `{"messages":["prerelease is invalid"]}`。只在值非空时追加该参数 |
@@ -335,6 +358,8 @@ curl -s -X DELETE "$API/releases/<id>?access_token=${TOKEN}"
 - 不擅自 push tag / 发 Release / 提登记 PR——需用户明确授权。
 - 不改已发布版本的 tag（下载地址依赖它）；只有**未发布**的试验版可撤。
 - 不在本地打包（§0）。
+- **不在本机源码重装 `openidea-plugin` CLI**（Windows 无预编译资产，约 27 分钟 + 1.2 GB 临时目录；
+  用户明确要求用 CI 的 CLI、不占本地资源）。本机 CLI 落后于清单下限时按 §2 第 5 步说明处理。
 - 不在托管 CI 里跑 CDP 验收（§8）：本地一条命令的事，别为它养一个永远红的工作流。
 - 不默认跑真机验收（§2 第 6 步）：它会杀 IDE 重启，只在用户点名时做，别自作主张。
 - 不把 `engine/ENGINE_VERSION` 绑到本仓版本号——那是引擎 jar 自己的版本，归 IntelliJ 仓管。
