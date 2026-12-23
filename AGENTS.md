@@ -14,7 +14,7 @@
 | 项 | 值 |
 | --- | --- |
 | 插件 API | `engines.openidea = "^1.25"`（OpenIDEA 0.1.62 起，`v0.1.62` 正式版随附 API 1.25.0）；`api` 面以宿主 `API_VERSION` 为准，**不得**使用晚于 1.25 的特性。1.22–1.25 的新能力**已接 5 项**：`commands.hidden`（7 条管线命令）、`ui.message`（`build-info`）、`dialogs.modeless`（`sqlv-preview` / `sqlv-crud`）、`editor.refresh-line-markers`（薄封装已落、无调用点）、`editor.context` 菜单 `when` 可读 `resource*` 键（1.25 / 0.1.62 `#11689`，车道 L-B 实施）；`ui.pick-at`、`webTabs`、`documentIndexers.filenames`、`change-review` 与 1.25 其余新增（`rendered-doc` provider / `renderedDoc.context` 菜单、`contributes.documentSessions`、`events.input` 的 `input-method-changed`、`host::set_inline_labels`、`host::open_review_diff_at`、HTTP Client environment API、Tools 子菜单）**仍未接**。逐项状态见 `docs/开发计划/20261218-1125-T-接入API122-124新能力-开发计划.md` §六 与 `docs/开发计划/20261223-1310-T-平台基线抬到OpenIDEA0.1.62与插件API1.25-开发计划.md` §一/§五；要用先看 `docs/能力档.md` 与 `scripts/check-manifest-api.sh` |
-| SDK | `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.62" }`（插件 API 1.25，`Cargo.lock` rev `71464ce9`）；CLI 同步 `CLI_TAG: v0.1.62`（`build.yml`/`release.yml`，release 附 linux CLI 资产，`release.yml` 断言 `grep -F "0.1.62"`）；本机 CLI 仍是 **0.1.61**（不重装：Windows 无预编译资产，验包走 CI） |
+| SDK | `openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.62" }`（插件 API 1.25，`Cargo.lock` rev `71464ce9`）；CLI 同步 `CLI_TAG: v0.1.62`（`build.yml`/`release.yml`，release 附 linux CLI 资产，`release.yml` 断言 `grep -F "0.1.62"`）；本机 Windows CLI 由 `.github/workflows/cli-windows.yml` 在 GitHub Actions 编译并上传 artifact（`gh workflow run cli-windows.yml` → `gh run download <run-id> -n openidea-plugin-windows-x86_64 -D <dir>` → 放到 `~/.cargo/bin/openidea-plugin.exe`）；本机已装 **0.1.62**（API 1.25.0） |
 | Rust | 1.98.1（`rust-toolchain.toml`），target `wasm32-wasip2` |
 | Node | 22.22.3（`.nvmdrc`，NVM Desktop 目录级切换） |
 | 版本号 | `YYYY.M.D` 日期制（与原版仓一致），tag 不带 `v`；规则见 `docs/规范/版本号规范-说明文档.md` |
@@ -34,7 +34,7 @@
 - 子代理与长命令一律**后台**：Agent 默认异步，派完立刻做下一件事；**禁止**阻塞等待（`TaskOutput(block=true)` 长等、`sleep`、空转）。靠 task-notification 继续；要看进度只 `tail` 一次。
 - 超过约 20 秒的命令一律后台跑，靠通知继续；**禁止** `sleep` 轮询。
 - `openidea-plugin pack` 不校验组件新鲜度：发布前必须「先 build 再 pack」。
-- **CLI 不再在本机源码编译**（Windows 无预编译资产，源码编译约 27 分钟，2026-12-18 起的口径）：CI 的 `build.yml` / `release.yml` 直接下载 release 的 linux CLI 资产（`openidea-plugin-linux-x86_64.gz`）跑 `build`/`check`；本地要验包/清单就 push `ci/gate-*` 分支让 CI 跑。本机 CLI 0.1.61 已装（`~/.cargo/bin`；比 pin 的 `v0.1.62` 落后一档，不重装——验包走 CI）。
+- **CLI 不在本机源码编译**（Windows 无预编译资产，源码编译约 27 分钟、1.2 GB 临时目录，2026-12-18 起的口径；用户明确用 CI 的 CLI、不占本地资源）：CI 的 `build.yml` / `release.yml` 直接下载 release 的 linux CLI 资产（`openidea-plugin-linux-x86_64.gz`）跑 `build`/`check`；**本机 Windows 的 CLI 由 `.github/workflows/cli-windows.yml`（`workflow_dispatch`）在 GitHub Actions 上编译**（`cargo build --release --locked -p ide-host --bin openidea-plugin`，tag 取 `CLI_TAG`）并上传 artifact `openidea-plugin-windows-x86_64`，下载后把 `openidea-plugin.exe` 放到 `~/.cargo/bin/`（首次 Windows 无 Rust 缓存约 40–50 分钟，之后有缓存）。本地要验包/清单也可以 push `ci/gate-*` 分支让 CI 跑。本机已装 0.1.62（`~/.cargo/bin`，API 1.25.0）。
 - CI 的 `build` / `check` 步骤只在 CLI 就绪时跑：`build.yml` 取 CLI 的那一步是 `continue-on-error`，下载、源码构建都失败时改由 cargo 只编 wasm 放行（`dist/plugin.wasm` 照常产出），清单由 `tests/l21_baseline.rs` 走真实 SDK 的 `Manifest::load()` 守。这是 nightly 不发 CLI 期间的降级，**不许**把它当成「build/check 可以长期不跑」：CI 日志里出现 `openidea-plugin CLI was not available` 就说明包门禁没真跑。
 
 ## 引擎（jar）边界

@@ -78,6 +78,10 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
    > 用 CI 的 CLI、不占本地资源）；`build` / `check` / 签名 / 打包以 CI 为准（`release.yml` 与
    > `build.yml` 会下载 release 的 linux CLI 资产 `openidea-plugin-linux-x86_64.gz`）。本地照跑
    > `release-smoke.sh --fast`，把这几步的失败原因如实记进发行检查清单即可。
+   > 本机 Windows 要跟上基线：跑 `.github/workflows/cli-windows.yml`（`workflow_dispatch`，按
+   > `CLI_TAG` 检出 `l0ng-ai/openidea` 编译），`gh run download <run-id> -n openidea-plugin-windows-x86_64`
+   > 后把 `openidea-plugin.exe` 放到 `~/.cargo/bin/`（首次 Windows 无 Rust 缓存约 40–50 分钟）。
+   > artifact 下载走 `curl -x http://10.10.0.24:7890` 续传（17.8 MB，直连/无代理很慢）。
 6. **真机验收（默认跳过，用户点名才跑）**：`node scripts/cdp-e2e.mjs --launch --prepare`，**退出码 0 才算过**。
    > **这一条不是默认步骤。** 它会**杀掉正在运行的 OpenIDEA 再重启**，用户此刻正在用 IDE 就等于被
    > 打断工作。只有用户明确说出「真机验收」「跑一下 cdp」「验一下面板」这类话时才执行；
