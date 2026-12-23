@@ -132,3 +132,14 @@ sha256 = "17c3c4a58471c12d87511eabb7b85238f5e2dc387eca183b5e544bdf6ba585db"
 version = "2026.12.17"
 package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.17/songrenshuo.mybatis-sql-visualizer-2026.12.17.oiplugin"
 sha256 = "578917c0d62aac89779e6c4087723403aa1f589c92163f62b52ece80ddb06e6a"
+
+# 2026.12.23（2026-12-23）：能力基线抬到插件 API 1.25（engines.openidea ^1.25，需要 OpenIDEA 0.1.62 或更高；能力清单未变，升级不需要重新授权）；
+# 编辑器右键 SQL Visualizer 菜单按文件类型收口（插件 API 1.25 起宿主才对 editor.context 菜单求 resourceExtname）；
+# 增强捕获（agent 通道）行可跳转可屏蔽（来源从候选栈与方法键派生）、栈摘要按 <- 切帧、jump_java 候选兜底、零命中判据取 max(matched, weavable)；
+# 另有 Spring Boot 彩色控制台 ANSI 转义剥离 / 索引路径归一 / Logback 缩写匹配、历史右键菜单选中修复、Oracle ROWNUM 分页变体等。
+# 本版覆盖 2026.12.17 之后全部改动（2026.12.22 未单独发行）。
+# 资产 sha256 c7e1adc304de850ffa73a5b5c664bf384f28920eed5cacf88d2e1f1abc0fc8a1（CI 自报 == GitHub 资产 == Gitee 资产，两端下载实算）。
+[[versions]]
+version = "2026.12.23"
+package = "https://github.com/SongRenShuo/openidea-mybatis-sql-visualizer/releases/download/2026.12.23/songrenshuo.mybatis-sql-visualizer-2026.12.23.oiplugin"
+sha256 = "c7e1adc304de850ffa73a5b5c664bf384f28920eed5cacf88d2e1f1abc0fc8a1"
