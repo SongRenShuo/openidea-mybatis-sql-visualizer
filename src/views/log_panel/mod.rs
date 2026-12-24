@@ -5689,6 +5689,7 @@ mod tests {
             "id=\"stackHover\"",
             "part stack focusable",
             "toggleStackHover",
+            "hideStackHover",
             "stack_frames",
             "L.stackTitle",
         ] {
