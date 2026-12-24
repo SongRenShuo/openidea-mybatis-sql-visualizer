@@ -1569,31 +1569,6 @@ fn parse_frame(segment: &str) -> Option<StackFrame> {
     })
 }
 
-/// Where one stack frame's source lives in this project, or `None`.
-///
-/// The frame names a class, not a file, so the answer comes from the same
-/// index the row's logger jump uses: a unique method declaration wins, and
-/// anything ambiguous (an overload set, two classes of the same simple name)
-/// yields nothing rather than picking one.
-///
-/// `None` is also what E-08a calls a **jar-only frame**: the class is not in
-/// this project's index, so there is no source here to open. The page then
-/// states「无源码，不可跳转」instead of offering a click that does nothing.
-pub fn frame_target(frame: &StackFrame, java: &indexer::JavaMethodIndex) -> Option<(String, u32)> {
-    let source = SourceRef {
-        class_name: frame.class_name.clone(),
-        class_simple: frame
-            .class_name
-            .rsplit('.')
-            .next()
-            .unwrap_or(frame.class_name.as_str())
-            .to_string(),
-        method: frame.method.clone(),
-    };
-    java.lookup_source_unique(&source)
-        .map(|location| (location.file.clone(), location.line))
-}
-
 /// Where "Jump to Mapper XML" goes: the one mapper statement with this id.
 ///
 /// `resolve_statement` on the Java index maps the same id to the *interface*

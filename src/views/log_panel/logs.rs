@@ -169,7 +169,7 @@ fn row_source_path_target(ctx: &Invocation, line_no: usize) -> Option<(String, u
     if rel.is_empty() {
         return None;
     }
-    let zero_based = one_based.saturating_sub(1) as u32;
+    let zero_based = one_based.saturating_sub(1);
     let project = ctx.project()?;
     if let Ok(root) = project.root() {
         let root = root.trim_end_matches('/');
@@ -3276,12 +3276,9 @@ mod tests {
         );
         assert_eq!(row["method_key"], "UserMapper#selectById");
         assert_eq!(row["stack_digest"], "com.example.UserMapper#selectById:42");
-        let frames = row["stack_frames"].as_array().expect("frames");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["text"], "com.example.UserMapper#selectById");
-        assert_eq!(
-            frames[0]["jar_only"], true,
-            "索引里没有这个类 → E-08a 标无源码"
+        assert!(
+            row.get("stack_frames").is_none(),
+            "列表不再下发解析后的帧（调用栈在 SQL 预览页）"
         );
         let candidates = row["source_candidates"].as_array().expect("candidates");
         assert_eq!(candidates.len(), 1);
@@ -3377,7 +3374,7 @@ mod tests {
         let state = state_of(&host);
         let row = &state["rows"][0];
         assert_eq!(row["stack_digest"], "");
-        assert_eq!(row["stack_frames"], json!([]));
+        assert!(row.get("stack_frames").is_none());
         assert_eq!(row["source_candidates"], json!([]));
         assert_eq!(row["method_key"], "");
         assert_eq!(row["request_tag"], Value::Null);

@@ -46,8 +46,7 @@ pub use self::logs::visible_sql;
 // [`tabs`], and the command is the only caller outside this module.
 pub use self::rows::{
     PanelRow, RowBadge, RowCategory, RowDb, RowFacts, SqlType, StackFrame, build_rows,
-    build_rows_with, filter_row_refs, filter_rows, frame_target, regex_is_invalid, row_matches,
-    stack_frames,
+    build_rows_with, filter_row_refs, filter_rows, regex_is_invalid, row_matches, stack_frames,
 };
 #[cfg(test)]
 pub(crate) use self::state::reset_for_tests;
@@ -495,20 +494,6 @@ fn build_state(key: &WaitKey) -> Value {
         let xml = indexer::xml_statements();
         shown.iter().map(|row| xml_target(row, &xml)).collect()
     };
-    // E-08 / E-08a: the call-stack frames of the rows that carry a stack
-    // digest, resolved against the same in-memory index as the row jump. A frame
-    // that resolves to nothing in this project is a **jar-only** frame: the
-    // page then states「无源码，不可跳转」instead of offering a dead click.
-    // Computed only for rows that have a digest, so a console-only session pays
-    // nothing for it.
-    let stack_targets: Vec<Vec<Value>> = {
-        let java = indexer::java_methods();
-        shown
-            .iter()
-            .map(|row| stack_frames_json(row.stack_digest(), &java))
-            .collect()
-    };
-
     // `render.truncateSql`: one character budget for the whole list, read once
     // per push. It is applied after the display mode has prepared the text, so
     // the cap is the same in every mode.
@@ -527,7 +512,6 @@ fn build_state(key: &WaitKey) -> Value {
         .map(|(index, row)| {
             let jump = java_targets.get(index).and_then(Option::as_ref);
             let xml = xml_targets.get(index).and_then(Option::as_ref);
-            let stack = stack_targets.get(index).cloned().unwrap_or_default();
             // N-3: the masked projection, only while a masking switch is on.
             // The formatted text is then derived from the masked statement, so
             // neither the display cache nor the frame ever holds the original.
@@ -584,11 +568,11 @@ fn build_state(key: &WaitKey) -> Value {
                 // blanked the primary one. `false` for a console row, an older
                 // agent and every frame the filter never touched.
                 "frame_fallback": row.frame_fallback(),
-                // E-08: the call stack, as `类#方法:行` lines and as resolved
-                // frames for the hover layer (`file` null = jar-only frame).
-                // Empty for a console log — the page then draws no stack at all.
+                // E-08: the call stack snapshot (`类#方法:行` lines). The log
+                // list draws no stack of its own (the reference shows it in the
+                // SQL preview panel); the digest travels so the preview can read
+                // it. Empty for a console log.
                 "stack_digest": row.stack_digest(),
-                "stack_frames": stack,
                 // E-21: the agent's source candidates, in its own stack order,
                 // used as the fallback when the index resolves no `jump_file`.
                 "source_candidates": row
@@ -1067,47 +1051,6 @@ fn type_color(value: &str) -> Value {
     }
 }
 
-/// One row's call-stack frames, resolved for the hover layer (E-08 / E-08a).
-///
-/// Each entry is `{text, class, method, line, file, jump_line, jar_only}`:
-///
-/// - `text` is the frame as the agent wrote it (`类#方法:行`), so the page can
-///   show the stack verbatim even for a frame this side cannot resolve;
-/// - `file` / `jump_line` are the resolved target (`null` when there is none);
-///   `jump_line` is **1-based** for the page, like the row's own `jump_line`;
-/// - `jar_only` is E-08a's flag: the frame resolved to nothing in this project,
-///   so its source lives in a JAR (or nowhere) and the page states
-///   「无源码，不可跳转」instead of offering a click that does nothing.
-///
-/// An empty digest answers an empty list, so a console row's JSON is unchanged.
-fn stack_frames_json(digest: &str, java: &indexer::JavaMethodIndex) -> Vec<Value> {
-    if digest.trim().is_empty() {
-        return Vec::new();
-    }
-    rows::stack_frames(digest)
-        .into_iter()
-        .map(|frame| {
-            let target = rows::frame_target(&frame, java);
-            // The frame's own 1-based line wins; the index's declaration line is
-            // the fallback when the frame stated none (`0`/absent).
-            let jump_line = if frame.line > 0 {
-                Some(frame.line)
-            } else {
-                target.as_ref().map(|(_, line)| line + 1)
-            };
-            json!({
-                "text": frame.class_method,
-                "class": frame.class_name,
-                "method": frame.method,
-                "line": frame.line,
-                "file": target.as_ref().map(|(file, _)| file.clone()),
-                "jump_line": jump_line,
-                "jar_only": target.is_none(),
-            })
-        })
-        .collect()
-}
-
 /// The label map the page binds (see [`labels_base`] and [`labels_actions`]).
 ///
 /// The two halves are separate `json!` objects because one object literal of
@@ -1137,12 +1080,6 @@ fn labels_base() -> Value {
         // suffix the reference prints as `12ms` and `(3 rows)`.
         "durationUnit": t("view.logs.row.duration_suffix"),
         "rowsSuffix": t("view.logs.row.rows_suffix"),
-        // R-A / E-08 / E-08a / E-21: the call-stack hover layer's five strings.
-        "stackTitle": t("view.logs.stack.title"),
-        "stackHint": t("view.logs.stack.hint"),
-        "stackJarOnly": t("view.logs.stack.jar_only"),
-        "stackCandidates": t("view.logs.stack.candidates"),
-        "stackCandidatesHint": t("view.logs.stack.candidates_hint"),
         // 页签过多时的「全部页签」入口（页读 `L.tabMore`，此前从没下发）。
         "tabMore": t("view.logs.tab.more"),
         // The page draws its own action row: a packaged view gets no host toolbar.
@@ -5742,39 +5679,22 @@ mod tests {
     /// half (the frames, their resolution and the jar-only flag) has its own
     /// cases in `logs`; this pins that the page really consumes the fields and
     /// posts the two ops, so a rename on either side cannot pass silently.
+    /// 2026-12-24（对齐原版）：日志列表不画调用栈芯片 / 悬停卡片——原版
+    /// `SqlLogPanel` 的列表没有栈入口，调用栈在 SQL 预览面板（`SqlPreviewPanel` 的
+    /// meta 行内联摘要 + `StackFrameHover` 弹层，见 `web/preview.js` 与
+    /// `views::workbench` 的 `a_log_rows_stack_digest_reaches_the_preview_tab`）。
     #[test]
-    fn the_page_draws_the_call_stack_layer_and_posts_the_two_jumps() {
-        assert!(PAGE.contains("id=\"stackHover\""), "the hover card exists");
-        assert!(PAGE.contains("id=\"stackHoverFrames\""));
-        assert!(
-            PAGE.contains("function showStackHover(row, anchor)"),
-            "the layer is built from the row's own frames"
-        );
-        assert!(
-            PAGE.contains("post({ op: 'jump-frame', line: row.line, frame: index })"),
-            "a frame click carries the row line and the frame index, never a path"
-        );
-        assert!(
-            PAGE.contains("post({ op: 'jump-candidate', line: row.line, candidate: index })"),
-            "the candidate fallback has its own op"
-        );
-        // E-08a: a jar-only frame is marked and not clickable.
-        assert!(PAGE.contains("frame.jar_only ? ' jaronly' : ''"));
-        assert!(PAGE.contains("line.title = L.stackJarOnly || ''"));
-        // The row's entry into the layer: the chip toggles the card on click /
-        // Enter, and hovering a row no longer pops it (2026-12-24).
-        assert!(PAGE.contains(
-            "'[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'"
-        ));
-        assert!(
-            PAGE.contains("toggleStackHover(row, el);"),
-            "the chip is the one way in"
-        );
-        assert!(
-            !PAGE.contains("showStackHover(row, el); })"),
-            "no mouseenter listener opens the card"
-        );
-        // The labels ride the push, so the page never hard-codes a sentence.
+    fn the_log_list_draws_no_call_stack_layer() {
+        for gone in [
+            "id=\"stackHover\"",
+            "part stack focusable",
+            "toggleStackHover",
+            "stack_frames",
+            "L.stackTitle",
+        ] {
+            assert!(!PAGE.contains(gone), "日志列表不应再出现调用栈 UI：{gone}");
+        }
+        // 行 JSON 也不再下发解析后的帧（列表不消费；摘要串仍随 `stack_digest` 透出）。
         let (host, _guard) = test_host();
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         let state = state_of(&host);
@@ -5786,10 +5706,8 @@ mod tests {
             "stackCandidatesHint",
         ] {
             assert!(
-                state["labels"][key]
-                    .as_str()
-                    .is_some_and(|text| !text.is_empty()),
-                "labels.{key} missing from the push"
+                state["labels"].get(key).is_none(),
+                "labels.{key} 不应再下发"
             );
         }
     }

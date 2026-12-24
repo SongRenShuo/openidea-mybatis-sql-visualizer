@@ -223,40 +223,6 @@
        head, each occurrence showing its own time and duration. */
     .row .content.member { padding-left: 22px; }
 
-    /* Call-stack hover layer (R-A / E-08 / E-08a).
-       A fixed-position card beside the row it describes: one line per frame
-       (`类#方法:行`, monospaced so a long FQN lines up), the frames that resolve
-       to no project source muted and not clickable (E-08a), and the agent's
-       source candidates under a separator as the fallback. */
-    .stackhover {
-      position: fixed; z-index: 55; min-width: 240px; max-width: 620px;
-      padding: 6px; border-radius: 4px;
-      background: var(--openidea-bg-input);
-      border: 1px solid var(--openidea-border);
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-      color: var(--openidea-fg); font-size: 11px;
-    }
-    .stackhover .stackhead {
-      padding: 0 2px 4px; color: var(--openidea-fg-muted);
-      font-size: 11px; white-space: nowrap;
-    }
-    .stackhover .frame {
-      display: block; width: 100%; text-align: left;
-      background: none; border: none; border-radius: 3px;
-      padding: 1px 4px; cursor: pointer;
-      color: var(--openidea-fg); font: 11px/1.6 var(--openidea-font-mono, monospace);
-      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-    }
-    .stackhover .frame:hover { background: var(--openidea-bg-hover); }
-    .stackhover .frame.jaronly {
-      color: var(--openidea-fg-muted); cursor: default;
-    }
-    .stackhover .frame.jaronly:hover { background: none; }
-    .stackhover .stacksep { height: 1px; background: var(--openidea-border); margin: 4px 0; }
-    .stackhover .stackhint { padding: 2px; color: var(--openidea-fg-muted); font-size: 10px; }
-    /* The row's own entry into that layer: a chip on the meta line. It is a
-       real focusable control, so the stack is reachable without a mouse. */
-    .meta .part.stack { cursor: help; }
     .row .content.member .meta { color: var(--openidea-fg-muted); }
     /* Right-aligned counter capsule in the filter row. */
     .pill {
@@ -1153,15 +1119,6 @@
        The same module is the whole page of `web/preview.html`, so the fifth
        tab and the (API 1.18) dialog share one implementation. -->
   <div class="panel" id="panelPreview" hidden></div>
-
-  <!-- R-A / E-08: the call-stack hover layer. One card, repositioned for the
-       row it describes; `hidden` is the whole state, so hovering never leaves a
-       stale card behind. -->
-  <div id="stackHover" class="stackhover" hidden>
-    <div class="stackhead" id="stackHoverTitle"></div>
-    <div id="stackHoverFrames"></div>
-    <div class="stackhint" id="stackHoverHint"></div>
-  </div>
 
   <div id="ctxMenu" class="ctxmenu" hidden>
     <!-- The reference's twelve row actions, in its order (lane L32):
@@ -2278,30 +2235,6 @@
           });
           meta.appendChild(reqPart);
         }
-        // R-A / E-08: the call stack's entry point. `[栈 N]` states how many
-        // frames the agent captured, and is both the hover target and a
-        // keyboard-reachable toggle (`tabindex` + Enter/Space). A row without a
-        // stack (a console log) simply has no such part.
-        if (row.stack_frames && row.stack_frames.length) {
-          var stackPart = makePart(
-            'part stack focusable',
-            '[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'
-          );
-          stackPart.title = L.stackHint || '';
-          stackPart.setAttribute('tabindex', '0');
-          stackPart.setAttribute('role', 'button');
-          stackPart.addEventListener('click', function (event) {
-            event.stopPropagation();
-            toggleStackHover(row, el);
-          });
-          stackPart.addEventListener('keydown', function (event) {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              toggleStackHover(row, el);
-            }
-          });
-          meta.appendChild(stackPart);
-        }
         content.appendChild(meta);
 
         if (row.sql) {
@@ -2359,111 +2292,6 @@
         el.appendChild(content);
         return el;
       }
-
-      /* ---------------------------------------------------------------------
-         Call-stack card (R-A / E-08 / E-08a / E-21) — opened by the chip
-
-         What the host pushes per row:
-           `stack_frames`     — `{text, class, method, line, file, jump_line,
-                                 jar_only}` per frame, newest first, already
-                                 resolved against the project index;
-           `source_candidates` — `{file, line, class, method}` from the agent's
-                                 own call stack, the fallback when the index
-                                 could not place the statement.
-
-         The page never decides a target: it posts the row's line plus the
-         0-based frame / candidate index and the host reads the frame back out
-         of the row's own facts (`jump-frame` / `jump-candidate`). A frame with
-         `jar_only` is drawn muted and is not clickable — that is E-08a's
-         「无源码，不可跳转」, stated instead of a click that does nothing.
-         ------------------------------------------------------------------- */
-      var stackHoverFor = null;
-
-      function hideStackHover() {
-        stackHoverFor = null;
-        $('stackHover').hidden = true;
-      }
-
-      /* Opened and closed by the row's `[调用栈 N]` chip only (click / Enter):
-         no hover pop-up, so the pointer resting on a row no longer covers the
-         rows underneath it. Esc closes the card too. */
-      function toggleStackHover(row, anchor) {
-        if (stackHoverFor === row.line && !$('stackHover').hidden) { hideStackHover(); }
-        else { showStackHover(row, anchor); }
-      }
-
-      function showStackHover(row, anchor) {
-        var card = $('stackHover');
-        var frames = $('stackHoverFrames');
-        stackHoverFor = row.line;
-        setText($('stackHoverTitle'), L.stackTitle || 'Call stack');
-        frames.textContent = '';
-        for (var i = 0; i < row.stack_frames.length; i++) {
-          (function (frame, index) {
-            var line = document.createElement('button');
-            line.type = 'button';
-            line.className = 'frame' + (frame.jar_only ? ' jaronly' : '');
-            line.textContent = frame.text;
-            if (frame.jar_only) {
-              // E-08a: no source in this project — said, not left silent.
-              line.title = L.stackJarOnly || '';
-              line.disabled = false;
-              line.setAttribute('aria-disabled', 'true');
-            } else {
-              line.title = (frame.file || '') + (frame.jump_line ? ':' + frame.jump_line : '');
-              line.addEventListener('click', function (event) {
-                event.stopPropagation();
-                post({ op: 'jump-frame', line: row.line, frame: index });
-                hideStackHover();
-              });
-            }
-            frames.appendChild(line);
-          })(row.stack_frames[i], i);
-        }
-        // The candidates are the fallback the index cannot always offer: only a
-        // row the host resolved no `jump_file` for has them shown here.
-        var candidates = row.source_candidates || [];
-        if (!row.jump_file && candidates.length) {
-          var sep = document.createElement('div');
-          sep.className = 'stacksep';
-          frames.appendChild(sep);
-          var head = document.createElement('div');
-          head.className = 'stackhead';
-          head.textContent = L.stackCandidates || '';
-          frames.appendChild(head);
-          for (var c = 0; c < candidates.length; c++) {
-            (function (candidate, index) {
-              var button = document.createElement('button');
-              button.type = 'button';
-              button.className = 'frame';
-              button.textContent = candidate.file + (candidate.line ? ':' + candidate.line : '');
-              button.title = candidate.file;
-              button.addEventListener('click', function (event) {
-                event.stopPropagation();
-                post({ op: 'jump-candidate', line: row.line, candidate: index });
-                hideStackHover();
-              });
-              frames.appendChild(button);
-            })(candidates[c], c);
-          }
-          setText($('stackHoverHint'), L.stackCandidatesHint || '');
-        } else {
-          setText($('stackHoverHint'), L.stackHint || '');
-        }
-        card.hidden = false;
-        // Beside the row, never off the window: the card is `position: fixed`,
-        // so the viewport is the only bound that matters.
-        var box = anchor.getBoundingClientRect();
-        var width = card.offsetWidth || 320;
-        var height = card.offsetHeight || 200;
-        var left = Math.min(box.left + 24, window.innerWidth - width - 6);
-        var top = Math.min(box.bottom + 2, window.innerHeight - height - 6);
-        card.style.left = Math.max(4, left) + 'px';
-        card.style.top = Math.max(4, top) + 'px';
-      }
-      document.addEventListener('keydown', function (event) {
-        if (event.key === 'Escape' && !$('stackHover').hidden) { hideStackHover(); }
-      });
 
       function formatMs(ms) {
         // Sub-millisecond durations are real measurements (the agent times with
