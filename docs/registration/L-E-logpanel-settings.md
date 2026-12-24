@@ -81,7 +81,7 @@ E-17（导出 TSV / TXT）：`view.logs.export.tsv` / `view.logs.export.txt`。
 | --- | --- | --- |
 | 1 | **L-C**：`N_PLUS_ONE_AMBER_MIN` | 面板侧现在是 `views::log_panel::N_PLUS_ONE_AMBER_MIN = 3`（经 `state.nPlusOneAmberMin` 透出，页面缺省也回落 3）。L-C 在解析侧常量化后，把这一处改成 re-export，值只写一次。 |
 | 2 | **L-D**：`AgentHealth` 的可选计数 | 页面的 `healthVerdict` 已经会读 `agent_health.unreg` / `blind` / `nestStale` / `assembleFailures`（缺省不显示、不报错）。L-D 补进心跳并透出到 state 后即生效，面板侧不用再改。 |
-| 3 | **L-D**：`capture_pause` / `capture_resume` | 工具栏暂停按钮现在调既有 op `toggle-pause`（暂停面板刷新：行冻结、状态行照更，见 D-21 用例）。若 L-D 落地的采集级暂停命令要接到同一个按钮，改 `web/log-panel.html` 里 `#pauseBtn` 的那一句 `post({op: …})` 即可（命令 id 以 L-D 的 registration 为准）。2026-12-24 已按用户决定去掉工具栏暂停按钮（lane/toolbar-remove-pause），toggle-pause 能力保留。 |
+| 3 | **L-D**：`capture_pause` / `capture_resume` | 采集级暂停已由 `capture-pause` / `capture-resume` 两条命令提供（保留连接只停采集）。工具栏暂停按钮（冻结列表的 `toggle-pause` 开关）于 2026-12-24 按用户决定去掉，与原版 `AgentPauseAction` 恒隐藏一致（lane/toolbar-remove-pause）；`toggle-pause` 的 op 与宿主处理仍保留，只是没有工具栏入口。 |
 | 4 | **L-D**：MCP 侧报出拼错的工具名 | `settings::mcp_unknown_disabled_tools()` 已就绪，但 `src/mcp`（L-D）还只调 `disabled_tools()`。建议在 `gate()` 之前把未知名字写一行 Output（`mcp.disabledTools` 拼错是静默失败）。 |
 | 5 | **L-A / L-C**：导出 `structure_template` | `core::log::parser::structure_template` 对 `log_panel` 是私有的，历史页的「比较两条 / 按模板聚焦」用了一份本地 `template_of`（同语义：折叠空白、去尾分号、字面量换 `?`）。parser 侧 `pub` 出来后删掉这份副本。 |
 | 6 | **L-D**：`events_chunk` 后的落盘时机 | E-15 现在挂在面板自己的 `push_state` 上（20 s 节流 + 内容 hash 去重）。若 L-D 愿意在 `bridge.rs` 里直接调 `history::auto_save_tick()`，面板侧这份钩子可以撤掉——两者都调也无害（幂等）。 |
