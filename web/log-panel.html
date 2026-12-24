@@ -2320,8 +2320,6 @@
             tail.textContent = row.sqlTail;
             sql.appendChild(tail);
           }
-          // The whole prepared statement stays one hover away.
-          sql.title = row.sql;
           content.appendChild(sql);
         }
         if (row.error_text) {
@@ -2339,7 +2337,6 @@
           var actual = document.createElement('div');
           actual.className = 'actualSql';
           actual.textContent = '↳ ' + (L.actualSql || 'Actual SQL') + ': ' + row.actual_sql;
-          actual.title = row.actual_sql;
           content.appendChild(actual);
         }
 
@@ -2349,13 +2346,9 @@
           selectLine(row.line);
           if (row.sql) { post({ op: 'open-line', line: row.line }); }
         });
-        // R-A / E-08: hovering a row that carries a call stack opens the hover
-        // layer. The card is a sibling of the list (fixed positioning), so it
-        // can overhang the row without being clipped by the scroller.
-        if (row.stack_frames && row.stack_frames.length) {
-          el.addEventListener('mouseenter', function () { showStackHover(row, el); });
-          el.addEventListener('mouseleave', hideStackHoverSoon);
-        }
+        // R-A / E-08: the call stack opens only from the `[调用栈 N]` chip
+        // (click / Enter). Hovering a row no longer pops the card — it covered
+        // the rows under the pointer (2026-12-24 用户反馈).
         el.addEventListener('contextmenu', function (event) {
           event.preventDefault();
           selectLine(row.line);
@@ -2368,7 +2361,7 @@
       }
 
       /* ---------------------------------------------------------------------
-         Call-stack hover layer (R-A / E-08 / E-08a / E-21)
+         Call-stack card (R-A / E-08 / E-08a / E-21) — opened by the chip
 
          What the host pushes per row:
            `stack_frames`     — `{text, class, method, line, file, jump_line,
@@ -2384,22 +2377,16 @@
          `jar_only` is drawn muted and is not clickable — that is E-08a's
          「无源码，不可跳转」, stated instead of a click that does nothing.
          ------------------------------------------------------------------- */
-      var stackHoverTimer = null;
       var stackHoverFor = null;
 
       function hideStackHover() {
-        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
         stackHoverFor = null;
         $('stackHover').hidden = true;
       }
 
-      /* Leave the card open for a moment, so the pointer can travel from the
-         row into the card (where the frames are clicked) without it vanishing. */
-      function hideStackHoverSoon() {
-        if (stackHoverTimer) { clearTimeout(stackHoverTimer); }
-        stackHoverTimer = setTimeout(hideStackHover, 220);
-      }
-
+      /* Opened and closed by the row's `[调用栈 N]` chip only (click / Enter):
+         no hover pop-up, so the pointer resting on a row no longer covers the
+         rows underneath it. Esc closes the card too. */
       function toggleStackHover(row, anchor) {
         if (stackHoverFor === row.line && !$('stackHover').hidden) { hideStackHover(); }
         else { showStackHover(row, anchor); }
@@ -2408,7 +2395,6 @@
       function showStackHover(row, anchor) {
         var card = $('stackHover');
         var frames = $('stackHoverFrames');
-        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
         stackHoverFor = row.line;
         setText($('stackHoverTitle'), L.stackTitle || 'Call stack');
         frames.textContent = '';
@@ -2475,11 +2461,9 @@
         card.style.left = Math.max(4, left) + 'px';
         card.style.top = Math.max(4, top) + 'px';
       }
-      // Hovering the card itself must not close it: the frame buttons live in it.
-      $('stackHover').addEventListener('mouseenter', function () {
-        if (stackHoverTimer) { clearTimeout(stackHoverTimer); stackHoverTimer = null; }
+      document.addEventListener('keydown', function (event) {
+        if (event.key === 'Escape' && !$('stackHover').hidden) { hideStackHover(); }
       });
-      $('stackHover').addEventListener('mouseleave', hideStackHoverSoon);
 
       function formatMs(ms) {
         // Sub-millisecond durations are real measurements (the agent times with

@@ -3430,8 +3430,12 @@ mod tests {
             "three lines and the hidden count"
         );
         assert!(
-            page.contains("sql.title = row.sql;"),
-            "the prepared statement stays in the tooltip"
+            !page.contains("sql.title = row.sql;"),
+            "the SQL is not repeated in a native hover tooltip (2026-12-24)"
+        );
+        assert!(
+            !page.contains("actual.title = row.actual_sql;"),
+            "nor is the ShardingSphere copy"
         );
         assert!(
             page.contains(".sql .sqlTail { color: var(--openidea-fg-muted); }"),
@@ -5722,13 +5726,19 @@ mod tests {
         // E-08a: a jar-only frame is marked and not clickable.
         assert!(PAGE.contains("frame.jar_only ? ' jaronly' : ''"));
         assert!(PAGE.contains("line.title = L.stackJarOnly || ''"));
-        // The row's entry into the layer, and hover on the row itself.
+        // The row's entry into the layer: the chip toggles the card on click /
+        // Enter, and hovering a row no longer pops it (2026-12-24).
         assert!(PAGE.contains(
             "'[' + (L.stackTitle || 'Call stack') + ' ' + row.stack_frames.length + ']'"
         ));
-        assert!(PAGE.contains(
-            "el.addEventListener('mouseenter', function () { showStackHover(row, el); })"
-        ));
+        assert!(
+            PAGE.contains("toggleStackHover(row, el);"),
+            "the chip is the one way in"
+        );
+        assert!(
+            !PAGE.contains("showStackHover(row, el); })"),
+            "no mouseenter listener opens the card"
+        );
         // The labels ride the push, so the page never hard-codes a sentence.
         let (host, _guard) = test_host();
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();

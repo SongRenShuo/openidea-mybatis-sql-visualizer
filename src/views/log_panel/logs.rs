@@ -123,11 +123,15 @@ fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
     }
     // A3: no logger and no candidates — the agent's `mk` (`Simple#method`) is
     // the only source the row has (the key its `focus_key` shows). Try it
-    // before saying the row has no source.
-    if let Some(source) = row_facts_source(line_no)
-        && let Some((file, line)) = locate_java_source(ctx, &source)
-    {
-        return reveal(&file, line);
+    // before saying the row has no source. A facts source that still cannot be
+    // placed is a *miss in the index*, not "this row names no method": saying
+    // NoSource here pointed the reader at the log line while the row had in
+    // fact named `Simple#method` (the jump item was enabled off `focus_key`).
+    if let Some(facts_source) = row_facts_source(line_no) {
+        if let Some((file, line)) = locate_java_source(ctx, &facts_source) {
+            return reveal(&file, line);
+        }
+        return report_miss(JumpMiss::NotIndexed(facts_source.key()));
     }
     match source {
         Some(source) => report_miss(JumpMiss::NotIndexed(source.key())),
@@ -2041,6 +2045,38 @@ mod tests {
         );
     }
 
+    /// 增强捕获行只有 agent 的 `mk`（简名 `UserMapper#selectById`）：IDE 重启后
+    /// 索引里还没有这个类，点击跳转也要能从磁盘兜底找到它并落到方法行。
+    /// 此前 `java_resolves` 只认全限定名，磁盘读了文件仍判「没解析」→ 误报
+    /// `no_source`（2026-12-24 真机：`SchedulerDemoTask#pollUser`）。
+    #[test]
+    fn jump_java_reads_an_unfed_method_from_a_simple_method_key() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        let line = append_captured_with_facts(RowFacts {
+            method_key: Some("UserMapper#selectById".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        assert!(row_source(line).is_none(), "增强行没有 logger 来源");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                3,
+                0
+            )],
+            "the simple-name source was read from disk and the jump landed on the method"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+    }
+
     #[test]
     fn jump_xml_reads_an_unfed_mapper_from_disk() {
         let (host, _guard) = test_host();
@@ -3322,7 +3358,8 @@ mod tests {
         );
     }
 
-    /// 候选全部落空：miss 照旧说出口，不吞（沿用 `NoSource` 的口径）。
+    /// 候选全部落空：miss 照旧说出口，不吞；候选写了 `class#method` 却说成
+    /// 「没有类名#方法信息」是指错方向，按索引里找不到（NotIndexed）报。
     #[test]
     fn a_row_without_a_logger_states_the_miss_when_no_candidate_resolves() {
         let (host, _guard) = test_host();
@@ -3344,8 +3381,12 @@ mod tests {
         );
         let out = output_of(&host);
         assert!(
-            out.contains("view.logs.history.jump.no_source"),
-            "落空要说出口：{out:?}"
+            out.contains("view.logs.history.jump.not_indexed"),
+            "落空要说出口，且说清是索引里找不到：{out:?}"
+        );
+        assert!(
+            out.contains("com.example.Ghost#nowhere"),
+            "报的是行自己写出的那个来源：{out:?}"
         );
     }
 

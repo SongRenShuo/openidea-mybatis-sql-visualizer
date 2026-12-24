@@ -179,10 +179,21 @@ pub fn ensure_xml_in(project: &Project, fqn: &str, near: &str) -> bool {
     false
 }
 
-/// True when the Java index already answers the type `fqn` names exactly.
-fn java_resolves(fqn: &str) -> bool {
+/// True when the Java index already answers the type `name` names.
+///
+/// `name` may be a fully qualified name (a logger's `com.acme.UserMapper`) or
+/// the bare simple name the enhanced channel's `mk` carries
+/// (`UserMapper#selectById`). Matching only `l.fqn == name` made the disk
+/// fallback below dead for a simple name: the file was read from disk and
+/// indexed with its real package (`com.acme.UserMapper`), then this check still
+/// compared that FQN against `UserMapper` and answered false — so the jump gave
+/// up as "no source". The simple name is compared too.
+fn java_resolves(name: &str) -> bool {
     let java = java_methods();
-    let hit = java.class_location(fqn).iter().any(|l| l.fqn == fqn);
+    let hit = java
+        .class_location(name)
+        .iter()
+        .any(|l| l.fqn == name || l.class_simple == name);
     drop(java);
     hit
 }
