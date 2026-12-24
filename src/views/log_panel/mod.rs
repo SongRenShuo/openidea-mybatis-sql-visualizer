@@ -2458,18 +2458,19 @@ mod tests {
         // block list, search, quick preview, scroll to end, sort, community,
         // help. Each is an IDE icon button: a 24×24 hit area, an inline SVG, and
         // the label in `title` + `aria-label` instead of visible text.
+        // 2026-12-24: the capture-pause slot is the one exception — it is not
+        // rendered (see the order below).
         let (_host, _guard) = test_host();
         let page = PAGE;
         let bar_start = page.find("class=\"actionbar\"").expect("action row");
         let bar_end = page.find("class=\"filterbar\"").expect("filter row");
         let actionbar = &page[bar_start..bar_end];
 
-        // The reference's `agentPauseAction` sits second in the group. It was
-        // left out (its `update()` hides it in the reference, 方案 B) until
-        // D-21 gave the slot a job: freeze the list, keep the status line live.
+        // The reference's `agentPauseAction` sits second in the group and its
+        // `update()` hides it unconditionally (方案 B), so this slot is not
+        // rendered: D-21's freeze-the-list button was removed on 2026-12-24.
         let order = [
             "captureBtn",
-            "pauseBtn",
             "clearBtn",
             "settingsBtn",
             "blockedBtn",
@@ -2497,11 +2498,13 @@ mod tests {
             !actionbar.contains("class=\"btn\""),
             "the action row has no text buttons"
         );
-        // D-21: the pause button is there and posts the host's own switch — the
-        // one press that freezes the list without freezing the status line.
+        // 2026-12-24: the pause button is gone from the toolbar. The page must
+        // not carry the element at all — the `toggle-pause` op and the status
+        // line's paused state stay (the host and the `capture-pause` /
+        // `capture-resume` commands still use them).
         assert!(
-            page.contains("post({ op: 'toggle-pause' })"),
-            "the pause button posts the host's pause switch"
+            !page.contains("id=\"pauseBtn\""),
+            "the toolbar still renders the pause button"
         );
         // The ops the entries post. The settings gear opens a popup whose items
         // post the L26 `settings` / `help` ops; "copy SQL" is not a toolbar

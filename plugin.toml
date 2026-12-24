@@ -28,7 +28,7 @@ change-notes = """2026.12.23 — 能力基线抬到插件 API 1.25：需要 Open
 
 2026.12.23 — 日志行出调用栈：`[调用栈 N]` 悬停列帧、可逐帧跳转，无源码的 JAR 帧变灰不可点
 
-2026.12.23 — 捕获可暂停 / 恢复（工具栏按钮 + `capture-pause` / `capture-resume` 命令，保留连接只停采集），重连超上限后明确报「已放弃」
+2026.12.23 — 捕获可暂停 / 恢复（`capture-pause` / `capture-resume` 命令，保留连接只停采集），重连超上限后明确报「已放弃」
 
 2026.12.23 — 日志解析补 iBatis 2.x 与 ShardingSphere（`Logic SQL` / `Actual SQL`），错误文本回绑到对应 SQL 行，N+1 改双阈值 + 同线程 60 秒窗
 
