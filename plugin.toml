@@ -1,6 +1,6 @@
 id = "songrenshuo.mybatis-sql-visualizer"
 name = "MyBatis SQL Visualizer"
-version = "2026.12.23"
+version = "2026.12.24"
 # 详情页长描述在 description.md（Markdown），中文版 description.zh-CN.md——
 # 平台 #6776（提交 10242d2e5）随 OpenIDEA 0.1.56 到货：`description-file` 引用的 Markdown
 # 按渲染结果展示，同目录 `<stem>.<tag>.md` 作为该语言的译文，两者都进安装包。
@@ -10,7 +10,13 @@ description-file = "description.md"
 authors = ["songrenshuo"]
 # 详情页「新功能」区块。一条一行，首版是功能范围而非增量（用户口径：发行说明
 # 一条一行、一版 ≤8 条）。
-change-notes = """2026.12.23 — 能力基线抬到插件 API 1.25：需要 OpenIDEA 0.1.62 或更高版本；能力清单未变，升级不需要重新授权
+change-notes = """2026.12.24 — 日志面板工具栏去掉暂停按钮（与原版一致，不再提供冻结列表的开关）；采集级暂停仍可用 `capture-pause` / `capture-resume` 两条命令（保留连接只停采集）
+
+2026.12.24 — 修增强捕获行「跳转到 Java」失败：只有 agent 方法键（`Simple#method`）的行在 IDE 重启后索引尚未收录该类时，磁盘兜底只认全限定名，跳转被误报成「没有类名#方法信息」；现在按简名也能从磁盘读到并跳转，确实找不到时报「索引里找不到 {target}」
+
+2026.12.24 — 日志面板不再鼠标悬停即弹调用栈卡片（改为点 `[调用栈 N]` 芯片开关，Esc 可关）；鼠标悬停 SQL 行也不再弹原生白底 SQL 提示
+
+2026.12.23 — 能力基线抬到插件 API 1.25：需要 OpenIDEA 0.1.62 或更高版本；能力清单未变，升级不需要重新授权
 
 2026.12.23 — 编辑器右键「SQL Visualizer」子菜单按文件类型收口（插件 API 1.25 起宿主才对编辑器菜单求 `resourceExtname`）：预览 SQL / 预览 diff 只在 `.xml` / `.java` / `.sql`，生成 CRUD 只在 `.java`，SQL→Java 与 EXPLAIN 在 `.sql` / `.xml` / `.java`，打开工作台恒显示
 
