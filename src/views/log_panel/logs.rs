@@ -116,6 +116,15 @@ fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
     {
         return reveal(&file, line);
     }
+    // A1b (2026-12-24): the agent's `sf`/`sl` — a source-root-relative path
+    // and a 1-based line. The reference jumps by this position first
+    // (`EntryJumpResolver.resolve`: `sourceFile` → `sourceLine - 1`), and it
+    // works without the Java method index: right after a restart the index
+    // may not hold the class yet, while the file is on disk and the path
+    // names it. `mk` (the `Simple#method` fallback below) needs the index.
+    if let Some((file, line)) = row_source_path_target(ctx, line_no) {
+        return reveal(&file, line);
+    }
     for candidate in row_candidates(line_no) {
         if let Some((file, line)) = candidate_target(ctx, &candidate) {
             return reveal(&file, line);
@@ -136,6 +145,61 @@ fn jump_java(ctx: &Invocation, line_no: usize) -> Result<(), Error> {
     match source {
         Some(source) => report_miss(JumpMiss::NotIndexed(source.key())),
         None => report_miss(JumpMiss::NoSource),
+    }
+}
+
+/// The agent's `sf`/`sl` position resolved to a project file, as
+/// `(file, 0-based line)`.
+///
+/// The path is relative to a source root (`cn/song/.../SchedulerDemoTask.java`),
+/// so it is tried under the two conventional roots first and then anywhere in
+/// the project (multi-module, non-standard layout) — the same order
+/// [`locate_java_source`] uses, but by path instead of by class name.
+fn row_source_path_target(ctx: &Invocation, line_no: usize) -> Option<(String, u32)> {
+    let raw = {
+        let mut state = store();
+        ensure_parsed(&mut state);
+        state
+            .row_db
+            .facts(line_no)
+            .and_then(|facts| facts.source_path.clone())
+    }?;
+    let (rel, one_based) = split_source_path(&raw);
+    let rel = rel.trim().trim_start_matches(['/', '\\']);
+    if rel.is_empty() {
+        return None;
+    }
+    let zero_based = one_based.saturating_sub(1) as u32;
+    let project = ctx.project()?;
+    if let Ok(root) = project.root() {
+        let root = root.trim_end_matches('/');
+        for source in ["src/main/java", "src/test/java"] {
+            let path = format!("{root}/{source}/{rel}");
+            if project.read_file(&path).is_ok() {
+                return Some((path, zero_based));
+            }
+        }
+    }
+    for path in project
+        .find_files(&format!("**/{rel}"), 8)
+        .unwrap_or_default()
+    {
+        if project.read_file(&path).is_ok() {
+            return Some((path, zero_based));
+        }
+    }
+    None
+}
+
+/// `file:line` → `(file, line)`; a path without a numeric suffix keeps line `0`
+/// (the file opens at its top rather than at an invented position).
+fn split_source_path(raw: &str) -> (&str, u32) {
+    match raw.rsplit_once(':') {
+        Some((file, line)) => match line.trim().parse::<u32>() {
+            Ok(number) => (file, number),
+            Err(_) => (raw, 0),
+        },
+        None => (raw, 0),
     }
 }
 
@@ -859,11 +923,21 @@ pub(super) fn open_line(message: &Value, _ctx: &Invocation) -> Result<(), Error>
         // its `方言` matches the row header's `[PostgreSQL]` instead of falling
         // back to the configured dialect.
         let dialect = crate::views::log_panel::row_dialect(line);
-        let (model, base) = crate::views::workbench::log_model_with_dialect(
+        let (mut model, base) = crate::views::workbench::log_model_with_dialect(
             &entry,
             source.as_ref(),
             dialect.as_deref(),
         );
+        // T-对齐原版（2026-12-24）：实时行的调用栈 / 线程在捕获事实（row_db）上，
+        // 解析出来的 entry 里没有——预览页的调用栈信息从这里补齐。
+        let (stack, thread) = crate::views::log_panel::row_stack_for_preview(line);
+        if model.stack_digest.is_none() {
+            model.stack_digest = stack;
+        }
+        if model.thread_name.is_none() {
+            model.thread_name = thread;
+        }
+        model.log_line = Some(line);
         crate::commands::open_workbench::open_dialog_model(model, &base)?;
     }
     Ok(())
@@ -2077,6 +2151,37 @@ mod tests {
         assert_eq!(output_of(&host), "", "a jump that lands says nothing");
     }
 
+    /// A1b：agent 的 `sf`/`sl`（源码根相对路径 + 1-based 行）是原版
+    /// `EntryJumpResolver` 首先用的位置——不依赖 Java 方法索引，重启后索引为空
+    /// 也能按路径落到磁盘文件的那一行。
+    #[test]
+    fn jump_java_follows_the_agent_source_path_without_the_index() {
+        let (host, _guard) = test_host();
+        unfed_mapper(&host);
+        let line = append_captured_with_facts(RowFacts {
+            source_path: Some("com/example/myapp/mapper/UserMapper.java:5".to_string()),
+            aggregated: 1,
+            ..RowFacts::default()
+        });
+        assert_eq!(
+            crate::indexer::index_stats().java_files,
+            0,
+            "the premise: nothing is indexed before the click"
+        );
+        assert!(row_source(line).is_none(), "无 logger 来源");
+        handle_panel_message(&host, &format!("{{\"op\":\"jump-java\",\"line\":{line}}}")).unwrap();
+        assert_eq!(
+            host.opened_locations(),
+            vec![(
+                "/project/src/main/java/com/example/myapp/mapper/UserMapper.java".to_string(),
+                4,
+                0
+            )],
+            "sf/sl 直接按路径打开（1-based 5 → 0-based 4），不需要索引"
+        );
+        assert_eq!(output_of(&host), "", "a jump that lands says nothing");
+    }
+
     #[test]
     fn jump_xml_reads_an_unfed_mapper_from_disk() {
         let (host, _guard) = test_host();
@@ -3158,6 +3263,7 @@ mod tests {
             thread: Some("http-nio-8080-exec-1".to_string()),
             request_tag: Some("req-7".to_string()),
             aggregated: 4,
+            source_path: None,
         });
         handle_panel_message(&host, "{\"op\":\"ready\"}").unwrap();
         let state = state_of(&host);

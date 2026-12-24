@@ -150,6 +150,13 @@ pub struct RowFacts {
     pub request_tag: Option<String>,
     /// `c` — how many same-template events the frame stands for (`≥ 1`).
     pub aggregated: u32,
+    /// `sf` + `sl` — the agent's own source position, written `file:line` with
+    /// a source-root-relative path (`cn/song/.../SchedulerDemoTask.java:40`)
+    /// and a 1-based line. This is what the reference jumps by first
+    /// (`EntryJumpResolver.resolve` → `sourceFile` / `sourceLine`); it is a
+    /// position, not a class#method, so it is resolved by path rather than
+    /// through the Java method index.
+    pub source_path: Option<String>,
 }
 
 impl RowFacts {
@@ -161,6 +168,7 @@ impl RowFacts {
             && self.thread.is_none()
             && self.request_tag.is_none()
             && self.aggregated <= 1
+            && self.source_path.is_none()
     }
 
     /// The provenance patch this row's facts contribute: the source the agent's
@@ -1423,12 +1431,16 @@ pub(super) fn java_target(
 // 调用栈帧（E-08 / E-08a）
 // ---------------------------------------------------------------------------
 
-/// The frame cap the agent applies to `stackDigest` (its `stackMaxFrames`
-/// default, and the shape the wire doc states: at most 16 frames).
+/// The frame cap this side applies to `stackDigest`: the agent's own upper
+/// bound (`AgentState.setStackMaxFrames` clamps `stackFrames` to 12..=64, and
+/// `log.stackMaxFrames` can ask for all of them).
 ///
-/// A digest longer than this is cut on this side too, so a foreign producer
-/// cannot make the hover layer unbounded.
-pub const STACK_FRAME_LIMIT: usize = 16;
+/// It used to be 16 — the old wire-doc default — which cut the bottom of the
+/// agent's default 24-frame digest. The bottom frames are the business caller
+/// (`SchedulerDemoTask#pollUser`), so the stack card lost exactly the frames a
+/// reader wants to click (2026-12-24). The cap stays so a foreign producer
+/// cannot make the layer unbounded.
+pub const STACK_FRAME_LIMIT: usize = 64;
 
 /// The separator the agent joins `sd` frames with (its `StackDigest.FRAME_ARROW`,
 /// a verbatim contract with the original plugin's `StackDigestFrames.FRAME_SEPARATOR`).

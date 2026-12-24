@@ -2894,6 +2894,9 @@ pub fn event_facts(event: &CaptureEvent) -> log_panel::RowFacts {
         thread: non_empty(&event.thread_name),
         request_tag: non_empty(&event.request_tag),
         aggregated: event.event_count(),
+        // A1b (2026-12-24): `sf` + `sl`, the position the reference jumps by
+        // first. Decoded into `CaptureEvent.source` and unused until now.
+        source_path: Some(event.source.clone()).filter(|path| !path.trim().is_empty()),
     }
 }
 
@@ -3598,7 +3601,12 @@ mod tests {
     #[test]
     fn the_chunk_carries_the_facts_of_the_rows_that_state_them() {
         let _host = MockHost::install();
-        let plain = event("select * from a", json!([]), 1, Some(1.0), None);
+        // A plain frame states no source position either (`sf`/`sl` empty), so it
+        // carries none of the facts.
+        let plain = CaptureEvent {
+            source: String::new(),
+            ..event("select * from a", json!([]), 1, Some(1.0), None)
+        };
         let rich = CaptureEvent {
             stack_digest: Some("Foo#bar:12".to_string()),
             thread_name: Some("pool-1".to_string()),
@@ -3616,6 +3624,11 @@ mod tests {
         assert_eq!(facts.thread.as_deref(), Some("pool-1"));
         assert_eq!(facts.request_tag.as_deref(), Some("req-9"));
         assert_eq!(facts.method_key.as_deref(), Some("Foo#bar"));
+        assert_eq!(
+            facts.source_path.as_deref(),
+            Some("T.java:1"),
+            "sf/sl → source_path（A1b，原版按它跳转）"
+        );
         assert_eq!(facts.aggregated, 3, "c → event_count（≥ 1）");
     }
 

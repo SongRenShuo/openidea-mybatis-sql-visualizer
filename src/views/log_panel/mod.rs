@@ -59,6 +59,41 @@ pub use self::state::{
 };
 pub(crate) use self::tabs::set_send_to_tab;
 
+/// `preview-jump-frame`: a frame click in the preview's call-stack card. The
+/// page sends the log row's line and the 0-based frame index — the same
+/// contract as the panel's own `jump-frame` — and the log panel reads the
+/// digest back out of the row's own facts (the page never sends a path).
+/// The row's call-stack snapshot and thread for the preview page: the capture
+/// facts (`row_db`) first — a live row's `sd`/`th` live on the side channel,
+/// not in the parsed text — and the parsed entry as the fallback (history rows).
+pub(crate) fn row_stack_for_preview(line: usize) -> (Option<String>, Option<String>) {
+    let mut state = store();
+    ensure_parsed(&mut state);
+    let entry = state
+        .analysis
+        .entries
+        .iter()
+        .find(|entry| entry.line_no == line);
+    let facts = state.row_db.facts(line);
+    let stack = facts
+        .and_then(|facts| facts.stack_digest.clone())
+        .or_else(|| entry.and_then(|entry| entry.stack_digest.clone()))
+        .filter(|digest| !digest.trim().is_empty());
+    let thread = facts
+        .and_then(|facts| facts.thread.clone())
+        .or_else(|| entry.and_then(|entry| entry.thread.clone()))
+        .filter(|thread| !thread.trim().is_empty());
+    (stack, thread)
+}
+
+pub(crate) fn jump_frame_at(
+    line: usize,
+    index: usize,
+    ctx: &openidea_plugin::Invocation,
+) -> Result<(), openidea_plugin::Error> {
+    self::logs::jump_frame_op(&serde_json::json!({ "line": line, "frame": index }), ctx)
+}
+
 use self::history::history_state;
 use self::logs::all_sql;
 use self::rows::{

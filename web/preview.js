@@ -70,6 +70,9 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
            file, nothing at all — the file is already open in front of them,
            and the path stays in the tooltip / dataset for the share dialog. -->
       <span class="pv-meta-item pv-source" id="pvSource" hidden><span class="pv-meta-label" id="pvSourceLabel"></span><span class="pv-meta-value" id="pvSourceValue"></span></span>
+      <!-- T-对齐原版（2026-12-24）：调用栈内联摘要（原版 SqlPreviewPanel 的 meta 行
+           调用栈: <摘要>）——只有 agent 通道的日志行带 stackDigest；悬停弹层承接完整帧。 -->
+      <span class="pv-meta-item pv-stack" id="pvStack" hidden><span class="pv-meta-label" id="pvStackLabel"></span><span class="pv-meta-value" id="pvStackValue"></span></span>
       <!-- Statement picker (lane L45): only a mapper render offers it. -->
       <span class="pv-statement-wrap" id="pvStatementWrap" hidden>
         <label class="muted" id="pvStatementLabel" for="pvStatement"></label>
@@ -304,6 +307,15 @@ const TEMPLATE = `<!-- Input half (tab mount only): the standalone page actions.
       </div>
     </div>
   </div>
+  <!-- T-对齐原版（2026-12-24）：调用栈悬停弹层（原版 StackFrameHover）——标题带线程名、
+       逐帧列出、点帧跳源码（回日志面板的 jump-frame）、底部复制调用栈全文。 -->
+  <div class="pv-stackcard" id="pvStackCard" hidden>
+    <div class="pv-stackhead" id="pvStackTitle"></div>
+    <div class="pv-stackframes" id="pvStackFrames"></div>
+    <div class="pv-stackfoot">
+      <button class="pv-stackcopy" id="pvStackCopy" type="button"><span data-btnlabel></span></button>
+    </div>
+  </div>
 </div>`;
 
 /* ---- Text this module owns ------------------------------------------
@@ -330,6 +342,12 @@ const PV_TEXT = {
     // statement came from — and stays away for an editor render, whose path
     // tells the reader nothing they cannot see.
     origin: '出处:',
+    // T-对齐原版（2026-12-24）：预览页调用栈（meta 行内联摘要 + 悬停弹层）。
+    stackDigest: '调用栈:',
+    stackTitle: '调用栈',
+    stackTitleWithThread: '调用栈（线程：{0}）',
+    stackCopy: '复制调用栈全文',
+    stackCopied: '已复制调用栈',
     kindSql: 'SQL',
     kindXml: 'Mapper XML',
     kindWrapper: 'Wrapper',
@@ -455,6 +473,11 @@ const PV_TEXT = {
     kind: 'Type:',
     table: 'Table:',
     origin: 'Origin:',
+    stackDigest: 'Stack:',
+    stackTitle: 'Call stack',
+    stackTitleWithThread: 'Call stack (thread: {0})',
+    stackCopy: 'Copy full call stack',
+    stackCopied: 'Call stack copied',
     kindSql: 'SQL',
     kindXml: 'Mapper XML',
     kindWrapper: 'Wrapper',
@@ -1282,6 +1305,8 @@ export function mountPreview(root, deps) {
     setText(node('pvKindLabel'), L('kind'));
     setText(node('pvTableLabel'), L('table'));
     setText(node('pvSourceLabel'), L('origin'));
+    setText(node('pvStackLabel'), L('stackDigest'));
+    setText(node('pvStackCopy'), L('stackCopy'));
     // Preset fold.
     setText(node('pvPresetSummary'), L('preset'));
     setText(node('pvPresetDefault'), L('presetDefault'));
@@ -2343,6 +2368,126 @@ export function mountPreview(root, deps) {
     wrap.hidden = !location;
   }
 
+  // T-对齐原版（2026-12-24）：调用栈（原版 SqlPreviewPanel 的 meta 行内联摘要 +
+  // StackFrameHover 悬停弹层）。只有 agent 通道的日志行带 stackDigest；其它来源
+  // （编辑器 / 手输 / 旧 agent）隐藏该段，不猜。帧来自宿主下发的原始快照串。
+  let stackDigestText = '';
+  let stackFramesList = [];
+  let stackLogLine = null;
+  let stackOpenTimer = null;
+  let stackHideTimer = null;
+
+  function parseStackFrames(digest) {
+    const trimmed = String(digest || '').trim();
+    if (!trimmed) { return []; }
+    const body = trimmed.endsWith('…') ? trimmed.slice(0, -1) : trimmed;
+    const parts = body.split('<-');
+    const out = [];
+    for (let i = 0; i < parts.length; i++) {
+      const seg = parts[i].trim();
+      if (!seg || seg.indexOf('…') >= 0) { continue; }
+      out.push(seg);
+    }
+    return out;
+  }
+
+  function hideStackCard() {
+    const card = node('pvStackCard');
+    if (card) { card.hidden = true; }
+  }
+
+  function cancelStackOpen() {
+    if (stackOpenTimer) { clearTimeout(stackOpenTimer); stackOpenTimer = null; }
+  }
+
+  function cancelStackHide() {
+    if (stackHideTimer) { clearTimeout(stackHideTimer); stackHideTimer = null; }
+  }
+
+  function openStackCard() {
+    const card = node('pvStackCard');
+    const wrap = node('pvStack');
+    const framesBox = node('pvStackFrames');
+    if (!card || !wrap || !framesBox || !stackDigestText) { return; }
+    const m = preview.model || {};
+    const thread = m.threadName || '';
+    setText(node('pvStackTitle'), thread
+      ? L('stackTitleWithThread').replace('{0}', thread)
+      : L('stackTitle'));
+    setText(node('pvStackCopy'), L('stackCopy'));
+    framesBox.textContent = '';
+    for (let i = 0; i < stackFramesList.length; i++) {
+      (function (frame, index) {
+        const text = frame.text;
+        const line = document.createElement('button');
+        line.type = 'button';
+        line.className = 'pv-stackframe' + (frame.agent ? ' agent' : '');
+        line.textContent = text;
+        if (stackLogLine == null) {
+          line.disabled = true;
+        } else {
+          line.addEventListener('click', function (event) {
+            event.stopPropagation();
+            post({ op: 'preview-jump-frame', line: stackLogLine, frame: index });
+            hideStackCard();
+          });
+        }
+        framesBox.appendChild(line);
+      })(stackFramesList[i], i);
+    }
+    card.hidden = false;
+    const box = wrap.getBoundingClientRect();
+    const width = card.offsetWidth || 320;
+    const height = card.offsetHeight || 200;
+    const left = Math.min(box.left, window.innerWidth - width - 6);
+    const top = Math.min(box.bottom + 4, window.innerHeight - height - 6);
+    card.style.left = Math.max(4, left) + 'px';
+    card.style.top = Math.max(4, top) + 'px';
+  }
+
+  function scheduleStackOpen() {
+    cancelStackHide();
+    if (!stackDigestText) { return; }
+    const card = node('pvStackCard');
+    if (card && !card.hidden) { return; }
+    cancelStackOpen();
+    stackOpenTimer = setTimeout(function () { stackOpenTimer = null; openStackCard(); }, 400);
+  }
+
+  function scheduleStackHide() {
+    cancelStackOpen();
+    cancelStackHide();
+    stackHideTimer = setTimeout(function () { stackHideTimer = null; hideStackCard(); }, 300);
+  }
+
+  function paintStack() {
+    const wrap = node('pvStack');
+    if (!wrap) { return; }
+    const m = preview.model || {};
+    const digest = m.stackDigest || '';
+    stackDigestText = digest;
+    // 宿主下发的帧表与日志面板 `stack_frames` / `jump-frame` 同一次解析、同一下标；
+    // 旧宿主不带 `stackFrames` 时退回页面自己按 `<-` 切分（只展示，帧下标可能错位）。
+    if (Array.isArray(m.stackFrames) && m.stackFrames.length) {
+      stackFramesList = m.stackFrames.map(function (f) {
+        if (typeof f === 'string') {
+          return { text: f, agent: f.indexOf('cn.song.mybatisplus.sqlvis.') === 0 };
+        }
+        return { text: f.text || '', agent: !!f.agent };
+      });
+    } else {
+      stackFramesList = parseStackFrames(digest).map(function (text) {
+        return { text: text, agent: text.indexOf('cn.song.mybatisplus.sqlvis.') === 0 };
+      });
+    }
+    stackLogLine = (m.logLine == null) ? null : m.logLine;
+    const value = node('pvStackValue');
+    if (value) { value.textContent = m.stackInline || ''; }
+    wrap.dataset.full = digest;
+    wrap.hidden = !digest;
+    if (!digest) { hideStackCard(); }
+  }
+
   // Narrow top rows (W43) --------------------------------------------------
   //
   // Four bands, one mechanism: the classes below, plus the segments'
@@ -2509,6 +2654,7 @@ export function mountPreview(root, deps) {
     if (tableWrap) { tableWrap.hidden = !table; }
     // The provenance cell (W43): see `paintSource`.
     paintSource();
+    paintStack();
     // Performance advice has its own row under the meta line.
     const perfRow = node('pvPerfRow');
     const advice = node('pvAdvice');
@@ -3311,6 +3457,31 @@ export function mountPreview(root, deps) {
   } else if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('resize', applyNarrowLayout);
   }
+
+  const stackWrapEl = node('pvStack');
+  if (stackWrapEl) {
+    stackWrapEl.addEventListener('mouseenter', scheduleStackOpen);
+    stackWrapEl.addEventListener('mouseleave', scheduleStackHide);
+  }
+  const stackCardEl = node('pvStackCard');
+  if (stackCardEl) {
+    stackCardEl.addEventListener('mouseenter', function () { cancelStackHide(); });
+    stackCardEl.addEventListener('mouseleave', scheduleStackHide);
+    const copyEl = node('pvStackCopy');
+    if (copyEl) {
+      copyEl.addEventListener('click', function () {
+        if (navigator.clipboard && navigator.clipboard.writeText && stackDigestText) {
+          navigator.clipboard.writeText(stackDigestText).then(function () {
+            setText(copyEl, L('stackCopied'));
+            setTimeout(function () { setText(copyEl, L('stackCopy')); }, 1500);
+          }, function () { /* clipboard refused: nothing to fake */ });
+        }
+      });
+    }
+  }
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') { hideStackCard(); }
+  });
 
   if (deps.labels) { applyLabels(); }
   applyInputHint();

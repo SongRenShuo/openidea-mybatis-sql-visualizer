@@ -173,6 +173,20 @@ pub struct WorkbenchModel {
     /// of guessing one out of the statement text.
     #[serde(default)]
     pub table: String,
+    /// `sd` — the call-stack snapshot the log row carried (E-08), exactly as the
+    /// agent wrote it (`类#方法:行` joined by `<-`). `None` for an editor render
+    /// and for a row the agent did not cover.
+    #[serde(default)]
+    pub stack_digest: Option<String>,
+    /// `th` — the thread that ran the statement (agent channel), shown in the
+    /// stack card's title like the reference's `panel.stackPopup.titleWithThread`.
+    #[serde(default)]
+    pub thread_name: Option<String>,
+    /// The SQL-log row this render came from, so a frame click in the preview's
+    /// stack card can be routed back to the log panel's `jump-frame` (which
+    /// reads the row's own digest — the page never sends a path).
+    #[serde(default)]
+    pub log_line: Option<usize>,
 }
 
 /// One named parameter of the current render (C06).
@@ -292,6 +306,9 @@ impl Default for WorkbenchModel {
             parameters: Vec::new(),
             conditions: Vec::new(),
             table: String::new(),
+            stack_digest: None,
+            thread_name: None,
+            log_line: None,
         }
     }
 }
@@ -1854,6 +1871,132 @@ pub fn log_model(
 /// `PostgreSQL`, not as whatever `dialect.default` happens to be. An empty or
 /// unknown override falls back to the configured dialect, the same rule the
 /// list formatter applies.
+/// The parsed frames the preview's stack card lists, in the same order and
+/// indexing the log panel's `stack_frames` / `jump-frame` use — the page posts
+/// the index it was given, so the two parses can never drift apart.
+fn stack_frames_payload(digest: Option<&str>) -> Vec<Value> {
+    let Some(digest) = digest.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    crate::views::log_panel::stack_frames(digest)
+        .into_iter()
+        .map(|frame| {
+            let text = if frame.line > 0 {
+                format!("{}:{}", frame.class_method, frame.line)
+            } else {
+                frame.class_method.clone()
+            };
+            json!({
+                "text": text,
+                "agent": frame.class_name.starts_with("cn.song.mybatisplus.sqlvis."),
+            })
+        })
+        .collect()
+}
+
+/// The inline excerpt of a call-stack snapshot for the preview meta row —
+/// the reference's `buildStackDigestInlineLine` (`SqlPreviewPanelText.kt`):
+/// skip leading known-internal frames (agent / driver / framework), then cut
+/// to 120 characters with `…`.
+///
+/// Returns an empty string when the row carried no snapshot (an editor render,
+/// a console row, an older agent) — the page hides the segment then.
+fn stack_inline(digest: Option<&str>) -> String {
+    const MAX_CHARS: usize = 120;
+    let Some(digest) = digest.map(str::trim).filter(|text| !text.is_empty()) else {
+        return String::new();
+    };
+    let segments: Vec<&str> = digest.split("<-").collect();
+    let mut start = 0;
+    for (index, segment) in segments.iter().enumerate() {
+        let Some(frame) = crate::views::log_panel::stack_frames(segment)
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        if !is_known_internal_frame(&frame.class_name) {
+            start = index;
+            break;
+        }
+    }
+    truncate_digest(&segments[start..].join("<-"), MAX_CHARS)
+}
+
+/// Cut `text` to `max` characters and append `…` when it was longer.
+fn truncate_digest(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max).collect();
+    format!("{cut}…")
+}
+
+/// The reference's `StackDigestFrames.isKnownInternal`: the packages that are
+/// always on the top of a SQL call stack (agent, JDBC driver, connection pool,
+/// MyBatis / Spring data layer). Only used to frame the inline excerpt.
+fn is_known_internal_frame(class_name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "cn.song.mybatisplus.sqlvis.",
+        "java.",
+        "javax.",
+        "jdk.",
+        "sun.",
+        "com.sun.",
+        "com.zaxxer.hikari.pool.",
+        "org.apache.ibatis.executor.",
+        "org.apache.ibatis.session.",
+        "org.apache.ibatis.plugin.",
+        "org.apache.ibatis.logging.",
+        "org.apache.ibatis.binding.",
+        "org.apache.ibatis.reflection.",
+        "org.apache.ibatis.type.",
+        "org.apache.ibatis.datasource.",
+        "org.apache.ibatis.transaction.",
+        "org.apache.coyote.",
+        "org.apache.tomcat.",
+        "com.mysql.",
+        "org.mariadb.",
+        "org.postgresql.",
+        "org.h2.",
+        "org.hsqldb.",
+        "org.sqlite.",
+        "com.microsoft.sqlserver.",
+        "oracle.jdbc.",
+        "dm.jdbc.",
+        "com.gbasedbt.",
+        "com.kingbase8.",
+        "com.alibaba.druid.",
+        "com.mchange.",
+        "com.huawei.",
+        "org.opengauss.",
+        "cn.com.vastbase.",
+        "com.highgo.",
+        "com.oceanbase.",
+        "com.goldendb.",
+        "org.apache.commons.dbcp2.",
+        "org.hibernate.",
+        "com.baomidou.",
+        "org.springframework.transaction.",
+        "org.springframework.jdbc.",
+    ];
+    const CLASSES: &[&str] = &[
+        "org.apache.catalina.core.ApplicationFilterChain",
+        "org.springframework.web.servlet.DispatcherServlet",
+        "org.springframework.web.servlet.FrameworkServlet",
+        "org.springframework.web.filter.OncePerRequestFilter",
+        "org.springframework.web.filter.FormContentFilter",
+        "org.springframework.web.filter.CharacterEncodingFilter",
+        "org.springframework.web.filter.RequestContextFilter",
+        "org.springframework.web.filter.DelegatingFilterProxy",
+        "org.springframework.security.web.FilterChainProxy",
+    ];
+    PREFIXES.iter().any(|prefix| class_name.starts_with(prefix))
+        || CLASSES
+            .iter()
+            .any(|known| class_name == *known || class_name.starts_with(&format!("{known}$")))
+}
+
 pub fn log_model_with_dialect(
     entry: &crate::core::log::LogEntry,
     source: Option<&crate::core::log::SourceRef>,
@@ -1876,6 +2019,17 @@ pub fn log_model_with_dialect(
     // W43: a log row's identity is its logger, not a path.
     model.origin = ORIGIN_LOG.to_string();
     model.location = source.map(log_location).unwrap_or_default();
+    // T-对齐原版（2026-12-24）：预览面板的调用栈信息——原版 `SqlPreviewPanel`
+    // 的 meta 行内联摘要 + 悬停弹层。数据来自行自己的 `sd` / `th` / 行号。
+    model.stack_digest = entry
+        .stack_digest
+        .clone()
+        .filter(|digest| !digest.trim().is_empty());
+    model.thread_name = entry
+        .thread
+        .clone()
+        .filter(|thread| !thread.trim().is_empty());
+    model.log_line = Some(entry.line_no);
     model.confidence = match entry.confidence {
         crate::core::log::Confidence::Exact => "exact",
         crate::core::log::Confidence::Partial => "partial",
@@ -2240,6 +2394,14 @@ pub fn preview_tab() -> Value {
             // `unresolved` render carries no SQL, only reasons (lane L35b).
             "degraded": current.confidence == "unresolved",
             "advice": &current.advice,
+            // T-对齐原版（2026-12-24）：调用栈信息随模型下发——内联摘要（取景到
+            // 首个非内部帧后截 120 字符）、完整快照（悬停弹层/复制用）、线程名
+            // （弹层标题）与行号（点帧跳转回日志面板的 `jump-frame`）。
+            "stackDigest": &current.stack_digest,
+            "stackInline": stack_inline(current.stack_digest.as_deref()),
+            "stackFrames": stack_frames_payload(current.stack_digest.as_deref()),
+            "threadName": &current.thread_name,
+            "logLine": &current.log_line,
             // Lane L45: the statement picker's data. `statements` is empty for
             // inline SQL and log rows (the page hides the picker), and holds one
             // entry for a mapper with a single statement (the page disables it
@@ -2384,7 +2546,17 @@ pub fn send_to_preview(line: usize, select_tab: bool) {
         // cell rather than a guessed one.
         let source = crate::views::log_panel::source_ref(line);
         let dialect = crate::views::log_panel::row_dialect(line);
-        let (model, base) = log_model_with_dialect(&entry, source.as_ref(), dialect.as_deref());
+        let (mut model, base) = log_model_with_dialect(&entry, source.as_ref(), dialect.as_deref());
+        // T-对齐原版（2026-12-24）：实时行的调用栈 / 线程在捕获事实（row_db）上，
+        // 解析出来的 entry 里没有——预览页的调用栈信息从这里补齐。
+        let (stack, thread) = crate::views::log_panel::row_stack_for_preview(line);
+        if model.stack_digest.is_none() {
+            model.stack_digest = stack;
+        }
+        if model.thread_name.is_none() {
+            model.thread_name = thread;
+        }
+        model.log_line = Some(line);
         set_model_with_base(model, &base);
         // A hand-off rewrites the input box, and it is what
         // `render.formatOnPreview` applies to (lane L34) — the same rule a
@@ -2709,6 +2881,16 @@ pub fn handle_preview_message_with(message: &Value, ctx: Option<&Invocation>) ->
         "statement" => {
             let id = message.get("id").and_then(Value::as_str).unwrap_or("");
             select_statement_state(id);
+        }
+        // T-对齐原版（2026-12-24）：预览页调用栈卡片的点帧跳转——与日志面板的
+        // `jump-frame` 同一契约（行号 + 帧下标），转给日志面板按行事实解析。
+        "jump-frame" => {
+            if let Some(ctx) = ctx
+                && let Some(line) = message.get("line").and_then(Value::as_u64)
+            {
+                let frame = message.get("frame").and_then(Value::as_u64).unwrap_or(0);
+                crate::views::log_panel::jump_frame_at(line as usize, frame as usize, ctx)?;
+            }
         }
         // Dynamic conditions (C07): the page reports `{conditions:{id:bool}}`
         // after a checkbox changed; the host re-renders the mapper document it
@@ -5607,6 +5789,67 @@ public class User {
         assert_eq!(state["model"]["source"], "UserMapper.xml#findById");
         assert_eq!(state["model"]["origin"], "");
         assert_eq!(state["model"]["location"], "");
+    }
+
+    /// T-对齐原版（2026-12-24）：预览页的调用栈信息——日志行带 `sd` / `th` 时模型
+    /// 带 stackDigest / threadName / logLine，meta 行的内联摘要取景到首个非内部帧
+    /// （agent / 驱动 / 框架帧被跳过）；编辑器渲染不带栈，该段隐藏。
+    #[test]
+    fn a_log_rows_stack_digest_reaches_the_preview_tab() {
+        let (_host, _guard) = test_host();
+        let mut entry = crate::core::log::parse_with_sources(
+            crate::views::log_panel::test_support::SOURCED_LOG,
+            &crate::core::log::ParseOptions::default(),
+        )
+        .analysis
+        .entries
+        .into_iter()
+        .find(|entry| entry.has_sql())
+        .expect("a statement");
+        entry.stack_digest = Some(
+            "cn.song.mybatisplus.sqlvis.agent.hook.WovenEvents#emit:74<-com.mysql.cj.jdbc.ClientPreparedStatement#execute:395<-com.example.service.UserService#load:17"
+                .to_string(),
+        );
+        entry.thread = Some("scheduling-1".to_string());
+        let line_no = entry.line_no;
+        let (model, base) = log_model(&entry, None);
+        assert_eq!(model.log_line, Some(line_no));
+        assert_eq!(model.thread_name.as_deref(), Some("scheduling-1"));
+        assert!(
+            model
+                .stack_digest
+                .as_deref()
+                .is_some_and(|digest| digest.contains("UserService#load"))
+        );
+        set_model_with_base(model, &base);
+        let state = tab();
+        assert_eq!(state["model"]["threadName"], "scheduling-1");
+        assert_eq!(state["model"]["logLine"], line_no);
+        assert!(
+            state["model"]["stackDigest"]
+                .as_str()
+                .is_some_and(|digest| digest.contains("WovenEvents#emit"))
+        );
+        let inline = state["model"]["stackInline"].as_str().unwrap_or_default();
+        assert!(
+            inline.starts_with("com.example.service.UserService#load:17"),
+            "取景到首个非内部帧: {inline}"
+        );
+        // 编辑器渲染：没有栈，该段隐藏（stackDigest null、内联摘要空）。
+        set_model(sample());
+        let state = tab();
+        assert!(state["model"]["stackDigest"].is_null());
+        assert_eq!(state["model"]["stackInline"], "");
+        // 页面的调用栈卡片与点帧 op 都在。
+        let module = include_str!("../../web/preview.js");
+        assert!(module.contains("pvStackCard"), "the stack card exists");
+        assert!(
+            module.contains("post({ op: 'preview-jump-frame', line: stackLogLine, frame: index })"),
+            "a frame click posts the preview jump op"
+        );
+        assert!(module.contains("stackTitleWithThread"));
+        let css = include_str!("../../web/preview.css");
+        assert!(css.contains(".pv-stackcard"));
     }
 
     #[test]

@@ -635,3 +635,32 @@ body.pv-root { margin: 0; }
 }
 .pv-root .pv-rollback-actions { display: flex; gap: 6px; flex: 0 0 auto; }
 .pv-root .pv-rollback-actions [hidden] { display: none; }
+
+/* T-对齐原版（2026-12-24）：预览页调用栈悬停弹层（原版 StackFrameHover 的
+   调试器 Frames 形态）：标题带线程名、逐帧列出（agent 自身帧淡灰降权）、
+   点帧跳源码、底部复制调用栈全文。 */
+.pv-root .pv-stackcard {
+  position: fixed; z-index: 60;
+  min-width: 280px; max-width: min(560px, 92vw); max-height: 50vh; overflow: auto;
+  padding: 6px; font-size: 11px;
+  background: var(--openidea-bg); color: var(--openidea-fg);
+  border: 1px solid var(--openidea-border); border-radius: 6px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+}
+.pv-root .pv-stackcard[hidden] { display: none; }
+.pv-root .pv-stackhead { font-weight: 600; padding: 2px 4px 4px; }
+.pv-root .pv-stackframes { display: flex; flex-direction: column; gap: 1px; }
+.pv-root .pv-stackframe {
+  text-align: left; background: none; border: 0; color: var(--openidea-fg);
+  padding: 2px 4px; font: inherit; cursor: pointer; border-radius: 3px;
+  font-family: var(--openidea-font-mono, ui-monospace, monospace);
+  white-space: nowrap;
+}
+.pv-root .pv-stackframe:hover { background: var(--openidea-bg-hover); }
+.pv-root .pv-stackframe.agent { color: var(--openidea-fg-muted); }
+.pv-root .pv-stackframe[disabled] { cursor: default; opacity: 0.6; }
+.pv-root .pv-stackfoot { padding: 4px 2px 2px; border-top: 1px solid var(--openidea-border); margin-top: 4px; }
+.pv-root .pv-stackcopy {
+  background: none; border: 0; color: var(--openidea-link, var(--openidea-primary));
+  cursor: pointer; font: inherit; padding: 2px 4px;
+}
