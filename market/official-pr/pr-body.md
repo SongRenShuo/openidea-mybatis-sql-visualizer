@@ -1,19 +1,19 @@
-后续版本登记更新到 **2026.12.23**（2026.12.17 之后的下一个正式版；2026.12.22 未单独发行）。
+后续版本登记更新到 **2026.12.24**（2026.12.23 之后的下一个正式版，同日重发已带最新改动）。
 
 ## 本版变更
 
-- 能力基线抬到插件 API 1.25（`engines.openidea ^1.25`，需要 OpenIDEA 0.1.62 或更高；能力清单未变，升级不需要重新授权）。
-- 编辑器右键 `SQL Visualizer` 子菜单按文件类型收口（插件 API 1.25 起宿主才对 `editor.context` 菜单求 `resourceExtname`）：预览 SQL / 预览 diff 只在 `.xml` / `.java` / `.sql`，生成 CRUD 只在 `.java`，SQL→Java 与 EXPLAIN 在 `.sql` / `.xml` / `.java`，打开工作台恒显示。
-- 增强捕获（agent 通道）行也能跳转 / 屏蔽了：来源从 agent 的候选栈与方法键派生（`focus_key` 不再只看 logger 前缀），栈摘要按 `<-` 切帧，`jump_java` 在 logger 来源缺失或索引未命中时按候选栈回退，「屏蔽此方法」改读派生来源。
-- 修复：Spring Boot 彩色控制台 ANSI 转义序列导致行没有来源；同一文件 `\\` 与 `/` 两种路径拼写导致「索引里找不到」；Logback 单字母大写缩写（`c.s.m.m.U`）跳转失败；历史页签右键菜单点击被 state 推送清空。
-- 其余为 2026.12.17 之后累积的改动（2026.12.22 物料 + 增强捕获）：mapper XML 编辑器补全 / 折叠 / OGNL 着色、Wrapper / MPJ 渲染补齐、日志行调用栈、捕获暂停 / 恢复、iBatis 2.x 与 ShardingSphere 日志族、预览参数区与四档分享、设置导出 / 导入、`param_limit_exceeded` 规则等。
+- 增强捕获（agent 通道）：队列溢出后的聚合事件保留来源 / 调用栈 / 线程 / 数据库角标 / 参数（此前 `×N` 聚合行无来源可跳、无调用栈、无角标、参数停在 `?`）。
+- 日志列表不再画 `[调用栈 N]` 芯片与悬停弹层（对齐 IntelliJ 原版：调用栈在 SQL 预览页查看）；鼠标悬停 SQL 行不再弹原生白底提示。
+- SQL 预览页调用栈：meta 行内联摘要、悬停按帧列出（标题带线程名）、点帧跳源码、底部复制全文（对齐原版 `SqlPreviewPanel`）。
+- 增强捕获行「跳转到 Java」按 agent 上报的 `sf`/`sl` 源码位置跳转，不依赖 Java 方法索引（IDE 重启后索引未收录也能跳）；`Simple#method` 与索引查找兜底。
+- 其余为 2026.12.17 之后累积的改动（详见 `docs/registry` 历史条目）。
 
 ## 校验读数
 
-- 版本 `2026.12.23` 正式版由 CI `release.yml` 构建（单一构建者），tag 已在 GitHub + Gitee 双端。
-- 资产 `songrenshuo.mybatis-sql-visualizer-2026.12.23.oiplugin`，1,960,596 字节，sha256 `c7e1adc304de850ffa73a5b5c664bf384f28920eed5cacf88d2e1f1abc0fc8a1`：CI 自报 == GitHub 资产 == Gitee 资产 == 两端下载物实算，逐字节一致。
-- release.yml run `51261632461` conclusion=success（build + sign + verify / GitHub Release / Gitee mirror 三作业全绿）；两端 prerelease=false。
-- 装包真机验收（OpenIDEA 0.1.63-nightly.20261222）：安装态可加载（packageHash `5ace790b…`）、grants 同能力集静默跟随 2026.12.23（14 项不变）、CDP 冒烟 7/7 PASS、编辑器右键菜单矩阵 .java 6 / .sql 5 / .xml 5 / .json 仅「打开工作台」。
+- 版本 `2026.12.24` 由 CI `release.yml` 单一构建者构建；tag 在 GitHub + Gitee 双端（`3a8ba0838eab9cbf71d3d5d367cdaf89772bc5b6`）。
+- 资产 `songrenshuo.mybatis-sql-visualizer-2026.12.24.oiplugin`，1,965,897 字节，sha256 `5c57091e747f72055a17a3b1dd7f220bcb63e71badc78d8635b079bea9895941`：CI 自报 == GitHub 资产 == Gitee 资产 == 两端下载实算，逐字节一致。
+- release.yml run `51512526650` conclusion=success（build + sign + verify / GitHub Release / Gitee mirror 三作业全绿；Gitee mirror 前两次被网络重置，第三次重跑转绿）。
+- 真机验收（linked dev，OpenIDEA 0.1.63-nightly.20261222）：制造队列溢出后读到 3 条 `c=4` 聚合事件，逐条带 `mk/sf/sl/th/url/p/sd`；面板聚合行 `focus_key` / `[MySQL]` 角标 / `thread` / `stack_digest` / 参数还原齐全。
 - 能力基线 `^1.25`（需 OpenIDEA 0.1.62+），能力清单未变。
 
-按 registry README，`[[versions]]` 保留历史条目并追加 2026.12.23 一条。
+按 registry README，`[[versions]]` 保留历史条目并追加 2026.12.24 一条。
