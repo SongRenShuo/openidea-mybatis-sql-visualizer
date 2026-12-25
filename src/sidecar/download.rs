@@ -386,7 +386,6 @@ mod tests {
     struct ScriptedDownload {
         polls: RefCell<VecDeque<DownloadPoll>>,
         cancelled: Cell<bool>,
-        timer: RefCell<Option<String>>,
     }
 
     impl DownloadHandle for Rc<ScriptedDownload> {
@@ -401,9 +400,11 @@ mod tests {
         }
     }
 
+    type ProgressReport = (u32, Option<u32>, Option<String>);
+
     struct ScriptedTask {
         cancelled: Cell<bool>,
-        reports: RefCell<Vec<(u32, Option<u32>, Option<String>)>>,
+        reports: RefCell<Vec<ProgressReport>>,
     }
 
     impl ProgressTask for Rc<ScriptedTask> {
@@ -463,14 +464,13 @@ mod tests {
         fn exists(&self, path: &str) -> bool {
             self.files.borrow().contains(path)
         }
-        fn start_download(&self, _url: &str, timer_id: &str) -> Option<Box<dyn DownloadHandle>> {
+        fn start_download(&self, _url: &str, _timer_id: &str) -> Option<Box<dyn DownloadHandle>> {
             if !self.can_start {
                 return None;
             }
             let handle = Rc::new(ScriptedDownload {
                 polls: RefCell::new(self.polls.clone()),
                 cancelled: Cell::new(false),
-                timer: RefCell::new(Some(timer_id.to_string())),
             });
             *self.last_download.borrow_mut() = Some(Rc::clone(&handle));
             Some(Box::new(handle))
