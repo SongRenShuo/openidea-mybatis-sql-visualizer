@@ -1,11 +1,13 @@
-//! Actionable hover cards on SQL symbols (API 1.21 `decorations.set-actionable`).
+//! Actionable hover cards on SQL symbols (API 1.21 `decorations.set-actionable`,
+//! up to eight actions in API 1.26).
 //!
 //! ## What this is, and what it is not
 //!
 //! A *decoration* is an **editor annotation**: a range of text with a style and,
-//! in this form, a Markdown hover card carrying up to four buttons (each runs one
-//! of the plugin's declared commands). It is drawn **in the text**, not in the
-//! gutter — `decorations.wit` styles are `highlight` / `info` / `warn` / `error`
+//! in this form, a Markdown hover card carrying up to eight actions (API 1.26;
+//! the first three render as buttons and the rest go under "More Actions", each
+//! running one of the plugin's declared commands). It is drawn **in the text**,
+//! not in the gutter — `decorations.wit` styles are `highlight` / `info` / `warn` / `error`
 //! / `underline` / … and the host renders the card with `hoverTooltip`
 //! (`src/features/plugins/decorations.ts`). It therefore does **not** replace the
 //! gutter icons, and it has nothing to do with `nav.localMarkers`.
@@ -23,7 +25,7 @@
 //! | surface | where | visible | click |
 //! | --- | --- | --- | --- |
 //! | `gutter-actions` (already shipped) | gutter column | always | runs a command |
-//! | this module | in the text, on the statement `id` / method name | always (dotted underline); card on hover | up to 4 buttons, each a command |
+//! | this module | in the text, on the statement `id` / method name | always (dotted underline); card on hover | up to 8 actions (first 3 buttons, rest in More Actions), each a command |
 //!
 //! ## Where it is pushed from
 //!
@@ -68,9 +70,14 @@ use crate::i18n::t;
 /// clears the file.
 pub const SET_ID: &str = "sqlv-statement-actions";
 
-/// The `check-sql` argument limit: a card action's argument is at most 4 KiB,
-/// and the SQL is passed as the argument, so it is cut well inside that.
+/// The SQL-text argument limit for `check-sql`, `perf-advice` and `explain`:
+/// a card action's argument is at most 4 KiB, and the SQL is passed as the
+/// argument, so it is cut well inside that.
 const MAX_SQL_ARG: usize = 4000;
+
+/// API 1.26 allows up to eight actions per card: the first three render as
+/// buttons, the rest go under "More Actions".
+const MAX_ACTIONS_PER_CARD: usize = 8;
 
 /// How many scans are kept. Mirrors the gutter memo: the editors a user has open
 /// at once, without letting the cache follow the project.
@@ -232,13 +239,19 @@ fn forget_signature(path: &str) {
 
 /// The uncached build over one document.
 fn build(path: &str, text: &str) -> Vec<ActionableDecoration> {
-    if crate::providers::is_java(path) {
+    let mut items = if crate::providers::is_java(path) {
         java_items(path, text)
     } else if crate::providers::is_xml(path) {
         xml_items(path, text)
     } else {
         Vec::new()
+    };
+    // API 1.26 rejects a card with more than eight actions; keep the first three
+    // (the buttons) and as many More Actions entries as fit.
+    for item in &mut items {
+        item.actions.truncate(MAX_ACTIONS_PER_CARD);
     }
+    items
 }
 
 // --- mapper XML -----------------------------------------------------------
@@ -304,7 +317,7 @@ fn xml_items(path: &str, text: &str) -> Vec<ActionableDecoration> {
                 argument: Some(format!("{path}#{namespace}.{id}")),
             });
         }
-        actions.push(check_action(&labels, body));
+        sql_actions(&labels, body, &mut actions);
         out.push(ActionableDecoration {
             range: Range::new(start, end),
             style: "info".to_string(),
@@ -399,7 +412,7 @@ fn java_items(path: &str, text: &str) -> Vec<ActionableDecoration> {
             });
         }
         if !sql.is_empty() {
-            actions.push(check_action(&labels, &sql));
+            sql_actions(&labels, &sql, &mut actions);
         }
         if actions.is_empty() {
             continue;
@@ -428,12 +441,14 @@ fn java_items(path: &str, text: &str) -> Vec<ActionableDecoration> {
 
 // --- shared ---------------------------------------------------------------
 
-/// The four card labels, resolved once per scan.
+/// The card labels, resolved once per scan.
 struct Labels {
     title: String,
     preview: String,
     goto: String,
     check: String,
+    perf_advice: String,
+    explain: String,
 }
 
 impl Labels {
@@ -443,20 +458,44 @@ impl Labels {
             preview: t("cards.action.preview"),
             goto: t("cards.action.goto"),
             check: t("cards.action.check"),
+            perf_advice: t("cards.action.perf_advice"),
+            explain: t("cards.action.explain"),
         }
     }
 }
 
-/// A "Check SQL" button carrying the statement text (cut to the action-argument
-/// limit).
-fn check_action(labels: &Labels, sql: &str) -> CardAction {
-    CardAction {
+/// The three SQL-text actions, in order: Check SQL, Performance Advice, Explain.
+/// Each carries the statement text cut to [`MAX_SQL_ARG`].
+///
+/// `perf-advice` and `explain` refuse an empty SQL argument, so they are only
+/// offered when there is SQL to analyse; `check-sql` keeps its existing behaviour
+/// on an empty statement body.
+fn sql_actions(labels: &Labels, sql: &str, actions: &mut Vec<CardAction>) {
+    actions.push(CardAction {
         icon: None,
         label: labels.check.clone(),
         tooltip: Some(labels.check.clone()),
         command: crate::commands::check_sql::ID.to_string(),
         argument: Some(cap(sql)),
+    });
+    if sql.trim().is_empty() {
+        return;
     }
+    let argument = Some(cap(sql));
+    actions.push(CardAction {
+        icon: None,
+        label: labels.perf_advice.clone(),
+        tooltip: Some(labels.perf_advice.clone()),
+        command: crate::commands::perf_advice::ID.to_string(),
+        argument: argument.clone(),
+    });
+    actions.push(CardAction {
+        icon: None,
+        label: labels.explain.clone(),
+        tooltip: Some(labels.explain.clone()),
+        command: crate::commands::explain::ID.to_string(),
+        argument,
+    });
 }
 
 /// The card's Markdown: identity plus the first SQL line, so the card still says
@@ -551,7 +590,7 @@ public interface UserMapper {
     }
 
     #[test]
-    fn every_statement_gets_a_card_with_preview_goto_and_check() {
+    fn every_statement_gets_a_card_with_all_sql_actions() {
         let _host = host();
         let items = xml_items("/p/UserMapper.xml", MAPPER);
         assert_eq!(items.len(), 2, "one card per statement");
@@ -564,8 +603,14 @@ public interface UserMapper {
         let commands: Vec<&str> = first.actions.iter().map(|a| a.command.as_str()).collect();
         assert_eq!(
             commands,
-            vec!["preview-sql", "mapper-goto", "check-sql"],
-            "preview, jump, then check"
+            vec![
+                "preview-sql",
+                "mapper-goto",
+                "check-sql",
+                "perf-advice",
+                "explain"
+            ],
+            "preview, jump, check, performance advice, then explain"
         );
         assert_eq!(
             first.actions[0].argument.as_deref(),
@@ -575,14 +620,22 @@ public interface UserMapper {
             first.actions[1].argument.as_deref(),
             Some("/p/UserMapper.xml#com.acme.UserMapper.findById")
         );
+        let sql = first.actions[2].argument.as_deref().unwrap_or("");
         assert!(
-            first.actions[2]
-                .argument
-                .as_deref()
-                .unwrap_or("")
-                .contains("SELECT id, name"),
+            sql.contains("SELECT id, name"),
             "check-sql carries the statement body"
         );
+        assert_eq!(first.actions[2].label, t("cards.action.check"));
+        assert_eq!(first.actions[3].label, t("cards.action.perf_advice"));
+        assert_eq!(first.actions[4].label, t("cards.action.explain"));
+        for action in &first.actions[3..] {
+            assert_eq!(
+                action.argument.as_deref(),
+                Some(sql),
+                "{} carries the same SQL text as check-sql",
+                action.command
+            );
+        }
         assert!(
             first
                 .markdown_hover
@@ -670,9 +723,59 @@ public interface UserMapper {\n\
         let commands: Vec<&str> = method.actions.iter().map(|a| a.command.as_str()).collect();
         assert_eq!(
             commands,
-            vec!["mapper-preview", "check-sql"],
+            vec!["mapper-preview", "check-sql", "perf-advice", "explain"],
             "{commands:?}"
         );
+        let sql = "select id from t_user where id = #{id}";
+        for action in &method.actions[1..] {
+            assert_eq!(
+                action.argument.as_deref(),
+                Some(sql),
+                "{} carries the annotation SQL",
+                action.command
+            );
+        }
+        crate::indexer::clear_indexes();
+    }
+
+    /// A Java method with both an XML statement and annotation SQL reaches all
+    /// five actions (preview, jump, check, perf-advice, explain); still well
+    /// inside the API 1.26 cap of eight, with the first three as buttons.
+    #[test]
+    fn an_annotated_method_with_an_xml_statement_gets_all_five_actions() {
+        let _host = host();
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        crate::indexer::index_source(
+            "/p/UserMapper.xml",
+            "<mapper namespace=\"com.acme.UserMapper\"><select id=\"findById\">select id from t_user</select></mapper>",
+        );
+        let source = "package com.acme;\n\
+public interface UserMapper {\n\
+    @Select(\"select id from t_user where id = #{id}\")\n\
+    User findById(Long id);\n\
+}\n";
+        let items = java_items("/p/UserMapper.java", source);
+        let method = items
+            .iter()
+            .find(|item| item.range.start.line == 3)
+            .expect("the annotated method has a card");
+        let commands: Vec<&str> = method.actions.iter().map(|a| a.command.as_str()).collect();
+        assert_eq!(
+            commands,
+            vec![
+                "mapper-preview",
+                "mapper-goto",
+                "check-sql",
+                "perf-advice",
+                "explain"
+            ],
+            "{commands:?}"
+        );
+        let sql = "select id from t_user where id = #{id}";
+        for action in &method.actions[2..] {
+            assert_eq!(action.argument.as_deref(), Some(sql), "{commands:?}");
+        }
         crate::indexer::clear_indexes();
     }
 
@@ -690,12 +793,95 @@ public interface UserMapper {\n\
     }
 
     #[test]
-    fn no_more_than_four_actions_per_card() {
+    fn no_more_than_eight_actions_per_card() {
+        assert_eq!(
+            MAX_ACTIONS_PER_CARD, 8,
+            "API 1.26 raises the cap from 4 to 8"
+        );
         let _host = host();
         let items = xml_items("/p/UserMapper.xml", MAPPER);
-        assert!(items.iter().all(|item| item.actions.len() <= 4));
+        assert!(
+            items
+                .iter()
+                .all(|item| item.actions.len() <= MAX_ACTIONS_PER_CARD)
+        );
         let java = java_items("/p/UserMapper.java", INTERFACE);
-        assert!(java.iter().all(|item| item.actions.len() <= 4));
+        assert!(
+            java.iter()
+                .all(|item| item.actions.len() <= MAX_ACTIONS_PER_CARD)
+        );
+        let built = build("/p/UserMapper.xml", MAPPER);
+        assert!(
+            built
+                .iter()
+                .all(|item| item.actions.len() <= MAX_ACTIONS_PER_CARD),
+            "the published list respects the host cap"
+        );
+    }
+
+    /// `perf-advice` and `explain` refuse an empty SQL argument, so neither is
+    /// offered on an empty statement body or a method with no annotation SQL.
+    #[test]
+    fn empty_sql_gets_no_perf_advice_or_explain_action() {
+        let _host = host();
+        let _guard = crate::indexer::test_index_lock();
+        crate::indexer::clear_indexes();
+        let xml = "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"empty\"></select>\n</mapper>";
+        let items = xml_items("/p/UserMapper.xml", xml);
+        assert_eq!(items.len(), 1);
+        let commands: Vec<&str> = items[0]
+            .actions
+            .iter()
+            .map(|a| a.command.as_str())
+            .collect();
+        assert_eq!(
+            commands,
+            vec!["preview-sql", "mapper-goto", "check-sql"],
+            "{commands:?}"
+        );
+        assert_eq!(items[0].actions[2].argument.as_deref(), Some(""));
+
+        let java = java_items("/p/UserMapper.java", INTERFACE);
+        for item in &java {
+            assert!(
+                !item
+                    .actions
+                    .iter()
+                    .any(|a| a.command == "perf-advice" || a.command == "explain"),
+                "a method without annotation SQL has no SQL-text actions: {item:?}"
+            );
+        }
+        crate::indexer::clear_indexes();
+    }
+
+    /// Long SQL is cut to `MAX_SQL_ARG` on a UTF-8 character boundary for all
+    /// three SQL-text actions, so none of them overflows the action argument.
+    #[test]
+    fn sql_actions_are_capped_at_max_sql_arg() {
+        let _host = host();
+        let sql = format!("SELECT '{}' FROM t_user", "中".repeat(MAX_SQL_ARG));
+        let mut actions = Vec::new();
+        sql_actions(&Labels::new(), &sql, &mut actions);
+        assert_eq!(actions.len(), 3);
+        let expected = cap(&sql);
+        assert!(expected.len() <= MAX_SQL_ARG);
+        assert!(expected.is_char_boundary(expected.len()));
+        for action in &actions {
+            assert_eq!(action.argument.as_deref(), Some(expected.as_str()));
+        }
+        assert_eq!(
+            crate::i18n::t_in("en", "cards.action.perf_advice"),
+            "Performance Advice"
+        );
+        assert_eq!(
+            crate::i18n::t_in("zh-CN", "cards.action.perf_advice"),
+            "性能建议"
+        );
+        assert_eq!(crate::i18n::t_in("en", "cards.action.explain"), "Explain");
+        assert_eq!(
+            crate::i18n::t_in("zh-CN", "cards.action.explain"),
+            "执行计划"
+        );
     }
 
     /// The lane's 4.2 decision, kept as a guard: the `hover-actions` export would
