@@ -45,9 +45,10 @@
 //! [`DegradeReason::HandshakeFailed`]. That is deliberate: the plugin must never
 //! pretend an engine answered when it did not.
 
-use openidea_plugin::HttpRequest;
-use openidea_plugin::host::{self, Child, Command, ProcessOptions};
+use openidea_plugin::host::{self, Child, Command, PendingResponse, ProcessOptions, Task};
+use openidea_plugin::{Event, HttpRequest, LogLevel};
 
+use super::download::{self, DOWNLOAD_TIMEOUT_MS};
 use super::{Sha256Error, pinned_sha256_hex, verify_sha256};
 
 // ---------------------------------------------------------------------------
@@ -150,7 +151,7 @@ impl DegradeReason {
         }
     }
 
-    fn from_sha(err: Sha256Error) -> Self {
+    pub(crate) fn from_sha(err: Sha256Error) -> Self {
         match err {
             Sha256Error::Malformed(got) => DegradeReason::Sha256Malformed(got),
             Sha256Error::Mismatch { expected, actual } => {
@@ -348,12 +349,44 @@ pub fn parse_health_version(stdout: &str) -> Option<String> {
 // Resolution (probe-driven so tiers are testable without real files)
 // ---------------------------------------------------------------------------
 
-/// The minimal filesystem/network surface resolution needs.
+/// One non-blocking poll of a started engine download (API 1.26
+/// `pending-response.poll`). Never waits for the network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DownloadPoll {
+    /// Still in flight.
+    Pending,
+    /// The response arrived with its body (HTTP status already checked).
+    Ready(Vec<u8>),
+    /// The request failed, was refused or timed out.
+    Failed(String),
+}
+
+/// The started request handle kept across calls until it is polled or cancelled.
+pub trait DownloadHandle {
+    fn poll(&self) -> DownloadPoll;
+    fn cancel(&self);
+}
+
+/// The detached progress task kept across calls (API 1.26 `tasks.begin-detached`).
+/// Dropping the handle ends the task.
+pub trait ProgressTask {
+    fn report(&self, done: u32, total: Option<u32>, message: Option<&str>);
+    fn is_cancelled(&self) -> bool;
+}
+
+/// The filesystem, network and budget surface resolution needs, split into
+/// start/poll so nothing blocks inside a command or view call.
 pub trait EngineProbe {
     fn plugin_dir(&self) -> Option<String>;
     fn exists(&self, path: &str) -> bool;
-    fn download(&self, url: &str) -> Option<Vec<u8>>;
+    /// Starts a background request with the given completion timer id.
+    fn start_download(&self, url: &str, timer_id: &str) -> Option<Box<dyn DownloadHandle>>;
     fn store(&self, path: &str, bytes: &[u8]) -> bool;
+    /// `(answer_ms, interrupt_ms)` from `call-budget.remaining()` (API 1.26).
+    fn call_budget(&self) -> (Option<u32>, u32);
+    fn begin_detached(&self, id: &str, title: &str) -> Option<Box<dyn ProgressTask>>;
+    fn schedule(&self, id: &str, after_ms: u32) -> bool;
+    fn cancel_schedule(&self, id: &str);
 }
 
 /// Resolve which jar to use, in the documented order, against any probe.
@@ -361,6 +394,8 @@ pub trait EngineProbe {
 /// `expected_sha` is verified **before** a downloaded jar is enabled; local
 /// tiers are verified by [`start`] after this returns (so a path can be shown
 /// even when the hash is wrong, with the mismatch reported by the caller).
+/// Tier 3 never blocks on the network: it joins a running download or starts
+/// one with the 1.26 coordinator and returns a degrade for this call.
 pub fn resolve_engine_path_with<P: EngineProbe>(
     probe: &P,
     version: &str,
@@ -373,9 +408,14 @@ pub fn resolve_engine_path_with<P: EngineProbe>(
     // 1) previously installed / downloaded copy
     let in_plugin_dir = join(&plugin_dir, &name);
     if probe.exists(&in_plugin_dir) {
+        let source = if download::was_just_downloaded(&in_plugin_dir) {
+            EnginePathSource::Downloaded
+        } else {
+            EnginePathSource::PluginDir
+        };
         return Ok(ResolvedEngine {
             path: in_plugin_dir,
-            source: EnginePathSource::PluginDir,
+            source,
             version: version.to_string(),
         });
     }
@@ -401,25 +441,70 @@ pub fn resolve_engine_path_with<P: EngineProbe>(
         }
     }
 
-    // 3) download into plugin_dir, verified before use
+    // 3) download into plugin_dir, non-blocking, verified before use
     match download_url.map(str::trim).filter(|u| !u.is_empty()) {
         Some(url) => {
-            let bytes = probe
-                .download(url)
-                .ok_or_else(|| DegradeReason::DownloadFailed(url.to_string()))?;
-            verify_sha256(&bytes, expected_sha).map_err(DegradeReason::from_sha)?;
-            if !probe.store(&in_plugin_dir, &bytes) {
-                return Err(DegradeReason::DownloadFailed(format!(
-                    "could not write {in_plugin_dir}"
-                )));
+            let key = download::DownloadKey {
+                path: in_plugin_dir.clone(),
+                url: url.to_string(),
+                expected_sha: expected_sha.to_string(),
+            };
+            match download::resolve_or_start(probe, key) {
+                download::Outcome::Stored => Ok(ResolvedEngine {
+                    path: in_plugin_dir,
+                    source: EnginePathSource::Downloaded,
+                    version: version.to_string(),
+                }),
+                download::Outcome::Pending(detail) => Err(DegradeReason::DownloadFailed(detail)),
+                download::Outcome::Degraded(reason) => Err(reason),
             }
-            Ok(ResolvedEngine {
-                path: in_plugin_dir,
-                source: EnginePathSource::Downloaded,
-                version: version.to_string(),
-            })
         }
         None => Err(DegradeReason::DownloadDisabled),
+    }
+}
+
+/// Routes the API 1.26 events owned by the background download to its
+/// coordinator. Called once per event from [`Main::handle_events`].
+///
+/// [`Main::handle_events`]: crate::Main::handle_events
+pub fn on_event(event: &Event) {
+    match event {
+        Event::Timer(id) => {
+            download::on_timer(&HostProbe, id);
+        }
+        Event::Other { kind, data } => {
+            download::on_task_cancelled(&HostProbe, kind, data);
+        }
+        _ => {}
+    }
+}
+
+struct HostDownload(PendingResponse);
+
+impl DownloadHandle for HostDownload {
+    fn poll(&self) -> DownloadPoll {
+        match self.0.poll() {
+            None => DownloadPoll::Pending,
+            Some(Ok(response)) if (200..300).contains(&response.status) => {
+                DownloadPoll::Ready(response.body)
+            }
+            Some(Ok(response)) => DownloadPoll::Failed(format!("HTTP {}", response.status)),
+            Some(Err(error)) => DownloadPoll::Failed(error.to_string()),
+        }
+    }
+
+    fn cancel(&self) {
+        self.0.cancel();
+    }
+}
+
+impl ProgressTask for Task {
+    fn report(&self, done: u32, total: Option<u32>, message: Option<&str>) {
+        openidea_plugin::Task::report(self, done, total, message);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        openidea_plugin::Task::is_cancelled(self)
     }
 }
 
@@ -435,17 +520,54 @@ impl EngineProbe for HostProbe {
         host::fs::stat(path).is_ok()
     }
 
-    fn download(&self, url: &str) -> Option<Vec<u8>> {
-        let response = host::fetch(&HttpRequest::get(url)).ok()?;
-        if (200..300).contains(&response.status) {
-            Some(response.body)
-        } else {
-            None
-        }
+    fn start_download(&self, url: &str, timer_id: &str) -> Option<Box<dyn DownloadHandle>> {
+        let mut request = HttpRequest::get(url);
+        request.timeout_ms = Some(DOWNLOAD_TIMEOUT_MS);
+        let pending = host::start_fetch(&request, Some(timer_id))
+            .map_err(|error| {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("-- engine-download: net.start refused: {error}"),
+                );
+            })
+            .ok()?;
+        Some(Box::new(HostDownload(pending)))
     }
 
     fn store(&self, path: &str, bytes: &[u8]) -> bool {
         host::fs::write_bytes(path, bytes).is_ok()
+    }
+
+    fn call_budget(&self) -> (Option<u32>, u32) {
+        let budget = host::call_budget();
+        (budget.answer_ms, budget.interrupt_ms)
+    }
+
+    fn begin_detached(&self, id: &str, title: &str) -> Option<Box<dyn ProgressTask>> {
+        let task = host::begin_detached_task(id, title)
+            .map_err(|error| {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("-- engine-download: tasks.begin-detached refused: {error}"),
+                );
+            })
+            .ok()?;
+        Some(Box::new(task))
+    }
+
+    fn schedule(&self, id: &str, after_ms: u32) -> bool {
+        host::schedule(id, after_ms)
+            .map_err(|error| {
+                host::log(
+                    LogLevel::Warn,
+                    &format!("-- engine-download: events.schedule refused: {error}"),
+                );
+            })
+            .is_ok()
+    }
+
+    fn cancel_schedule(&self, id: &str) {
+        host::cancel_schedule(id);
     }
 }
 
@@ -476,6 +598,12 @@ fn auto_download_url() -> Option<String> {
 }
 
 /// Resolve the engine jar for the running plugin (host-backed).
+///
+/// Local tiers are answered immediately; a missing jar with `engine.autoDownload`
+/// on and a configured `engine.downloadUrl` starts an API 1.26 background
+/// download instead of blocking this call. The remaining `call-budget` is
+/// checked first: too little and the download is skipped with the
+/// [`DegradeReason::DownloadDisabled`] plain-text-mode text.
 pub fn resolve_engine_path(version: &str) -> Result<ResolvedEngine, DegradeReason> {
     let url = auto_download_url();
     resolve_engine_path_with(&HostProbe, version, pinned_sha256_hex(), url.as_deref())
@@ -1310,10 +1438,65 @@ mod tests {
 
     // ---- resolution against a fake probe (3 tiers + fallbacks) ----
 
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    struct MapDownload {
+        polls: RefCell<VecDeque<DownloadPoll>>,
+        cancelled: Cell<bool>,
+    }
+
+    impl DownloadHandle for MapDownload {
+        fn poll(&self) -> DownloadPoll {
+            self.polls
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(DownloadPoll::Pending)
+        }
+        fn cancel(&self) {
+            self.cancelled.set(true);
+        }
+    }
+
+    struct MapTask;
+
+    impl ProgressTask for MapTask {
+        fn report(&self, _done: u32, _total: Option<u32>, _message: Option<&str>) {}
+        fn is_cancelled(&self) -> bool {
+            false
+        }
+    }
+
     struct MapProbe {
         dir: Option<String>,
-        files: HashSet<String>,
+        files: RefCell<HashSet<String>>,
         download: Option<Vec<u8>>,
+        budget: (Option<u32>, u32),
+        polls: RefCell<VecDeque<DownloadPoll>>,
+        scheduled: RefCell<Vec<(String, u32)>>,
+        cancelled_schedules: RefCell<Vec<String>>,
+    }
+
+    impl MapProbe {
+        fn with_download(
+            dir: Option<String>,
+            files: HashSet<String>,
+            bytes: Option<Vec<u8>>,
+        ) -> Self {
+            let poll = match &bytes {
+                Some(body) => DownloadPoll::Ready(body.clone()),
+                None => DownloadPoll::Pending,
+            };
+            Self {
+                dir,
+                files: RefCell::new(files),
+                download: bytes,
+                budget: (Some(5000), 5000),
+                polls: RefCell::new(VecDeque::from([poll])),
+                scheduled: RefCell::new(Vec::new()),
+                cancelled_schedules: RefCell::new(Vec::new()),
+            }
+        }
     }
 
     impl EngineProbe for MapProbe {
@@ -1321,13 +1504,33 @@ mod tests {
             self.dir.clone()
         }
         fn exists(&self, path: &str) -> bool {
-            self.files.contains(path)
+            self.files.borrow().contains(path)
         }
-        fn download(&self, _url: &str) -> Option<Vec<u8>> {
-            self.download.clone()
+        fn start_download(&self, _url: &str, timer_id: &str) -> Option<Box<dyn DownloadHandle>> {
+            let _ = timer_id;
+            self.download.as_ref()?;
+            Some(Box::new(MapDownload {
+                polls: self.polls.clone(),
+                cancelled: Cell::new(false),
+            }))
         }
-        fn store(&self, _path: &str, _bytes: &[u8]) -> bool {
+        fn store(&self, path: &str, bytes: &[u8]) -> bool {
+            self.files.borrow_mut().insert(path.to_string());
+            let _ = bytes;
             true
+        }
+        fn call_budget(&self) -> (Option<u32>, u32) {
+            self.budget
+        }
+        fn begin_detached(&self, _id: &str, _title: &str) -> Option<Box<dyn ProgressTask>> {
+            Some(Box::new(MapTask))
+        }
+        fn schedule(&self, id: &str, after_ms: u32) -> bool {
+            self.scheduled.borrow_mut().push((id.to_string(), after_ms));
+            true
+        }
+        fn cancel_schedule(&self, id: &str) {
+            self.cancelled_schedules.borrow_mut().push(id.to_string());
         }
     }
 
@@ -1335,11 +1538,7 @@ mod tests {
     fn resolves_tier1_the_plugin_dir_copy() {
         let mut files = HashSet::new();
         files.insert("/p/mpsv-engine-0.1.0.jar".to_string());
-        let probe = MapProbe {
-            dir: Some("/p".into()),
-            files,
-            download: None,
-        };
+        let probe = MapProbe::with_download(Some("/p".into()), files, None);
         let r = resolve_engine_path_with(&probe, "0.1.0", "aa", None).unwrap();
         assert_eq!(r.path, "/p/mpsv-engine-0.1.0.jar");
         assert_eq!(r.source, EnginePathSource::PluginDir);
@@ -1349,11 +1548,7 @@ mod tests {
     fn resolves_tier2_the_dev_repo_jar() {
         let mut files = HashSet::new();
         files.insert("/repo/engine/mpsv-engine-0.1.0.jar".to_string());
-        let probe = MapProbe {
-            dir: Some("/repo/build/plugin-data".into()),
-            files,
-            download: None,
-        };
+        let probe = MapProbe::with_download(Some("/repo/build/plugin-data".into()), files, None);
         let r = resolve_engine_path_with(&probe, "0.1.0", "aa", None).unwrap();
         assert_eq!(r.path, "/repo/engine/mpsv-engine-0.1.0.jar");
         assert_eq!(r.source, EnginePathSource::DevRepo);
@@ -1361,13 +1556,19 @@ mod tests {
 
     #[test]
     fn resolves_tier3_by_downloading_then_verifying() {
+        download::reset_for_tests();
         let bytes = b"engine-bytes".to_vec();
         let expected = crate::sidecar::sha256_hex(&bytes);
-        let probe = MapProbe {
-            dir: Some("/p".into()),
-            files: HashSet::new(),
-            download: Some(bytes),
-        };
+        let probe = MapProbe::with_download(Some("/p".into()), HashSet::new(), Some(bytes));
+        // The first call starts the background request without blocking.
+        match resolve_engine_path_with(&probe, "0.1.0", &expected, Some("https://x/e.jar")) {
+            Err(DegradeReason::DownloadFailed(detail)) => {
+                assert!(detail.contains("engine download started"), "{detail}");
+            }
+            other => panic!("expected an in-progress degrade, got {other:?}"),
+        }
+        // The timer collects the outcome; the next call enables the verified jar.
+        assert!(download::on_timer(&probe, download::TIMER_ID));
         let r =
             resolve_engine_path_with(&probe, "0.1.0", &expected, Some("https://x/e.jar")).unwrap();
         assert_eq!(r.path, "/p/mpsv-engine-0.1.0.jar");
@@ -1376,12 +1577,14 @@ mod tests {
 
     #[test]
     fn a_download_with_a_bad_hash_is_refused() {
-        let probe = MapProbe {
-            dir: Some("/p".into()),
-            files: HashSet::new(),
-            download: Some(b"wrong".to_vec()),
-        };
+        download::reset_for_tests();
+        let probe =
+            MapProbe::with_download(Some("/p".into()), HashSet::new(), Some(b"wrong".to_vec()));
         let expected = crate::sidecar::sha256_hex(b"right");
+        assert!(
+            resolve_engine_path_with(&probe, "0.1.0", &expected, Some("https://x/e.jar")).is_err()
+        );
+        assert!(download::on_timer(&probe, download::TIMER_ID));
         match resolve_engine_path_with(&probe, "0.1.0", &expected, Some("https://x/e.jar")) {
             Err(DegradeReason::Sha256Mismatch {
                 expected: e,
@@ -1396,11 +1599,7 @@ mod tests {
 
     #[test]
     fn no_jar_and_no_url_degrades_as_download_disabled() {
-        let probe = MapProbe {
-            dir: Some("/p".into()),
-            files: HashSet::new(),
-            download: None,
-        };
+        let probe = MapProbe::with_download(Some("/p".into()), HashSet::new(), None);
         match resolve_engine_path_with(&probe, "0.1.0", "aa", None) {
             Err(reason) => assert_eq!(reason.message_key(), "engine.download.disabled"),
             Ok(r) => panic!("expected a degrade, resolved {r:?}"),
@@ -1409,11 +1608,7 @@ mod tests {
 
     #[test]
     fn no_plugin_dir_is_binary_missing() {
-        let probe = MapProbe {
-            dir: None,
-            files: HashSet::new(),
-            download: None,
-        };
+        let probe = MapProbe::with_download(None, HashSet::new(), None);
         assert_eq!(
             resolve_engine_path_with(&probe, "0.1.0", "aa", None),
             Err(DegradeReason::BinaryMissing)
@@ -1422,6 +1617,7 @@ mod tests {
 
     #[test]
     fn the_auto_download_switch_gates_the_fetch_url() {
+        download::reset_for_tests();
         // `engine.autoDownload` (lane W47): the row's own text promises that a
         // filled-in URL is not fetched while the switch is off. That promise
         // reaches the resolver as "no URL", whose answer is already the
@@ -1439,29 +1635,137 @@ mod tests {
             None,
             "off means the stored URL never reaches the resolver"
         );
-        let probe = MapProbe {
-            dir: Some("/p".into()),
-            files: HashSet::new(),
-            download: Some(b"engine-bytes".to_vec()),
-        };
+        let probe = MapProbe::with_download(
+            Some("/p".into()),
+            HashSet::new(),
+            Some(b"engine-bytes".to_vec()),
+        );
         assert_eq!(
             resolve_engine_path_with(&probe, "0.1.0", "aa", auto_download_url().as_deref()),
             Err(DegradeReason::DownloadDisabled),
             "no local jar and the fetch refused: plain-text mode, with the reason"
         );
-        // Back on: the same probe and URL do fetch.
+        // Back on: the same probe and URL start the background download; the
+        // timer collects it and the next call enables the verified jar.
         host.set_setting(AUTO_DOWNLOAD_SETTING, "true");
         let expected = crate::sidecar::sha256_hex(b"engine-bytes");
+        assert!(
+            resolve_engine_path_with(&probe, "0.1.0", &expected, auto_download_url().as_deref())
+                .is_err()
+        );
+        assert!(download::on_timer(&probe, download::TIMER_ID));
         let resolved =
             resolve_engine_path_with(&probe, "0.1.0", &expected, auto_download_url().as_deref())
                 .expect("the download succeeds once the switch is on");
         assert_eq!(resolved.source, EnginePathSource::Downloaded);
     }
 
-    // ---- host-backed start degrades cleanly in the mock (no jar, no url) ----
+    // ---- API 1.26 wiring against the real host wrappers (MockHost) ----
+
+    #[test]
+    fn the_host_probe_downloads_asynchronously_and_its_timer_collects_the_jar() {
+        use openidea_plugin::{HttpResponse, mock::MockHost};
+
+        download::reset_for_tests();
+        let host = MockHost::install().with_capabilities(&["events", "net:x"]);
+        host.set_call_budget(Some(5000), 5000);
+        let bytes = b"engine-from-net-start".to_vec();
+        let expected = crate::sidecar::sha256_hex(&bytes);
+        let response_body = bytes.clone();
+        host.on_fetch(move |_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: response_body.clone(),
+            })
+        });
+
+        // The command that finds no local jar starts the request and returns
+        // without waiting for the response.
+        match resolve_engine_path_with(&HostProbe, "0.1.0", &expected, Some("https://x/e.jar")) {
+            Err(DegradeReason::DownloadFailed(detail)) => {
+                assert!(detail.contains("engine download started"), "{detail}");
+            }
+            other => panic!("expected an in-progress degrade, got {other:?}"),
+        }
+        assert_eq!(host.requests().len(), 1, "one background request");
+        assert_eq!(host.tasks().len(), 1, "one detached progress task");
+        assert_eq!(
+            host.tasks()[0].detached_id.as_deref(),
+            Some(download::TASK_ID)
+        );
+        assert!(
+            host.timers().contains_key(download::TIMER_ID),
+            "the heartbeat timer is armed"
+        );
+
+        // The IDE fires the completion timer; handle_events routes it here.
+        let events = host.finish_fetches();
+        assert_eq!(events, vec![Event::Timer(download::TIMER_ID.to_string())]);
+        for event in &events {
+            on_event(event);
+        }
+        assert!(
+            !host.timers().contains_key(download::TIMER_ID),
+            "the heartbeat was cancelled on success"
+        );
+        assert!(
+            host.tasks().iter().all(|t| t.ended),
+            "the progress task ended"
+        );
+
+        // The jar is now in plugin_dir and passes SHA-256 on the next call,
+        // without any further network request.
+        let resolved =
+            resolve_engine_path_with(&HostProbe, "0.1.0", &expected, Some("https://x/e.jar"))
+                .expect("the downloaded jar is found locally");
+        assert_eq!(resolved.source, EnginePathSource::Downloaded);
+        assert_eq!(host.requests().len(), 1, "no second fetch");
+    }
+
+    #[test]
+    fn a_task_cancelled_event_cancels_the_host_request_and_progress() {
+        use openidea_plugin::{HttpResponse, mock::MockHost};
+
+        download::reset_for_tests();
+        let host = MockHost::install().with_capabilities(&["events", "net:x"]);
+        host.set_call_budget(Some(5000), 5000);
+        host.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"bytes".to_vec(),
+            })
+        });
+        assert!(
+            resolve_engine_path_with(&HostProbe, "0.1.0", "aa", Some("https://x/e.jar")).is_err()
+        );
+        host.cancel_tasks();
+        on_event(&Event::Other {
+            kind: download::TASK_CANCELLED_KIND.to_owned(),
+            data: serde_json::json!(download::TASK_ID).to_string(),
+        });
+        assert!(
+            host.tasks().iter().all(|t| t.ended),
+            "the detached task ended"
+        );
+        assert!(
+            !host.timers().contains_key(download::TIMER_ID),
+            "the heartbeat timer was cancelled"
+        );
+        // The recorded cancel degrades the next call instead of restarting.
+        match resolve_engine_path_with(&HostProbe, "0.1.0", "aa", Some("https://x/e.jar")) {
+            Err(DegradeReason::DownloadFailed(detail)) => {
+                assert!(detail.contains("cancelled"), "{detail}");
+            }
+            other => panic!("expected a cancelled degrade, got {other:?}"),
+        }
+        assert_eq!(host.requests().len(), 1, "no zombie request was started");
+    }
 
     #[test]
     fn start_degrades_in_a_bare_mock_instead_of_pretending() {
+        download::reset_for_tests();
         let _host = openidea_plugin::mock::MockHost::install();
         match start("0.1.0") {
             Err(reason) => assert!(matches!(

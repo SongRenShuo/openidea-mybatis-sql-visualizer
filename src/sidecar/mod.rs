@@ -15,11 +15,15 @@
 //!    put it (install-time mode). Checked first so an approved copy wins.
 //! 2. `<repo>/engine/mpsv-engine-<version>.jar` — developer / `link` runs.
 //! 3. the `engine.downloadUrl` setting (default empty): fetched into (1) with
-//!    `net:`, then verified before it is ever used.
+//!    `net:`, then verified before it is ever used. Since API 1.26 tier (3) is
+//!    non-blocking: `net.start` + `events.schedule` + `tasks.begin-detached`
+//!    carry the download across calls, so commands, views and events keep
+//!    running while the jar is fetched (see [`download`]).
 //!
 //! Every candidate must pass [`verify_sha256`] against
 //! [`pinned_sha256_hex`] before [`start`] will spawn it.
 
+pub mod download;
 pub mod lifecycle;
 pub mod proto;
 mod sha256;
