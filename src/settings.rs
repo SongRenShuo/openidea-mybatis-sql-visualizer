@@ -133,7 +133,7 @@ pub struct SettingDef {
 /// `log.mixedPrefix`, `log.filterKeywords`, `log.timePrefix`,
 /// `log.hibernateEnabled`, `log.hibernateSqlPrefix`, `log.hibernateParamPrefix`
 /// and `log.jdbcEnabled`.
-pub static DEFINITIONS: [SettingDef; 143] = [
+pub static DEFINITIONS: [SettingDef; 144] = [
     // Preview -------------------------------------------------------------
     // The reference's preview rows in its page order; `preview.presentation`
     // (lane L48) closes the group as this port's extra. The dialog is the
@@ -1214,6 +1214,16 @@ pub static DEFINITIONS: [SettingDef; 143] = [
     SettingDef {
         key: "ui.firstCaptureGuide",
         title: "首次捕获 SQL 时显示一次性提示",
+        group: "引导（一次性提示）",
+        kind: Kind::Bool,
+        default: DefaultValue::Bool(true),
+        needs_restart: false,
+    },
+    // API 1.26 设置节点挪到「设置 › 工具」的一次性迁移提示；随
+    // `SETTINGS_MOVED_NOTICE_UNTIL` 一起删除。
+    SettingDef {
+        key: "ui.settingsMovedTip",
+        title: "设置节点迁移到「工具」时显示一次性提示",
         group: "引导（一次性提示）",
         kind: Kind::Bool,
         default: DefaultValue::Bool(true),

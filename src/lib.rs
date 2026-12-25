@@ -158,6 +158,12 @@ impl Plugin for Main {
             // probe is not due.
             commands::capture_start::probe_if_due(ctx);
         }
+        // API 1.26 设置节点迁移的一次性通知：挂在命令入口而不是 `activate`
+        // （激活只有 500 ms 预算，storage::keys 在 Windows 上要 300–400 ms），
+        // 也不是每条命令都付一次——`SEEN` 是进程内快照，一个进程只读一次存储，
+        // 弹过即记账；宿主拒绝时不记账，下次命令再试。到
+        // `SETTINGS_MOVED_NOTICE_UNTIL` 发版后随 `note_settings_moved` 一起删。
+        crate::onboarding::note_settings_moved();
         match id {
             commands::render_xml::ID => commands::render_xml::run_with_arg(ctx, arg),
             commands::check_sql::ID => commands::check_sql::run(ctx, arg),
@@ -190,6 +196,7 @@ impl Plugin for Main {
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
+            commands::open_settings::ID => commands::open_settings::run(ctx, arg),
             commands::console_sql::ID => commands::console_sql::run(ctx, arg),
             // Lane L-D (D-12 / D-21 / D-23b): MCP audit listing, capture pause /
             // resume, and "open the previewed SQL in the Query Console".

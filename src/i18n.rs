@@ -225,8 +225,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "log.prefix.mismatch.hint",
-        "Set \"SQL prefix\" to `{0}` under Settings › Plugins › MyBatis SQL Visualizer › SQL Log, or set it back to the default `Preparing:`.",
-        "在 设置 › 插件 › MyBatis SQL Visualizer › SQL 日志 里把「SQL 前缀」改成 `{0}`，或改回默认值 `Preparing:`。",
+        "Set \"SQL prefix\" to `{0}` under Settings › Tools › MyBatis SQL Visualizer › SQL Log, or set it back to the default `Preparing:`.",
+        "在 设置 › 工具 › MyBatis SQL Visualizer › SQL 日志 里把「SQL 前缀」改成 `{0}`，或改回默认值 `Preparing:`。",
     ),
     (
         "log.prefix.mismatch.mixed",
@@ -388,8 +388,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.settings.title", "Settings", "设置"),
     (
         "view.logs.settings.guide",
-        "Open Settings › Plugins › MyBatis SQL Visualizer › SQL Log to change the dialect and log options.",
-        "请在 设置 › 插件 › MyBatis SQL Visualizer › SQL 日志 中修改方言与日志选项。",
+        "Open Settings › Tools › MyBatis SQL Visualizer › SQL Log to change the dialect and log options.",
+        "请在 设置 › 工具 › MyBatis SQL Visualizer › SQL 日志 中修改方言与日志选项。",
     ),
     // P16: the host builds the settings window once per process and that build
     // is slow on the platform's side, so the gear answers before it opens.
@@ -570,8 +570,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "view.workbench.dialect.hint",
-        "Change it in Settings → MyBatis SQL Visualizer",
-        "在 Settings → MyBatis SQL Visualizer 修改",
+        "Change it in Settings → Tools → MyBatis SQL Visualizer",
+        "在 Settings → 工具 → MyBatis SQL Visualizer 修改",
     ),
     (
         "view.workbench.cap.quote",
@@ -1302,8 +1302,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ("view.logs.sheet.close", "Close", "关闭"),
     (
         "view.logs.settings.path_hint",
-        "Change these in Settings \u{203a} Plugins \u{203a} MyBatis SQL Visualizer \u{203a} SQL Logs.",
-        "在 IDE 设置 \u{203a} 插件 \u{203a} MyBatis SQL Visualizer \u{203a} SQL 日志 中修改。",
+        "Change these in Settings \u{203a} Tools \u{203a} MyBatis SQL Visualizer \u{203a} SQL Logs.",
+        "在 IDE 设置 \u{203a} 工具 \u{203a} MyBatis SQL Visualizer \u{203a} SQL 日志 中修改。",
     ),
     // List badges (L2): the reference prints `×N 同结构 N 条` and `疑似 N+1`.
     (
@@ -4031,8 +4031,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "cmd.settings_import.next",
-        "apply them by hand in Settings › Plugins › MyBatis SQL Visualizer, or paste this list to an AI and let it walk you through it",
-        "请在 设置 › 插件 › MyBatis SQL Visualizer 的对应页手工改，或把这份清单贴给 AI 让它带你改",
+        "apply them by hand in Settings › Tools › MyBatis SQL Visualizer, or paste this list to an AI and let it walk you through it",
+        "请在 设置 › 工具 › MyBatis SQL Visualizer 的对应页手工改，或把这份清单贴给 AI 让它带你改",
     ),
     (
         "cmd.settings_import.change",
@@ -4111,8 +4111,30 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "onboarding.dialect.body",
-        "Preview falls back to a generic dialect. Pick yours in Settings › MyBatis SQL Visualizer › Dialect so quoting and paging stay correct.",
-        "预览用的是通用方言。到 设置 › MyBatis SQL Visualizer › 方言 里选一下，引号与分页才会正确。",
+        "Preview falls back to a generic dialect. Pick yours in Settings › Tools › MyBatis SQL Visualizer › Dialect so quoting and paging stay correct.",
+        "预览用的是通用方言。到 设置 › 工具 › MyBatis SQL Visualizer › 方言 里选一下，引号与分页才会正确。",
+    ),
+    // API 1.26 把设置节点从「设置 › 插件」挪到「设置 › 工具」的一次性迁移提示。
+    // SETTINGS_MOVED_NOTICE_UNTIL 之后随 note_settings_moved 一并删除。
+    (
+        "onboarding.settingsMoved.title",
+        "Settings moved",
+        "设置已迁移",
+    ),
+    (
+        "onboarding.settingsMoved.body",
+        "MyBatis SQL Visualizer's settings moved to Settings › Tools › MyBatis SQL Visualizer.",
+        "MyBatis SQL Visualizer 的设置已移到 设置 › 工具 › MyBatis SQL Visualizer",
+    ),
+    (
+        "onboarding.settingsMoved.action",
+        "Open settings",
+        "打开设置",
+    ),
+    (
+        "cmd.open_settings.path_hint",
+        "Settings › Tools › MyBatis SQL Visualizer",
+        "设置 › 工具 › MyBatis SQL Visualizer",
     ),
     ("cmd.feedback.title", "Feedback", "问题反馈"),
     (
