@@ -22,7 +22,7 @@ if [[ ! -f "$gate" ]]; then
   exit 1
 fi
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/mpsv-engine-pin.XXXXXX")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/sqlv-engine-pin.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
 pass=0
@@ -55,21 +55,21 @@ sha_of() {
 }
 
 # fixture <目录名> <版本> [pin 内容；缺省 = 用 jar 真摘要写一行]
-# 造出 <dir>/engine/ENGINE_VERSION、<dir>/engine/mpsv-engine-<版本>.jar 与脚本副本。
+# 造出 <dir>/engine/ENGINE_VERSION、<dir>/engine/sqlv-engine-<版本>.jar 与脚本副本。
 fixture() {
   local name="$1" version="$2" pin="${3-}"
   local dir="$work/$name"
   mkdir -p "$dir/engine" "$dir/scripts"
   cp "$gate" "$dir/scripts/verify-engine.sh"
   printf '%s' "$version" > "$dir/engine/ENGINE_VERSION"
-  printf 'engine-bytes-%s\n' "$name" > "$dir/engine/mpsv-engine-$version.jar"
+  printf 'engine-bytes-%s\n' "$name" > "$dir/engine/sqlv-engine-$version.jar"
   if [[ "$pin" == "-" ]]; then
     : # 不写 sha 文件（用例 e）
   elif [[ -n "$pin" ]]; then
     printf '%s' "$pin" > "$dir/engine/ENGINE_VERSION.sha256"
   else
-    printf '%s  mpsv-engine-%s.jar\n' \
-      "$(sha_of "$dir/engine/mpsv-engine-$version.jar")" "$version" \
+    printf '%s  sqlv-engine-%s.jar\n' \
+      "$(sha_of "$dir/engine/sqlv-engine-$version.jar")" "$version" \
       > "$dir/engine/ENGINE_VERSION.sha256"
   fi
   echo "$dir"
@@ -85,7 +85,7 @@ check "b: a matching jar verifies" 0 "$b" "engine: ok (0.1.0,"
 
 # --- c: 摘要不符 -------------------------------------------------------------
 c="$(fixture c 0.1.0)"
-printf 'tampered\n' > "$c/engine/mpsv-engine-0.1.0.jar"
+printf 'tampered\n' > "$c/engine/sqlv-engine-0.1.0.jar"
 check "c: a wrong jar is refused" 5 "$c" "sha256 mismatch"
 
 # --- d: pin 为空 -------------------------------------------------------------
@@ -106,8 +106,8 @@ check "f: a whitespace-only pin fails as 4" 4 "$f" "records no digest" --pin-onl
 # --- g: 多行（两个事实） -----------------------------------------------------
 g="$(fixture g 0.1.0)"
 {
-  sha_of "$g/engine/mpsv-engine-0.1.0.jar"
-  echo "  mpsv-engine-0.1.0.jar"
+  sha_of "$g/engine/sqlv-engine-0.1.0.jar"
+  echo "  sqlv-engine-0.1.0.jar"
   echo "deadbeef"
 } > "$g/engine/ENGINE_VERSION.sha256"
 check "g: a second pin line is refused" 4 "$g" "more than one line" --pin-only
@@ -119,14 +119,14 @@ mkdir -p "$h/engine/ENGINE_VERSION.sha256"
 check "h: an unreadable pin is 4, not a bare exit 1" 4 "$h" "not a regular file" --pin-only
 
 # --- i: 摘要格式不对 ---------------------------------------------------------
-i="$(fixture i 0.1.0 "deadbeef  mpsv-engine-0.1.0.jar")"
+i="$(fixture i 0.1.0 "deadbeef  sqlv-engine-0.1.0.jar")"
 check "i: a short digest is malformed" 4 "$i" "malformed" --pin-only
 
 # --- j: 文件名与版本不符（版本升了、pin 还是旧的） ---------------------------
 j="$(fixture j 0.2.0)"
-printf '%s  mpsv-engine-0.1.0.jar\n' "$(sha_of "$j/engine/mpsv-engine-0.2.0.jar")" \
+printf '%s  sqlv-engine-0.1.0.jar\n' "$(sha_of "$j/engine/sqlv-engine-0.2.0.jar")" \
   > "$j/engine/ENGINE_VERSION.sha256"
-check "j: a stale jar name in the pin is refused" 4 "$j" "names 'mpsv-engine-0.1.0.jar'" --pin-only
+check "j: a stale jar name in the pin is refused" 4 "$j" "names 'sqlv-engine-0.1.0.jar'" --pin-only
 
 # --- k: 版本不是 semver ------------------------------------------------------
 k="$(fixture k 0.1.0)"
@@ -140,12 +140,30 @@ check "l: a missing version file is 2" 2 "$l" "ENGINE_VERSION missing" --pin-onl
 
 # --- m: jar 缺失（完整模式） -------------------------------------------------
 m="$(fixture m 0.1.0)"
-rm -f "$m/engine/mpsv-engine-0.1.0.jar"
+rm -f "$m/engine/sqlv-engine-0.1.0.jar"
 check "m: a missing jar is 3" 3 "$m" "jar not found"
 
 # --- n: 待定 pin（0.0.0-*）保持 0 -------------------------------------------
 n="$(fixture n 0.0.0-pending)"
 check "n: a pending pin passes" 0 "$n" "pin is pending" --pin-only
+
+# --- n2: SQLV_ENGINE_JAR 优先，旧 MPSV_ENGINE_JAR 回落 -----------------------
+n2="$(fixture n2 0.1.0)"
+cp "$n2/engine/sqlv-engine-0.1.0.jar" "$work/n2-external.jar"
+rm -f "$n2/engine/sqlv-engine-0.1.0.jar"
+for pair in \
+  "SQLV_ENGINE_JAR=$work/n2-external.jar MPSV_ENGINE_JAR=$work/absent.jar" \
+  "MPSV_ENGINE_JAR=$work/n2-external.jar"; do
+  out="$(env $pair bash "$n2/scripts/verify-engine.sh" 2>&1)"
+  rc=$?
+  if [[ "$rc" -eq 0 ]] && grep -qF "engine: ok (0.1.0," <<< "$out"; then
+    pass=$((pass + 1))
+  else
+    echo "fail: engine jar env override ($pair) — exit $rc, want 0"
+    sed 's/^/      /' <<< "$out"
+    fail=$((fail + 1))
+  fi
+done
 
 # --- o: 仓里真 pin（防回转：有人清空或改岔 sha 文件，这条就红） --------------
 check "o: the repository's own pin passes" 0 "$root" "pin ok (" --pin-only

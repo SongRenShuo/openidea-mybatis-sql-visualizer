@@ -22,10 +22,10 @@ fi
 work="$(mktemp -d "${TMPDIR:-/tmp}/mpsv-agent-pin.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-# A fixture repo: the pin lives in agent/AGENT_VERSION, the jar in agent/mps-sql-agent.jar.
+# A fixture repo: the pin lives in agent/AGENT_VERSION, the jar in agent/sqlv-agent.jar.
 fixture="$work/repo"
 mkdir -p "$fixture/agent" "$fixture/src"
-printf 'jar-bytes-one\n' > "$fixture/agent/mps-sql-agent.jar"
+printf 'jar-bytes-one\n' > "$fixture/agent/sqlv-agent.jar"
 printf 'jar-bytes-two\n' > "$fixture/src/other.jar"
 
 sha256_of() {
@@ -35,7 +35,7 @@ sha256_of() {
     shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
-jar_sha="$(sha256_of "$fixture/agent/mps-sql-agent.jar")"
+jar_sha="$(sha256_of "$fixture/agent/sqlv-agent.jar")"
 
 pass=0
 fail=0
@@ -120,14 +120,14 @@ else
 fi
 
 # 11. A missing jar in --check is exit 4 (nothing to verify is not a pass).
-rm -f "$fixture/agent/mps-sql-agent.jar"
+rm -f "$fixture/agent/sqlv-agent.jar"
 check "missing jar" 4 "jar not found"
 
-# 12. Copy mode resolves the source from $MPSV_AGENT_JAR_SOURCE and re-pins; the pin then verifies.
-printf 'jar-bytes-one\n' > "$fixture/agent/mps-sql-agent.jar"
+# 12. Copy mode resolves the source from $SQLV_AGENT_JAR_SOURCE and re-pins; the pin then verifies.
+printf 'jar-bytes-one\n' > "$fixture/agent/sqlv-agent.jar"
 printf '%s\n%s\n' "2020.1.1" "1111111111111111111111111111111111111111111111111111111111111111" > "$pin"
-out="$(MPSV_AGENT_ROOT="$fixture" MPSV_AGENT_JAR_SOURCE="$fixture/src/other.jar" \
-  MPSV_AGENT_VERSION="2026.12.1" bash "$gate" 2>&1)"
+out="$(MPSV_AGENT_ROOT="$fixture" SQLV_AGENT_JAR_SOURCE="$fixture/src/other.jar" \
+  SQLV_AGENT_VERSION="2026.12.1" bash "$gate" 2>&1)"
 rc=$?
 new_sha="$(sha256_of "$fixture/src/other.jar")"
 if [[ "$rc" -eq 0 ]] && grep -qF "sha256   ${jar_sha} → ${new_sha}" <<< "$out"; then
@@ -140,7 +140,27 @@ else
 fi
 check "re-pinned file still verifies" 0 "agent: pin ok (2026.12.1, $new_sha)"
 
-# 13. Copy mode with an unset/absent source is exit 3, not a silent no-op.
+# 12b. SQLV_* wins when both the new and the old source override are set; the old
+#      MPSV_AGENT_JAR_SOURCE / MPSV_AGENT_VERSION still work as a fallback.
+printf 'jar-bytes-one\n' > "$fixture/agent/sqlv-agent.jar"
+printf '%s\n%s\n' "2020.1.1" "1111111111111111111111111111111111111111111111111111111111111111" > "$pin"
+out="$(MPSV_AGENT_ROOT="$fixture" \
+  SQLV_AGENT_JAR_SOURCE="$fixture/agent/sqlv-agent.jar" \
+  MPSV_AGENT_JAR_SOURCE="$fixture/src/other.jar" \
+  SQLV_AGENT_VERSION="2026.12.2" bash "$gate" 2>&1)"
+rc=$?
+if [[ "$rc" -eq 0 ]] && grep -qF "agent: pin ok (2026.12.2, $jar_sha)" \
+  <<< "$(MPSV_AGENT_ROOT="$fixture" bash "$gate" --check 2>&1)"; then
+  echo "pass: SQLV_* overrides take precedence over MPSV_* (exit 0)"
+  pass=$((pass + 1))
+else
+  echo "fail: SQLV_* precedence — exit $rc"
+  sed 's/^/      /' <<< "$out"
+  fail=$((fail + 1))
+fi
+
+# 13. Copy mode with an unset/absent source is exit 3, not a silent no-op
+#     (also exercises the old MPSV_AGENT_JAR_SOURCE fallback).
 out="$(MPSV_AGENT_ROOT="$fixture" MPSV_AGENT_JAR_SOURCE="$work/does-not-exist.jar" bash "$gate" 2>&1)"
 rc=$?
 if [[ "$rc" -eq 3 ]]; then
@@ -158,7 +178,7 @@ fi
 out="$(bash "$gate" --check 2>&1)"
 rc=$?
 if [[ "$rc" -eq 0 ]]; then
-  echo "pass: repository pin matches agent/mps-sql-agent.jar (exit 0)"
+  echo "pass: repository pin matches agent/sqlv-agent.jar (exit 0)"
   pass=$((pass + 1))
 else
   echo "fail: repository pin does not match the bundled jar — run scripts/sync-agent-jar.sh"

@@ -15,7 +15,7 @@
 #   4. jar 比 grants.json 新                 → 1（换 jar 后没重批），并给出批准步骤
 #   5. jar 比 grants.json 旧                 → 0，ok 行带 hash 前 8 位
 #   6. 路径写法不同（反斜杠/大小写/尾斜杠）  → 仍能匹配上
-#   7. grant 里 path 为空                    → 退回 <repo>/agent/mps-sql-agent.jar
+#   7. grant 里 path 为空                    → 退回 <repo>/agent/sqlv-agent.jar
 #   8. --quiet                               → skip 不输出、ok 一行、错误照旧
 #   9. sha256 pin 不符                       → 1（末尾那道 D-16 检查真的接上了）
 #  10. 读不出 grants.json                    → 2（判不了不等于已校验）
@@ -45,7 +45,7 @@ trap 'rm -rf "$work"' EXIT
 
 fixture="$work/repo"
 mkdir -p "$fixture/agent"
-printf 'jar-bytes-one\n' > "$fixture/agent/mps-sql-agent.jar"
+printf 'jar-bytes-one\n' > "$fixture/agent/sqlv-agent.jar"
 
 sha256_of() {
   if command -v sha256sum > /dev/null 2>&1; then
@@ -54,7 +54,7 @@ sha256_of() {
     shasum -a 256 "$1" | awk '{print $1}'
   fi
 }
-jar_sha="$(sha256_of "$fixture/agent/mps-sql-agent.jar")"
+jar_sha="$(sha256_of "$fixture/agent/sqlv-agent.jar")"
 # 仓库的 sha256 pin：让末尾的 sync-agent-jar.sh --check 通过，好让每条断言只测一件事。
 printf '%s\n%s\n' "2026.12.3" "$jar_sha" > "$fixture/agent/AGENT_VERSION"
 
@@ -124,7 +124,7 @@ expect() {
   ok "$name (exit $rc)"
 }
 
-jar="$fixture/agent/mps-sql-agent.jar"
+jar="$fixture/agent/sqlv-agent.jar"
 grants_override=""
 
 # 1. 没有 grants.json：跳过，退出 0。CI 与干净机器每跑一次都会走到这条。
@@ -172,7 +172,7 @@ for value in "${win_style}\\" "${win_style^^}" "$fixture/" "$fixture//"; do
   expect "normalised path matches: $value" 0 "agent approval: ok"
 done
 
-# 7. grant 里没记 jar 路径时退回 <repo>/agent/mps-sql-agent.jar。
+# 7. grant 里没记 jar 路径时退回 <repo>/agent/sqlv-agent.jar。
 make_grants "$fixture" "$grant_hash" ""
 touch -t "$new_stamp" "$grants"
 touch -t "$old_stamp" "$jar"

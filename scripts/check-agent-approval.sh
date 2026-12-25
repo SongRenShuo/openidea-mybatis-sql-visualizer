@@ -9,7 +9,7 @@
 # ----------------
 # 宿主把用户批准过的 agent jar 用 **blake3** 钉在
 # `%APPDATA%/ai.l0ng.openidea/plugins/grants.json` 的 `binaries["java.agent"].hash` 里。
-# 换掉 `agent/mps-sql-agent.jar` 的字节之后，每次 launch 都会在注入前校验失败，于是
+# 换掉 `agent/sqlv-agent.jar` 的字节之后，每次 launch 都会在注入前校验失败，于是
 # **静默跳过** `-javaagent`：进程照常起来、17890 不监听、面板一直空着，Run 控制台只有一行
 #   The Java agent of plugin … was not added: … changed since it was approved; review
 # 这行是 `OutputChunk::System`，不进宿主日志，也不报错。补救动作是「在 Permissions 里
@@ -222,10 +222,10 @@ if [[ "$verdict" -eq 0 && -n "$grants" ]]; then
     # 那不是「换 jar 忘了重批」，是「没开过」，也不该拦。
     skip "本仓的 grant 里没有 java.agent（这个项目上没批准过增强捕获）"
   else
-    jar="${matched_path:-$root/agent/mps-sql-agent.jar}"
+    jar="${matched_path:-$root/agent/sqlv-agent.jar}"
     if [[ ! -f "$jar" ]]; then
       err "agent approval: error: grant 里记的 agent jar 不存在: $jar"
-      err "  grant 的 path 非空时只认它（path 为空才退回 $root/agent/mps-sql-agent.jar）"
+      err "  grant 的 path 非空时只认它（path 为空才退回 $root/agent/sqlv-agent.jar）"
       err "  宿主的 java.agent 指向不存在的文件时同样不会注入；判不了，不能当已校验"
       verdict=2
     else

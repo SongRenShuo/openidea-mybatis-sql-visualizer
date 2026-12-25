@@ -55,7 +55,7 @@ jobs:
       - run: bash scripts/check-version-format.test.sh
       - run: bash scripts/check-version-format.sh
       # The agent jar is a committed binary (`plugin.toml` points at
-      # agent/mps-sql-agent.jar), and nothing else in the gate reads it: cargo
+      # agent/sqlv-agent.jar), and nothing else in the gate reads it: cargo
       # never opens it, `openidea-plugin check` validates the manifest. Without
       # this step the jar can be swapped without the pin — the 2026-11-27
       # binary-frame fix shipped exactly that way, by hand.

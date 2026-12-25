@@ -48,7 +48,7 @@ fixture() {
   mkdir -p "$dir/scripts" "$dir/agent" "$dir/engine" "$dir/tests" "$dir/cases"
   cp "$root/plugin.toml" "$root/Cargo.toml" "$root/Cargo.lock" "$dir/"
   cp "$root/scripts/upstream-baseline.json" "$dir/scripts/"
-  cp "$root/agent/AGENT_VERSION" "$root/agent/mps-sql-agent.jar" "$dir/agent/"
+  cp "$root/agent/AGENT_VERSION" "$root/agent/sqlv-agent.jar" "$dir/agent/"
   cp "$root/engine/ENGINE_VERSION" "$root/engine/ENGINE_VERSION.sha256" "$dir/engine/"
   cp "$root/tests/cases_parity.rs" "$dir/tests/"
   cp "$root/cases/cases.jsonl" "$dir/cases/"
@@ -162,7 +162,7 @@ assert_has "stale baseline: flagged" '[WARN] api.baseline-fresh:'
 # d. agent jar 字节被换掉：钉值不符即 RED（这正是 AGENT_VERSION 存在的理由）
 # ---------------------------------------------------------------------------
 d="$(fixture agent-jar-tampered)"
-printf 'x' >> "$d/agent/mps-sql-agent.jar"
+printf 'x' >> "$d/agent/sqlv-agent.jar"
 run "$d" --strict
 assert_rc "agent tampered: strict exits 1" 1
 assert_has "agent tampered: jar sha mismatch is RED" '[RED] agent.jar-sha:'
@@ -172,7 +172,7 @@ assert_has "agent tampered: hint points at the re-pin script" 'scripts/sync-agen
 # e. ENGINE_VERSION.sha256 指向别的 jar 名：钉值不自洽即 RED
 # ---------------------------------------------------------------------------
 e="$(fixture engine-pin-broken)"
-sed -i 's/mpsv-engine-0\.1\.0\.jar/mpsv-engine-0.2.0.jar/' "$e/engine/ENGINE_VERSION.sha256"
+sed -i 's/sqlv-engine-0\.1\.0\.jar/sqlv-engine-0.2.0.jar/' "$e/engine/ENGINE_VERSION.sha256"
 run "$e" --strict
 assert_rc "engine pin broken: strict exits 1" 1
 assert_has "engine pin broken: names a different jar → RED" '[RED] engine.pin-self-consistent:'
@@ -226,8 +226,8 @@ assert_has "baseline missing: says so" 'baseline not found:'
 # j. engine jar 真在仓里：校 sha 通过就 PASS（jar 不在是 SKIP，不是红）
 # ---------------------------------------------------------------------------
 j="$(fixture engine-jar-present)"
-printf 'fake engine jar\n' > "$j/engine/mpsv-engine-0.1.0.jar"
-( cd "$j/engine" && sha256sum mpsv-engine-0.1.0.jar > ENGINE_VERSION.sha256 )
+printf 'fake engine jar\n' > "$j/engine/sqlv-engine-0.1.0.jar"
+( cd "$j/engine" && sha256sum sqlv-engine-0.1.0.jar > ENGINE_VERSION.sha256 )
 run "$j"
 assert_rc "engine jar present: exits 0" 0
 assert_has "engine jar present: sha verified" '[PASS] engine.jar-sha:'

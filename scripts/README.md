@@ -18,7 +18,7 @@ scripts/verify-engine.sh <jar>        # pin + digest against a real jar
 bash scripts/verify-engine.test.sh    # self-test, temp fixtures only
 ```
 
-The pin is **one line, one fact**: `<sha256>  mpsv-engine-<ENGINE_VERSION>.jar`
+The pin is **one line, one fact**: `<sha256>  sqlv-engine-<ENGINE_VERSION>.jar`
 in `engine/ENGINE_VERSION.sha256`, written by the engine repo's Gradle `sha256`
 task next to the jar it hashed. Every way it can be unreadable ends as exit `4`
 with a reason on stderr — empty, missing, not a regular file, blank first line, a
@@ -101,7 +101,7 @@ someone lands an API 1.16+/1.18 key without raising `engines.openidea`.
 
 ## The agent jar pin
 
-`agent/mps-sql-agent.jar` is the one **committed binary** in this repository
+`agent/sqlv-agent.jar` is the one **committed binary** in this repository
 (`plugin.toml`'s `javaAgents[].path` points at it), so the bytes in git are what
 every user's capture agent becomes. Nothing else watches it: cargo never reads
 it, `openidea-plugin check` validates the manifest rather than the jar, and a
@@ -122,10 +122,12 @@ Exit codes: `0` match, `1` mismatch or malformed pin, `2` pin missing, `3`
 source jar missing (copy mode), `4` jar missing, `64` bad arguments.
 
 The source path is per-machine and therefore overridable:
-`MPSV_AGENT_JAR_SOURCE` names the jar outright; otherwise the script tries
-`<IntelliJ repo>/build/dist/mps-sql-agent.jar` and then the Gradle sub-project's
-real output (`sub-projects/sql-visualizer-agent/build/dist/`, which is where it
-actually lands), with `MPSV_INTELLIJ_REPO` overriding the repo root.
+`SQLV_AGENT_JAR_SOURCE` (old `MPSV_AGENT_JAR_SOURCE` falls back) names the jar
+outright; otherwise the script tries `<IntelliJ repo>/build/dist/sqlv-agent.jar`
+and then the Gradle sub-project's real output
+(`sub-projects/sql-visualizer-agent/build/dist/`, which is where it actually
+lands), with `SQLV_INTELLIJ_REPO` (old `MPSV_INTELLIJ_REPO` falls back)
+overriding the repo root.
 
 CI runs `--check` in the `static` job: replacing the jar without re-pinning turns
 the gate red. Copy mode is never run in CI (the IntelliJ repo is not checked
@@ -144,7 +146,7 @@ Neither value can stand in for the other: same file, different hash, different
 question. Filling the host's `hash` with the sha256 from `AGENT_VERSION` (or
 hand-editing `grants.json` at all) just keeps failing to match.
 
-**After swapping `agent/mps-sql-agent.jar`, re-approve it in the host before
+**After swapping `agent/sqlv-agent.jar`, re-approve it in the host before
 running anything that needs the agent:** 设置 › 插件 › 已安装 › MyBatis SQL
 Visualizer › Permissions › **批准新的 jar** → 应用. It takes effect immediately,
 no IDE restart. Skip that step and the host silently drops `-javaagent` on
