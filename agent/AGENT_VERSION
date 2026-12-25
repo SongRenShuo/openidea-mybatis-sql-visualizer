@@ -1,6 +1,6 @@
-2026.12.24
-ebf89d95faac605a8eba2972e3878895d55931d4b4317f371cdac4fe77f3694f
-# agent/mps-sql-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。
+2026.12.26
+870e4fb991609d29a07e9a68fa34c3569f4768b359ce096f8fefa13b9b42f14d
+# agent/sqlv-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。
 # 第 1 行起是值：第 1 行版本（入包日，YYYY.M.D）、第 2 行 sha256；其余 `#` 行是说明。
 # 校验：scripts/sync-agent-jar.sh --check（CI 的 static job 同跑），不符即红。
 #
@@ -11,5 +11,5 @@ ebf89d95faac605a8eba2972e3878895d55931d4b4317f371cdac4fe77f3694f
 # Can-Redefine-Classes / Can-Retransform-Classes），所以版本行只能按同步日打；要追来源，看
 # 下面这行的源路径与 IntelliJ 仓的构建提交。
 #
-# 本次同步：F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer/sub-projects/sql-visualizer-agent/build/dist/mps-sql-agent.jar
-#             412551 字节，2026-12-24T02:43:57Z
+# 本次同步（T-SqlvNaming 端口同步，lane/sqlv-runtime）：F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer/.worktrees/integration-sqlv-naming/sub-projects/sql-visualizer-agent/build/dist/sqlv-agent.jar
+#             412595 字节，2026-12-25T18:09:26Z
