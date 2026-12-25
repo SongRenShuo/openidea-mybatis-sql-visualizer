@@ -255,6 +255,11 @@ impl Plugin for Main {
         // whichever window the host happened to pick for the next push.
         let key = crate::capture::bridge::WaitKey::of_ctx(ctx);
         for event in events {
+            // API 1.26: the background engine download's completion timer and
+            // detached task cancellation are handled on the same event batch as
+            // capture's timers, so the pending response is polled/cancelled
+            // promptly without blocking any command or view.
+            crate::sidecar::lifecycle::on_event(event);
             match event {
                 openidea_plugin::Event::WebSocketReady(_) => {
                     let _ = crate::capture::bridge::on_websocket_ready(ctx);
