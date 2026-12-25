@@ -20,7 +20,7 @@
                  ├─ 即时路径：tree-sitter 解析 + Project::symbols + read-file + 版本缓存
                  │    输出 gutter / inlay / diagnostics / definition
                  └─ 重路径：sidecar 请求（JSON）
-                        └─ process:java  ──► mpsv-engine-<ver>.jar
+                        └─ process:java  ──► sqlv-engine-<ver>.jar
                                              渲染 / 检查 / 性能规则 / EXPLAIN / schema
 ```
 
@@ -30,6 +30,8 @@
 ## 3 引擎契约（jar 侧）
 
 `engine/ENGINE_VERSION` 钉版本 + sha256；调用前校验，不匹配拒绝启动（不降级跑错版本）。
+
+> 现行口径（T-SqlvNaming）：T-SqlvNaming 后上游契约与产物名已收敛到 `sqlv`；本仓 `/mpsv` WS 握手路径、`-- [mpsv]` 输出占位、`[mpsv-timing]` 日志前缀及本仓 `MPSV_*` 发布 env 属自有契约，保持不变。
 
 ```
 请求  { kind: "wrapper"|"xml"|"annotation"|"jpa"|"jdbcTemplate"|"logs"|"check"|"perf"|"explain",
