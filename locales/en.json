@@ -549,6 +549,7 @@
   "Used when the project index cannot place the statement": "Used when the project index cannot place the statement",
   "Import settings": "Import settings",
   "Open permissions": "Open permissions",
+  "Approve Java for engine": "Approve Java for engine",
   "引擎下载地址": "Engine download URL",
   "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。": "Where to fetch the pinned engine jar from (empty means no download); the digest is still checked against engine/ENGINE_VERSION.sha256 and a mismatch degrades to text mode.",
   "首次使用时下载引擎": "Download the engine on first use",

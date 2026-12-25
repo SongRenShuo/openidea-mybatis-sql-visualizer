@@ -1769,6 +1769,34 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Settings could not be opened at the plugin's permissions; open Settings › Plugins › Installed › Permissions instead",
         "无法在设置里打开本插件的权限面板；请走 设置 › 插件 › 已安装 › Permissions",
     ),
+    // API 1.26 `engine-approve-program` (window command; the host prompts only
+    // from a command or user action). The three non-ready states reuse the
+    // engine-side `engine.program.*` keys so the wording never drifts.
+    (
+        "cmd.engine_approve_program.ready",
+        "Java is already approved and matches the recorded executable; the engine can start.",
+        "Java 已批准且与记录的可执行文件一致，引擎可以启动。",
+    ),
+    (
+        "cmd.engine_approve_program.approved",
+        "Java on PATH was approved; the engine can start now.",
+        "已批准 PATH 上的 Java，引擎现在可以启动。",
+    ),
+    (
+        "cmd.engine_approve_program.not_found",
+        "java was not found on PATH; install a JDK, make sure java is on the IDE's PATH, then run \"Approve Java for engine\" again.",
+        "PATH 上找不到 java；请安装 JDK 并让 IDE 的 PATH 能找到 java，再运行「批准 Java 作为引擎程序」。",
+    ),
+    (
+        "cmd.engine_approve_program.cancelled",
+        "Approval was cancelled; the engine stays unavailable and plain-text mode continues to work.",
+        "已取消批准；引擎仍不可用，纯文本模式继续可用。",
+    ),
+    (
+        "cmd.engine_approve_program.unavailable",
+        "Approval could not be requested; check the `process:java` permission and try again.",
+        "无法发起批准请求；请检查 process:java 权限后重试。",
+    ),
     (
         "cmd.file.unreadable",
         "The file could not be read; check that the path is inside the project and is a text file",
@@ -3052,6 +3080,24 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "engine.spawn.failed",
         "The engine process could not be started; only plain-text mode is available.",
         "引擎进程起不来，只能退回纯文本模式。检查本机 Java 是否可用。",
+    ),
+    // API 1.26 `process.program-state("java")`: the three non-ready states each
+    // have a different fix, so the engine's degrade key names the grant state
+    // instead of sending everyone to "is Java installed?".
+    (
+        "engine.program.notGranted",
+        "The `process:java` permission is not granted, so the engine cannot start; only plain-text mode is available. Grant it in Settings › Plugins › Installed › Permissions and try again.",
+        "未授予 process:java 权限，引擎起不来，只能退回纯文本模式。请在 设置 › 插件 › 已安装 › Permissions 授予该权限后重试。",
+    ),
+    (
+        "engine.program.notApproved",
+        "The `process:java` permission is granted, but no Java executable is approved yet. Run \"Approve Java for engine\" to confirm the `java` on PATH.",
+        "已授予 process:java 权限，但还没有批准任何 Java 可执行文件。请运行「批准 Java 作为引擎程序」命令，确认 PATH 上的 java。",
+    ),
+    (
+        "engine.program.changed",
+        "The approved Java executable changed or disappeared, so the engine cannot start; only plain-text mode is available. Review it in Settings › Plugins › Installed › Permissions.",
+        "已批准的 Java 可执行文件已变更或消失，引擎起不来，只能退回纯文本模式。请到 设置 › 插件 › 已安装 › Permissions 重新核对可执行文件。",
     ),
     (
         "engine.java.unsupportedVersion",
@@ -4405,6 +4451,7 @@ mod tests {
         "engine.download",
         "engine.explain",
         "engine.handshake",
+        "engine.program",
         // The whole key, not the `engine.java` family: `engine.javaPath` is a
         // setting key (settings.rs) and would otherwise be swept in as a message
         // key that has no text.

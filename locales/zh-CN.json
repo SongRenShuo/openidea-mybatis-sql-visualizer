@@ -549,6 +549,7 @@
   "Used when the project index cannot place the statement": "工程索引定位不到语句时用这些候选跳转",
   "Import settings": "导入设置",
   "Open permissions": "打开权限面板",
+  "Approve Java for engine": "批准 Java 作为引擎程序",
   "引擎下载地址": "引擎下载地址",
   "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。": "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。",
   "首次使用时下载引擎": "首次使用时下载引擎",

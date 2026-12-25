@@ -26,6 +26,7 @@ pub mod console_sql;
 pub mod console_table;
 pub mod db_menu;
 pub mod describe_table;
+pub mod engine_approve_program;
 pub mod explain;
 pub mod feedback;
 pub mod generate_crud;

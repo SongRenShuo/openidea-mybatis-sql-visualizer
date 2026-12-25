@@ -64,6 +64,7 @@ const USER_COMMANDS: &[&str] = &[
     "check-sql",
     "console-count-table",
     "console-explain-table",
+    "engine-approve-program",
     "explain",
     "feedback",
     "generate-crud",

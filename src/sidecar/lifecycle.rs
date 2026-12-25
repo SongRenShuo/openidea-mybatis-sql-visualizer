@@ -45,8 +45,8 @@
 //! [`DegradeReason::HandshakeFailed`]. That is deliberate: the plugin must never
 //! pretend an engine answered when it did not.
 
-use openidea_plugin::HttpRequest;
 use openidea_plugin::host::{self, Child, Command, ProcessOptions};
+use openidea_plugin::{HttpRequest, ProgramState};
 
 use super::{Sha256Error, pinned_sha256_hex, verify_sha256};
 
@@ -112,6 +112,14 @@ pub enum DegradeReason {
     Sha256Mismatch { expected: String, actual: String },
     /// `java` could not be started at all (approved `process:java`, PATH…).
     SpawnFailed(String),
+    /// `process:java` is undeclared or refused (API 1.26 `program_state`).
+    ProgramNotGranted,
+    /// `process:java` was granted before `java` was installed, so no executable
+    /// is pinned yet; the `engine-approve-program` command can confirm the one
+    /// on PATH.
+    ProgramNotApproved,
+    /// The approved `java` executable changed or disappeared.
+    ProgramChanged,
     /// The `java` that ran the engine is older than the jar's class files, so
     /// the JVM refused the jar before any of our code ran.
     ///
@@ -143,6 +151,9 @@ impl DegradeReason {
             DegradeReason::Sha256Malformed(_) => "engine.sha256.malformed",
             DegradeReason::Sha256Mismatch { .. } => "engine.sha256.mismatch",
             DegradeReason::SpawnFailed(_) => "engine.spawn.failed",
+            DegradeReason::ProgramNotGranted => "engine.program.notGranted",
+            DegradeReason::ProgramNotApproved => "engine.program.notApproved",
+            DegradeReason::ProgramChanged => "engine.program.changed",
             DegradeReason::JavaUnsupportedVersion { .. } => "engine.java.unsupportedVersion",
             DegradeReason::HandshakeFailed(_) => "engine.handshake.failed",
             DegradeReason::VersionMismatch { .. } => "engine.version.mismatch",
@@ -751,12 +762,36 @@ pub fn engine_command(java: &str, jar: &str) -> (String, Vec<String>) {
     )
 }
 
+/// The engine-side degrade for an API 1.26 `process:java` grant that is not
+/// ready to start. `Ready` returns `None` (the normal spawn path continues);
+/// the other three states each have a distinct fix and hence a distinct key.
+/// Pure so the four states are pinned by tests without touching the host.
+pub fn degrade_for_program_state(state: ProgramState) -> Option<DegradeReason> {
+    match state {
+        ProgramState::Ready => None,
+        ProgramState::NotGranted => Some(DegradeReason::ProgramNotGranted),
+        ProgramState::NotApproved => Some(DegradeReason::ProgramNotApproved),
+        ProgramState::Changed => Some(DegradeReason::ProgramChanged),
+    }
+}
+
 /// Start the pinned engine over stdin/stdout JSON lines.
 ///
-/// Steps: resolve the jar → verify sha256 → resolve the `java` → spawn
-/// `<java> -jar <jar> --stdio` → handshake (a `ping` line, version check) within
-/// [`timeouts`].
+/// Steps: check the `process:java` grant → resolve the jar → verify sha256 →
+/// resolve the `java` → spawn `<java> -jar <jar> --stdio` → handshake (a `ping`
+/// line, version check) within [`timeouts`].
 pub fn start(version: &str) -> Result<EngineHandle, DegradeReason> {
+    // API 1.26: check the grant before resolving/downloading the jar or reaching
+    // `start_stream`. `program_state` never prompts or starts a process; on a
+    // 1.25 host it returns an error and we fall through to the existing
+    // `engine.spawn.failed` path. The three non-ready states get their own
+    // actionable keys, while a ready grant keeps the generic spawn semantics.
+    if let Ok(state) = host::program_state("java", None)
+        && let Some(reason) = degrade_for_program_state(state)
+    {
+        return Err(reason);
+    }
+
     let resolved = resolve_engine_path(version)?;
 
     // Verify local tiers too (the download tier already verified).
@@ -865,6 +900,56 @@ mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
     use std::collections::HashSet;
+
+    // ---- API 1.26 process:java grant state ----
+
+    #[test]
+    fn program_state_maps_to_distinct_degrade_keys_and_ready_continues() {
+        assert_eq!(degrade_for_program_state(ProgramState::Ready), None);
+        for (state, expected) in [
+            (ProgramState::NotGranted, "engine.program.notGranted"),
+            (ProgramState::NotApproved, "engine.program.notApproved"),
+            (ProgramState::Changed, "engine.program.changed"),
+        ] {
+            let reason = degrade_for_program_state(state).expect("non-ready state degrades");
+            assert_eq!(reason.message_key(), expected);
+            assert_ne!(reason.message_key(), "engine.spawn.failed");
+        }
+        // Generic spawn failure keeps its original key and semantics.
+        assert_eq!(
+            DegradeReason::SpawnFailed("no java".into()).message_key(),
+            "engine.spawn.failed"
+        );
+    }
+
+    #[test]
+    fn start_reads_program_state_before_resolving_or_spawning() {
+        for (state, expected) in [
+            (ProgramState::NotGranted, "engine.program.notGranted"),
+            (ProgramState::NotApproved, "engine.program.notApproved"),
+            (ProgramState::Changed, "engine.program.changed"),
+        ] {
+            let host = MockHost::install();
+            host.set_program_state("java", state);
+            let Err(reason) = start(crate::sidecar::pinned_version()) else {
+                panic!("{state:?} must degrade before resolving the jar");
+            };
+            assert_eq!(reason.message_key(), expected, "{state:?} → {reason:?}");
+        }
+        // A ready grant falls through to the existing jar-resolution path.
+        let host = MockHost::install();
+        host.set_program_state("java", ProgramState::Ready);
+        let Err(reason) = start(crate::sidecar::pinned_version()) else {
+            panic!("no jar in the mock host");
+        };
+        assert!(
+            matches!(
+                reason,
+                DegradeReason::BinaryMissing | DegradeReason::DownloadDisabled
+            ),
+            "a ready grant falls through to the jar path: {reason:?}"
+        );
+    }
 
     // ---- health state machine (≥4 cases) ----
 
@@ -1462,7 +1547,8 @@ mod tests {
 
     #[test]
     fn start_degrades_in_a_bare_mock_instead_of_pretending() {
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        host.set_program_state("java", ProgramState::Ready);
         match start("0.1.0") {
             Err(reason) => assert!(matches!(
                 reason,

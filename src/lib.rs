@@ -190,6 +190,10 @@ impl Plugin for Main {
             commands::cache_clear::ID => commands::cache_clear::run(ctx, arg),
             commands::build_info::ID => commands::build_info::run(ctx, arg),
             commands::open_permissions::ID => commands::open_permissions::run(ctx, arg),
+            // API 1.26: a window command may ask the host to confirm the `java`
+            // executable on PATH for a `process:java` grant made before it was
+            // installed. Never called from activation or a notification button.
+            commands::engine_approve_program::ID => commands::engine_approve_program::run(ctx, arg),
             commands::console_sql::ID => commands::console_sql::run(ctx, arg),
             // Lane L-D (D-12 / D-21 / D-23b): MCP audit listing, capture pause /
             // resume, and "open the previewed SQL in the Query Console".

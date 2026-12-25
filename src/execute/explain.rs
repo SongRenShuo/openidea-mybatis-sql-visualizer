@@ -571,6 +571,13 @@ pub fn degrade_detail(reason: &DegradeReason) -> String {
             format!("engine sha256 mismatch: expected {expected}, got {actual}")
         }
         DegradeReason::SpawnFailed(detail) => format!("engine spawn failed: {detail}"),
+        DegradeReason::ProgramNotGranted => "process:java is not granted".to_string(),
+        DegradeReason::ProgramNotApproved => {
+            "process:java is granted but no java executable is approved yet".to_string()
+        }
+        DegradeReason::ProgramChanged => {
+            "the approved java executable changed or disappeared".to_string()
+        }
         DegradeReason::JavaUnsupportedVersion {
             class_file,
             max_supported,
@@ -1981,7 +1988,8 @@ mod tests {
 
     #[test]
     fn a_missing_engine_degrades_to_the_structured_unavailable_result() {
-        let _host = openidea_plugin::mock::MockHost::install();
+        let host = openidea_plugin::mock::MockHost::install();
+        host.set_program_state("java", openidea_plugin::ProgramState::Ready);
         let result = run_explain("SELECT 1", "MySQL", &pg_conn());
         let ExplainResult::Unavailable(unavailable) = &result else {
             panic!("a bare mock has no engine jar; run_explain must degrade: {result:?}");
