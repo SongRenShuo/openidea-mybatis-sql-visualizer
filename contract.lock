@@ -1,7 +1,7 @@
 {
   "sourceRepo": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer",
-  "sourceBranch": "integration/T-PluginMiddleware",
-  "sourceCommit": "511331846657abf2fde9a0ef08016840ea210a37",
+  "sourceBranch": "integration/T-SqlvNaming",
+  "sourceCommit": "7f523c7046d1fbc2aab0f17bad8153728649bf5a",
   "contractVersion": 1,
   "supportedContractVersions": [1],
   "vendoredAt": "2026-12-18",
@@ -12,15 +12,15 @@
     "excludes": ["contracts/VENDORED.md", "contracts/fixtures/parity.divergences.json"],
     "comment": "The excluded two are port-side files, not part of the upstream snapshot; including them would make bundleSha256 impossible to reproduce from the source repo. See contracts/VENDORED.md §3 for the exact command and for why this differs from the literal sha256sum form in contracts/README.md §4."
   },
-  "bundleSha256": "5ce4e8fb2040e239377b2b041595ba5d85383dd6343f2b519e30030984dea164",
+  "bundleSha256": "fce4c44b74f72c902cee279d34089e5eeaa8f9d257d61e29a167d913aa179e93",
   "files": [
     {
       "path": "contracts/README.md",
-      "sha256": "bfdd41908d4c87c6bc5280d4317bbef54996d9151db34cc2600b3184369d09ef"
+      "sha256": "6acb3ae3609b6cc2415d79e9ba0966890a17ee5d6c0b54858f39b0a3d21c691c"
     },
     {
       "path": "contracts/contract.json",
-      "sha256": "5cd8ff250abaa3cb4f21ecb2882e48f75f69403a282ac860ef88dbd55d1ed9ec"
+      "sha256": "dd7db58536f999960cf8dade1d41a314e51506b1bb43efc8fcc44812cd29a66b"
     },
     {
       "path": "contracts/fixtures/parity.jsonl",
@@ -84,7 +84,7 @@
     },
     {
       "path": "contracts/mcp/tools.json",
-      "sha256": "1d2b3bb85913870c6a5d6510e42c66e4c080653e8fbe456452f8bcb978f6c794"
+      "sha256": "df65d2b50c757e08b851b7523a76af5b3e22c691d0c13390a237028e6de2834b"
     },
     {
       "path": "contracts/render-result.schema.json",
@@ -92,7 +92,7 @@
     },
     {
       "path": "contracts/render.schema.json",
-      "sha256": "869fa4cc9dd3844d976933fd2dd5f259a512b610d92abf9699c2b4c39ce7e425"
+      "sha256": "ee0a71e5170ec16991283794f45e1835e4f74d7da0f54580de696586001e65d1"
     },
     {
       "path": "contracts/vocabulary.json",

@@ -1,13 +1,13 @@
 {
   "contractVersion": 1,
-  "name": "mpsv-plugin-contract",
+  "name": "sqlv-plugin-contract",
   "generatedAt": "2026-12-17",
   "source": "mybatis-plus-sql-visualizer/contracts（原版仓，唯一真相）",
   "describedImplementations": [
     {
       "id": "intellij",
       "repo": "mybatis-plus-sql-visualizer",
-      "entry": "sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt",
+      "entry": "sub-projects/engine-jar/src/main/kotlin/sqlv/engine/EngineApi.kt",
       "role": "reference implementation / parity oracle"
     },
     {

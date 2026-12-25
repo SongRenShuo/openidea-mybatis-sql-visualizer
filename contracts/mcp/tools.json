@@ -1,6 +1,6 @@
 {
   "contractVersion": 1,
-  "name": "mpsv-mcp-tools",
+  "name": "sqlv-mcp-tools",
   "description": "本插件 MCP 工具规格的唯一定义处（U7）。名字 / readOnly / destructive / inputSchema 逐条对照移植仓 plugin.toml 的 [[contributes.mcpTools]] 段（12 条，全部 readOnly=true、destructive=false）；入参 schema 内容逐字节复制自移植仓 src/mcp/schemas/，其中 inputSchema 路径相对本文件所在目录（contracts/mcp/）。工具描述是给 agent 看的一行英文摘要（两份仓的 MCP 文案都是英文），契约说明本身用中文。",
   "envelope": {
     "$comment": "结果信封（U7 归一化规则）。移植仓 src/mcp/contract.rs:69-96 已是此形状；原版现状返回纯文本 + 大写错误码，收敛是行为变更，另立单。",

@@ -16,11 +16,11 @@
 | 项 | 值 |
 | --- | --- |
 | 源仓 | `mybatis-plus-sql-visualizer`（原版仓，契约唯一真相） |
-| 源分支 | `integration/T-PluginMiddleware` |
-| 源提交 | `511331846657abf2fde9a0ef08016840ea210a37`（`Merge branch 'lane/mw-u1-contract' into integration/T-PluginMiddleware`） |
+| 源分支 | `integration/T-SqlvNaming` |
+| 源提交 | `7f523c7046d1fbc2aab0f17bad8153728649bf5a`（`fix(sqlv): 跨车道残留清理——agent 测试产物名与 transport 旧键兼容`） |
 | 源路径 | `contracts/` |
 | 契约版本 | `contractVersion = 1`（见 `contracts/contract.json`） |
-| 落地时间 | 2026-12-18 |
+| 落地时间 | 2026-12-26 |
 | 指纹登记 | 本仓根 `contract.lock` |
 
 快照内容取自原版仓工作树逐字节复制，**不做本地修改**；唯一改动是行尾：原版仓
@@ -28,10 +28,10 @@
 （检出为 LF），故本仓工作树里这 21 个文件统一为 LF。指纹算法对行尾稳健（见 §3），
 所以「CRLF 源 → LF 快照」不会让 `bundleSha256` 变成一个新值。
 
-本次快照相对上一次（源提交 `a666a220`）的变化：新增 U1/U2 契约 4 份
-（`render-result.schema.json`、`vocabulary.json`、`log-event.schema.json`、
-`log-entry.schema.json`），更新 `README.md`、`contract.json`；
-`fixtures/parity.jsonl` 与 12 份 `mcp/schemas/*` 未变。`contractVersion` 仍为 `1`。
+本次快照相对上一次（源提交 `511331846657abf2fde9a0ef08016840ea210a37`）的变化：
+`mpsv` → `sqlv` 全局命名同步，更新 `README.md`、`contract.json`、`mcp/tools.json`、
+`render.schema.json` 4 份；其余 17 份（含 `fixtures/parity.jsonl` 与 12 份
+`mcp/schemas/*`）未变。`contractVersion` 仍为 `1`，21 文件清单不变。
 
 ## 2 禁止在本仓直接改契约
 
@@ -67,7 +67,7 @@
 当前值：
 
 ```
-bundleSha256 = 5ce4e8fb2040e239377b2b041595ba5d85383dd6343f2b519e30030984dea164
+bundleSha256 = fce4c44b74f72c902cee279d34089e5eeaa8f9d257d61e29a167d913aa179e93
 ```
 
 复算（在仓库根，Git Bash / POSIX shell）：
@@ -112,13 +112,13 @@ find contracts -type f ! -name '*.tmp' \
 
 ```bash
 # 1. 在原版仓集成分支上拿到新提交号
-cd <原版仓>/.worktrees/integration-plugin-middleware
+cd <原版仓>/.worktrees/integration-sqlv-naming
 git log --oneline -1 -- contracts/
 
 # 2. 整体替换快照（先删旧目录，避免残留文件混进指纹）
 cd <移植仓>/.worktrees/<lane>
 rm -rf contracts
-cp -r <原版仓>/.worktrees/integration-plugin-middleware/contracts ./contracts
+cp -r <原版仓>/.worktrees/integration-sqlv-naming/contracts ./contracts
 find contracts -type f -exec sed -i 's/\r$//' {} \;   # 原版 CRLF → 本仓 LF
 
 # 3. 重新计算并更新 contract.lock（sourceCommit / bundleSha256 / files[] / contractVersion）
