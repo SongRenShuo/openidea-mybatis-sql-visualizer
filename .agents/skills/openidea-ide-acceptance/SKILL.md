@@ -12,10 +12,16 @@ description: OpenIDEA 插件（plugin.toml + Rust/wasm 或纯声明）的真机�
 
 1. **产物新鲜度**：`dist/plugin.wasm` 的 mtime 必须晚于最近一次 `src/` 改动。
    ```bash
-   ls -la dist/plugin.wasm && git log -1 --format=%ci
+   ls -la --time-style=full-iso dist/plugin.wasm && git log -1 --format=%ci
    ```
    改了代码没 `openidea-plugin build`，IDE 跑的还是旧 wasm；**清单（plugin.toml）变更是重启生效，代码变更是 build + 重启**，两条路独立，
    别用「新菜单出现了」推断代码也是新的。
+   **2026-12-25 坑（L-2026.12.25-1 / L17）**：`cargo build --release --locked --target wasm32-wasip2` 只写
+   `target/wasm32-wasip2/release/openidea_plugin_mybatis_plus_sql_visualizer.wasm`，**不会**更新 `dist/plugin.wasm`；
+   linked dev 读的是清单里声明的 `wasm = "dist/plugin.wasm"`。于是「新清单 + 旧 wasm」会让新命令在 Actions 里可见、
+   命令体却仍是旧代码（迁移通知不弹、深链不生效、诊断日志不出现），极易误判成产品缺陷。
+   必须 `cp target/wasm32-wasip2/release/openidea_plugin_mybatis_plus_sql_visualizer.wasm dist/plugin.wasm`
+   或跑 `openidea-plugin build` 后再重启 IDE；CI 走 `openidea-plugin build` 自动拷贝，不受影响。
 2. **清单自洽**：`openidea-plugin check .` 必须 `ok`（它只校验清单引用到的文件：图标/页面/schema；没被声明的资产不读也不进包）。
 3. **能力与授权**：新增 `required` 能力会让已 link 的插件**静默不加载**。备份并检查
    `%APPDATA%\ai.l0ng.openidea\plugins\grants.json`，缺批准就补，再强杀进程重启（`Stop-Process -Force`，别只关窗口）。
@@ -76,6 +82,15 @@ node scripts/cdp-e2e.mjs                       # 已开着 9222 时直接连
 能验的：主壳 DOM、面板页（bridge/状态行/页签）、靠右键菜单驱动的命令（`Input.dispatchMouseEvent` 右键 + JS `it.click()` 点菜单项是好用的，实测能跑 `preview-sql`）。
 
 > 顺带一条判据：宿主会在设置窗弹「某些快捷键已被其他应用占用」的 toast，列出真正到不了 IDE 的键。排查「按了没反应」先看这张单子——2026-12-04 本机列的是 `Ctrl+Alt+P, Alt+Tab, Alt+Shift+Tab, Alt+Shift+E`，`Alt+Shift+Q` / `Alt+Shift+J` 不在其中。
+
+## 1.7 API 1.26 验收新增注意（2026-12-25，L-2026.12.25-2..5 / L17）
+
+1. **设置节点只有一个，旧位置留不了迁移页**：1.26 `[[contributes.settings]]` 声明的 key 恒为 `"settings"`（`ui_points.rs:1192`），前端按 `pluginId\0point\0key` 投影会撞键只留一条；`open_settings` 只读 `decls.first()`（`api/mod.rs:3687`）。`SettingsDecl` 无 `order`，`group = "tools"` 固定 `order: 610`，同序按 `title.localeCompare` 排（`settings/model/pages.ts:22`）——**不能保证排在其他插件之前**。迁移提醒走一次性通知 +「打开设置」按钮（`notify_with_actions` → `open-settings` 命令 → `open_settings("ui-actions")`）。
+2. **截图键是顶层 `[[screenshots]]`**（`manifest.rs:74/260`），不是 `[[contributes.screenshots]]`；linked dev 不渲染市场截图包（`PluginsPage.tsx:920` 从市场索引读 bundle），要验截图 UI 必须用发行包/市场索引，别拿 linked dev 判假缺陷。
+3. **「命令没执行」先查焦点与宿主日志**：用户切到别的应用后，CDP `Input.dispatchMouseEvent` 到非前台 IDE 窗口会静默失效（菜单关了但命令没派发）。用 `AttachThreadInput` 置前再点；判命令真执行看宿主日志 `capture.start:` / `[mpsv-timing]` 或插件 storage 写入，**别只看菜单关闭**。
+4. **通知在主 DOM 里搜不到不等于没弹**：`notify_with_actions` 的提示进「通知」中心（`runtimeUi.tsx:1273`），要在通知面板读；更硬的判据是插件 storage 里的 `onboarding.*.shown=1`（`try_tip_once` 只在 `notify` 返回 Ok 后记账）。
+5. **设置勾选要点「应用」才落盘**：JS `input.click()` 只改 DOM 不写 `settings.toml`；必须真实鼠标点 checkbox + 点「应用」。验 `open_settings("<page>#<key>")` 深链时先核 `settings.toml` 已落目标值，再跑命令，焦点落在 `data-setting-key=<key>` 的控件上即为通过；验完恢复原值。
+6. **多车道并行编译要关增量**：7 个 worktree 各自 `target/` + 主仓 `target/debug/incremental` 可达 24 GiB 并撑满磁盘；全量门禁统一带 `CARGO_INCREMENTAL=0`，收尾删已合流 worktree（Windows 长路径残留用 `\\?\` + Python `shutil.rmtree`）。
 
 ## 2 夹具先行
 

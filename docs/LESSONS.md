@@ -209,3 +209,14 @@ let host = MockHost::install();        //    "no mock host: call MockHost::insta
 `views.post-message` 是广播，未匹配的帧在页面侧被丢弃，收不到也可能是投递路径不同。
 本次真机读数：`visualizer-demo` 面板 root 是自己的、0 行；`mybatis-plus-demo` root 是自己的、
 1 行 / `已扫描 18 行`；只在后者触发运行，前者全程不动。
+
+## L17 linked dev 真机验收：产物新鲜度与 1.26 宿主边界
+
+`cargo build --release --target wasm32-wasip2` 只写 `target/wasm32-wasip2/release/`，**不更新 `dist/plugin.wasm`**；IDE 的 linked dev 读清单里的 `wasm = "dist/plugin.wasm"`，于是「新清单 + 旧 wasm」会让新命令可见却不执行，伪装成产品缺陷。
+判据：`dist/plugin.wasm` 的 mtime 必须晚于最近一次 `src/` 改动（CI 走 `openidea-plugin build` 自动拷贝，不受影响）。
+
+1.26 宿主每插件只有一个 settings 节点（声明 key 恒 `"settings"`、`open_settings` 只读首条声明），旧位置留不了迁移页，改用一次性通知 +「打开设置」按钮；`SettingsDecl` 无 `order`，`tools` 节点钉 `order: 610` 后按标题 `localeCompare` 排。截图声明是顶层 `[[screenshots]]`，linked dev 不渲染市场截图包。
+
+CDP 验收还要注意：非前台窗口的 `Input.dispatchMouseEvent` 会静默失效（用宿主日志确认命令真执行）；通知进「通知」中心而非主 DOM（`onboarding.*.shown` 存储标记是更硬的判据）；设置勾选要点「应用」才落 `settings.toml`；多车道并行编译用 `CARGO_INCREMENTAL=0`，避免 `target/debug/incremental` 撑满磁盘。
+
+详见 `docs/经验总结/20261225-1040-API126基线抬升与真机CDP验收-经验总结.md`。
