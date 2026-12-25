@@ -91,6 +91,7 @@ node scripts/cdp-e2e.mjs                       # 已开着 9222 时直接连
 4. **通知在主 DOM 里搜不到不等于没弹**：`notify_with_actions` 的提示进「通知」中心（`runtimeUi.tsx:1273`），要在通知面板读；更硬的判据是插件 storage 里的 `onboarding.*.shown=1`（`try_tip_once` 只在 `notify` 返回 Ok 后记账）。
 5. **设置勾选要点「应用」才落盘**：JS `input.click()` 只改 DOM 不写 `settings.toml`；必须真实鼠标点 checkbox + 点「应用」。验 `open_settings("<page>#<key>")` 深链时先核 `settings.toml` 已落目标值，再跑命令，焦点落在 `data-setting-key=<key>` 的控件上即为通过；验完恢复原值。
 6. **多车道并行编译要关增量**：7 个 worktree 各自 `target/` + 主仓 `target/debug/incremental` 可达 24 GiB 并撑满磁盘；全量门禁统一带 `CARGO_INCREMENTAL=0`，收尾删已合流 worktree（Windows 长路径残留用 `\\?\` + Python `shutil.rmtree`）。
+7. **夹具在主仓没有时开 demo 项目，并用 MCP 验引擎链**：主菜单 →「最近打开」→ `mybatis-plus-demo` → 弹「要如何打开」选「新窗口」（**该弹窗阻塞所有 CDP 点击**）；`UserMapper.xml` 悬停语句 id 可验卡片 3 按钮 +「更多操作」。宿主 MCP 配置在 `%APPDATA%\ai.l0ng.openidea\mcp\server.json`（token 不落日志），工具名带命名空间 `songrenshuo_mybatis_sql_visualizer__sqlv_explain`，带 `X-OpenIDEA-Project` 头；`execute=true, sql="SELECT 1", connection={"url":"jdbc:mysql://127.0.0.1:3306/test"}` 无数据库也能走到引擎解析：先 `engine.program.notApproved`（Actions 跑「批准 Java 作为引擎程序」→ 弹窗点「允许」），再配本地 3 s 延迟假 jar 服务与 `engine.downloadUrl` → 首调 0.06 s 返回「后台下载已启动」、5 s 后次调 0.05 s 返回 `engine.sha256.mismatch`，即验完 `net.start` + 进度任务 + 定时器轮询 + 摘要校验闭环；收尾恢复 `engine.downloadUrl=""` 并关测试服务。
 
 ## 2 夹具先行
 
