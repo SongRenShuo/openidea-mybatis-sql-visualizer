@@ -1342,8 +1342,9 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "Go to the Mapper XML statement",
         "跳转到 Mapper XML 语句",
     ),
-    // API 1.21 hover-card actions (`decorations.set-actionable`): the markdown
-    // title and the buttons on the card.
+    // API 1.21 / 1.26 hover-card actions (`decorations.set-actionable`): the
+    // markdown title and the actions on the card (first three as buttons, the
+    // rest under "More Actions" in 1.26).
     ("cards.hover.title", "SQL statement", "SQL 语句"),
     ("cards.action.preview", "Preview SQL", "预览 SQL"),
     (
@@ -1352,6 +1353,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
         "跳转 Mapper / XML",
     ),
     ("cards.action.check", "Check SQL", "检查 SQL"),
+    ("cards.action.perf_advice", "Performance Advice", "性能建议"),
+    ("cards.action.explain", "Explain", "执行计划"),
     // API 1.21 console links (`host::set-console-links`): the tooltip on a
     // clickable console line, and the command's own failure titles.
     (
