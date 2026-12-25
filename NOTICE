@@ -20,17 +20,17 @@ This product includes software developed by other projects.
    Linked at build time from https://github.com/l0ng-ai/openidea at tag
    v0.1.51. Its licence and notices are those of the OpenIDEA repository.
 
-3. mps-sql-agent.jar
+3. sqlv-agent.jar
 
    Built from the IntelliJ repository's `sub-projects/sql-visualizer-agent` and
-   bundled at `agent/mps-sql-agent.jar`, because `[[contributes.javaAgents]]`
+   bundled at `agent/sqlv-agent.jar`, because `[[contributes.javaAgents]]`
    only accepts a jar inside the package. It relocates ASM (BSD-3-Clause)
    under the agent's own namespace.
 
 4. PostgreSQL JDBC Driver 42.7.1 (BSD-2-Clause) and Microsoft JDBC Driver for
    SQL Server 12.4.2.jre11 (MIT)
 
-   Shipped inside the engine jar (`mpsv-engine-<version>.jar`, downloaded at
+   Shipped inside the engine jar (`sqlv-engine-<version>.jar`, downloaded at
    first use and verified against `engine/ENGINE_VERSION.sha256`) so the
    sidecar can run a read-only EXPLAIN against PostgreSQL or SQL Server.
 

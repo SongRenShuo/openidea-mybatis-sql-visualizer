@@ -8,9 +8,9 @@
 # sha256 are in the repository, and the runtime downloads the jar once.
 #
 # Resolution order (matches src/sidecar::resolve_engine_path):
-#   1) the jar passed as $1, else $MPSV_ENGINE_JAR,
-#      else engine/mpsv-engine-<version>.jar in this repo (developer / link runs);
-#   2) the runtime additionally tries <fs.plugin_dir()>/mpsv-engine-<version>.jar
+#   1) the jar passed as $1, else $SQLV_ENGINE_JAR (old $MPSV_ENGINE_JAR falls back),
+#      else engine/sqlv-engine-<version>.jar in this repo (developer / link runs);
+#   2) the runtime additionally tries <fs.plugin_dir()>/sqlv-engine-<version>.jar
 #      and the configured `engine.downloadUrl` — those are not checked here.
 #
 # Exit codes (stable — referenced by tests and CI):
@@ -19,7 +19,7 @@
 #   3  jar not found
 #   4  the pin cannot be trusted: ENGINE_VERSION.sha256 missing, empty,
 #      unreadable, multi-line, not 64 hex characters, or naming a jar other than
-#      mpsv-engine-<version>.jar
+#      sqlv-engine-<version>.jar
 #   5  sha256 mismatch (a corrupt or wrong-version jar)
 #
 # Exit 4 is deliberate over "let it slide": an unreadable pin used to end the
@@ -55,8 +55,9 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
   exit 2
 fi
 
-# Jar selection: explicit argument, then $MPSV_ENGINE_JAR, then the repo-local jar.
-jar="${1:-${MPSV_ENGINE_JAR:-$root/engine/mpsv-engine-$version.jar}}"
+# Jar selection: explicit argument, then $SQLV_ENGINE_JAR (old $MPSV_ENGINE_JAR
+# falls back), then the repo-local jar.
+jar="${1:-${SQLV_ENGINE_JAR:-${MPSV_ENGINE_JAR:-$root/engine/sqlv-engine-$version.jar}}}"
 
 # The pin, read once, loudly.
 #
@@ -75,7 +76,7 @@ read_pin() {
   fi
   if [[ ! -s "$sha_file" ]]; then
     echo "engine: ENGINE_VERSION.sha256 is empty (pin=$version): $sha_file" >&2
-    echo "  (record '<sha256>  mpsv-engine-$version.jar'; an empty pin trusts nothing)" >&2
+    echo "  (record '<sha256>  sqlv-engine-$version.jar'; an empty pin trusts nothing)" >&2
     exit 4
   fi
 
@@ -103,7 +104,7 @@ read_pin() {
   fi
   if [[ -z "${pin_digest//[[:space:]]/}" ]]; then
     echo "engine: ENGINE_VERSION.sha256 records no digest (pin=$version): $sha_file" >&2
-    echo "  (record '<sha256>  mpsv-engine-$version.jar'; a blank pin trusts nothing)" >&2
+    echo "  (record '<sha256>  sqlv-engine-$version.jar'; a blank pin trusts nothing)" >&2
     exit 4
   fi
 }
@@ -119,7 +120,7 @@ if [[ "$pin_only" == 1 ]]; then
   # The recorded file name is half the pin: a version bump that leaves the old
   # name behind is the drift this catches (the digest alone cannot say which jar
   # it describes).
-  want_name="mpsv-engine-$version.jar"
+  want_name="sqlv-engine-$version.jar"
   if [[ -n "$pin_name" && "$pin_name" != "$want_name" ]]; then
     echo "engine: ENGINE_VERSION.sha256 names '$pin_name' but ENGINE_VERSION is $version" >&2
     echo "  (want $want_name)" >&2
@@ -131,7 +132,7 @@ fi
 
 if [[ ! -f "$jar" ]]; then
   echo "engine: jar not found: $jar" >&2
-  echo "  (build it in the IntelliJ repo, or pass a path / set MPSV_ENGINE_JAR)" >&2
+  echo "  (build it in the IntelliJ repo, or pass a path / set SQLV_ENGINE_JAR)" >&2
   exit 3
 fi
 

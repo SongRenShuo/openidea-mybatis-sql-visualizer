@@ -4,10 +4,10 @@
 # Usage:
 #   scripts/sync-agent-jar.sh                  # copy the IntelliJ repo's build output into
 #                                              # agent/ and rewrite agent/AGENT_VERSION
-#   scripts/sync-agent-jar.sh --check          # verify agent/mps-sql-agent.jar against the pin
+#   scripts/sync-agent-jar.sh --check          # verify agent/sqlv-agent.jar against the pin
 #   scripts/sync-agent-jar.sh --check <jar>    # verify another jar against the pin
 #
-# Why this exists: `agent/mps-sql-agent.jar` is a **committed binary** — `plugin.toml` points at
+# Why this exists: `agent/sqlv-agent.jar` is a **committed binary** — `plugin.toml` points at
 # it (`javaAgents[].path`), so whatever bytes are in the repo are what every user's capture agent
 # becomes. Nothing else notices when it is replaced without re-pinning: cargo never reads the jar,
 # `openidea-plugin check` validates the manifest rather than the jar, and the agent's behaviour is
@@ -23,10 +23,13 @@
 # because its version is not a semver the runtime compares — it is provenance for humans.
 #
 # Env overrides (the source path differs per machine, so nothing about it is hardcoded-only):
-#   MPSV_AGENT_JAR_SOURCE   source jar to copy
-#   MPSV_AGENT_JAR          jar to verify in --check (default: <repo>/agent/mps-sql-agent.jar)
-#   MPSV_AGENT_VERSION      version line to write (default: today as YYYY.M.D)
-#   MPSV_INTELLIJ_REPO      the IntelliJ repo root used to resolve the default source
+#   SQLV_AGENT_JAR_SOURCE   source jar to copy (old MPSV_AGENT_JAR_SOURCE falls back)
+#   SQLV_AGENT_JAR          jar to verify in --check (default: <repo>/agent/sqlv-agent.jar;
+#                           old MPSV_AGENT_JAR falls back)
+#   SQLV_AGENT_VERSION      version line to write (default: today as YYYY.M.D;
+#                           old MPSV_AGENT_VERSION falls back)
+#   SQLV_INTELLIJ_REPO      the IntelliJ repo root used to resolve the default source
+#                           (old MPSV_INTELLIJ_REPO falls back)
 #   MPSV_AGENT_ROOT         repo root (default: this script's parent directory's parent)
 #
 # Exit codes (stable — scripts/sync-agent-jar.test.sh asserts them):
@@ -55,7 +58,7 @@ esac
 
 root="${MPSV_AGENT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 pin="$root/agent/AGENT_VERSION"
-dest="$root/agent/mps-sql-agent.jar"
+dest="$root/agent/sqlv-agent.jar"
 
 sha256_of() {
   if command -v sha256sum > /dev/null 2>&1; then
@@ -104,19 +107,19 @@ read_pin() {
   return 0
 }
 
-# The plan names `<IntelliJ repo>/build/dist/mps-sql-agent.jar`; the Gradle build actually writes
+# The plan names `<IntelliJ repo>/build/dist/sqlv-agent.jar`; the Gradle build actually writes
 # the fat jar under the sub-project. Try the documented path first so the plan stays executable,
 # then the real one, so this works on a machine where only the sub-project output exists.
 resolve_source() {
-  if [[ -n "${MPSV_AGENT_JAR_SOURCE:-}" ]]; then
-    printf '%s\n' "$MPSV_AGENT_JAR_SOURCE"
+  if [[ -n "${SQLV_AGENT_JAR_SOURCE:-${MPSV_AGENT_JAR_SOURCE:-}}" ]]; then
+    printf '%s\n' "${SQLV_AGENT_JAR_SOURCE:-$MPSV_AGENT_JAR_SOURCE}"
     return 0
   fi
-  local intellij="${MPSV_INTELLIJ_REPO:-F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer}"
+  local intellij="${SQLV_INTELLIJ_REPO:-${MPSV_INTELLIJ_REPO:-F:/code/Java/Gitee/SongRenShuo/mybatis-plus-sql-visualizer}}"
   local candidate
   for candidate in \
-    "$intellij/build/dist/mps-sql-agent.jar" \
-    "$intellij/sub-projects/sql-visualizer-agent/build/dist/mps-sql-agent.jar"; do
+    "$intellij/build/dist/sqlv-agent.jar" \
+    "$intellij/sub-projects/sql-visualizer-agent/build/dist/sqlv-agent.jar"; do
     if [[ -f "$candidate" ]]; then
       printf '%s\n' "$candidate"
       return 0
@@ -131,7 +134,7 @@ write_pin() {
     printf '%s\n' "$version"
     printf '%s\n' "$sha"
     printf '%s\n' \
-      "# agent/mps-sql-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。" \
+      "# agent/sqlv-agent.jar 的钉值（D-16），由 scripts/sync-agent-jar.sh 写入，别手改。" \
       "# 第 1 行起是值：第 1 行版本（入包日，YYYY.M.D）、第 2 行 sha256；其余 \`#\` 行是说明。" \
       "# 校验：scripts/sync-agent-jar.sh --check（CI 的 static job 同跑），不符即红。" \
       "#" \
@@ -148,7 +151,7 @@ write_pin() {
 }
 
 if [[ "$mode" == "check" ]]; then
-  jar="${jar_arg:-${MPSV_AGENT_JAR:-$dest}}"
+  jar="${jar_arg:-${SQLV_AGENT_JAR:-${MPSV_AGENT_JAR:-$dest}}}"
   read_pin "$pin"
   case $? in
     0) ;;
@@ -175,9 +178,9 @@ fi
 # Copy mode.
 source_jar="$(resolve_source)" || {
   echo "agent: source jar not found" >&2
-  echo "  tried \$MPSV_AGENT_JAR_SOURCE and the default IntelliJ repo" \
+  echo "  tried \$SQLV_AGENT_JAR_SOURCE (or \$MPSV_AGENT_JAR_SOURCE) and the default IntelliJ repo" \
     "(build/dist, then sub-projects/sql-visualizer-agent/build/dist)" >&2
-  echo "  set MPSV_AGENT_JAR_SOURCE=<path to mps-sql-agent.jar> (or MPSV_INTELLIJ_REPO=<repo root>)" >&2
+  echo "  set SQLV_AGENT_JAR_SOURCE=<path to sqlv-agent.jar> (or SQLV_INTELLIJ_REPO=<repo root>)" >&2
   exit 3
 }
 
@@ -191,7 +194,7 @@ if [[ ! -f "$dest" ]]; then
   exit 4
 fi
 
-version="${MPSV_AGENT_VERSION:-$(date +%Y).$((10#$(date +%m))).$((10#$(date +%d)))}"
+version="${SQLV_AGENT_VERSION:-${MPSV_AGENT_VERSION:-$(date +%Y).$((10#$(date +%m))).$((10#$(date +%d)))}}"
 old_sha="$(sha256_of "$dest")"
 cp -f "$source_jar" "$dest"
 new_sha="$(sha256_of "$dest")"
@@ -204,5 +207,5 @@ echo "  version  $version"
 echo "  sha256   $old_sha → $new_sha"
 echo "  bytes    $bytes"
 echo "  pinned   $pin"
-echo "  next     git add agent/mps-sql-agent.jar agent/AGENT_VERSION && git commit -F <msg>"
+echo "  next     git add agent/sqlv-agent.jar agent/AGENT_VERSION && git commit -F <msg>"
 exit 0

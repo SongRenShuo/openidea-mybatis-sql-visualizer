@@ -48,7 +48,7 @@ bash scripts/check-market-caps.sh
 bash scripts/check-notes-markdown.sh
 
 say "3/6 agent jar：宿主审批 + 仓库 sha256 pin"
-# 换掉 agent/mps-sql-agent.jar 之后，宿主会因为 blake3 pin 不符而**静默跳过**
+# 换掉 agent/sqlv-agent.jar 之后，宿主会因为 blake3 pin 不符而**静默跳过**
 # -javaagent：进程照常起来、17890 不监听、面板一直空着，Run 控制台只有一行
 # `changed since it was approved`。这道闸提醒去 Permissions 里重批，并顺带跑一遍
 # 仓库自己的 sha256 pin（D-16）。没有 grants.json 的机器（CI、干净机器）自动 skip。
@@ -83,7 +83,7 @@ cat <<'CHECKLIST'
    - 五个页签各开一遍
    - 静态渲染：mapper XML / 注解 SQL / Wrapper 链 / MPJ 联表各一条
    - 增强捕获：授权 java.agent + net 后启动应用；拒绝档确认报「增强捕获不可用」
-     —— 本轮换过 agent/mps-sql-agent.jar 的话，**必须先在宿主里重批**再启动：
+     —— 本轮换过 agent/sqlv-agent.jar 的话，**必须先在宿主里重批**再启动：
      设置 › 插件 › 已安装 › MyBatis SQL Visualizer › Permissions › 批准新的 jar → 应用。
      宿主用 blake3 钉住你批准过的字节，换了字节之后每次 launch 都会静默跳过
      -javaagent（Run 控制台只有一行 changed since it was approved，17890 不监听，

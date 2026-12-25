@@ -22,7 +22,7 @@
 //   --root      要探的仓库根（缺省：本脚本上一级目录），自测用它指到夹具目录。
 //   --baseline  基线文件（缺省：<root>/scripts/upstream-baseline.json）。
 //   --today     判断基线年龄与 engine 冻结天数的「今天」。缺省取环境变量
-//               MPSV_DRIFT_TODAY，再缺省就用固定值 2026-12-17。
+//               SQLV_DRIFT_TODAY（旧名 MPSV_DRIFT_TODAY 回落），再缺省就用固定值 2026-12-17。
 //   --strict    有 RED 时退出码 1（缺省永远 0，只当读数看）。
 //   --json      只输出一个机器可读的 JSON 对象（不给人类可读行）。
 //
@@ -41,13 +41,13 @@
 //   api.baseline-fresh          基线的 pluginApi.pinned 与本仓实际钉值是否还一致 →
 //                               PASS/WARN（不一致说明基线该刷新了，读数的滞后风险）。
 //   agent.pin-format            AGENT_VERSION 前两行值（YYYY.M.D + 64 位小写 hex）→ PASS/WARN。
-//   agent.jar-sha               AGENT_VERSION 的 sha256 与 agent/mps-sql-agent.jar 实际值 →
+//   agent.jar-sha               AGENT_VERSION 的 sha256 与 agent/sqlv-agent.jar 实际值 →
 //                               PASS / RED（jar 缺则 SKIP）。
 //   agent.source-behind         baseline.agent.sourceBehindCommits：0 PASS、>0 WARN（附基线
 //                               录制日与年龄，年龄取自 --today）。
 //   engine.pin-self-consistent  ENGINE_VERSION 是纯 semver（或 0.0.0-* 待定）且
 //                               ENGINE_VERSION.sha256 的 64 hex 与文件名对得上 → PASS/RED。
-//   engine.jar-sha              engine/mpsv-engine-<ver>.jar 存在则校 sha（PASS/RED），
+//   engine.jar-sha              engine/sqlv-engine-<ver>.jar 存在则校 sha（PASS/RED），
 //                               不存在则 SKIP——jar 不入库是正常形态。
 //   engine.frozen-days          基线 frozenDays + (today - recordedAt) > 14 天 → WARN。
 //   cases.rust-side-runner      tests/cases_parity.rs 存在（并带出 cases.jsonl 例数）→ PASS，
@@ -78,7 +78,7 @@ function argValue(flag) {
 
 const ROOT = argValue('--root') || join(HERE, '..');
 const BASELINE_PATH = argValue('--baseline') || join(ROOT, 'scripts', 'upstream-baseline.json');
-const TODAY = argValue('--today') || process.env.MPSV_DRIFT_TODAY || '2026-12-17';
+const TODAY = argValue('--today') || process.env.SQLV_DRIFT_TODAY || process.env.MPSV_DRIFT_TODAY || '2026-12-17';
 const STRICT = process.argv.includes('--strict');
 const JSON_OUT = process.argv.includes('--json');
 
@@ -300,17 +300,17 @@ if (agentPinText === null) {
   }
 }
 
-const agentJar = join(ROOT, 'agent', 'mps-sql-agent.jar');
+const agentJar = join(ROOT, 'agent', 'sqlv-agent.jar');
 if (!agentSha) {
   add('SKIP', 'agent.jar-sha', 'no usable sha256 in agent/AGENT_VERSION — jar not compared');
 } else if (!isFile(agentJar)) {
-  add('SKIP', 'agent.jar-sha', 'agent/mps-sql-agent.jar not present — nothing to hash');
+  add('SKIP', 'agent.jar-sha', 'agent/sqlv-agent.jar not present — nothing to hash');
 } else {
   const actual = sha256File(agentJar);
   if (actual === agentSha) {
-    add('PASS', 'agent.jar-sha', `agent/mps-sql-agent.jar matches the pin (${actual.slice(0, 12)}…)`);
+    add('PASS', 'agent.jar-sha', `agent/sqlv-agent.jar matches the pin (${actual.slice(0, 12)}…)`);
   } else {
-    add('RED', 'agent.jar-sha', `agent/mps-sql-agent.jar is ${actual.slice(0, 12)}… but AGENT_VERSION pins ${agentSha.slice(0, 12)}… — re-pin with scripts/sync-agent-jar.sh`);
+    add('RED', 'agent.jar-sha', `agent/sqlv-agent.jar is ${actual.slice(0, 12)}… but AGENT_VERSION pins ${agentSha.slice(0, 12)}… — re-pin with scripts/sync-agent-jar.sh`);
   }
 }
 
@@ -345,7 +345,7 @@ if (engineVerText === null) {
   } else {
     const [shaLine] = valueLines(engineShaText, 1);
     const m = /^([0-9a-f]{64})\s+(\S+)$/.exec(shaLine || '');
-    const wantName = `mpsv-engine-${engineVer}.jar`;
+    const wantName = `sqlv-engine-${engineVer}.jar`;
     if (!m) {
       add('RED', 'engine.pin-self-consistent', `ENGINE_VERSION.sha256 is not '<64 hex>  <jar name>': '${shaLine ?? ''}'`);
     } else if (m[2] !== wantName) {
@@ -364,17 +364,17 @@ if (engineVer) {
     const m = /^([0-9a-f]{64})\s+\S+$/.exec(line || '');
     return m ? m[1] : '';
   })();
-  const engineJar = join(ROOT, 'engine', `mpsv-engine-${engineVer}.jar`);
+  const engineJar = join(ROOT, 'engine', `sqlv-engine-${engineVer}.jar`);
   if (!isFile(engineJar)) {
-    add('SKIP', 'engine.jar-sha', `engine/mpsv-engine-${engineVer}.jar not in repo (normal — the runtime downloads it)`);
+    add('SKIP', 'engine.jar-sha', `engine/sqlv-engine-${engineVer}.jar not in repo (normal — the runtime downloads it)`);
   } else if (!enginePinSha) {
     add('SKIP', 'engine.jar-sha', 'no usable sha256 pin — jar not compared');
   } else {
     const actual = sha256File(engineJar);
     if (actual === enginePinSha) {
-      add('PASS', 'engine.jar-sha', `engine/mpsv-engine-${engineVer}.jar matches the pin (${actual.slice(0, 12)}…)`);
+      add('PASS', 'engine.jar-sha', `engine/sqlv-engine-${engineVer}.jar matches the pin (${actual.slice(0, 12)}…)`);
     } else {
-      add('RED', 'engine.jar-sha', `engine/mpsv-engine-${engineVer}.jar is ${actual.slice(0, 12)}… but ENGINE_VERSION.sha256 pins ${enginePinSha.slice(0, 12)}…`);
+      add('RED', 'engine.jar-sha', `engine/sqlv-engine-${engineVer}.jar is ${actual.slice(0, 12)}… but ENGINE_VERSION.sha256 pins ${enginePinSha.slice(0, 12)}…`);
     }
   }
 }
