@@ -612,7 +612,9 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
     }
     // The switch is off: naming it and opening that page is the honest answer.
     // Dialling anyway would make the stored row a lie, which is exactly the
-    // complaint this lane started from.
+    // complaint this lane started from. API 1.26 deep-links to the exact row
+    // (`<page>#<settingKey>`), so the host scrolls to and highlights the switch
+    // that KEY_SETTING_OFF / KEY_SETTING_OFF_HINT name.
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -626,7 +628,7 @@ pub fn request_enhanced(ctx: &Invocation) -> Result<Option<String>, Error> {
         t(KEY_SETTING_OFF_HINT),
         KEY_SETTING_OFF_HINT
     );
-    let _ = host::open_settings(Some("sql-log"));
+    let _ = host::open_settings(Some("sql-log#log.enhancedCapture"));
     common::emit(&out)?;
     common::push_view_best_effort(log_panel::VIEW_ID, log_panel::push_state());
     Ok(None)
@@ -2018,6 +2020,46 @@ mod tests {
         assert!(
             bridge::waiting().is_none(),
             "the switch is off: the agent port must not be touched"
+        );
+    }
+
+    #[test]
+    fn a_disabled_switch_opens_the_settings_deep_link_to_that_row() {
+        // API 1.26: `open_settings("<page>#<key>")` makes the host scroll to and
+        // highlight the declared setting. `request_enhanced` is the panel's
+        // 「启用增强捕获」 entry, so it must land on the exact switch named by
+        // KEY_SETTING_OFF / KEY_SETTING_OFF_HINT.
+        let host = MockHost::install();
+        let _guard = crate::capture::bridge::test_guard();
+        host.set_setting(bridge::ENHANCED_SETTING, "false");
+
+        let out = request_enhanced(&host.invocation()).unwrap();
+        assert!(out.is_none(), "the text goes to the Output channel");
+        let text = &host.output()[common::CHANNEL];
+        assert!(text.contains(KEY_SETTING_OFF), "{text}");
+        assert!(text.contains(KEY_SETTING_OFF_HINT), "{text}");
+        assert_eq!(
+            host.opened_settings(),
+            [Some(format!("sql-log#{}", bridge::ENHANCED_SETTING))],
+            "the deep link names the disabled switch and no other call is made"
+        );
+        assert!(bridge::waiting().is_none(), "no dial with the switch off");
+    }
+
+    #[test]
+    fn the_settings_deep_link_key_is_declared_in_the_sql_log_schema() {
+        // The host validates `<page>#<key>` against the page's declared
+        // properties and returns NotFound for an unknown key, so the deep-link
+        // key must stay in sync with `settings/sql-log.json` (the `sql-log`
+        // page's schema in `plugin.toml`).
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../settings/sql-log.json")).unwrap();
+        assert!(
+            schema["properties"]
+                .as_object()
+                .is_some_and(|props| props.contains_key(bridge::ENHANCED_SETTING)),
+            "sql-log#{} must be a declared sql-log property",
+            bridge::ENHANCED_SETTING
         );
     }
 
