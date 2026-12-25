@@ -1417,6 +1417,11 @@ pub(super) fn n_plus_one_summary(message: &Value) -> Result<(), Error> {
 /// `host::open_settings`), so the gear reaches the real controls with live
 /// values instead of a read-only copy of them inside the panel.
 ///
+/// The gear is a generic entry to the whole page, so it stays on `sql-log`
+/// rather than API 1.26's `<page>#<key>` deep link: no single row is being
+/// called out here (unlike `capture_start::request_enhanced`, which explains
+/// that `log.enhancedCapture` is off and highlights that row).
+///
 /// The host only honours the call inside a window's command or event and only
 /// for a page the plugin declares; if it refuses, the Output channel keeps the
 /// path there as a fallback, so the button never becomes a silent no-op.
