@@ -141,8 +141,8 @@ gate 失败/恢复后，`badge.yml`（github-actions[bot]）会自动提交一�
 或者走 UI「设置 › 插件 › 权限」把 `java.agent` 关掉再打开，让宿主自己重算。
 
 修好后的真机读数（2026-12-11）：应用命令行带
-`-javaagent:…\agent\mps-sql-agent.jar=port=17890,stackFrames=24` +
-`-Dmpsv.capture.transport=ws`；17890 被别的程序占用时 agent 顺延，面板显示
+`-javaagent:…\agent\sqlv-agent.jar=port=17890,stackFrames=24` +
+`-Dsqlv.capture.transport=ws`；17890 被别的程序占用时 agent 顺延，面板显示
 `agent 通道 · 已收事件 4 · 已顺延到端口 17891（17890 被占用） · pid 86940`。
 
 > 2026-12-11 上午，`2026.12.10-beta.2` 装包验收后的 link 开发版环境

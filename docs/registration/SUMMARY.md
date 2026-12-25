@@ -17,7 +17,7 @@
 | markerIcons | 3 | mapper / statement / resultmap（亮暗各一） |
 | fileIcons | 1 | `*Mapper.xml`、`*mapper.xml` |
 | menus | 1 | `projectView.context` → `capture-open-log`（选中文件路径即参数） |
-| javaAgents | 1 | `agent/mps-sql-agent.jar`，`args=port=17890,stackFrames=24`，`vmOptions=-Dmpsv.capture.transport=ws` |
+| javaAgents | 1 | `agent/sqlv-agent.jar`，`args=port=17890,stackFrames=24`，`vmOptions=-Dsqlv.capture.transport=ws` |
 
 ## 能力
 
@@ -40,7 +40,7 @@
 插件 API 1.26；2026-12-25 随上游正式版抬上来，上一档是 `v0.1.62` / 1.25）。`^1.26` 的包
 只能装在 OpenIDEA ≥ 0.1.63 的宿主上（0.1.58–0.1.62 加载不了）。
 引擎 jar **不入库**：只钉 `engine/ENGINE_VERSION`（版本）与 `engine/ENGINE_VERSION.sha256`。
-agent jar **入库**（2026-12-01 更正，此前这里写成「不入库」）：`agent/mps-sql-agent.jar` 是
+agent jar **入库**（2026-12-01 更正，此前这里写成「不入库」）：`agent/sqlv-agent.jar` 是
 `plugin.toml` 的 `javaAgents[].path` 指向的那份二进制，版本与 sha256 钉在 `agent/AGENT_VERSION`，
 用 `scripts/sync-agent-jar.sh` 从 IntelliJ 仓复制并重钉，`--check` 在 CI 里守这条钉值。
 `NOTICE` 记 JSqlParser（Apache-2.0 分支）与 ASM（BSD-3-Clause）。
