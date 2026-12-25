@@ -25,12 +25,13 @@ fn repo_file(rel: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
-/// Every plain capability name API 1.25 knows, plus the parameterised families
+/// Every plain capability name API 1.26 knows, plus the parameterised families
 /// in their `Display` spelling. Kept as a fallback for the SDK-source read and
 /// cross-checked against it when that read succeeds, so it cannot drift
-/// unnoticed. (API 1.25 adds no capability name — the enum is byte-for-byte the
-/// 1.24 one — so this list only catches up on the 1.23/1.24 arrivals
-/// `build.run`, `project.structure` and `agents.limits`.)
+/// unnoticed. (API 1.26 adds only the `url.handle:{h}` family, derived from
+/// `[[contributes.urlHandlers]]` and never declared directly in
+/// `[capabilities]`; API 1.25 added no name over 1.24, so this list also keeps
+/// the 1.23/1.24 arrivals `build.run`, `project.structure` and `agents.limits`.)
 const KNOWN_CAPABILITIES: &[&str] = &[
     "project.read",
     "editor.read",
@@ -63,6 +64,7 @@ const KNOWN_CAPABILITIES: &[&str] = &[
     "net.http:setting:{key}",
     "ipc:{p}",
     "process:{b}",
+    "url.handle:{h}",
     "lsp:{s}",
     "fs.read:{p}",
     "fs.write:{p}",

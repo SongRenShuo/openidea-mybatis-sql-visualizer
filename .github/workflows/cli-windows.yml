@@ -30,7 +30,7 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
-  CLI_TAG: v0.1.62
+  CLI_TAG: v0.1.63
 
 jobs:
   cli-windows:

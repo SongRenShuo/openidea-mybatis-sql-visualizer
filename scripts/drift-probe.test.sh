@@ -106,8 +106,8 @@ assert_lacks() {
 
 # ---------------------------------------------------------------------------
 # a. 真实钉值的原样读数：四类读数都在、等级对、缺省退出 0
-#    （钉值已追平上游最新正式版：1.25 / v0.1.62，基线同刷，所以 release-gap 是 PASS；
-#     上游 main 已到 1.26.0 且未发布 → main-gap 是 WARN，这是预期形态，不是回归）
+#    （钉值已追平上游最新正式版：1.26 / v0.1.63，main 同为 1.26.0，基线同刷，
+#     所以 release-gap 与 main-gap 都是 PASS；这不是回归）
 # ---------------------------------------------------------------------------
 a="$(fixture clean)"
 run "$a"
@@ -115,8 +115,7 @@ assert_rc "clean: exits 0 by default" 0
 assert_has "clean: api pin read from plugin.toml" '[PASS] api.pinned: engines.openidea'
 assert_has "clean: cargo tag matches lock" '[PASS] api.pin-tag-agreement:'
 assert_has "clean: pinned API matches the latest release" '[PASS] api.release-gap:'
-assert_has "clean: upstream main ahead by an unreleased minor is WARN" '[WARN] api.main-gap:'
-assert_lacks "clean: upstream main ahead is not RED" '[RED] api.main-gap:'
+assert_has "clean: upstream main is not ahead" '[PASS] api.main-gap:'
 assert_has "clean: baseline pinned matches the repo" '[PASS] api.baseline-fresh:'
 assert_has "clean: agent jar matches the pin" '[PASS] agent.jar-sha:'
 assert_has "clean: agent source commits behind is WARN" '[WARN] agent.source-behind:'
@@ -125,7 +124,7 @@ assert_has "clean: engine jar absent is SKIP" '[SKIP] engine.jar-sha:'
 assert_has "clean: engine frozen > 14 days is WARN" '[WARN] engine.frozen-days:'
 assert_has "clean: rust side parity harness is PASS" '[PASS] cases.rust-side-runner:'
 assert_has "clean: missing contracts parity land is WARN" '[WARN] cases.original-side-runner:'
-assert_has "clean: summary line present" 'drift-probe: 8 pass, 4 warn, 0 red, 1 skip'
+assert_has "clean: summary line present" 'drift-probe: 9 pass, 3 warn, 0 red, 1 skip'
 
 # ---------------------------------------------------------------------------
 # b. --strict 没有 RED 时仍然 0
@@ -204,12 +203,12 @@ run "$a" --json
 assert_rc "json: exits 0" 0
 json_red="$(node -e 'const o = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
   console.log([o.summary.red, o.summary.pass, o.today].join(" "));' <<< "$out")"
-if [[ "$json_red" == "0 8 2026-12-17" ]]; then
+if [[ "$json_red" == "0 9 2026-12-17" ]]; then
   pass=$((pass + 1))
-  printf 'ok   json: summary.red=0 pass=8 today fixed\n'
+  printf 'ok   json: summary.red=0 pass=9 today fixed\n'
 else
   fail=$((fail + 1))
-  printf 'FAIL json: summary was %s, want "0 8 2026-12-17"\n' "$json_red"
+  printf 'FAIL json: summary was %s, want "0 9 2026-12-17"\n' "$json_red"
   sed 's/^/      /' <<< "$out"
 fi
 assert_lacks "json: no human readable lines" '[PASS] api.pinned:'

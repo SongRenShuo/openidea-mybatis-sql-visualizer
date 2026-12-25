@@ -36,9 +36,9 @@
 
 ## 依赖与许可
 
-直接依赖只有 `serde` / `serde_json`（MIT/Apache-2.0）与 `openidea-plugin`（tag `v0.1.62`，
-插件 API 1.25；2026-12-23 随上游正式版抬上来，上一档是 `v0.1.61` / 1.24）。`^1.25` 的包
-只能装在 OpenIDEA ≥ 0.1.62 的宿主上（0.1.58–0.1.61 加载不了）。
+直接依赖只有 `serde` / `serde_json`（MIT/Apache-2.0）与 `openidea-plugin`（tag `v0.1.63`，
+插件 API 1.26；2026-12-25 随上游正式版抬上来，上一档是 `v0.1.62` / 1.25）。`^1.26` 的包
+只能装在 OpenIDEA ≥ 0.1.63 的宿主上（0.1.58–0.1.62 加载不了）。
 引擎 jar **不入库**：只钉 `engine/ENGINE_VERSION`（版本）与 `engine/ENGINE_VERSION.sha256`。
 agent jar **入库**（2026-12-01 更正，此前这里写成「不入库」）：`agent/mps-sql-agent.jar` 是
 `plugin.toml` 的 `javaAgents[].path` 指向的那份二进制，版本与 sha256 钉在 `agent/AGENT_VERSION`，

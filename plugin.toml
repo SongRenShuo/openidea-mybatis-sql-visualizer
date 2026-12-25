@@ -199,10 +199,10 @@ categories = ["frameworks", "tools", "linters"]
 # declaring `icon-dark` would swap it on a dark theme, which the original never
 # does.
 icon = "icons/pluginIcon.svg"
-# 插件 API 1.25 随 OpenIDEA `v0.1.62`（2026-12-21 正式版）到货；`^1.25` 的包装在
-# 0.1.62 及以上的宿主上（0.1.58–0.1.61 加载不了）。历史：1.21 起于 `v0.1.58`（2026-12-07），
-# 1.24 起于 `v0.1.61`（2026-12-17）。
-engines.openidea = "^1.25"
+# 插件 API 1.26 随 OpenIDEA `v0.1.63`（2026-12-25 正式版）到货；`^1.26` 的包装在
+# 0.1.63 及以上的宿主上（0.1.58–0.1.62 加载不了）。历史：1.21 起于 `v0.1.58`（2026-12-07），
+# 1.24 起于 `v0.1.61`（2026-12-17），1.25 起于 `v0.1.62`（2026-12-21）。
+engines.openidea = "^1.26"
 # Built by `openidea-plugin build`. The code is loaded the first time one of its
 # commands runs; the commands below show in Find Action before that.
 wasm = "dist/plugin.wasm"
@@ -276,8 +276,8 @@ optional = [
 # 的 `Manifest::derived_capabilities()` 起允许，0.1.57 正式版已到货，所以下面 `java.agent`
 # 这一条现在合法；没有 `javaAgents` 声明却写 `java.agent` 仍会被拒。
 # 英文原文在这里，中文译文在 locales/zh-CN.json 里以同一句英文为键。
-# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.25`
-# （1.25 随 0.1.62 到货，见上方 engines 注释）。每条 1–500 字符（宿主 MAX_CAPABILITY_REASON）。
+# 校验是 `needs_api("capabilities.reasons", 19)`；`engines.openidea` 现为 `^1.26`
+# （1.26 随 0.1.63 到货，见上方 engines 注释）。每条 1–500 字符（宿主 MAX_CAPABILITY_REASON）。
 [capabilities.reasons]
 "project.read" = "Reads the project's mapper XML and source files to render and check SQL. It never writes."
 events = "Wakes the log panel as soon as a capture frame or a file change arrives, instead of waiting for the next poll tick. The panel still polls at a short interval, so capture keeps working if events are refused."

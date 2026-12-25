@@ -1,14 +1,14 @@
 {
-  "recordedAt": "2026-12-23",
+  "recordedAt": "2026-12-25",
   "source": "docs/调研报告/20261217-1638-idea与openidea插件中间层转换层-调研报告.md",
   "pluginApi": {
-    "pinned": "1.25",
+    "pinned": "1.26",
     "latestRelease": {
-      "tag": "v0.1.62",
-      "api": "1.25.0"
+      "tag": "v0.1.63",
+      "api": "1.26.0"
     },
     "main": "1.26.0",
-    "recordedAt": "2026-12-23"
+    "recordedAt": "2026-12-25"
   },
   "agent": {
     "sourceBehindCommits": 4,
@@ -32,6 +32,7 @@
     "casesParity.rustSide = 213 例只有 Rust 端在跑（tests/cases_parity.rs + cases/cases.jsonl）；originalSideRunner = 原版 IntelliJ 侧还没有 runner，对拍单向（§6.2）。",
     "刷新方法（人工，别让脚本联网）：update API → `gh release list -R l0ng-ai/openidea -L 5` + 读其 release 说明里的 plugin API 版本、`gh api repos/l0ng-ai/openidea/contents/...`（或本地 checkout 的 Cargo.toml/Cargo.lock）读 main 的 API；update agent → 在 IntelliJ 仓 `git log --oneline -1 -- sub-projects/sql-visualizer-agent` 与 AGENT_VERSION 里记的同步提交对照，数出提交差；update engine → 看 ENGINE_VERSION 与 jar 构建日；update casesParity → 看 contracts/fixtures/parity.jsonl 是否存在。改完这份文件的同时把相应 recordedAt 改成调研当天——脚本用 recordedAt 算「基线年龄」（--today 与 recordedAt 之差），所以基线越沉，WARN 的可信度提示越明确。",
     "2026-12-18 刷新（基线抬升 T-平台基线抬到OpenIDEA0.1.61与插件API1.24）：上游最新正式版 v0.1.61（2026-12-17T18:09:46Z 发布）随附 plugin API 1.24.0，main 同为 1.24.0；本仓三处 pin 抬到 API ^1.24 / SDK tag v0.1.61（Cargo.lock rev 2ecabf4a）/ CLI_TAG v0.1.61，pluginApi 落后归零。nightly 已到 v0.1.62-nightly.20261217，未追。",
-    "2026-12-23 刷新（基线抬升 T-平台基线抬到OpenIDEA0.1.62与插件API1.25）：上游最新正式版 v0.1.62（2026-12-21T00:14:25Z 发布）随附 plugin API 1.25.0（其 plugins/README.md 第 24 行 openidea:plugin@1.25.0），main 已到 1.26.0（上游 main 的 wit/plugin.wit 声明 package openidea:plugin@1.26.0，nightly v0.1.63 在开发）；本仓三处 pin 抬到 API ^1.25 / SDK tag v0.1.62（Cargo.lock rev 71464ce9）/ CLI_TAG v0.1.62，pluginApi 落后归零，api.main-gap 从此为 1 个未发布 minor（WARN，属预期）。nightly v0.1.63-nightly.20261222 未追；本机 CLI 仍是 0.1.61（不重装，验包走 CI）。"
+    "2026-12-23 刷新（基线抬升 T-平台基线抬到OpenIDEA0.1.62与插件API1.25）：上游最新正式版 v0.1.62（2026-12-21T00:14:25Z 发布）随附 plugin API 1.25.0（其 plugins/README.md 第 24 行 openidea:plugin@1.25.0），main 已到 1.26.0（上游 main 的 wit/plugin.wit 声明 package openidea:plugin@1.26.0，nightly v0.1.63 在开发）；本仓三处 pin 抬到 API ^1.25 / SDK tag v0.1.62（Cargo.lock rev 71464ce9）/ CLI_TAG v0.1.62，pluginApi 落后归零，api.main-gap 从此为 1 个未发布 minor（WARN，属预期）。nightly v0.1.63-nightly.20261222 未追；本机 CLI 仍是 0.1.61（不重装，验包走 CI）。",
+    "2026-12-25 刷新（基线抬升 L-A，T-平台基线抬到OpenIDEA0.1.63与插件API1.26）：上游最新正式版 v0.1.63（2026-12-24T23:03:51Z 发布，tag 2026-12-25 02:44 +8）随附 plugin API 1.26.0（wit/plugin.wit 为 openidea:plugin@1.26.0），main 同为 1.26.0；本仓三处 pin 抬到 API ^1.26 / SDK tag v0.1.63（Cargo.lock rev 7e204e15）/ CLI_TAG v0.1.63（release.yml 的 grep -F \"0.1.63\" 断言同步），pluginApi 落后归零，api.main-gap 归零。本机 CLI 仍是 0.1.62（不重装，验包走 CI v0.1.63 CLI）；1.26 可接能力按开发计划 §一立项 L-B–L-G，本车道只抬基线。"
   ]
 }
