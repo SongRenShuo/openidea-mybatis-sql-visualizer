@@ -115,7 +115,7 @@ openidea-plugin pack           # → songrenshuo.mybatis-sql-visualizer-<version
 openidea-plugin link .         # 之后 Settings › Plugins › Reload
 ```
 
-注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.25（`engines.openidea = "^1.25"`，即 OpenIDEA 0.1.62 或更新）。
+注意 `pack` 不校验组件新鲜度，发布前先 `build` 再 `pack`。本仓需要插件 API 1.26（`engines.openidea = "^1.26"`，即 OpenIDEA 0.1.63 或更新）。
 
 ## 能力申请，以及每一项为什么需要
 

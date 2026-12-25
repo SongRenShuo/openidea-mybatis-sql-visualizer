@@ -326,6 +326,189 @@ TOML
 check "r: providers with a 1.15 kind stays green" 0 "$work/r.toml" \
   'floor 1.15, 0 key(s) checked'
 
+# s) API 1.26 section keys (all host-gated at needs_api(..., 26) in v0.1.63).
+#    `[[screenshots]]` is a top-level array table, not under [contributes].
+cat > "$work/s.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.25"
+
+[[screenshots]]
+path = "shots/a.png"
+alt = "Preview"
+
+[[contributes.urlHandlers]]
+hosts = ["example.com"]
+command = "open-url"
+
+[[contributes.secretGroups]]
+name = "db"
+label = "DB"
+
+[[contributes.mergeEditor]]
+command = "merge"
+
+[[contributes.caretEffects]]
+id = "caret"
+web = "web/caret.html"
+
+[[contributes.editorTabTitles]]
+patterns = ["*.xml"]
+TOML
+check "s: 1.26 sections at ^1.25 are red" 1 "$work/s.toml" \
+  'error: contributes.caretEffects needs plugin API 1.26'
+out_s="$(bash "$gate" "$work/s.toml" 2>&1)"
+for key in screenshots contributes.urlHandlers contributes.secretGroups \
+           contributes.mergeEditor contributes.caretEffects contributes.editorTabTitles; do
+  if grep -qF -- "$key needs plugin API 1.26" <<< "$out_s"; then
+    echo "pass: s: $key reported (exit 1)"
+    pass=$((pass + 1))
+  else
+    echo "fail: s: $key was not reported"
+    fail=$((fail + 1))
+  fi
+done
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/' \
+  "$work/s.toml" > "$work/s26.toml"
+check "s: 1.26 sections at ^1.26 are green" 0 "$work/s26.toml" \
+  'floor 1.26, 6 key(s) checked'
+
+# t) API 1.26 field-only additions. A plain statusBar entry stays quiet, so the
+#    rule cannot be "any statusBar" — only `when` is 1.26.
+cat > "$work/t.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.25"
+
+[contributes.settings]
+group = "tools"
+
+[[contributes.statusBar]]
+id = "plain"
+text = "plain"
+
+[[contributes.statusBar]]
+id = "gated"
+text = "gated"
+when = "workspaceContains:*.xml"
+
+[[contributes.webTabs]]
+id = "tab"
+title = "Tab"
+web = "web/tab.html"
+review = true
+
+[[depends]]
+id = "other"
+apis = ["ping"]
+TOML
+check "t: 1.26 field additions at ^1.25 are red" 1 "$work/t.toml" \
+  'error: contributes.settings.group needs plugin API 1.26'
+out_t="$(bash "$gate" "$work/t.toml" 2>&1)"
+for key in contributes.settings.group contributes.statusBar.when \
+           contributes.webTabs.review depends.apis; do
+  if grep -qF -- "$key needs plugin API 1.26" <<< "$out_t"; then
+    echo "pass: t: $key reported (exit 1)"
+    pass=$((pass + 1))
+  else
+    echo "fail: t: $key was not reported"
+    fail=$((fail + 1))
+  fi
+done
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/' \
+  "$work/t.toml" > "$work/t26.toml"
+check "t: 1.26 field additions at ^1.26 are green" 0 "$work/t26.toml" \
+  'floor 1.26, 5 key(s) checked'
+
+# u) API 1.26 menu ids. The `when` clause on the last entry mentions
+#    `git.log.context` without declaring that menu — it must not be reported.
+cat > "$work/u.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.25"
+
+[[contributes.menus]]
+menu = "git.log.context"
+command = "x"
+
+[[contributes.menus]]
+menu = "changes.context"
+command = "x"
+
+[[contributes.menus]]
+menu = "git.log.changes.context"
+command = "x"
+
+[[contributes.menus]]
+menu = "maven.context"
+command = "x"
+
+[[contributes.menus]]
+menu = "maven.toolbar"
+command = "x"
+
+[[contributes.menus]]
+menu = "gradle.context"
+command = "x"
+
+[[contributes.menus]]
+menu = "gradle.toolbar"
+command = "x"
+
+[[contributes.menus]]
+menu = "editor.context"
+when = "git.log.context"
+command = "preview-sql"
+TOML
+check "u: 1.26 menus at ^1.25 are red" 1 "$work/u.toml" \
+  'error: contributes.menus menu=git.log.context needs plugin API 1.26'
+out_u="$(bash "$gate" "$work/u.toml" 2>&1)"
+for menu in git.log.context changes.context git.log.changes.context \
+            maven.context maven.toolbar gradle.context gradle.toolbar; do
+  if grep -qF -- "contributes.menus menu=$menu needs plugin API 1.26" <<< "$out_u"; then
+    echo "pass: u: menu=$menu reported (exit 1)"
+    pass=$((pass + 1))
+  else
+    echo "fail: u: menu=$menu was not reported"
+    fail=$((fail + 1))
+  fi
+done
+if grep -qF -- 'contributes.menus: editor.context' <<< "$out_u"; then
+  echo "fail: u: the 1.15 editor.context entry was reported"
+  fail=$((fail + 1))
+else
+  echo "pass: u: the 1.15 editor.context entry stays quiet"
+  pass=$((pass + 1))
+fi
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/' \
+  "$work/u.toml" > "$work/u26.toml"
+check "u: 1.26 menus at ^1.26 are green" 0 "$work/u26.toml" \
+  'floor 1.26, 7 key(s) checked'
+
+# v) API 1.26 activation event and [[exports]] (plugin-to-plugin API).
+cat > "$work/v.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.25"
+activation = ["on-event:problems-changed-paths"]
+
+[[exports]]
+id = "ping"
+TOML
+check "v: problems-changed-paths and exports at ^1.25 are red" 1 "$work/v.toml" \
+  'error: events: problems-changed-paths needs plugin API 1.26'
+if grep -qF -- 'exports needs plugin API 1.26' <<< "$(bash "$gate" "$work/v.toml" 2>&1)"; then
+  echo "pass: v: exports reported (exit 1)"
+  pass=$((pass + 1))
+else
+  echo "fail: v: exports was not reported"
+  fail=$((fail + 1))
+fi
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/' \
+  "$work/v.toml" > "$work/v26.toml"
+check "v: problems-changed-paths and exports at ^1.26 are green" 0 "$work/v26.toml" \
+  'floor 1.26, 2 key(s) checked'
+
 echo
 echo "pass=$pass fail=$fail"
 [[ "$fail" -eq 0 ]] || exit 1

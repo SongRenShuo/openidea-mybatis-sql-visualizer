@@ -44,6 +44,46 @@
 #         (points.rs:104) with no `needs_api` call, so an older host skips the
 #         section with a warning instead of refusing the package — mapped here
 #         anyway because a package that leans on it cannot work below 1.25.
+#   1.26  contributes.settings.group — host gate: ui_points.rs:1131
+#         `needs_api("contributes.settings.group", SETTINGS_GROUP_API)` with
+#         SETTINGS_GROUP_API = 26 (ui_points.rs:619); plugins/README.md:591 /
+#         :4836 documents `group = "plugins" | "languages" | "tools"`.
+#   1.26  screenshots — host gate: manifest.rs:507 `needs_api("`screenshots`", 26)`;
+#         plugins/README.md:113 "`[[screenshots]]` (API 1.26) lists up to five pictures".
+#         The L-A plan shorthand `contributes.screenshots` is also recognised, but
+#         the real manifest key is the top-level `[[screenshots]]` array table.
+#   1.26  contributes.urlHandlers — host gate: ui_points.rs:2440
+#         `needs_api("contributes.urlHandlers", 26)` (URL_HANDLERS = "urlHandlers",
+#         ui_points.rs:153); plugins/README.md:168 / :2448 ("URL handlers (API 1.26)").
+#         Each declared host derives a `url.handle:<host>` capability; that
+#         capability is never declared directly in [capabilities] (manifest.rs:492).
+#   1.26  contributes.secretGroups — host gate: providers.rs:435
+#         `needs_api("contributes.secretGroups", 26)`; plugins/README.md:145 / :500.
+#   1.26  contributes.mergeEditor — host gate: ui_points.rs:2389
+#         `needs_api("contributes.mergeEditor", 26)`; plugins/README.md:167 / :2389.
+#   1.26  contributes.caretEffects — host gate: ui_points.rs:1675
+#         `needs_api("contributes.caretEffects", 26)`; plugins/README.md:155 / :3989.
+#   1.26  contributes.statusBar when — host gate: ui_points.rs:587
+#         `needs_api("contributes.statusBar.when", 26)`; plugins/README.md:495.
+#         The statusBar section itself is older (1.21); only `when` is 1.26.
+#   1.26  contributes.menus menu=git.log.context / changes.context /
+#         git.log.changes.context / maven.context / maven.toolbar /
+#         gradle.context / gradle.toolbar — host gate: ui_points.rs:365 and :370
+#         (BUILD_TOOL_MENUS at :183); plugins/README.md:596, :604, :614.
+#   1.26  contributes.editorTabTitles — host gate: providers.rs:278
+#         `needs_api("contributes.editorTabTitles", 26)`; plugins/README.md:2686.
+#   1.26  contributes.webTabs.review — host gate: ui_points.rs:1852
+#         `needs_api("contributes.webTabs.review", 26)`; plugins/README.md:4248.
+#   1.26  events / on-event:problems-changed-paths — host gate: manifest.rs:557
+#         `needs_api("`on-event:problems-changed-paths`", 26)`; plugins/README.md:2125.
+#   1.26  [[depends]] apis / [[exports]] — host gate: manifest.rs:614 / :629
+#         (plugin-to-plugin API calls, API 1.26); wit/plugin.wit:11 at v0.1.63 is
+#         `package openidea:plugin@1.26.0`.
+#         Not mapped (no manifest key, so this gate cannot judge them): the 1.26
+#         host-function additions `net.start`, `tasks.begin-detached`,
+#         `call-budget.remaining`, `process.program-state` / `approve-program`,
+#         `decorations.set-actionable` up to 8 buttons, `project-structure.set-script-libraries`,
+#         and `openidea.tab.review` / `openidea.caret.render` JS APIs.
 #   1.22–1.25 field-only additions (commands.hidden, ui.pick-at, documentIndexers.filenames,
 #         editor.refresh-line-markers, dialogs.modeless, views.set-web-tab-badge,
 #         events.input `input-method-changed`, host::set_inline_labels,
@@ -151,6 +191,13 @@ needed="$(
       if (sec == "contributes.projectGenerators") emit(24, "contributes.projectGenerators")
       if (sec == "contributes.languageServers") emit(24, "contributes.languageServers")
       if (sec == "contributes.documentSessions") emit(25, "contributes.documentSessions")
+      # API 1.26 section keys (host needs_api(..., 26) at v0.1.63).
+      if (sec == "screenshots" || sec == "contributes.screenshots") emit(26, "screenshots")
+      if (sec == "contributes.urlHandlers") emit(26, "contributes.urlHandlers")
+      if (sec == "contributes.secretGroups") emit(26, "contributes.secretGroups")
+      if (sec == "contributes.mergeEditor") emit(26, "contributes.mergeEditor")
+      if (sec == "contributes.caretEffects") emit(26, "contributes.caretEffects")
+      if (sec == "contributes.editorTabTitles") emit(26, "contributes.editorTabTitles")
       # The two ways a customEditor declares a binary payload: a `binary` field
       # in the entry, or a `[contributes.customEditors.binary]` sub-table.
       if (sec == "contributes.customEditors.binary") emit(16, "contributes.customEditors.binary")
@@ -159,6 +206,24 @@ needed="$(
     # Field form: `binary = …` while inside a customEditors entry or sub-table.
     sec ~ /^contributes\.customEditors(\.|$)/ && /^[ \t]*binary[ \t]*=/ {
       emit(16, "contributes.customEditors.binary")
+    }
+    # API 1.26 field-only additions: `[contributes.settings] group`,
+    # `[[contributes.statusBar]] when`, `[[contributes.webTabs]] review`,
+    # and `apis` in `[[depends]]`.
+    sec == "contributes.settings" && /^[ \t]*group[ \t]*=/ {
+      emit(26, "contributes.settings.group")
+    }
+    sec == "contributes.statusBar" && /^[ \t]*when[ \t]*=/ {
+      emit(26, "contributes.statusBar.when")
+    }
+    sec == "contributes.webTabs" && /^[ \t]*review[ \t]*=/ {
+      emit(26, "contributes.webTabs.review")
+    }
+    sec == "depends" && /^[ \t]*apis[ \t]*=/ {
+      emit(26, "depends.apis")
+    }
+    sec == "exports" {
+      emit(26, "exports")
     }
     # `[[contributes.menus]] menu = "database.table.context"` (1.20). The menu id
     # is what the host gates on, not the generic `contributes.menus` key.
@@ -178,6 +243,22 @@ needed="$(
     # API 1.25 adds the rendered-documentation right-click menu (README:140).
     sec == "contributes.menus" && /renderedDoc\.context/ {
       emit(25, "contributes.menus menu=renderedDoc.context")
+    }
+    # API 1.26 adds seven menu ids (ui_points.rs:365/370, BUILD_TOOL_MENUS at :183).
+    # Anchor on the `menu =` assignment so a command id or `when` clause that
+    # happens to mention one of these strings cannot trigger a false positive.
+    sec == "contributes.menus" && /^[ \t]*menu[ \t]*=/ {
+      if ($0 ~ /"git\.log\.context"/)          emit(26, "contributes.menus menu=git.log.context")
+      if ($0 ~ /"changes\.context"/)           emit(26, "contributes.menus menu=changes.context")
+      if ($0 ~ /"git\.log\.changes\.context"/) emit(26, "contributes.menus menu=git.log.changes.context")
+      if ($0 ~ /"maven\.context"/)             emit(26, "contributes.menus menu=maven.context")
+      if ($0 ~ /"maven\.toolbar"/)             emit(26, "contributes.menus menu=maven.toolbar")
+      if ($0 ~ /"gradle\.context"/)            emit(26, "contributes.menus menu=gradle.context")
+      if ($0 ~ /"gradle\.toolbar"/)            emit(26, "contributes.menus menu=gradle.toolbar")
+    }
+    # API 1.26 activation event (manifest.rs:557, plugins/README.md:2125).
+    /^[ \t]*(activation|events)[ \t]*=/ && /problems-changed-paths/ {
+      emit(26, "events: problems-changed-paths")
     }
     # API 1.25 adds the `rendered-doc` provider kind next to the 1.15 ones
     # (README:2265). `kinds = [...]` is a list on one line, so the kind name is
@@ -216,6 +297,17 @@ needed="$(
     /^[ \t]*contributes\.projectGenerators[ \t]*=/    { emit(24, "contributes.projectGenerators") }
     /^[ \t]*contributes\.languageServers[ \t]*=/      { emit(24, "contributes.languageServers") }
     /^[ \t]*contributes\.customEditors\..*\.binary[ \t]*=/ { emit(16, "contributes.customEditors.binary") }
+    # API 1.26 dotted forms.
+    /^[ \t]*screenshots[ \t]*=/                       { emit(26, "screenshots") }
+    /^[ \t]*contributes\.screenshots[ \t]*=/          { emit(26, "screenshots") }
+    /^[ \t]*contributes\.urlHandlers[ \t]*=/          { emit(26, "contributes.urlHandlers") }
+    /^[ \t]*contributes\.secretGroups[ \t]*=/         { emit(26, "contributes.secretGroups") }
+    /^[ \t]*contributes\.mergeEditor[ \t]*=/          { emit(26, "contributes.mergeEditor") }
+    /^[ \t]*contributes\.caretEffects[ \t]*=/         { emit(26, "contributes.caretEffects") }
+    /^[ \t]*contributes\.editorTabTitles[ \t]*=/      { emit(26, "contributes.editorTabTitles") }
+    /^[ \t]*contributes\.settings\.group[ \t]*=/      { emit(26, "contributes.settings.group") }
+    /^[ \t]*contributes\.statusBar\.when[ \t]*=/      { emit(26, "contributes.statusBar.when") }
+    /^[ \t]*contributes\.webTabs\.review[ \t]*=/      { emit(26, "contributes.webTabs.review") }
     /^[ \t]*description-file[ \t]*=/                  { emit(18, "description-file") }
     /^[ \t]*change-notes-file[ \t]*=/                 { emit(18, "change-notes-file") }
     /^[ \t]*capabilities\.reasons[ \t]*=/             { emit(19, "capabilities.reasons") }
