@@ -628,9 +628,9 @@ category = "MyBatis SQL Visualizer"
 # capability; refusing it leaves the log-file path. The transport switch is a
 # JVM system property, so it must ride in vmOptions, not in args.
 [[contributes.javaAgents]]
-path = "agent/mps-sql-agent.jar"
+path = "agent/sqlv-agent.jar"
 args = "port=17890,stackFrames=24"
-vmOptions = ["-Dmpsv.capture.transport=ws"]
+vmOptions = ["-Dsqlv.capture.transport=ws"]
 
 # 作者自用的验收作业法不再随包分发：它教的是「怎么验这个插件」，装插件的人看到
 # 设置 › 智能体 › 技能 里多出一条只会迷糊。文件保留在 .agents/skills/ 下供本仓

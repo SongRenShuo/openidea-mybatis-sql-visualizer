@@ -29,7 +29,7 @@
 //!
 //! [`resolve_java`] is the plugin's answer and [`resolve_java_native`] the
 //! real-process test's, but both are one line over the same
-//! [`resolve_java_with`]: `MPSV_ENGINE_JAVA` → `engine.javaPath` →
+//! [`resolve_java_with`]: `SQLV_ENGINE_JAVA` → `engine.javaPath` →
 //! `JAVA_HOME/bin/java[.exe]` (only when that file exists) → `java` on `PATH`.
 //! A JVM too old for the jar degrades as
 //! [`DegradeReason::JavaUnsupportedVersion`], not as a spawn failure — the
@@ -58,9 +58,9 @@ use super::{Sha256Error, pinned_sha256_hex, verify_sha256};
 /// Where a resolved jar came from (drives diagnostics, not behaviour).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnginePathSource {
-    /// `<fs.plugin_dir()>/mpsv-engine-<version>.jar` — installed or downloaded.
+    /// `<fs.plugin_dir()>/sqlv-engine-<version>.jar` — installed or downloaded.
     PluginDir,
-    /// A developer `link` run that found `engine/mpsv-engine-<version>.jar`.
+    /// A developer `link` run that found `engine/sqlv-engine-<version>.jar`.
     DevRepo,
     /// Fetched from `engine.downloadUrl` on this run.
     Downloaded,
@@ -288,7 +288,7 @@ pub fn retry_delays_ms(max: u32) -> Vec<u32> {
 
 /// The jar's file name for a version.
 pub fn jar_file_name(version: &str) -> String {
-    format!("mpsv-engine-{version}.jar")
+    format!("sqlv-engine-{version}.jar")
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -442,7 +442,7 @@ pub fn resolve_engine_path_with<P: EngineProbe>(
         }
     }
     for candidate in dev_repo_candidates("engine", &name) {
-        // A relative walk from the working directory ("engine/mpsv-engine-*.jar").
+        // A relative walk from the working directory ("engine/sqlv-engine-*.jar").
         if probe.exists(&candidate) {
             return Ok(ResolvedEngine {
                 path: candidate,
@@ -638,7 +638,10 @@ pub trait JavaEnv {
 }
 
 /// Overrides the JVM the engine runs on: a full path to `java` / `java.exe`.
-pub const ENV_ENGINE_JAVA: &str = "MPSV_ENGINE_JAVA";
+pub const ENV_ENGINE_JAVA: &str = "SQLV_ENGINE_JAVA";
+
+/// Legacy spelling of [`ENV_ENGINE_JAVA`], still honoured when the new name is unset.
+const LEGACY_ENV_ENGINE_JAVA: &str = "MPSV_ENGINE_JAVA";
 
 /// The JDK whose `bin/java` is used when [`ENV_ENGINE_JAVA`] is unset.
 pub const ENV_JAVA_HOME: &str = "JAVA_HOME";
@@ -666,10 +669,11 @@ fn non_blank(value: Option<String>) -> Option<String> {
 
 /// The `java` to launch, in the documented order.
 ///
-/// 1. [`ENV_ENGINE_JAVA`] — an explicit override, used **as given**. A wrong
-///    value then fails as "cannot start <that path>", naming what the user
-///    wrote; falling through to `PATH` instead would run a different JVM and
-///    turn a typo into a confusing "your JDK is too old".
+/// 1. [`ENV_ENGINE_JAVA`] (with [`LEGACY_ENV_ENGINE_JAVA`] as a fallback) — an
+///    explicit override, used **as given**. A wrong value then fails as "cannot
+///    start <that path>", naming what the user wrote; falling through to `PATH`
+///    instead would run a different JVM and turn a typo into a confusing "your
+///    JDK is too old".
 /// 2. `engine.javaPath` (the `java_path` argument) — the setting the user fills
 ///    in on the Engine page, also used **as given** for the same reason. Blank
 ///    or whitespace-only counts as unset. (D-03: this tier existed as a
@@ -678,13 +682,15 @@ fn non_blank(value: Option<String>) -> Option<String> {
 ///    stale `JAVA_HOME` cannot point the engine at nothing.
 /// 4. [`PATH_JAVA`] — the host resolves it against the login-shell `PATH`.
 ///
-/// The environment tier stays above the setting on purpose: `MPSV_ENGINE_JAVA`
+/// The environment tier stays above the setting on purpose: `SQLV_ENGINE_JAVA`
 /// is a debugging override for the native harness (the sandboxed plugin cannot
 /// read the environment at all, so in the product the setting *is* the first
 /// tier that can fire), and an override that the ambient configuration could
 /// silently beat would be no override.
 pub fn resolve_java_with(env: &dyn JavaEnv, java_path: Option<&str>) -> String {
-    if let Some(path) = non_blank(env.var(ENV_ENGINE_JAVA)) {
+    if let Some(path) =
+        non_blank(env.var(ENV_ENGINE_JAVA)).or_else(|| non_blank(env.var(LEGACY_ENV_ENGINE_JAVA)))
+    {
         return path;
     }
     if let Some(path) = non_blank(java_path.map(str::to_string)) {
@@ -764,7 +770,7 @@ pub fn resolve_java_native() -> String {
 /// jar's code:
 ///
 /// ```text
-/// Exception in thread "main" java.lang.UnsupportedClassVersionError: mpsv/engine/StdioMain
+/// Exception in thread "main" java.lang.UnsupportedClassVersionError: sqlv/engine/StdioMain
 ///     has been compiled by a more recent version of the Java Runtime
 ///     (class file version 55.0), this version of the Java Runtime only
 ///     recognizes class file versions up to 52.0
@@ -876,7 +882,7 @@ impl EngineHandle {
 ///
 /// Pure and shared by [`start`] and the real-process test, so the plugin and the
 /// test can never drift on the launch contract. The jar carries
-/// `Main-Class: mpsv.engine.StdioMain` (see `sub-projects/engine-jar/build.gradle.kts`),
+/// `Main-Class: sqlv.engine.StdioMain` (see `sub-projects/engine-jar/build.gradle.kts`),
 /// so `java -jar` is enough — no separate stdio jar, no classpath assembly.
 ///
 /// `java` is a parameter rather than the literal `"java"`: which JVM runs the
@@ -1191,32 +1197,32 @@ mod tests {
 
     #[test]
     fn dev_repo_candidates_walk_up_to_the_repo_root() {
-        let got = dev_repo_candidates("/repo/build/plugin-data", "mpsv-engine-0.1.0.jar");
+        let got = dev_repo_candidates("/repo/build/plugin-data", "sqlv-engine-0.1.0.jar");
         assert_eq!(
             got,
             vec![
-                "/repo/build/plugin-data/engine/mpsv-engine-0.1.0.jar".to_string(),
-                "/repo/build/engine/mpsv-engine-0.1.0.jar".to_string(),
-                "/repo/engine/mpsv-engine-0.1.0.jar".to_string(),
-                "/engine/mpsv-engine-0.1.0.jar".to_string(),
+                "/repo/build/plugin-data/engine/sqlv-engine-0.1.0.jar".to_string(),
+                "/repo/build/engine/sqlv-engine-0.1.0.jar".to_string(),
+                "/repo/engine/sqlv-engine-0.1.0.jar".to_string(),
+                "/engine/sqlv-engine-0.1.0.jar".to_string(),
             ]
         );
     }
 
     #[test]
     fn jar_file_name_is_exact() {
-        assert_eq!(jar_file_name("0.1.0"), "mpsv-engine-0.1.0.jar");
+        assert_eq!(jar_file_name("0.1.0"), "sqlv-engine-0.1.0.jar");
     }
 
     #[test]
     fn engine_command_is_java_jar_stdio() {
-        let (program, args) = engine_command("java", "/x/mpsv-engine-0.1.0.jar");
+        let (program, args) = engine_command("java", "/x/sqlv-engine-0.1.0.jar");
         assert_eq!(program, "java");
         assert_eq!(
             args,
             vec![
                 "-jar".to_string(),
-                "/x/mpsv-engine-0.1.0.jar".to_string(),
+                "/x/sqlv-engine-0.1.0.jar".to_string(),
                 "--stdio".to_string()
             ]
         );
@@ -1228,12 +1234,12 @@ mod tests {
         // test can pin it, so "which JVM ran" cannot silently drift back to PATH.
         let (program, args) = engine_command(
             "C:/Users/dev/.jdks/ms-17.0.19/bin/java.exe",
-            "/x/mpsv-engine-0.1.0.jar",
+            "/x/sqlv-engine-0.1.0.jar",
         );
         assert_eq!(program, "C:/Users/dev/.jdks/ms-17.0.19/bin/java.exe");
         assert_eq!(args.first().map(String::as_str), Some("-jar"));
         assert_eq!(args.last().map(String::as_str), Some("--stdio"));
-        let (empty, _) = engine_command("", "/x/mpsv-engine-0.1.0.jar");
+        let (empty, _) = engine_command("", "/x/sqlv-engine-0.1.0.jar");
         assert_eq!(empty, "", "the program name is passed through verbatim");
     }
 
@@ -1272,7 +1278,7 @@ mod tests {
     impl FakeJdk {
         fn new(tag: &str) -> Self {
             let root =
-                std::env::temp_dir().join(format!("mpsv-java-home-{}-{}", tag, std::process::id()));
+                std::env::temp_dir().join(format!("sqlv-java-home-{}-{}", tag, std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("bin")).expect("create the fake JDK tree");
             std::fs::write(root.join("bin").join("java.exe"), b"").expect("write the fake java");
@@ -1351,7 +1357,7 @@ mod tests {
     #[test]
     fn java_tier3_path_is_the_last_resort() {
         assert_eq!(resolve_java_with(&FsEnv::new(vec![]), None), "java");
-        // A blank value counts as unset: `MPSV_ENGINE_JAVA=` in a shell profile
+        // A blank value counts as unset: `SQLV_ENGINE_JAVA=` in a shell profile
         // must not become the empty program name.
         let blank = FsEnv::new(vec![
             (ENV_ENGINE_JAVA, "   ".to_string()),
@@ -1389,7 +1395,7 @@ mod tests {
         );
     }
 
-    /// The environment override still beats the setting: `MPSV_ENGINE_JAVA` is
+    /// The environment override still beats the setting: `SQLV_ENGINE_JAVA` is
     /// the native harness's debugging lever, and a tier the ambient
     /// configuration could silently beat would be no override.
     #[test]
@@ -1400,6 +1406,26 @@ mod tests {
         )]);
         assert_eq!(
             resolve_java_with(&env, Some("D:/setting/bin/java.exe")),
+            "D:/override/bin/java.exe"
+        );
+    }
+
+    #[test]
+    fn the_legacy_env_override_is_a_fallback_and_the_new_name_wins() {
+        let legacy = FsEnv::new(vec![(
+            LEGACY_ENV_ENGINE_JAVA,
+            "D:/legacy/bin/java.exe".to_string(),
+        )]);
+        assert_eq!(
+            resolve_java_with(&legacy, Some("D:/setting/bin/java.exe")),
+            "D:/legacy/bin/java.exe"
+        );
+        let both = FsEnv::new(vec![
+            (LEGACY_ENV_ENGINE_JAVA, "D:/legacy/bin/java.exe".to_string()),
+            (ENV_ENGINE_JAVA, "D:/override/bin/java.exe".to_string()),
+        ]);
+        assert_eq!(
+            resolve_java_with(&both, Some("D:/setting/bin/java.exe")),
             "D:/override/bin/java.exe"
         );
     }
@@ -1424,9 +1450,9 @@ mod tests {
 
     // ---- a JDK too old for the jar ----
 
-    /// The real line a JDK 8 JVM prints for a jar compiled for Java 11. Copied
-    /// verbatim from a Windows run (`java -jar mpsv-engine-0.1.0.jar --stdio`).
-    const TOO_OLD_STDERR: &str = "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: mpsv/engine/StdioMain has been compiled by a more recent version of the Java Runtime (class file version 55.0), this version of the Java Runtime only recognizes class file versions up to 52.0\n";
+    /// The real line shape a JDK 8 JVM prints for the sqlv engine jar compiled
+    /// for Java 11 (`java -jar sqlv-engine-0.1.0.jar --stdio`).
+    const TOO_OLD_STDERR: &str = "Exception in thread \"main\" java.lang.UnsupportedClassVersionError: sqlv/engine/StdioMain has been compiled by a more recent version of the Java Runtime (class file version 55.0), this version of the Java Runtime only recognizes class file versions up to 52.0\n";
 
     #[test]
     fn an_old_jdk_is_parsed_into_both_class_file_versions() {
@@ -1476,7 +1502,7 @@ mod tests {
         let jdk8 = "D:/HuanJing/Java/jdk1.8.0_181/bin/java.exe";
         let env = FsEnv::new(vec![(ENV_ENGINE_JAVA, jdk8.to_string())]);
         let java = resolve_java_with(&env, None);
-        let (program, args) = engine_command(&java, "engine/mpsv-engine-0.1.0.jar");
+        let (program, args) = engine_command(&java, "engine/sqlv-engine-0.1.0.jar");
         assert_eq!(
             program, jdk8,
             "the engine runs on the JVM the resolver chose"
@@ -1622,20 +1648,20 @@ mod tests {
     #[test]
     fn resolves_tier1_the_plugin_dir_copy() {
         let mut files = HashSet::new();
-        files.insert("/p/mpsv-engine-0.1.0.jar".to_string());
+        files.insert("/p/sqlv-engine-0.1.0.jar".to_string());
         let probe = MapProbe::with_download(Some("/p".into()), files, None);
         let r = resolve_engine_path_with(&probe, "0.1.0", "aa", None).unwrap();
-        assert_eq!(r.path, "/p/mpsv-engine-0.1.0.jar");
+        assert_eq!(r.path, "/p/sqlv-engine-0.1.0.jar");
         assert_eq!(r.source, EnginePathSource::PluginDir);
     }
 
     #[test]
     fn resolves_tier2_the_dev_repo_jar() {
         let mut files = HashSet::new();
-        files.insert("/repo/engine/mpsv-engine-0.1.0.jar".to_string());
+        files.insert("/repo/engine/sqlv-engine-0.1.0.jar".to_string());
         let probe = MapProbe::with_download(Some("/repo/build/plugin-data".into()), files, None);
         let r = resolve_engine_path_with(&probe, "0.1.0", "aa", None).unwrap();
-        assert_eq!(r.path, "/repo/engine/mpsv-engine-0.1.0.jar");
+        assert_eq!(r.path, "/repo/engine/sqlv-engine-0.1.0.jar");
         assert_eq!(r.source, EnginePathSource::DevRepo);
     }
 
@@ -1656,7 +1682,7 @@ mod tests {
         assert!(download::on_timer(&probe, download::TIMER_ID));
         let r =
             resolve_engine_path_with(&probe, "0.1.0", &expected, Some("https://x/e.jar")).unwrap();
-        assert_eq!(r.path, "/p/mpsv-engine-0.1.0.jar");
+        assert_eq!(r.path, "/p/sqlv-engine-0.1.0.jar");
         assert_eq!(r.source, EnginePathSource::Downloaded);
     }
 
@@ -1869,20 +1895,20 @@ mod tests {
     /// echo, an `explain`, and a bad-JSON request that must not kill the process.
     ///
     /// Run:
-    /// `MPSV_ENGINE_JAR=<path/to/mpsv-engine-0.1.0.jar> cargo test sidecar -- --ignored`
+    /// `SQLV_ENGINE_JAR=<path/to/sqlv-engine-0.1.0.jar> cargo test sidecar -- --ignored`
     ///
     /// The JVM comes from [`resolve_java_native`] and the argv from
     /// [`engine_command`] — the same two the plugin uses — so this test cannot
     /// pass on a JDK the plugin would have refused.
     #[test]
-    #[ignore = "spawns the real engine jar; needs MPSV_ENGINE_JAR"]
+    #[ignore = "spawns the real engine jar; needs SQLV_ENGINE_JAR"]
     fn real_jar_stdio_round_trip() {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};
         use std::time::Instant;
 
         let jar =
-            std::env::var("MPSV_ENGINE_JAR").expect("set MPSV_ENGINE_JAR to the engine jar path");
+            std::env::var("SQLV_ENGINE_JAR").expect("set SQLV_ENGINE_JAR to the engine jar path");
         let java = resolve_java_native();
         let (program, args) = engine_command(&java, &jar);
         eprintln!("engine java: {program}");

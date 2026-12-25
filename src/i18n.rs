@@ -3104,8 +3104,8 @@ pub const TABLE: &[(&str, &str, &str)] = &[
     ),
     (
         "engine.java.unsupportedVersion",
-        "The `java` this machine runs is older than the engine jar's bytecode, so the engine cannot start and only plain-text mode is available. Install JDK 17 or newer, then point MPSV_ENGINE_JAVA (or JAVA_HOME) at it, or put that JDK first on PATH.",
-        "本机运行的 java 比引擎 jar 的字节码版本旧，引擎起不来，只能退回纯文本模式。装一个 JDK 17 或更高版本，再用 MPSV_ENGINE_JAVA（或 JAVA_HOME）指过去，或把它放到 PATH 最前面。",
+        "The `java` this machine runs is older than the engine jar's bytecode, so the engine cannot start and only plain-text mode is available. Install JDK 17 or newer, then point SQLV_ENGINE_JAVA (or JAVA_HOME) at it, or put that JDK first on PATH.",
+        "本机运行的 java 比引擎 jar 的字节码版本旧，引擎起不来，只能退回纯文本模式。装一个 JDK 17 或更高版本，再用 SQLV_ENGINE_JAVA（或 JAVA_HOME）指过去，或把它放到 PATH 最前面。",
     ),
     (
         "engine.handshake.failed",

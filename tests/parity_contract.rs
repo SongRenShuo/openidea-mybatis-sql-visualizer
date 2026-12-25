@@ -1,7 +1,7 @@
 //! Port-side parity runner for the vendored contract fixtures
 //! (`contracts/fixtures/parity.jsonl`, 12 cases, `kind ∈ logs/perf/check`).
 //!
-//! This is the OpenIDEA-side twin of the upstream `mpsv.engine.ContractParityTest`:
+//! This is the OpenIDEA-side twin of the upstream `sqlv.engine.ContractParityTest`:
 //! same fixtures, same `expect` vocabulary (defined in
 //! `contracts/README.md` §7 — **an unknown key is a failure**, fail-closed),
 //! evaluated against this repo's Rust core instead of `EngineApi`.

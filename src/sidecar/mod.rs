@@ -2,7 +2,7 @@
 //!
 //! Lane L8 owns this directory; see `docs/TASKS.md` P5.
 //!
-//! The engine (the IntelliJ repo's `mpsv-engine-<version>.jar`) is a separate,
+//! The engine (the IntelliJ repo's `sqlv-engine-<version>.jar`) is a separate,
 //! JVM artifact. This repo pins it by **version + sha256 only** — the jar itself
 //! is never copied here (`docs/ARCHITECTURE.md` §6). The runtime resolves the
 //! jar, verifies its digest, launches it over stdin/stdout JSON lines, and
@@ -11,9 +11,9 @@
 //!
 //! ## Resolve order (shared by `scripts/verify-engine.sh` and the runtime)
 //!
-//! 1. `<fs.plugin_dir()>/mpsv-engine-<version>.jar` — where a previous download
+//! 1. `<fs.plugin_dir()>/sqlv-engine-<version>.jar` — where a previous download
 //!    put it (install-time mode). Checked first so an approved copy wins.
-//! 2. `<repo>/engine/mpsv-engine-<version>.jar` — developer / `link` runs.
+//! 2. `<repo>/engine/sqlv-engine-<version>.jar` — developer / `link` runs.
 //! 3. the `engine.downloadUrl` setting (default empty): fetched into (1) with
 //!    `net:`, then verified before it is ever used. Since API 1.26 tier (3) is
 //!    non-blocking: `net.start` + `events.schedule` + `tasks.begin-detached`

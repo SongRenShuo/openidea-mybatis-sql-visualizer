@@ -14,7 +14,7 @@
 //! protocol (see `src/sidecar/lifecycle.rs`). Run it with:
 //!
 //! ```text
-//! MPSV_ENGINE_JAR=<path/to/mpsv-engine-0.1.0.jar> cargo test --test l8_parity -- --ignored
+//! SQLV_ENGINE_JAR=<path/to/sqlv-engine-0.1.0.jar> cargo test --test l8_parity -- --ignored
 //! ```
 //!
 //! It is `#[ignore]`d because the pinned jar currently exposes `EngineApi` as a
@@ -30,7 +30,7 @@
 /// differently from the plugin can pass on a machine where the plugin cannot
 /// start at all.
 #[test]
-#[ignore = "requires MPSV_ENGINE_JAR and a jar built with a --stdio dispatcher (pending)"]
+#[ignore = "requires SQLV_ENGINE_JAR and a jar built with a --stdio dispatcher (pending)"]
 fn jar_stdio_round_trip() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Command, Stdio};
@@ -39,7 +39,7 @@ fn jar_stdio_round_trip() {
         engine_command, resolve_java_native,
     };
 
-    let jar = std::env::var("MPSV_ENGINE_JAR").expect("set MPSV_ENGINE_JAR to the engine jar");
+    let jar = std::env::var("SQLV_ENGINE_JAR").expect("set SQLV_ENGINE_JAR to the engine jar");
     let java = resolve_java_native();
     let (program, args) = engine_command(&java, &jar);
 

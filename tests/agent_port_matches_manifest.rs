@@ -64,7 +64,7 @@ fn the_declared_agent_port_is_the_one_the_scan_falls_back_to() {
 fn the_declaration_keeps_the_websocket_transport_flag() {
     let block = agent_block();
     assert!(
-        block.contains("mpsv.capture.transport=ws"),
-        "没有 -Dmpsv.capture.transport=ws 时 agent 会主动往外拨，而插件只会 connect —— 增强捕获永远连不上"
+        block.contains("sqlv.capture.transport=ws"),
+        "没有 -Dsqlv.capture.transport=ws 时 agent 会主动往外拨，而插件只会 connect —— 增强捕获永远连不上"
     );
 }
