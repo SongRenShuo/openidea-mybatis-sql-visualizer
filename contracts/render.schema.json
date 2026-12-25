@@ -1,11 +1,11 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://gitee.com/songrenshuo/mybatis-plus-sql-visualizer/contracts/render.schema.json",
-  "title": "mpsv.engine.EngineApi 的 JSON 输出（现状描述，零行为变化）",
-  "description": "描述原版仓 sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt 的**当前** JSON 输出形状：renderLogs / checkSql / perfAdvice / render / explain / explainExecute / schema 七个入口。字段名与值域逐条照抄实现（手写 JSON 序列化，零 Gson/Jackson），不做任何「改良」。顶层用 anyOf 而非 oneOf：失败形态（{\"ok\":false,\"error\":…}）被多个入口共用，一份输出可以同时满足多个分支。注：`mpsv.engine.StdioMain` 在请求带 `id` 时会把 `id` 回显进响应首字段——那是 stdio 分发层的字段，不属于 EngineApi 输出，故本 schema 不登记它（校验前应剥掉）。契约里没有 confidence 字段——EngineApi 现状没有它，未解析用 kind=\"unresolved\" 表达（见 $defs.unresolvedRender）。",
+  "title": "sqlv.engine.EngineApi 的 JSON 输出（现状描述，零行为变化）",
+  "description": "描述原版仓 sub-projects/engine-jar/src/main/kotlin/sqlv/engine/EngineApi.kt 的**当前** JSON 输出形状：renderLogs / checkSql / perfAdvice / render / explain / explainExecute / schema 七个入口。字段名与值域逐条照抄实现（手写 JSON 序列化，零 Gson/Jackson），不做任何「改良」。顶层用 anyOf 而非 oneOf：失败形态（{\"ok\":false,\"error\":…}）被多个入口共用，一份输出可以同时满足多个分支。注：`sqlv.engine.StdioMain` 在请求带 `id` 时会把 `id` 回显进响应首字段——那是 stdio 分发层的字段，不属于 EngineApi 输出，故本 schema 不登记它（校验前应剥掉）。契约里没有 confidence 字段——EngineApi 现状没有它，未解析用 kind=\"unresolved\" 表达（见 $defs.unresolvedRender）。",
   "x-contractVersion": 1,
   "x-status": "describes-current-behaviour",
-  "x-source": "sub-projects/engine-jar/src/main/kotlin/mpsv/engine/EngineApi.kt",
+  "x-source": "sub-projects/engine-jar/src/main/kotlin/sqlv/engine/EngineApi.kt",
   "anyOf": [
     { "$ref": "#/$defs/logsResult" },
     { "$ref": "#/$defs/checkResult" },

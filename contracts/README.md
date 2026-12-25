@@ -20,7 +20,7 @@
 | 对拍 | `fixtures/parity.jsonl` | 语言中立：输入 + 只写要断言的字段。两端各跑一遍，逐字段 diff |
 
 契约里**只有形状与规则，没有行为**。任何「怎么算出来」的逻辑都在两端各自的内核里
-（原版：`sub-projects/engine-jar` 的 `mpsv.engine.EngineApi` + `src/main` 纯逻辑；移植仓：Rust `src/core/*`）。
+（原版：`sub-projects/engine-jar` 的 `sqlv.engine.EngineApi` + `src/main` 纯逻辑；移植仓：Rust `src/core/*`）。
 契约也不收录：平台 UI、PSI/索引实现、宿主生命周期、平台回调（`rerender` / `statementTypeSwitch` /
 `retryWhenIndexReady`）、传输层（TCP 长度前缀 vs WebSocket 帧）、凭据、诊断里的 SQL 原文与参数值、
 web 面板行 JSON（属宿主壳）。
@@ -88,7 +88,7 @@ sha256sum /tmp/contracts.lock.body      # ← 这个值就是 bundleSha256
 | --- | --- |
 | `contracts/README.md` | 本文件：契约定义、真相归属、版本规则、vendor 办法、fixtures 词汇表 |
 | `contracts/contract.json` | 契约包的元数据：`contractVersion`、名称、生成时间、来源说明 |
-| `contracts/render.schema.json` | **原版 `mpsv.engine.EngineApi` 当前 JSON 输出形状**（`renderLogs` / `checkSql` / `perfAdvice` / `render` / `explain` / `explainExecute` / `schema`），含 `if/then` 不变量。**现状描述，零行为变化** |
+| `contracts/render.schema.json` | **原版 `sqlv.engine.EngineApi` 当前 JSON 输出形状**（`renderLogs` / `checkSql` / `perfAdvice` / `render` / `explain` / `explainExecute` / `schema`），含 `if/then` 不变量。**现状描述，零行为变化** |
 | `contracts/log-event.schema.json` | **U2 第一层 `LogEvent`**：线上最小事件（agent / 控制台 / 文件尾随的原始事件形状，18 个字段，`required: ["sql"]`）。照原版 `log/agent/AgentEvent.kt` 的 EVENT 帧登记（紧凑线键 `sql/ts/dn/u/err/sf/sl/cands/th/url/rt/sd/mk/ff/c/p` 写在各字段 description 里），键名归一为 camelCase；不钉传输。含 `if/then` 不变量 E1/E2 |
 | `contracts/log-entry.schema.json` | **U2 第二层 `LogEntry`**：中间层日志条目（core 解析产物，30 个字段，`required: ["family","lineNo","sql","rawSql","params","confidence","messageKeys"]`）。**归一化形状**（不是任何一侧的现状快照）：原版 `LogSqlEntry` / 移植仓 `LogEntry` 都投影到它，映射表见 §5.1。含 `if/then` 不变量 I1/I2/I3（`unresolved ⇒ sql == ""`） |
 | `contracts/render-result.schema.json` | **U1 统一渲染结果**（`RenderResult`）：`ok` / `renderConfidence ∈ {exact,partial,unresolved}` / `sql` / `params` / `warnings[]{ruleId?,severity,messageKey,args[],line?,kind}` / `notes` / `messageKeys`（派生）/ `dialect` / `dialectConfidence ∈ {EXACT,STRONG,CONSENSUS,FALLBACK}` / `dialectDecision` / `hasDollarRawSegments` / `dollarRawCount` / `pagination{countSql,limitLine,limitClause,paramSources}` / `tableName` / `wrapperType` / `stackDigest` / `threadName` / `historyFingerprintSeed` / `error`。`allOf` 机检四条不变量（`unresolved ⇒ sql==null`；`ok:false ⇒ unresolved + 有 error`；`ok:true ⇒ 非空 sql + 无 error`；`dialectConfidence` 不得替代 `renderConfidence`）。**平台回调与宿主壳字段不在内**（`rerender` / `statementTypeSwitch` / `retryWhenIndexReady` / `m2AwaitKey` / `previewModel` / `batchModel` / `xmlModel` / `historyEntryId` / `originScopeKey` / `paramTable`） |
@@ -96,7 +96,7 @@ sha256sum /tmp/contracts.lock.body      # ← 这个值就是 bundleSha256
 | `contracts/mcp/tools.json` | 12 个 MCP 工具的清单：名字、标题、简述、`readOnly` / `destructive`、`inputSchema`（相对 `contracts/mcp/`）、`availability`（`both` / `port-only`） |
 | `contracts/mcp/schemas/sqlv_*.schema.json` | 12 份入参 JSON Schema，**内容逐字节复制**自移植仓 `src/mcp/schemas/`（以移植仓 `plugin.toml` 的 `[[contributes.mcpTools]]` 为准核对过名字 / `readOnly` / `destructive`）。落到本仓时保留源文件行尾以便 sha256 直接对账；本仓 `.gitattributes` 的 `* text=auto eol=crlf` 只在检出时改写工作树，仓库内（索引）两份仓都是 LF ——对账请用 `git show HEAD:contracts/mcp/schemas/x.json \| sha256sum` 与移植仓工作树文件比对。`contracts/` 下其余文件按本仓检出约定为 CRLF |
 | `contracts/fixtures/parity.jsonl` | 语言中立对拍夹具（12 条，`kind ∈ logs/perf/check`），输入取自移植仓 `cases/cases.jsonl` 的 log/perf 用例与自造最小 check 样例；`expect` 里的值**全部是实跑 `EngineApi` 得到的真实读数**，不是凭空写的期望 |
-| `sub-projects/engine-jar/src/test/kotlin/mpsv/engine/ContractParityTest.kt` | **原版侧 parity runner**：读 `contracts/fixtures/parity.jsonl`，逐条调 `EngineApi` 断言。跑法见 §7 |
+| `sub-projects/engine-jar/src/test/kotlin/sqlv/engine/ContractParityTest.kt` | **原版侧 parity runner**：读 `contracts/fixtures/parity.jsonl`，逐条调 `EngineApi` 断言。跑法见 §7 |
 
 ### 5.1 U2 日志契约的枚举映射（两侧各一张表）
 
@@ -204,13 +204,13 @@ group_count/n_plus_one/expanded/jump_file/...`）= C §U2 的第三层 `LogRow`�
 
 ## 7 原版侧 parity runner
 
-测试放在 `sub-projects/engine-jar/src/test/kotlin/mpsv/engine/`——因为被测对象
-`mpsv.engine.EngineApi` 就在这个子项目里（根项目的测试 classpath 看不到 engine-jar 的产物，
+测试放在 `sub-projects/engine-jar/src/test/kotlin/sqlv/engine/`——因为被测对象
+`sqlv.engine.EngineApi` 就在这个子项目里（根项目的测试 classpath 看不到 engine-jar 的产物，
 而 engine-jar 的主源码又是构建期从 `src/main/kotlin` 机械裁剪生成的投影）。测试源集是
 `kotlin("jvm")` 插件自带的 `src/test/kotlin`，唯一新增接线是 `testImplementation("junit:junit:4.13.2")`。
 
 ```bash
-./gradlew :engine-jar:test --tests "mpsv.engine.ContractParityTest"
+./gradlew :engine-jar:test --tests "sqlv.engine.ContractParityTest"
 ```
 
 客户端之外无网络、无数据库、无 IDE：三条 kind（`logs` / `perf` / `check`）都是纯函数，

@@ -22,7 +22,7 @@
     "rustSide": true,
     "originalSideRunner": true,
     "recordedAt": "2026-12-17",
-    "note": "原版侧 runner 已于 2026-12-17 落地（原版仓 contracts/fixtures/parity.jsonl + sub-projects/engine-jar 的 ContractParityTest，commit a666a2207）；本仓快照已由 P9 重新 vendor 到 P1（contract.lock sourceCommit=511331846657abf2fde9a0ef08016840ea210a37，21 文件）"
+    "note": "原版侧 runner 已于 2026-12-17 落地（原版仓 contracts/fixtures/parity.jsonl + sub-projects/engine-jar 的 ContractParityTest，commit a666a2207）；本仓快照已同步到 T-SqlvNaming（contract.lock sourceCommit=7f523c7046d1fbc2aab0f17bad8153728649bf5a，21 文件）"
   },
   "notes": [
     "这些数字来自 2026-12-17 的一次人工调研（§2.2 证据基线、§6.2 当前基线读数），不是脚本联网抓来的。脚本只读本地文件与这份基线，永远不联网。",
