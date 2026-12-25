@@ -1226,3 +1226,25 @@ description = "Report what the plugin's own Java/XML indexes hold and what index
 inputSchema = "src/mcp/schemas/sqlv_index_stats.schema.json"
 readOnly = true
 destructive = false
+
+# 插件详情页截图（API 1.26，≤5 张，path 相对包目录；随签名包分发）。
+# alt 用中文描述，术语与 description.md / locales/zh-CN.json 一致。
+[[contributes.screenshots]]
+path = "shots/01-sql-preview.png"
+alt = "SQL 预览：将 MyBatis-Plus Wrapper 链还原为带方言与参数的 SQL，并列出未能还原的原因"
+
+[[contributes.screenshots]]
+path = "shots/02-sql-logs.png"
+alt = "SQL 日志面板：展示运行控制台捕获的真实 SQL、参数、耗时与 N+1 提示"
+
+[[contributes.screenshots]]
+path = "shots/03-workbench.png"
+alt = "SQL 工作台的 SQL 历史页签：按时间列出已捕获语句，选中后查看完整 SQL"
+
+[[contributes.screenshots]]
+path = "shots/04-settings.png"
+alt = "设置页：MyBatis SQL Visualizer 的 SQL 日志前缀、自动监听与时间戳等选项"
+
+[[contributes.screenshots]]
+path = "shots/05-explain-menu.png"
+alt = "编辑器右键「SQL Visualizer」子菜单：预览 SQL、打开工作台与 Explain SQL (read-only)"
