@@ -103,7 +103,7 @@
   "view.workbench.kind.xml": "mapper XML",
   "view.workbench.kind.wrapper": "Wrapper",
   "view.workbench.dialect.default_suffix": " (default)",
-  "view.workbench.dialect.hint": "Change it in Settings → MyBatis SQL Visualizer",
+  "view.workbench.dialect.hint": "Change it in Settings → Tools → MyBatis SQL Visualizer",
   "view.workbench.cap.quote": "Identifier quotes: {0} … {1}",
   "view.workbench.cap.pagination": "Pagination: {0}",
   "view.workbench.cap.keyword_case": "Keyword case: {0}",
@@ -232,7 +232,7 @@
   "view.logs.blocked.empty": "No methods are blocked.",
   "view.logs.button.settings": "Settings",
   "view.logs.settings.title": "Settings",
-  "view.logs.settings.guide": "Open Settings → Plugins → MyBatis SQL Visualizer to change the dialect and log options.",
+  "view.logs.settings.guide": "Open Settings → Tools → MyBatis SQL Visualizer to change the dialect and log options.",
   "view.logs.button.help": "Help",
   "view.logs.status.follow_on": "Following latest",
   "view.logs.status.follow_off": "Follow paused",
@@ -549,6 +549,7 @@
   "Used when the project index cannot place the statement": "Used when the project index cannot place the statement",
   "Import settings": "Import settings",
   "Open permissions": "Open permissions",
+  "Open settings": "Open settings",
   "引擎下载地址": "Engine download URL",
   "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。": "Where to fetch the pinned engine jar from (empty means no download); the digest is still checked against engine/ENGINE_VERSION.sha256 and a mismatch degrades to text mode.",
   "首次使用时下载引擎": "Download the engine on first use",
@@ -590,5 +591,7 @@
   "首次打开可预览的文件时显示一次性引导通知": "One-time onboarding tip when previewable SQL is first detected (unavailable in this build)",
   "SQL 方言无法确定时显示一次性提示": "One-time tip when the dialect cannot be determined (unavailable in this build)",
   "首次捕获 SQL 时显示一次性提示": "One-time tip on the first captured SQL (unavailable in this build)",
+  "设置节点迁移到「工具」时显示一次性提示": "One-time tip when the Settings node moves to Tools",
+  "设置节点从「设置 › 插件」挪到「设置 › 工具 › MyBatis SQL Visualizer」后，首次执行命令时弹一次「设置已迁移」通知并附「打开设置」按钮；关闭后不再提示。": "After the Settings node moves from Settings › Plugins to Settings › Tools › MyBatis SQL Visualizer, show a one-time \"Settings moved\" notice with an \"Open settings\" button on the first command; turning this off silences it.",
   "引导（一次性提示）": "Onboarding tips"
 }

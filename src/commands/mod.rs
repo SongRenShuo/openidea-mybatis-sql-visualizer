@@ -45,6 +45,7 @@ pub mod open_permissions;
 #[allow(dead_code)]
 pub mod open_preview_in_console;
 pub mod open_query_console;
+pub mod open_settings;
 pub mod open_workbench;
 pub mod perf_advice;
 pub mod preview_sql;

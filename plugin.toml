@@ -522,6 +522,13 @@ id = "open-permissions"
 title = "Open permissions"
 category = "MyBatis SQL Visualizer"
 
+# 设置节点迁移提示（「打开设置」按钮）与 Find Action 入口；两版本后随
+# `note_settings_moved` 一起删除（见代码常量 SETTINGS_MOVED_NOTICE_UNTIL）。
+[[contributes.commands]]
+id = "open-settings"
+title = "Open settings"
+category = "MyBatis SQL Visualizer"
+
 # SQL preview (the plugin's main action): `<mapper.xml>#<id>`, a mapper file, a
 # bare path, inline SQL, or — with no argument — the current editor's selection or
 # whole document (`editor.read`, optional). Opens the preview tab on the right.
@@ -943,11 +950,18 @@ modeless = true
 # IntelliJ edition keeps out of its settings tree. Keys are unchanged; only the
 # page they live on moved.
 #
+# 插件 API 1.26 起 `[contributes.settings]` 可选 `group = "plugins" | "languages" |
+# "tools"`（默认 `plugins`，即「设置 › 插件」）。取 `tools` 让节点落在
+# 「设置 › 工具 › MyBatis SQL Visualizer」，对齐 IntelliJ 原版的 Tools › SQL Visualizer；
+# 存储值 / 作用域 / 搜索 / `host::open_settings` 都不变。宿主每插件只允许一个设置节点，
+# 因此旧位置不留迁移页，改由一次性通知提示（见 `src/onboarding.rs`）。
+#
 # 子页顺序：平台 #6828（提交 04e68f6a1）随 OpenIDEA 0.1.56 到货，设置树按**本文件里 pages 的
 # 书写顺序**排列，不需要 `order` 字段。下面的数组已按目标序写好——前七页跟原版 groupWeight
 # 50/45/40/30/20/15/10，Engine 是 OpenIDEA 独有排最后。要调顺序就调数组，别指望标题字母序。
 [contributes.settings]
 title = "MyBatis SQL Visualizer"
+group = "tools"
 
 [[contributes.settings.pages]]
 id = "ui-actions"

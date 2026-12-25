@@ -72,6 +72,7 @@ const USER_COMMANDS: &[&str] = &[
     "memory-stats",
     "open-logs",
     "open-permissions",
+    "open-settings",
     "open-preview-in-console",
     "open-workbench",
     "perf-advice",

@@ -103,7 +103,7 @@
   "view.workbench.kind.xml": "mapper XML 片段",
   "view.workbench.kind.wrapper": "Wrapper 链",
   "view.workbench.dialect.default_suffix": "（默认）",
-  "view.workbench.dialect.hint": "在 Settings → MyBatis SQL Visualizer 修改",
+  "view.workbench.dialect.hint": "在 Settings → 工具 → MyBatis SQL Visualizer 修改",
   "view.workbench.cap.quote": "标识符引号：{0} … {1}",
   "view.workbench.cap.pagination": "分页形态：{0}",
   "view.workbench.cap.keyword_case": "关键字大小写：{0}",
@@ -232,7 +232,7 @@
   "view.logs.blocked.empty": "暂无屏蔽的方法。",
   "view.logs.button.settings": "设置",
   "view.logs.settings.title": "设置",
-  "view.logs.settings.guide": "请在 Settings → Plugins → MyBatis SQL Visualizer 中修改方言与日志选项。",
+  "view.logs.settings.guide": "请在 Settings → 工具 → MyBatis SQL Visualizer 中修改方言与日志选项。",
   "view.logs.button.help": "帮助",
   "view.logs.status.follow_on": "跟随最新",
   "view.logs.status.follow_off": "跟随已暂停",
@@ -549,6 +549,7 @@
   "Used when the project index cannot place the statement": "工程索引定位不到语句时用这些候选跳转",
   "Import settings": "导入设置",
   "Open permissions": "打开权限面板",
+  "Open settings": "打开设置",
   "引擎下载地址": "引擎下载地址",
   "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。": "从该地址取锁定的引擎 jar（留空 = 不下载）；取回后仍按 engine/ENGINE_VERSION.sha256 校验摘要，不匹配即降级为纯文本。",
   "首次使用时下载引擎": "首次使用时下载引擎",
@@ -590,5 +591,7 @@
   "首次打开可预览的文件时显示一次性引导通知": "首次检测到可预览的 SQL 代码时显示一次性引导通知（本版不可用）",
   "SQL 方言无法确定时显示一次性提示": "SQL 方言无法确定时显示一次性提示（本版不可用）",
   "首次捕获 SQL 时显示一次性提示": "首次捕获 SQL 时显示一次性提示（本版不可用）",
+  "设置节点迁移到「工具」时显示一次性提示": "设置节点迁移到「工具」时显示一次性提示",
+  "设置节点从「设置 › 插件」挪到「设置 › 工具 › MyBatis SQL Visualizer」后，首次执行命令时弹一次「设置已迁移」通知并附「打开设置」按钮；关闭后不再提示。": "设置节点从「设置 › 插件」挪到「设置 › 工具 › MyBatis SQL Visualizer」后，首次执行命令时弹一次「设置已迁移」通知并附「打开设置」按钮；关闭后不再提示。",
   "引导（一次性提示）": "引导（一次性提示）"
 }

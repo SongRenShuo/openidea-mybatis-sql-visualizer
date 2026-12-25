@@ -119,6 +119,13 @@
       "default": true,
       "description": "本版不可用：本版未实现首次捕获引导：没有该提示，改动不生效。此项可保存但不生效。"
     },
+    "ui.settingsMovedTip": {
+      "type": "boolean",
+      "title": "设置节点迁移到「工具」时显示一次性提示",
+      "group": "引导（一次性提示）",
+      "default": true,
+      "description": "设置节点从「设置 › 插件」挪到「设置 › 工具 › MyBatis SQL Visualizer」后，首次执行命令时弹一次「设置已迁移」通知并附「打开设置」按钮；关闭后不再提示。"
+    },
     "ui.gutter.jpaHql": {
       "type": "boolean",
       "title": "JPA / HQL 族（本版不可用）",

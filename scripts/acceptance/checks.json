@@ -276,7 +276,7 @@
       "mode": "manual",
       "depends_on": ["A1"],
       "steps": [
-        "设置 › 插件 › MyBatis SQL Visualizer，八个子页逐个打开",
+        "设置 › 工具 › MyBatis SQL Visualizer，八个子页逐个打开",
         "改一个值点 Apply",
         "切 Global / This project，回读值"
       ],
