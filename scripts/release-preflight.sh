@@ -8,6 +8,14 @@
 #   2. `market/index.json` 里自己那一条的 `engine` 是**逐条**的。发 1.21 基线的新版本时
 #      只改 version 不改 engine，市场页会继续显示 `^1.20`，用户装到 1.20 宿主上必然失败。
 #
+# 第 2 条在**两次发行之间**有一处必须分清的语义（2026-12-25 基线抬升后暴露的假红）：
+#   索引条目描述的是**已发布的那个包**，工作树的 `plugin.toml` 在基线抬升提交里已经抬到
+#   下一版基线（版本号不动，engines 抬了），于是拿工作树去比索引必然不等。索引本身不手改
+#   （只在发版时由 `scripts/build-index.sh` 从签名包重写，见 docs/能力档.md R14）。
+#   所以：**当前版本号的 tag 已存在**（= 已发布、处于「发版后复查」态）时，索引的 `engine`
+#   以该 tag 上的 `plugin.toml` 为准比对；tag 不存在（正常发版前）时仍以工作树为准，判据
+#   一点不放宽。工作树与 tag 的 engines 不同会打一行 INFO 说明，不静默换基准。
+#
 # 用法：
 #   bash scripts/release-preflight.sh             # 发完包、回填索引之后再跑（索引差异必须为 0）
 #   bash scripts/release-preflight.sh --pre-tag   # 打 tag 之前跑（索引差异降级为 WARN）
@@ -37,6 +45,8 @@ fail=0
 ok()   { printf 'PASS  %s\n' "$1"; }
 bad()  { printf 'FAIL  %s\n' "$1"; fail=1; }
 warn() { printf 'WARN  %s\n' "$1"; }
+# INFO：不改判定，只把「这次是按什么基准判的」说出来——静默换基准等于偷偷放宽。
+info() { printf 'INFO  %s\n' "$1"; }
 # 索引检查：打 tag 前只告警，回填后必须硬过。
 index_bad() { if [ "$PRE_TAG" -eq 1 ]; then warn "$1（--pre-tag：待发版后回填）"; else bad "$1"; fi; }
 
@@ -62,6 +72,42 @@ fi
 
 echo "版本 $VERSION，engines.openidea $ENGINES"
 echo
+
+# ---------- 0. 当前版本号的 tag 状态：决定索引 engine 以谁为准 ----------
+# 三种状态：
+#   ancestor    tag 已存在且在当前 HEAD 历史里 = 已发布、「发版后复查」态 → 索引按 tag 比对
+#   off-history tag 已存在但不在历史里（旁支上打过的同名 tag） → 第 4 段硬失败，索引仍按工作树
+#   none        tag 不存在 = 正常发版前 → 索引按工作树严格比对（判据不变）
+#   no-git      不在 git 仓库里 → 第 4 段 SKIP，索引按工作树
+TAG_STATE="none"
+TAG_ENGINES=""
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  if [ -n "$(git tag -l "$VERSION")" ]; then
+    if git merge-base --is-ancestor "$VERSION" HEAD 2>/dev/null; then
+      TAG_STATE="ancestor"
+      # 已发布包里的 plugin.toml 才是索引条目该对齐的那一份。
+      TAG_ENGINES="$(git show "$VERSION:$PLUGIN_TOML" 2>/dev/null \
+        | sed -n 's/^engines\.openidea = "\(.*\)"$/\1/p' | head -1)"
+    else
+      TAG_STATE="off-history"
+    fi
+  fi
+else
+  TAG_STATE="no-git"
+fi
+
+# 索引 engine 的比对基准：发版后复查态取已发布 tag 上的值，其余取工作树。
+INDEX_ENGINES="$ENGINES"
+if [ "$TAG_STATE" = "ancestor" ]; then
+  if [ -n "$TAG_ENGINES" ]; then
+    INDEX_ENGINES="$TAG_ENGINES"
+    if [ "$TAG_ENGINES" != "$ENGINES" ]; then
+      info "工作树 engines.openidea 是 '$ENGINES'，已发布 tag '$VERSION' 上是 '$TAG_ENGINES'——索引条目按 tag 上的值比对（工作树已抬到下一版基线）"
+    fi
+  else
+    info "读不到已发布 tag '$VERSION' 上 $PLUGIN_TOML 的 engines.openidea，索引条目仍按工作树比对"
+  fi
+fi
 
 # ---------- 1. 两处版本号逐字一致 ----------
 CARGO_VERSION="$(toml_version "$CARGO_TOML")"
@@ -97,6 +143,8 @@ else
 fi
 
 # ---------- 3. market/index.json 自己那一条 ----------
+# `engine` 比对基准是 $INDEX_ENGINES：发版后复查态取已发布 tag 上的值（索引描述的就是那个
+# 包），正常发版前取工作树的值。`version` 两边同源（基线抬升不动版本号），照旧比 $VERSION。
 if [ ! -f "$INDEX" ]; then
   bad "找不到 $INDEX"
 else
@@ -112,7 +160,7 @@ else
   if [ -z "$PY_JSON" ]; then
     INDEX_REPORT="error	没有能读 JSON 的 python（试过 python3 / python / py）"
   else
-  INDEX_REPORT="$("$PY_JSON" - "$INDEX" "$VERSION" "$ENGINES" <<'PY'
+  INDEX_REPORT="$("$PY_JSON" - "$INDEX" "$VERSION" "$INDEX_ENGINES" <<'PY'
 import json, sys
 
 # Windows 控制台默认 GBK，中文会被打成乱码；这里强制 UTF-8。
@@ -163,21 +211,18 @@ PY
 fi
 
 # ---------- 4. tag 未被占用 ----------
-if git rev-parse --git-dir >/dev/null 2>&1; then
-  if [ -n "$(git tag -l "$VERSION")" ]; then
+case "$TAG_STATE" in
+  ancestor)
     # 发版后复查时 tag 必然存在；只要它在当前 HEAD 的历史里就是正常状态。
     # （发版后会再提交一次索引回填，HEAD 因此晚于 tag —— 用祖先判定，而不是相等。）
-    if git merge-base --is-ancestor "$VERSION" HEAD 2>/dev/null; then
-      ok "tag '$VERSION' 已存在且在当前历史里（发版后复查）"
-    else
-      bad "tag '$VERSION' 已存在但不在当前 HEAD 的历史里——别再打一次"
-    fi
-  else
-    ok "tag '$VERSION' 未被占用"
-  fi
-else
-  echo "SKIP  tag 检查（不在 git 仓库里）"
-fi
+    ok "tag '$VERSION' 已存在且在当前历史里（发版后复查）" ;;
+  off-history)
+    bad "tag '$VERSION' 已存在但不在当前 HEAD 的历史里——别再打一次" ;;
+  no-git)
+    echo "SKIP  tag 检查（不在 git 仓库里）" ;;
+  *)
+    ok "tag '$VERSION' 未被占用" ;;
+esac
 
 echo
 if [ "$fail" -ne 0 ]; then

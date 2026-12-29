@@ -62,6 +62,12 @@ semver 下同一基号的预发布小于正式版（`2026.11.30-beta.2 < 2026.11
 > 匹配不到，**Release 正文是空的且 CI 不报错**；`engine` 是**逐条**字段，只改 version 不改它，
 > 市场页会继续显示旧基线，用户装到低版本宿主上必失败。
 
+> **索引 `engine` 的比对基准分两种态**（2026-12-25 订正）：当前版本号的 tag **已存在**（= 已发布、
+> 发版后复查）时，索引条目描述的是那个已发布的包，`engine` 以**该 tag 上的 `plugin.toml`** 为准；
+> tag **不存在**（正常发版前）时以工作树为准，判据不放宽。两者不同时脚本会打一行 `INFO` 说明。
+> 所以基线抬升（engines 抬了、版本号不动）之后不带参数跑仍是全 PASS，这不是放水——索引只在发版时
+> 由 `scripts/build-index.sh` 从签名包重写，**不手改**（`docs/能力档.md` R14）。
+
 1. `git status --porcelain` 干净、在 master。**并行会话可能在这个工作树里切分支或留半截 merge**——先看
    `git branch --show-current` 与 `git status`，不在 master 或带 `UU` 冲突就换独立工作树，别在别人车道上提交。
 2. 两处版本号一致：`bash scripts/check-version-format.sh` 退出 0。

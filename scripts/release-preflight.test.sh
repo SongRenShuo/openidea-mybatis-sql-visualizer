@@ -15,8 +15,9 @@
 # 退出码与文案，不碰仓库本体。
 #
 # 用例分布：a 全绿 / b CHANGELOG 段名·正文·占位 / c 索引 version·engine·digest·缺条目
-# ·坏 JSON·文件缺 / d 版本号不一致 / e tag 祖先链 / f 防回转（本仓自己）。
-# 每个负数用例都先被造坏、再断言它确实红——绿着回来的用例（a、e2、e3、f）是正例，
+# ·坏 JSON·文件缺 / d 版本号不一致 / e tag 祖先链 / g 已发布 tag 之后的索引比对基准
+# （发版后复查态）/ f 防回转（本仓自己）。
+# 每个负数用例都先被造坏、再断言它确实红——绿着回来的用例（a、e2、e3、g1、f）是正例，
 # 用来钉住「改对了也不许误报」。
 #
 # 覆盖面的实话（别把这里的全绿读成「六处都守住了」）：六处版本号里 preflight 只读
@@ -185,6 +186,25 @@ tag_on_head() {
   local dir="$1" ver="$2"
   ( cd "$dir" && git tag "$ver" ) >/dev/null 2>&1 ||
     die_fixture "$dir: git tag failed"
+}
+
+# commit_worktree <dir> <msg> —— 把夹具当前全部文件提交进去。
+# fixture() 的首次提交是 `--allow-empty`（文件还没入库），而「已发布 tag」这一组用例要
+# 让 tag 上真有 plugin.toml 可读，所以先把文件提交了再打 tag。
+commit_worktree() {
+  local dir="$1" msg="$2"
+  (
+    cd "$dir" || exit 1
+    git add -A &&
+      git -c user.name=fixture -c user.email=fixture@example.invalid \
+          -c commit.gpgsign=false commit -q -m "$msg"
+  ) >/dev/null 2>&1 || die_fixture "$dir: commit_worktree failed"
+}
+
+# set_plugin_engines <dir> <engine> —— 只改 ①plugin.toml 的 engines.openidea
+# （基线抬升提交就长这样：engines 抬了、版本号不动）
+set_plugin_engines() {
+  sed -i "s/^engines\.openidea = \".*\"\$/engines.openidea = \"$2\"/" "$1/plugin.toml"
 }
 
 # ---------- 断言 ----------
@@ -360,6 +380,55 @@ rm -rf "$e3/.git"
 check "e3: a non-git checkout skips the tag check out loud" 0 "$e3" \
   "SKIP  tag 检查（不在 git 仓库里）"
 refute "e3: it does not pretend the tag was free" "PASS  tag '"
+
+# --- g: 已发布 tag 之后又抬了基线（发版后复查态） -----------------------------
+# 这一组的由来：索引条目描述的是**已发布的那个包**，而基线抬升提交（engines 抬了、
+# 版本号不动）让工作树的 plugin.toml 与它必然不等。拿工作树去比索引，在两次发行之间
+# 必然假红——2026-12-25 抬到 ^1.26 之后，本仓就是这么红的。
+# 语义：tag 已存在且在当前历史里时，索引 engine 以 tag 上的 plugin.toml 为准；tag 不存在
+# 时仍以工作树为准，判据一点不放宽（g3 钉这一条）。
+
+# --- g1: tag 与索引一致（tag ^1.21 / 索引 ^1.21），工作树已抬到 ^1.26 → 绿 ------
+g1="$(fixture g1)"
+commit_worktree "$g1" "release $RUN"
+tag_on_head "$g1" "$RUN"
+set_plugin_engines "$g1" "^1.26"
+commit_worktree "$g1" "抬基线到 ^1.26"
+check "g1: the index is compared with the released tag, not the worktree" 0 "$g1" \
+  "PASS  market/index.json：songrenshuo.mybatis-sql-visualizer $RUN engine=^1.21 digest=ca26e64d542a"
+incl "g1: the post-release tag state is reported" \
+  "PASS  tag '$RUN' 已存在且在当前历史里（发版后复查）"
+incl "g1: the basis switch is said out loud, not silent" \
+  "INFO  工作树 engines.openidea 是 '^1.26'，已发布 tag '$RUN' 上是 '^1.21'"
+refute "g1: the raised worktree engines is not demanded of the index" "应为 '^1.26'"
+refute "g1: nothing blocks in a post-release review state" "FAIL  "
+refute "g1: it is not downgraded to a warning" "WARN  "
+
+# --- g2: tag 与索引不一致（tag ^1.21 / 索引 ^1.20），工作树恰好等于索引 → 红 ---
+# 工作树故意设成与索引相同：如果实现「读不到 tag 就退回工作树」，或者干脆还拿工作树
+# 比对，这条会假绿。红文案里点名 '^1.21' 才证明基准确实换成了 tag 上的值。
+g2="$(fixture g2)"
+commit_worktree "$g2" "release $RUN"
+tag_on_head "$g2" "$RUN"
+write_index "$g2" "$RUN" "^1.20"
+set_plugin_engines "$g2" "^1.20"
+commit_worktree "$g2" "工作树改成与索引一致"
+check "g2: a tag/index engine mismatch still blocks" 1 "$g2" \
+  "FAIL  market/index.json：engine 是 '^1.20'，应为 '^1.21'"
+incl "g2: the expected value comes from the tag" \
+  "已发布 tag '$RUN' 上是 '^1.21'"
+refute "g2: it is not passed off as releasable" "结论：可以打 tag"
+
+# --- g3: 没有 tag（正常发版前）→ 原严格比对，拿工作树的 engines 当判据 ---------
+# 防的是「为了让 g1 变绿而把判据放宽」：这里 tag 不存在，索引比工作树旧就必须红。
+g3="$(fixture g3)"
+set_plugin_engines "$g3" "^1.26"
+commit_worktree "$g3" "抬基线到 ^1.26（还没打 tag）"
+write_index "$g3" "$RUN" "^1.21"
+check "g3: without a tag the worktree engines is still the yardstick" 1 "$g3" \
+  "FAIL  market/index.json：engine 是 '^1.21'，应为 '^1.26'"
+incl "g3: the tag is still reported as free" "PASS  tag '$RUN' 未被占用"
+refute "g3: no tag means no tag-basis note" "已发布 tag"
 
 # --- f: 防回转 —— 本仓自己跑得绿（有人把段名写岔、或索引没回填，这条就红） ---
 # 用 --pre-tag：版本号抬起来到索引回填之间，索引差异本来就该只是 WARN。
