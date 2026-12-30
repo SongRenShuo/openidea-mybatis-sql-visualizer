@@ -110,9 +110,19 @@ mod tests {
         *state().lock().unwrap_or_else(|e| e.into_inner()) = State::default();
     }
 
+    /// `STATE` is process-global; serialize these tests so a parallel run does
+    /// not reset another test's dedupe memory mid-flight.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn locked_reset() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        guard
+    }
+
     #[test]
     fn subscription_refusal_is_a_warn_and_does_not_break_activation() {
-        reset();
+        let _guard = locked_reset();
         let host = MockHost::install().with_capabilities(&[]);
         ensure_subscription_at_activate();
         assert!(
@@ -129,7 +139,7 @@ mod tests {
 
     #[test]
     fn a_window_focused_event_writes_only_the_window_status_item() {
-        reset();
+        let _guard = locked_reset();
         let host = MockHost::install().with_capabilities(&["project.read", "events"]);
         host.set_project_root(Some("/project"));
         let mut plugin = crate::Main;
@@ -156,7 +166,7 @@ mod tests {
 
     #[test]
     fn repeated_focus_of_the_same_window_does_not_write_again() {
-        reset();
+        let _guard = locked_reset();
         let host = MockHost::install();
         host.set_project_root(Some("/project"));
         let ctx = host.invocation();
