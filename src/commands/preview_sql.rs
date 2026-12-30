@@ -80,9 +80,80 @@ pub const KEY_ANNOTATION_CLASS_UNKNOWN: &str = "preview.error.annotation_class_u
 /// Used when the settings page has no dialect; the workbench does the same.
 const FALLBACK_DIALECT: &str = "MySQL";
 
+/// `MapperSet::load` reports malformed XML in `issues` and `mapper_model`
+/// consequently returns `KEY_NO_STATEMENTS`; the file-level banner still needs
+/// the real parse failure so a broken mapper shows the retry/settings notice.
+fn xml_unparseable(ctx: &Invocation, path: &str) -> bool {
+    if !path.to_ascii_lowercase().ends_with(".xml") {
+        return false;
+    }
+    let Ok(text) = common::read_file(ctx, path) else {
+        return false;
+    };
+    let (_, issues) = crate::core::xml::MapperSet::load(&[(path, &text)]);
+    issues
+        .iter()
+        .any(|issue| issue.message_key == crate::core::xml::KEY_FILE_UNPARSEABLE)
+}
+
 /// Dispatch entry.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    match preview(ctx, arg) {
+    // API 1.27 file-level banner for the two degraded states this command owns:
+    // a parse failure and an unconfigured dialect. Same scope replaces; a
+    // successful preview or a fixed setting clears the banner.
+    let notice_path = crate::editor_notice::path_of(ctx, arg);
+    let result = preview(ctx, arg);
+    if let Some(path) = notice_path {
+        match &result {
+            Ok(_) => {
+                // A malformed mapper is rendered as an `unresolved` model (the
+                // diagnostics show in the preview), so `preview` returns Ok and
+                // the file-level banner has to be raised on this path too.
+                if crate::views::workbench::model().confidence == "unresolved"
+                    && xml_unparseable(ctx, &path)
+                {
+                    if let Ok(notice) = crate::editor_notice::parse_failed(&path) {
+                        let _ = crate::editor_notice::set(
+                            &path,
+                            crate::editor_notice::SCOPE_PARSE,
+                            &notice,
+                        );
+                    }
+                } else {
+                    crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_PARSE);
+                }
+                if common::configured_dialect().trim().is_empty() {
+                    if let Ok(notice) = crate::editor_notice::dialect_missing() {
+                        let _ = crate::editor_notice::set(
+                            &path,
+                            crate::editor_notice::SCOPE_DIALECT,
+                            &notice,
+                        );
+                    }
+                } else {
+                    crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_DIALECT);
+                }
+            }
+            Err(err)
+                if err.key == crate::core::xml::KEY_PARSE_FAILED
+                    || err.key == crate::core::xml::KEY_FILE_UNPARSEABLE
+                    || ((err.key == KEY_NO_STATEMENTS
+                        || err.key == crate::core::xml::KEY_STATEMENT_NOT_FOUND)
+                        && xml_unparseable(ctx, &path)) =>
+            {
+                crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_DIALECT);
+                if let Ok(notice) = crate::editor_notice::parse_failed(&path) {
+                    let _ = crate::editor_notice::set(
+                        &path,
+                        crate::editor_notice::SCOPE_PARSE,
+                        &notice,
+                    );
+                }
+            }
+            Err(_) => crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_PARSE),
+        }
+    }
+    match result {
         // The preview tab is the surface: success must not pop the Output tab
         // open on every gutter click or shortcut press. Failures still go to
         // Output (`common::fail`), because the reason is the content there.
@@ -2003,6 +2074,52 @@ mod tests {
             host.add_file("/project/Empty.xml", "<mapper namespace=\"a\"/>");
             let err = run(&host.invocation(), Some("/project/Empty.xml")).unwrap_err();
             assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_NO_STATEMENTS)));
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_broken_mapper_sets_parse_failed_editor_notice() {
+        with_model_restore(|| {
+            let host = MockHost::install().with_capabilities(&["project.read"]);
+            host.set_declared_commands(crate::editor_notice::DECLARED_COMMANDS);
+            host.add_file(
+                "/project/Broken.xml",
+                "<mapper namespace=\"a\">\n<select id=\"broken\">\nSELECT FROM\n",
+            );
+            let err = run(&host.invocation(), Some("/project/Broken.xml")).unwrap_err();
+            assert!(matches!(err, Error::Failed(ref text) if text.contains(KEY_NO_STATEMENTS)));
+            let notices = host.editor_notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            let key = (
+                crate::editor_notice::SCOPE_PARSE.to_owned(),
+                "/project/Broken.xml".to_owned(),
+            );
+            assert!(
+                notices[&key].text.contains("[xml.parse.failed]"),
+                "{notices:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn commands_preview_sql_broken_mapper_by_id_sets_parse_failed_editor_notice() {
+        with_model_restore(|| {
+            let host = MockHost::install().with_capabilities(&["project.read"]);
+            host.set_declared_commands(crate::editor_notice::DECLARED_COMMANDS);
+            host.add_file(
+                "/project/Broken.xml",
+                "<mapper namespace=\"a\">\n<select id=\"broken\">\nSELECT FROM\n",
+            );
+            let _ = run(&host.invocation(), Some("/project/Broken.xml#broken"));
+            let notices = host.editor_notices();
+            let key = (
+                crate::editor_notice::SCOPE_PARSE.to_owned(),
+                "/project/Broken.xml".to_owned(),
+            );
+            assert!(
+                notices[&key].text.contains("[xml.parse.failed]"),
+                "{notices:?}"
+            );
         });
     }
 

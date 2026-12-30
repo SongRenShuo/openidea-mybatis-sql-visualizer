@@ -25,6 +25,7 @@ pub mod analyze;
 pub mod capture;
 pub mod console;
 pub mod core;
+pub mod editor_notice;
 pub mod execute;
 pub mod i18n;
 pub mod indexer;
@@ -47,6 +48,7 @@ pub mod sidecar;
 // owns the other's pacing.
 pub mod subscription;
 pub mod views;
+pub mod window_focus;
 
 use openidea_plugin::{Error, Invocation, Plugin, register_plugin};
 
@@ -103,6 +105,9 @@ impl Plugin for Main {
         crate::capture::run_output::ensure_subscription_at_activate(ctx);
         // 一次性引导（R-C / G1）：`file-opened` 不需要能力，订阅失败只失去引导。
         crate::onboarding::ensure_subscription_at_activate();
+        // `on-event:window-focused` (API 1.26, 0.1.64 SDK): one WARN on refusal,
+        // never breaks activation; each focused window refreshes its own status item.
+        crate::window_focus::ensure_subscription_at_activate();
         // No probe here (lane capture-probe-budget): one `host::fetch` costs
         // 300–400 ms and this call is killed at 500 ms, so the port walk lives in
         // `capture_start::probe_if_due`, which runs from a command (5 s). The
@@ -295,6 +300,7 @@ impl Plugin for Main {
             if let Some(root) = root.as_deref() {
                 run_trigger(event, root);
             }
+            crate::window_focus::on_event(event, ctx);
             crate::onboarding::on_event(event);
             crate::capture::run_output::on_event(event, &key);
         }
