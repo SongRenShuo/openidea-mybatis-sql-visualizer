@@ -83,7 +83,20 @@ pub fn take_last_plan() -> Option<crate::execute::explain::ExplainPlan> {
 
 /// Dispatch entry.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    match explain(ctx, arg) {
+    let result = explain(ctx, arg);
+    // API 1.27: engine.program.notApproved is a file-level degraded state with
+    // a one-click fix (engine-approve-program); any other outcome clears it.
+    if let Some(path) = crate::editor_notice::path_of(ctx, arg) {
+        if matches!(&result, Ok(text) if text.contains("engine-key: engine.program.notApproved")) {
+            if let Ok(notice) = crate::editor_notice::engine_not_approved() {
+                let _ =
+                    crate::editor_notice::set(&path, crate::editor_notice::SCOPE_ENGINE, &notice);
+            }
+        } else {
+            crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_ENGINE);
+        }
+    }
+    match result {
         Ok(text) => {
             // The verdict has no other surface: it is the Output tab, so bring
             // it forward (`emit_showing`, same as build-info / index-stats).

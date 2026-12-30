@@ -82,7 +82,41 @@ const FALLBACK_DIALECT: &str = "MySQL";
 
 /// Dispatch entry.
 pub fn run(ctx: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
-    match preview(ctx, arg) {
+    // API 1.27 file-level banner for the two degraded states this command owns:
+    // a parse failure and an unconfigured dialect. Same scope replaces; a
+    // successful preview or a fixed setting clears the banner.
+    let notice_path = crate::editor_notice::path_of(ctx, arg);
+    let result = preview(ctx, arg);
+    if let Some(path) = notice_path {
+        match &result {
+            Ok(_) => {
+                crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_PARSE);
+                if common::configured_dialect().trim().is_empty() {
+                    if let Ok(notice) = crate::editor_notice::dialect_missing() {
+                        let _ = crate::editor_notice::set(
+                            &path,
+                            crate::editor_notice::SCOPE_DIALECT,
+                            &notice,
+                        );
+                    }
+                } else {
+                    crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_DIALECT);
+                }
+            }
+            Err(err) if err.key == crate::core::xml::KEY_PARSE_FAILED => {
+                crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_DIALECT);
+                if let Ok(notice) = crate::editor_notice::parse_failed(&path) {
+                    let _ = crate::editor_notice::set(
+                        &path,
+                        crate::editor_notice::SCOPE_PARSE,
+                        &notice,
+                    );
+                }
+            }
+            Err(_) => crate::editor_notice::clear(&path, crate::editor_notice::SCOPE_PARSE),
+        }
+    }
+    match result {
         // The preview tab is the surface: success must not pop the Output tab
         // open on every gutter click or shortcut press. Failures still go to
         // Output (`common::fail`), because the reason is the content there.
