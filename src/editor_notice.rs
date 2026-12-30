@@ -107,15 +107,18 @@ pub fn build(
 }
 
 /// One non-empty line, at most `limit` characters, without control characters.
-/// Callers pass localized sentences from `i18n`; clamping here guarantees the
-/// host's 256-character contract even if a translation grows.
+/// Callers pass localized sentences from `i18n`; control characters are rejected
+/// and whitespace is collapsed so the host's one-line, 256-character contract holds.
 fn one_line(text: &str, limit: usize) -> Result<String, Error> {
-    let flat: String = text
+    if text
         .chars()
-        .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
-        .map(|c| if c.is_whitespace() { ' ' } else { c })
-        .collect();
-    let flat: String = flat.split_whitespace().collect::<Vec<_>>().join(" ");
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(Error::Invalid(
+            "editor notice text must be one line without control characters".into(),
+        ));
+    }
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.is_empty() {
         return Err(Error::Invalid("editor notice text is empty".into()));
     }
