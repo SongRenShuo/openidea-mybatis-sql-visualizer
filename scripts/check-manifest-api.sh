@@ -76,9 +76,24 @@
 #         `needs_api("contributes.webTabs.review", 26)`; plugins/README.md:4248.
 #   1.26  events / on-event:problems-changed-paths — host gate: manifest.rs:557
 #         `needs_api("`on-event:problems-changed-paths`", 26)`; plugins/README.md:2125.
-#   1.26  [[depends]] apis / [[exports]] — host gate: manifest.rs:614 / :629
-#         (plugin-to-plugin API calls, API 1.26); wit/plugin.wit:11 at v0.1.63 is
+#   1.26  [[depends]] apis / [[exports]] — host gate: manifest.rs:624 / :639
+#         at v0.1.64 (declaration side, API 1.26); wit/plugin.wit at v0.1.63 is
 #         `package openidea:plugin@1.26.0`.
+#   1.27  capabilities: fs.read:setting:<key> — host gate: manifest.rs:491-493
+#         `self.needs_api(&format!("capability `{cap}`"), 27)` at v0.1.64
+#         (`Capability::FsReadSetting` in capability.rs). Not declared by this
+#         plugin: High risk, folder path per-setting approval in Settings.
+#   1.27  capabilities: plugin:<API id> — derived from `apis` in `[[depends]]`
+#         (manifest.rs:666 `called_apis`), versioning.mdx:83 marks
+#         `plugin-apis` + `api-provider` as `^1.27`. Never write it directly
+#         under [capabilities]: manifest.rs:499-501 rejects it.
+#   1.27  events: editor-context-changed — host gate: manifest.rs:565-567;
+#         activation `on-event:editor-context-changed`.
+#   1.27  contributes.providers kind=rename-policy — host gate: providers.rs:417
+#         `needs_api("contributes.providers: rename-policy", 27)`.
+#         Host functions added in 1.27 (set_editor_notice / clear_editor_notice,
+#         refresh_inlay_hints, plugin-apis.call) have no manifest section key, so
+#         this gate does not judge them.
 #         Not mapped (no manifest key, so this gate cannot judge them): the 1.26
 #         host-function additions `net.start`, `tasks.begin-detached`,
 #         `call-budget.remaining`, `process.program-state` / `approve-program`,
@@ -221,6 +236,7 @@ needed="$(
     }
     sec == "depends" && /^[ \t]*apis[ \t]*=/ {
       emit(26, "depends.apis")
+      emit(27, "capabilities: plugin:<API id>")
     }
     sec == "exports" {
       emit(26, "exports")
@@ -260,11 +276,19 @@ needed="$(
     /^[ \t]*(activation|events)[ \t]*=/ && /problems-changed-paths/ {
       emit(26, "events: problems-changed-paths")
     }
+    # API 1.27 activation event (manifest.rs:565-567 at v0.1.64).
+    /^[ \t]*(activation|events)[ \t]*=/ && /editor-context-changed/ {
+      emit(27, "events: editor-context-changed")
+    }
     # API 1.25 adds the `rendered-doc` provider kind next to the 1.15 ones
     # (README:2265). `kinds = [...]` is a list on one line, so the kind name is
     # enough to recognise the entry.
     sec == "contributes.providers" && /rendered-doc/ {
       emit(25, "contributes.providers kind=rendered-doc")
+    }
+    # API 1.27 adds rename-policy (providers.rs:417 at v0.1.64).
+    sec == "contributes.providers" && /rename-policy/ {
+      emit(27, "contributes.providers kind=rename-policy")
     }
     # Capability token inside `[capabilities]`: `optional = [..., "database.schema"]`
     # needs 1.20 (Database table menus and schema inspection). The host refuses to
@@ -284,6 +308,8 @@ needed="$(
     sec == "capabilities" && /build\.run/      { emit(23, "capabilities: build.run") }
     sec == "capabilities" && /project\.structure/ { emit(24, "capabilities: project.structure") }
     sec == "capabilities" && /agents\.limits/  { emit(24, "capabilities: agents.limits") }
+    # API 1.27 capability family (manifest.rs:491-493 at v0.1.64).
+    sec == "capabilities" && /fs\.read:setting:/ { emit(27, "capabilities: fs.read:setting:<key>") }
     sec == "contributes" && /projectViewPanes/ { emit(21, "contributes.projectViewPanes") }
     sec == "menus" && /database\.(source|schema|column)\.context/ { emit(21, "contributes.menus: database granular context menus") }
     # Dotted form at the top level of the manifest.

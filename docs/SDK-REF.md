@@ -1,13 +1,13 @@
 # SDK API 速查（子代理必读）
 
 > 权威只有两处：**SDK 源码** 与 **清单参考**。本文只是索引，签名不符时以源码为准。
-> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.63"`，`Cargo.lock:109` 钉 rev
-> `7e204e15aed6c2305d36e565c8133a2b03639484`；该快照对应**插件 API 1.26**，2026-12-25 发布。
+> 本机路径（`Cargo.toml:20` 钉 `tag = "v0.1.64"`，`Cargo.lock:109` 钉 rev
+> `99fed337097be4a73edf4b25b7280c8b8c3fc14c`；该快照对应**插件 API 1.27**，2026-12-29 发布。
 > cargo 已 fetch 到本地 checkout）：
 
 ```
-SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\7e204e1\sdk\rust\openidea-plugin\src
-MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\7e204e1\plugins\README.md
+SDK_SRC          = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\99fed33\sdk\rust\openidea-plugin\src
+MANIFEST_REF     = C:\Users\USER\.cargo\git\checkouts\openidea-7faf5f9c9e6a9886\99fed33\plugins\README.md
 OFFICIAL_PLUGINS = （v0.1.61 起已移除，与上游 main 一致；旧快照见 df1af84）
 ```
 
@@ -17,7 +17,7 @@ OFFICIAL_PLUGINS = （v0.1.61 起已移除，与上游 main 一致；旧快照�
 > `editor.refresh-line-markers` / `rendered-doc` provider / `renderedDoc.context` 菜单 /
 > `contributes.documentSessions` / `net.start` / `tasks.begin-detached` / `call-budget()` /
 > `program_state` 等。
-> 记路径前先确认 checkout 是 `7e204e1`。`v0.1.61` 起的 checkout 里 `plugins/official/` 已不在
+> 记路径前先确认 checkout 是 `99fed33`。`v0.1.61` 起的 checkout 里 `plugins/official/` 已不在
 > （上游 main 之前已移除该目录）；做「官方插件怎么写」的取证只能引旧的 `df1af84` 快照，按弱证据处理。
 
 `MANIFEST_REF` 里逐节写了 `plugin.toml` 的每个 `[[contributes.*]]`、能力风险分级、provider kinds、

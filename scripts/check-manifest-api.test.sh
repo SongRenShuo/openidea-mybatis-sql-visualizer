@@ -415,10 +415,12 @@ for key in contributes.settings.group contributes.statusBar.when \
     fail=$((fail + 1))
   fi
 done
-sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/' \
-  "$work/t.toml" > "$work/t26.toml"
-check "t: 1.26 field additions at ^1.26 are green" 0 "$work/t26.toml" \
-  'floor 1.26, 5 key(s) checked'
+# `apis` in `[[depends]]` also derives `plugin:<API id>` (^1.27), so the
+# green side of this fixture must sit at ^1.27.
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.27"/' \
+  "$work/t.toml" > "$work/t27.toml"
+check "t: 1.26 field additions (plus plugin:<API id>) at ^1.27 are green" 0 "$work/t27.toml" \
+  'floor 1.27, 6 key(s) checked'
 
 # u) API 1.26 menu ids. The `when` clause on the last entry mentions
 #    `git.log.context` without declaring that menu — it must not be reported.
@@ -508,6 +510,40 @@ sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.26"/
   "$work/v.toml" > "$work/v26.toml"
 check "v: problems-changed-paths and exports at ^1.26 are green" 0 "$work/v26.toml" \
   'floor 1.26, 2 key(s) checked'
+
+# w) API 1.27 keys (v0.1.64 host gates: manifest.rs:491/565, providers.rs:417, versioning.mdx:83).
+cat > "$work/w.toml" <<'TOML'
+id = "t"
+version = "0.0.1"
+engines.openidea = "^1.26"
+activation = ["on-event:editor-context-changed"]
+
+[capabilities]
+optional = ["fs.read:setting:uploadDir"]
+
+[[depends]]
+id = "other"
+apis = { "other.ping" = "^1.0" }
+
+[[contributes.providers]]
+kind = "rename-policy"
+TOML
+check "w: 1.27 keys at ^1.26 are red" 1 "$work/w.toml" \
+  'error: capabilities: fs.read:setting:<key> needs plugin API 1.27'
+for key in 'capabilities: fs.read:setting:<key>' 'capabilities: plugin:<API id>' \
+           'events: editor-context-changed' 'contributes.providers kind=rename-policy'; do
+  if grep -qF -- "error: $key needs plugin API 1.27" <<< "$(bash "$gate" "$work/w.toml" 2>&1)"; then
+    echo "pass: w: $key reported (exit 1)"
+    pass=$((pass + 1))
+  else
+    echo "fail: w: $key was not reported"
+    fail=$((fail + 1))
+  fi
+done
+sed 's/^[[:space:]]*engines\.openidea[[:space:]]*=.*/engines.openidea = "^1.27"/' \
+  "$work/w.toml" > "$work/w27.toml"
+check "w: 1.27 keys at ^1.27 are green" 0 "$work/w27.toml" \
+  'floor 1.27, 5 key(s) checked'
 
 echo
 echo "pass=$pass fail=$fail"
